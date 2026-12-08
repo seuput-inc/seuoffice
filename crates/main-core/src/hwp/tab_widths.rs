@@ -32,38 +32,15 @@ const MAX_TAB_WIDTH: f64 = 2_147_483_647.0;
 const MAX_TAB_KIND: f64 = 3.0;
 const MAX_TAB_FILL: f64 = 255.0;
 
-/// `TabSpot.cells[n]`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct CellSpot {
-    pub table: usize,
-    pub cell: usize,
-    pub para: usize,
-}
-
-/// `TabSpot`: the keys in the order the TypeScript writes them.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct TabSpot {
-    pub sec: f64,
-    pub para: usize,
-    pub cells: Vec<CellSpot>,
-    pub tab: usize,
-    pub tabs: usize,
-}
-
-/// `Omit<TabSpot, 'tab' | 'tabs'>`
-#[derive(Debug, Clone)]
-struct Place {
-    sec: f64,
-    para: usize,
-    cells: Vec<CellSpot>,
-}
-
-/// `TabMeasure`, validated: width in HWPUNIT, kind 0-3, leader 0-255.
-#[derive(Debug, Clone, Copy)]
-struct Measure {
-    width: u32,
-    kind: u32,
-    fill: u32,
+dto! {
+    /// `TabSpot.cells[n]`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct CellSpot { pub table: usize, pub cell: usize, pub para: usize }
+    /// `TabSpot`: the keys in the order the TypeScript writes them.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct TabSpot { pub sec: f64, pub para: usize, pub cells: Vec<CellSpot>, pub tab: usize, pub tabs: usize }
+    /// `Omit<TabSpot, 'tab' | 'tabs'>`
+    #[derive(Debug, Clone)] struct Place { sec: f64, para: usize, cells: Vec<CellSpot> }
+    /// `TabMeasure`, validated: width in HWPUNIT, kind 0-3, leader 0-255.
+    #[derive(Debug, Clone, Copy)] struct Measure { width: u32, kind: u32, fill: u32 }
 }
 
 fn key_of_spot(spot: &TabSpot) -> String {
@@ -154,10 +131,7 @@ const LONG_CHARS: [u16; 21] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
 ];
 
-struct TextTab {
-    at: usize,
-    empty: bool,
-}
+dto! { struct TextTab { at: usize, empty: bool } }
 
 /// Where the code units after a tab character start in a paragraph text, for
 /// each tab, and whether the engine wrote it without values: width zero, and
@@ -763,10 +737,7 @@ fn section_number(name: &str) -> Option<&str> {
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
 }
 
-struct HwpxRead {
-    entries: Vec<ZipEntry>,
-    sections: Vec<XmlSection>,
-}
+dto! { struct HwpxRead { entries: Vec<ZipEntry>, sections: Vec<XmlSection> } }
 
 fn hwpx_sections(zip: &[u8]) -> Res<Option<HwpxRead>> {
     let Some((entries, _)) = zip_entries(zip)? else {
@@ -917,10 +888,9 @@ pub fn new_tabs_of(file: &[u8], format: HwpFormat) -> Vec<TabSpot> {
     new_tabs_inner(file, format).unwrap_or_default()
 }
 
-/// `{ bytes, written }`
-pub struct TabsWritten<'a> {
-    pub bytes: Cow<'a, [u8]>,
-    pub written: usize,
+dto! {
+    /// `{ bytes, written }`
+    pub struct TabsWritten<'a> { pub bytes: Cow<'a, [u8]>, pub written: usize }
 }
 
 fn write_inner<'a>(file: &'a [u8], format: HwpFormat, measured: &[Value]) -> Res<TabsWritten<'a>> {

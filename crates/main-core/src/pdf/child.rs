@@ -23,12 +23,7 @@ pub enum Ended {
     SpawnFailed,
 }
 
-#[derive(Debug, Clone)]
-pub struct Captured {
-    pub ended: Ended,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
+dto! { #[derive(Debug, Clone)] pub struct Captured { pub ended: Ended, pub stdout: Vec<u8>, pub stderr: Vec<u8> } }
 
 /// Runs `file args` with `env` added to the environment of this process.
 /// `input` is written to its stdin, which is then closed; with `None` the

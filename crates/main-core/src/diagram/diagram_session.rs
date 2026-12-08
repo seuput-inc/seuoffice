@@ -35,14 +35,10 @@ pub struct DiagramSessionPaths {
     pub dev_origins: Vec<String>,
 }
 
-/// What `diagramRequestLog()` answers, its keys in the order the literal
-/// writes them.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct DiagramRequestLog {
-    pub allowed: u64,
-    pub refused: u64,
-    pub blocked: Vec<String>,
-    pub schemes: Vec<String>,
+dto! {
+    /// What `diagramRequestLog()` answers, its keys in the order the literal
+    /// writes them.
+    #[derive(Debug, Clone, PartialEq, serde::Serialize)] pub struct DiagramRequestLog { pub allowed: u64, pub refused: u64, pub blocked: Vec<String>, pub schemes: Vec<String> }
 }
 
 /// The `Response` a handler answers.
@@ -80,11 +76,9 @@ pub trait SessionHost {
     fn set_permission_check_handler(&mut self);
 }
 
-/// `installed` and `requestLog`.
-#[derive(Debug, Default)]
-pub struct DiagramSession {
-    installed: Option<DiagramSessionPaths>,
-    request_log: RequestLog,
+dto! {
+    /// `installed` and `requestLog`.
+    #[derive(Debug, Default)] pub struct DiagramSession { installed: Option<DiagramSessionPaths>, request_log: RequestLog }
 }
 
 impl DiagramSession {

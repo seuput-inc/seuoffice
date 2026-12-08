@@ -7,17 +7,10 @@ use super::super::atomic_write::WriteAdmission;
 use crate::node_fs::NodeError;
 use file_commit::{OwnedStage, PendingStage, PendingStageLocation, PrivateDirectory};
 
-/// A displaced entry remains owned until its inverse succeeds. A caller must
-/// retain this state and the original pair witness until the operation settles.
-pub enum CapturedEntryCleanup {
-    Pending(PendingStage),
-    Conflict(PendingStage),
-    Restore(PendingStage),
-    Quarantined(OwnedStage),
-    Deleted,
-    DisplacedRestored,
-    Restored,
-    Unmoved,
+plain_enum! {
+    /// A displaced entry remains owned until its inverse succeeds. A caller must
+    /// retain this state and the original pair witness until the operation settles.
+    pub enum CapturedEntryCleanup { Pending(PendingStage), Conflict(PendingStage), Restore(PendingStage), Quarantined(OwnedStage), Deleted, DisplacedRestored, Restored, Unmoved, }
 }
 
 impl CapturedEntryCleanup {
@@ -160,10 +153,7 @@ impl CapturedEntryCleanup {
 }
 
 fn failure(error: io::Error) -> NodeError {
-    NodeError {
-        code: None,
-        message: error.to_string(),
-    }
+    NodeError::plain(error.to_string())
 }
 
 #[cfg(unix)]

@@ -33,19 +33,12 @@ pub type OpenFilesSource = Box<dyn Fn() -> Result<Vec<OpenFileState>, OpenFilesS
 pub const UNSAVED_CHANGES_MESSAGE: &str =
     "This file is open with unsaved changes. Save it, then try again.";
 
-/// The `Symbol.for('seuoffice.open-files-source')` slot.
-#[derive(Default)]
-pub struct OpenFilesHolder {
-    source: Option<OpenFilesSource>,
-}
-
-/// A data-only source answer. Path canonicalization is deferred until the
-/// worker reaches the original unsaved-check boundary.
-#[derive(Debug, Clone, PartialEq)]
-pub enum OpenFilesSnapshot {
-    NoSource,
-    Unknown,
-    Documents(Vec<OpenFileState>),
+dto! {
+    /// The `Symbol.for('seuoffice.open-files-source')` slot.
+    #[derive(Default)] pub struct OpenFilesHolder { source: Option<OpenFilesSource> }
+    /// A data-only source answer. Path canonicalization is deferred until the
+    /// worker reaches the original unsaved-check boundary.
+    #[derive(Debug, Clone, PartialEq)] pub enum OpenFilesSnapshot { NoSource, Unknown, Documents(Vec<OpenFileState>), }
 }
 
 impl OpenFilesSnapshot {

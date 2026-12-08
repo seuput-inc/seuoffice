@@ -52,11 +52,9 @@ pub const FAMILIES: [Family; 10] = [
     Family::Docs,
 ];
 
-/// A tab of a list: its id and its `webContents`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CloseGuardTab<C> {
-    pub id: String,
-    pub web_contents: C,
+dto! {
+    /// A tab of a list: its id and its `webContents`.
+    #[derive(Debug, Clone, PartialEq)] pub struct CloseGuardTab<C> { pub id: String, pub web_contents: C }
 }
 
 /// The window, the tab manager and the options of `installShellCloseGuard`,
@@ -111,10 +109,9 @@ pub struct CloseEvent<C> {
     pub step: CloseStep<C>,
 }
 
-/// One tab still to ask.
-struct Pending<C> {
-    family: Family,
-    tab: CloseGuardTab<C>,
+dto! {
+    /// One tab still to ask.
+    struct Pending<C> { family: Family, tab: CloseGuardTab<C> }
 }
 
 /// What the tab being asked is waiting for.

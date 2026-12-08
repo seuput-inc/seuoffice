@@ -18,6 +18,7 @@
 //!
 //! The stderr is kept in UTF-16 code units, as `slice(-N)` counts them.
 
+use crate::common::SerdeExt;
 use jscompat::{
     JsonValue, json_parse, json_stringify, json_value_from_serde, json_value_to_serde,
     number_to_string, slice_utf16, trim, value_to_string,
@@ -85,32 +86,13 @@ pub const RECALC_UNREADABLE: &str = "The formula engine could not read this work
 pub const RECALC_DATE_1904: &str =
     "The formula engine does not calculate workbooks on the 1904 date system.";
 
-impl From<String> for SidecarFailure {
-    fn from(message: String) -> Self {
-        Self {
-            message,
-            code: None,
-        }
-    }
-}
+impl_from_err!(String => SidecarFailure : |message| Self { message, code: None, });
 
-impl From<&str> for SidecarFailure {
-    fn from(message: &str) -> Self {
-        message.to_owned().into()
-    }
-}
+impl_from_err!(&str => SidecarFailure : |message| message.to_owned().into());
 
-impl From<SidecarFailure> for String {
-    fn from(failure: SidecarFailure) -> Self {
-        failure.message
-    }
-}
+impl_from_err!(SidecarFailure => String : |failure| failure.message);
 
-impl std::fmt::Display for SidecarFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
+impl_display!(SidecarFailure : |s, f| f.write_str(&s.message));
 
 /// A subscription made by [`XlsxSidecarClient::on_process_exit`].
 pub type ListenerId = u64;
@@ -180,21 +162,9 @@ struct Pending {
     reply: Reply,
 }
 
-struct Child {
-    process: u64,
-    killed: bool,
-}
-
-pub struct XlsxSidecarClient<H: SidecarHost> {
-    host: H,
-    binary_path: String,
-    process: Option<Child>,
-    lines_open: bool,
-    pending: Vec<Pending>,
-    stderr: Vec<u16>,
-    exit_listeners: Vec<ListenerId>,
-    next_listener: ListenerId,
-    next_process: u64,
+dto! {
+    struct Child { process: u64, killed: bool }
+    pub struct XlsxSidecarClient<H: SidecarHost> { host: H, binary_path: String, process: Option<Child>, lines_open: bool, pending: Vec<Pending>, stderr: Vec<u16>, exit_listeners: Vec<ListenerId>, next_listener: ListenerId, next_process: u64 }
 }
 
 fn is_number(value: Option<&Value>) -> Option<&Value> {
@@ -241,15 +211,7 @@ fn ods_conversion_of(result: Option<&Value>) -> Value {
     ] {
         counts.insert(key.into(), dropped_count(key));
     }
-    let mut out = Map::new();
-    out.insert("sheets".into(), count(result.and_then(|r| r.get("sheets"))));
-    out.insert("cells".into(), count(result.and_then(|r| r.get("cells"))));
-    out.insert(
-        "formulasDropped".into(),
-        count(result.and_then(|r| r.get("formulasDropped"))),
-    );
-    out.insert("dropped".into(), Value::Object(counts));
-    Value::Object(out)
+    sobj! { "sheets" => count(result.and_then(|r| r.get("sheets"))), "cells" => count(result.and_then(|r| r.get("cells"))), "formulasDropped" => count(result.and_then(|r| r.get("formulasDropped"))), "dropped" => Value::Object(counts) }
 }
 
 /// `{ command: name, ...input }`
@@ -324,12 +286,7 @@ impl<H: SidecarHost> XlsxSidecarClient<H> {
         timeout_ms: Option<f64>,
     ) -> Submitted {
         let mut command = Map::new();
-        command.insert("command".into(), Value::from("open"));
-        command.insert("path".into(), Value::from(path));
-        command.insert("locale".into(), Value::from(locale.unwrap_or("zh")));
-        if let Some(format) = short_date_format {
-            command.insert("shortDateFormat".into(), Value::from(format));
-        }
+        sset!(command, "command" => "open", "path" => path, "locale" => Value::from(locale.unwrap_or("zh")), ?"shortDateFormat" => short_date_format);
         self.request(
             command,
             timeout_ms.unwrap_or(REQUEST_TIMEOUT_MS),
@@ -437,10 +394,7 @@ impl<H: SidecarHost> XlsxSidecarClient<H> {
         }
         let process = child.process;
         let mut command = Map::new();
-        command.insert("version".into(), Value::from(1));
-        command.insert("requestId".into(), Value::from(self.host.random_uuid()));
-        command.insert("command".into(), Value::from("cancel"));
-        command.insert("targetRequestId".into(), Value::from(target_request_id));
+        sset!(command, "version" => 1, "requestId" => Value::from(self.host.random_uuid()), "command" => "cancel", "targetRequestId" => target_request_id);
         let line = format!("{}\n", stringify(&command));
         self.host.write_stdin(process, &line, None);
     }
@@ -460,10 +414,7 @@ impl<H: SidecarHost> XlsxSidecarClient<H> {
         }
         let payload = stringify(&payload);
         let command_name = command.get("command");
-        let session_id = match command.get("sessionId") {
-            Some(Value::String(id)) => Some(id.clone()),
-            _ => None,
-        };
+        let session_id = command.str_field("sessionId").map(str::to_owned);
         let timer = self.host.set_timeout(timeout_ms);
         self.pending.push(Pending {
             request_id: request_id.clone(),
@@ -691,11 +642,7 @@ fn stringify(command: &Map<String, Value>) -> String {
 mod tests {
     use super::*;
 
-    #[derive(Default)]
-    struct Host {
-        settled: Vec<(String, Settled)>,
-        next_id: u64,
-    }
+    dto! { #[derive(Default)] struct Host { settled: Vec<(String, Settled)>, next_id: u64 } }
 
     impl SidecarHost for Host {
         fn spawn(&mut self, _: &str, _: u64) -> Result<(), String> {

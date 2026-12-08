@@ -16,6 +16,7 @@
 //! array of tabs, `read` `{ text, pages?, page? }`. `isDetached` is a sync
 //! question of the shell and stays a closure of the deps.
 
+use crate::common::JsonExt;
 use std::rc::Rc;
 
 use jscompat::{JsObject, JsonValue, trim};
@@ -62,10 +63,7 @@ pub fn tab_of_json(value: &JsonValue) -> OpenDocumentTab {
         id: text("id"),
         kind: TabKind::parse(&text("kind")).unwrap_or(TabKind::Home),
         title: text("title"),
-        file_path: match value.get("filePath").as_deref() {
-            Some(JsonValue::String(path)) => Some(path.clone()),
-            _ => None,
-        },
+        file_path: value.str_field("filePath").map(str::to_owned),
         active: flag("active"),
         dirty: flag("dirty"),
     }
@@ -289,12 +287,9 @@ fn field(value: &JsonValue, key: &str) -> Option<JsonValue> {
     value.get(key).map(|found| found.into_owned())
 }
 
-/// what a call reports: `{ status, changed, results, created }`
-struct ApplyReport {
-    status: String,
-    changed: bool,
-    results: Vec<JsonValue>,
-    created: Vec<JsonValue>,
+dto! {
+    /// what a call reports: `{ status, changed, results, created }`
+    struct ApplyReport { status: String, changed: bool, results: Vec<JsonValue>, created: Vec<JsonValue> }
 }
 
 impl ApplyReport {

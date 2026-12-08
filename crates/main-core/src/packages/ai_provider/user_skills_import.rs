@@ -24,12 +24,10 @@ use crate::node_fs::{NodeError, copy_file, node_error, node_error2};
 
 // ---- errors.ts ----
 
-/// `SkillImportError`: why taking in a skill, checking one for an update or
-/// exporting one did not happen. `kind` is one of `SkillImportErrorKind`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SkillImportError {
-    pub kind: &'static str,
-    pub message: String,
+dto! {
+    /// `SkillImportError`: why taking in a skill, checking one for an update or
+    /// exporting one did not happen. `kind` is one of `SkillImportErrorKind`.
+    #[derive(Debug, Clone, PartialEq)] pub struct SkillImportError { pub kind: &'static str, pub message: String }
 }
 
 impl SkillImportError {
@@ -51,23 +49,11 @@ pub enum Thrown {
     Plain(String),
 }
 
-impl From<SkillImportError> for Thrown {
-    fn from(error: SkillImportError) -> Self {
-        Thrown::Import(error)
-    }
-}
+impl_from_err!(SkillImportError => Thrown : |error| Thrown::Import(error));
 
-impl From<SkillMdError> for Thrown {
-    fn from(error: SkillMdError) -> Self {
-        Thrown::Range(error)
-    }
-}
+impl_from_err!(SkillMdError => Thrown : |error| Thrown::Range(error));
 
-impl From<NodeError> for Thrown {
-    fn from(error: NodeError) -> Self {
-        Thrown::Node(error)
-    }
-}
+impl_from_err!(NodeError => Thrown : |error| Thrown::Node(error));
 
 // ---- the file calls the skills code makes ----
 
@@ -169,13 +155,7 @@ impl IeumSourceRecord {
     pub fn to_json(&self) -> JsonValue {
         let mut object = JsObject::new();
         let text = |value: &str| JsonValue::String(value.to_owned());
-        object.set("kind", text("github"));
-        object.set("repo", text(&self.repo));
-        object.set("ref", text(&self.ref_));
-        object.set("path", text(&self.path));
-        object.set("commit", text(&self.commit));
-        object.set("installedAt", text(&self.installed_at));
-        object.set("contentHash", text(&self.content_hash));
+        jset!(object, "kind" => "github", "repo" => text(&self.repo), "ref" => text(&self.ref_), "path" => text(&self.path), "commit" => text(&self.commit), "installedAt" => text(&self.installed_at), "contentHash" => text(&self.content_hash));
         JsonValue::Object(object)
     }
 }
@@ -271,14 +251,9 @@ pub fn skill_content_hash(
 /// Folders made while installing, inside the app's skills folder
 pub const SKILL_STAGING_PREFIX: &str = ".ieum-staging-";
 
-/// `SkillWarning`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SkillWarning {
-    pub rule: String,
-    pub message_key: String,
-    pub file: String,
-    pub line: f64,
-    pub excerpt: String,
+dto! {
+    /// `SkillWarning`
+    #[derive(Debug, Clone, PartialEq)] pub struct SkillWarning { pub rule: String, pub message_key: String, pub file: String, pub line: f64, pub excerpt: String }
 }
 
 /// `SkillImportCandidate`: one skill found by an import, as the preview shows it
@@ -305,14 +280,9 @@ pub struct SkillImportCandidate {
     pub problem: Option<&'static str>,
 }
 
-/// `SkillImportSource`: what the person handed over to take skills from
-#[derive(Debug, Clone, PartialEq)]
-pub enum SkillImportSource {
-    Folder { folder: String },
-    Zip { file: String },
-    SkillFile { file: String },
-    Text { text: String },
-    Github { address: String },
+dto! {
+    /// `SkillImportSource`: what the person handed over to take skills from
+    #[derive(Debug, Clone, PartialEq)] pub enum SkillImportSource { Folder { folder: String }, Zip { file: String }, SkillFile { file: String }, Text { text: String }, Github { address: String }, }
 }
 
 fn skill_archive_layout<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
@@ -392,25 +362,9 @@ pub fn dropped_skill_source_of(path: &str, home_dir: &str) -> Option<SkillImport
     })
 }
 
-/// `SkillImportOrigin`: where an import came from
-#[derive(Debug, Clone, PartialEq)]
-pub enum SkillImportOrigin {
-    Folder {
-        folder: String,
-    },
-    Zip {
-        file: String,
-    },
-    SkillFile {
-        file: String,
-    },
-    Text,
-    Github {
-        repo: String,
-        ref_: String,
-        commit: String,
-        path: String,
-    },
+dto! {
+    /// `SkillImportOrigin`: where an import came from
+    #[derive(Debug, Clone, PartialEq)] pub enum SkillImportOrigin { Folder { folder: String, }, Zip { file: String, }, SkillFile { file: String, }, Text, Github { repo: String, ref_: String, commit: String, path: String, }, }
 }
 
 /// `SkillImport`: a prepared import waiting for the person's choice
@@ -432,44 +386,21 @@ pub struct SkillFileChange {
     pub change: &'static str,
 }
 
-/// `GitHubSkillUpdateCheck`
-#[derive(Debug, Clone, PartialEq)]
-pub enum GitHubSkillUpdateCheck {
-    UpToDate {
-        record: IeumSourceRecord,
-        commit: String,
-        locally_edited: bool,
-    },
-    Changed(Box<ChangedCheck>),
-}
-
-/// The `changed` form of [`GitHubSkillUpdateCheck`]
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChangedCheck {
-    pub record: IeumSourceRecord,
-    pub commit: String,
-    pub locally_edited: bool,
-    pub changed_files: Vec<SkillFileChange>,
-    pub update: SkillImport,
+dto! {
+    /// `GitHubSkillUpdateCheck`
+    #[derive(Debug, Clone, PartialEq)] pub enum GitHubSkillUpdateCheck { UpToDate { record: IeumSourceRecord, commit: String, locally_edited: bool, }, Changed(Box<ChangedCheck>), }
+    /// The `changed` form of [`GitHubSkillUpdateCheck`]
+    #[derive(Debug, Clone, PartialEq)] pub struct ChangedCheck { pub record: IeumSourceRecord, pub commit: String, pub locally_edited: bool, pub changed_files: Vec<SkillFileChange>, pub update: SkillImport }
 }
 
 /// `SkillCollisionChoice` by candidate key, in the order the request has them
 pub type CollisionChoices = Vec<(String, String)>;
 
-/// `InstalledSkill`
-#[derive(Debug, Clone, PartialEq)]
-pub struct InstalledSkill {
-    pub key: String,
-    pub name: String,
-    pub dir: String,
-    pub replaced: bool,
-}
-
-/// `InstallImportedSkillsResult`
-#[derive(Debug, Clone, PartialEq)]
-pub struct InstallImportedSkillsResult {
-    pub installed: Vec<InstalledSkill>,
-    pub skipped: Vec<String>,
+dto! {
+    /// `InstalledSkill`
+    #[derive(Debug, Clone, PartialEq)] pub struct InstalledSkill { pub key: String, pub name: String, pub dir: String, pub replaced: bool }
+    /// `InstallImportedSkillsResult`
+    #[derive(Debug, Clone, PartialEq)] pub struct InstallImportedSkillsResult { pub installed: Vec<InstalledSkill>, pub skipped: Vec<String> }
 }
 
 pub fn diff_skill_folders(installed: &str, updated: &str) -> Result<Vec<SkillFileChange>, Thrown> {
@@ -1323,13 +1254,9 @@ pub struct SkillInstallPlan {
     pub source: Option<SkillInstallSource>,
 }
 
-/// `SkillInstallPlan.source`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SkillInstallSource {
-    pub repo: String,
-    pub ref_: String,
-    pub path: String,
-    pub commit: String,
+dto! {
+    /// `SkillInstallPlan.source`
+    #[derive(Debug, Clone, PartialEq)] pub struct SkillInstallSource { pub repo: String, pub ref_: String, pub path: String, pub commit: String }
 }
 
 /// A replaced folder that could not be moved away (the OS trash refused it)
@@ -1350,10 +1277,9 @@ pub struct CommitSkillInstallOptions<'a> {
     pub random: Option<&'a mut dyn FnMut() -> String>,
 }
 
-/// a folder an install moved aside: where it was and where it is now
-struct Aside {
-    from: String,
-    aside: String,
+dto! {
+    /// a folder an install moved aside: where it was and where it is now
+    struct Aside { from: String, aside: String }
 }
 
 /// `commitSkillInstall(appSkillsDir, plans, options)`: put skills into the

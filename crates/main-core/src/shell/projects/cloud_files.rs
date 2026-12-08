@@ -32,15 +32,9 @@ pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: i32 = 0x400000;
 pub const CLOUD_ONLY_ATTRIBUTES: i32 =
     FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
-/// `CloudFileVerdict`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum CloudFileVerdict {
-    #[serde(rename = "cloud-only")]
-    CloudOnly,
-    #[serde(rename = "local")]
-    Local,
-    #[serde(rename = "unknown")]
-    Unknown,
+plain_enum! {
+    /// `CloudFileVerdict`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)] pub enum CloudFileVerdict { #[serde(rename = "cloud-only")] CloudOnly, #[serde(rename = "local")] Local, #[serde(rename = "unknown")] Unknown, }
 }
 
 /// `DirectoryAttributes`: entry name to attribute word, or `None` (null) when
@@ -63,13 +57,9 @@ pub trait AttributeReader {
     ) -> Result<JsMap<DirectoryAttributes>, ListingFailure>;
 }
 
-/// The options of a [`ListingRun`]
-#[derive(Debug, Clone, Copy)]
-pub struct ListingRunOptions<'a> {
-    pub cwd: &'a str,
-    pub env: &'a JsObject<String>,
-    pub timeout_ms: f64,
-    pub input: &'a str,
+dto! {
+    /// The options of a [`ListingRun`]
+    #[derive(Debug, Clone, Copy)] pub struct ListingRunOptions<'a> { pub cwd: &'a str, pub env: &'a JsObject<String>, pub timeout_ms: f64, pub input: &'a str }
 }
 
 /// `ListingRun`: starts one program and answers its standard output.
@@ -240,14 +230,12 @@ pub fn parse_attribute_listing(
     Ok(out)
 }
 
-/// `createPowerShellAttributeReader(deps)`: the Windows attribute reader, one
-/// Windows PowerShell for the whole batch, started by full path from the system
-/// folder, without a shell, hidden, with a timeout. A failure is an `Err`,
-/// which detection turns into 'unknown'.
-pub struct PowerShellAttributeReader<R> {
-    env: JsObject<String>,
-    run: R,
-    encoded: String,
+dto! {
+    /// `createPowerShellAttributeReader(deps)`: the Windows attribute reader, one
+    /// Windows PowerShell for the whole batch, started by full path from the system
+    /// folder, without a shell, hidden, with a timeout. A failure is an `Err`,
+    /// which detection turns into 'unknown'.
+    pub struct PowerShellAttributeReader<R> { env: JsObject<String>, run: R, encoded: String }
 }
 
 impl<R: ListingRun> PowerShellAttributeReader<R> {
@@ -606,14 +594,9 @@ pub fn is_under_known_sync_folder(
     false
 }
 
-/// `DetectOptions & SyncFolderOptions`: the options of [`resolve_cloud_only`]
-#[derive(Debug, Clone, Copy)]
-pub struct ResolveOptions<'a> {
-    pub platform: &'a str,
-    pub timeout_ms: Option<f64>,
-    pub home_dir: Option<&'a str>,
-    pub os_home_dir: &'a str,
-    pub extra_roots: &'a [String],
+dto! {
+    /// `DetectOptions & SyncFolderOptions`: the options of [`resolve_cloud_only`]
+    #[derive(Debug, Clone, Copy)] pub struct ResolveOptions<'a> { pub platform: &'a str, pub timeout_ms: Option<f64>, pub home_dir: Option<&'a str>, pub os_home_dir: &'a str, pub extra_roots: &'a [String] }
 }
 
 /// `resolveCloudOnly(paths, options)`: the decision callers act on: true means

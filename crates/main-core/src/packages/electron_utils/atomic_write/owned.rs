@@ -17,13 +17,9 @@ pub fn admitted<T: Send + 'static>(
     effect: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, NodeError> {
     let value = admit(Box::new(move || Box::new(effect())))?;
-    value
-        .downcast::<T>()
-        .map(|value| *value)
-        .map_err(|_| NodeError {
-            code: None,
-            message: "The save admission returned an incompatible operation result".into(),
-        })
+    value.downcast::<T>().map(|value| *value).map_err(|_| {
+        NodeError::plain("The save admission returned an incompatible operation result")
+    })
 }
 
 pub fn write_file(path: &str, bytes: &[u8], admit: Admission) -> Result<(), NodeError> {
@@ -48,11 +44,7 @@ pub fn write_json(
     super::write_json_atomic_with_backend(value, &mut backend)
 }
 
-struct JsonWriter {
-    path: String,
-    tmp: String,
-    admit: Admission,
-}
+dto! { struct JsonWriter { path: String, tmp: String, admit: Admission } }
 
 impl super::AtomicJsonWriteBackend for JsonWriter {
     fn ensure_parent(&mut self) -> Result<(), NodeError> {
@@ -116,11 +108,7 @@ pub fn create_parent(path: &str, admit: &Admission) -> Result<(), NodeError> {
     Ok(())
 }
 
-struct Writer {
-    path: String,
-    tmp: String,
-    admit: Admission,
-}
+dto! { struct Writer { path: String, tmp: String, admit: Admission } }
 
 impl AtomicByteWriteBackend for Writer {
     fn stage(&mut self, data: &[u8]) -> Result<(), NodeError> {
@@ -260,12 +248,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let target = root.join("document.bin");
         fs::write(&target, b"original").unwrap();
-        let admission: Admission = Arc::new(|_| {
-            Err(NodeError {
-                code: None,
-                message: "owner released".into(),
-            })
-        });
+        let admission: Admission = Arc::new(|_| Err(NodeError::plain("owner released")));
         let error = write_file(&target.to_string_lossy(), b"replacement", admission).unwrap_err();
         assert_eq!(error.message, "owner released");
         assert_eq!(fs::read(&target).unwrap(), b"original");

@@ -16,35 +16,15 @@ use crate::packages::electron_utils::renderer_scheme::{
     slide_media_scheme_privilege,
 };
 
-/// The privileges of the html schemes, in the order the literals write them;
-/// `stream` is left out of the preview scheme's.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PreviewPrivileges {
-    pub standard: bool,
-    pub secure: bool,
-    #[serde(rename = "supportFetchAPI")]
-    pub support_fetch_api: bool,
-    #[serde(rename = "corsEnabled")]
-    pub cors_enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream: Option<bool>,
-}
-
-/// One of the html editor's own schemes.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct HtmlScheme {
-    pub scheme: &'static str,
-    pub privileges: PreviewPrivileges,
-}
-
-/// An entry of the list `registerSchemesAsPrivileged` is given: a scheme of
-/// the shared utilities, one of this editor's, or one of `extra`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum PrivilegedScheme<E> {
-    Shared(CustomScheme),
-    Html(HtmlScheme),
-    Extra(E),
+dto! {
+    /// The privileges of the html schemes, in the order the literals write them;
+    /// `stream` is left out of the preview scheme's.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct PreviewPrivileges { pub standard: bool, pub secure: bool, #[serde(rename = "supportFetchAPI")] pub support_fetch_api: bool, #[serde(rename = "corsEnabled")] pub cors_enabled: bool, #[serde(skip_serializing_if = "Option::is_none")] pub stream: Option<bool> }
+    /// One of the html editor's own schemes.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct HtmlScheme { pub scheme: &'static str, pub privileges: PreviewPrivileges }
+    /// An entry of the list `registerSchemesAsPrivileged` is given: a scheme of
+    /// the shared utilities, one of this editor's, or one of `extra`.
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(untagged)] pub enum PrivilegedScheme<E> { Shared(CustomScheme), Html(HtmlScheme), Extra(E), }
 }
 
 /// `registerPrivilegedSchemes(extra)`: the list handed to
@@ -81,12 +61,10 @@ pub fn privileged_schemes<E: Clone>(extra: &[E]) -> Vec<PrivilegedScheme<E>> {
     list
 }
 
-/// What `resolve(webContentsId)` answers: the document's text and the base
-/// its relative addresses resolve against.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PreviewEntry {
-    pub text: String,
-    pub base_href: Option<String>,
+dto! {
+    /// What `resolve(webContentsId)` answers: the document's text and the base
+    /// its relative addresses resolve against.
+    #[derive(Debug, Clone, PartialEq)] pub struct PreviewEntry { pub text: String, pub base_href: Option<String> }
 }
 
 /// The `Response` of the handler.

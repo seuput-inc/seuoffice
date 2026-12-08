@@ -100,15 +100,9 @@ pub fn create_pdf_tools<'h>(reader: Rc<dyn PdfTextReader + 'h>) -> Vec<McpToolDe
             "hasTextLayer:false. Large documents are capped; use `pages` for a bounded read."
         )
         .to_owned(),
-        input_schema: Some(z::shape(vec![
-            ("path", z::string().describe("absolute path to a .pdf file")),
-            (
-                "pages",
-                z::string().optional().describe(
+        input_schema: Some(zshape! { "path" => z::string().describe("absolute path to a .pdf file"), "pages" => z::string().optional().describe(
                     "1-based pages to read, e.g. \"3\" or \"1-5,8\"; default is the whole document",
-                ),
-            ),
-        ])),
+                ) }),
         handler: sync_handler(move |args: JsonValue| {
             let file_path = string_or_empty(&args, "path")?;
             if !is_absolute(&file_path) {
@@ -171,24 +165,10 @@ pub fn create_pdf_tools<'h>(reader: Rc<dyn PdfTextReader + 'h>) -> Vec<McpToolDe
                 .pages
                 .iter()
                 .map(|page| {
-                    js_object(vec![
-                        ("page", JsonValue::Number(page.page)),
-                        ("widthPt", JsonValue::Number(page.width_pt)),
-                        ("heightPt", JsonValue::Number(page.height_pt)),
-                        ("chars", JsonValue::Number(f64::from(page.chars))),
-                        ("text", JsonValue::String(page.text.clone())),
-                        ("hasTextLayer", JsonValue::Bool(page.has_text_layer)),
-                    ])
+                    jobj! { "page" => page.page, "widthPt" => page.width_pt, "heightPt" => page.height_pt, "chars" => JsonValue::Number(f64::from(page.chars)), "text" => &page.text, "hasTextLayer" => page.has_text_layer }
                 })
                 .collect();
-            Ok(Some(js_object(vec![
-                ("path", JsonValue::String(file_path.clone())),
-                ("name", JsonValue::String(basename(&file_path, None))),
-                ("pageCount", JsonValue::Number(f64::from(doc.page_count))),
-                ("info", js_object(info)),
-                ("pages", JsonValue::Array(pages)),
-                ("truncated", JsonValue::Bool(doc.truncated)),
-            ])))
+            Ok(Some(jobj! { "path" => &file_path, "name" => JsonValue::String(basename(&file_path, None)), "pageCount" => JsonValue::Number(f64::from(doc.page_count)), "info" => js_object(info), "pages" => JsonValue::Array(pages), "truncated" => doc.truncated }))
         }),
     }]
 }

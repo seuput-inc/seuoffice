@@ -28,11 +28,7 @@ use jscompat::{JsonSyntaxError, JsonValue, date_parse, js_regex, json_parse, tri
 use std::fs;
 use std::time::Duration;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SystemCertificateRef {
-    Nss { dir: String, nickname: String },
-    Windows { thumbprint: String },
-}
+plain_enum! { #[derive(Debug, Clone, PartialEq, Eq)] pub enum SystemCertificateRef { Nss { dir: String, nickname: String }, Windows { thumbprint: String }, } }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemCertificate {
@@ -45,40 +41,15 @@ pub struct SystemCertificate {
     pub expired: bool,
 }
 
+str_enum!(
 /// Why part of a store could not be read, so the UI can say what to do about it
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SystemStoreIssue {
-    NssToolsMissing,
-    StoreLocked,
-    PlatformUnsupported,
-}
+    pub enum SystemStoreIssue (as_str) { NssToolsMissing => "nss-tools-missing", StoreLocked => "store-locked", PlatformUnsupported => "platform-unsupported" });
 
-impl SystemStoreIssue {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SystemStoreIssue::NssToolsMissing => "nss-tools-missing",
-            SystemStoreIssue::StoreLocked => "store-locked",
-            SystemStoreIssue::PlatformUnsupported => "platform-unsupported",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SystemCertificateListing {
-    pub certs: Vec<SystemCertificate>,
-    pub issues: Vec<SystemStoreIssue>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExportedIdentity {
-    pub p12: Vec<u8>,
-    pub password: String,
-}
-
-/// `class SystemStoreError extends Error`: `message` and `code` are the code
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemStoreError {
-    pub code: String,
+dto! {
+    #[derive(Debug, Clone, PartialEq)] pub struct SystemCertificateListing { pub certs: Vec<SystemCertificate>, pub issues: Vec<SystemStoreIssue> }
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct ExportedIdentity { pub p12: Vec<u8>, pub password: String }
+    /// `class SystemStoreError extends Error`: `message` and `code` are the code
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct SystemStoreError { pub code: String }
 }
 
 impl SystemStoreError {
@@ -100,17 +71,9 @@ pub enum Thrown {
     RegexLimit,
 }
 
-impl From<SystemStoreError> for Thrown {
-    fn from(e: SystemStoreError) -> Self {
-        Thrown::Store(e)
-    }
-}
+impl_from_err!(SystemStoreError => Thrown : |e| Thrown::Store(e));
 
-impl From<NodeError> for Thrown {
-    fn from(e: NodeError) -> Self {
-        Thrown::Node(e)
-    }
-}
+impl_from_err!(NodeError => Thrown : |e| Thrown::Node(e));
 
 /// `RunResult`
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,18 +140,11 @@ pub struct SystemStoreEnv<'a> {
     pub certificates: &'a dyn CertificateReader,
 }
 
-/// What a chosen system identity signs with: an exported PKCS#12, or the OS store itself
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SystemIdentity {
-    P12(ExportedIdentity),
-    InPlace(InPlaceSigner),
-}
-
-/// `ExternalSigner` of the Windows store
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InPlaceSigner {
-    pub chain_der: Vec<Vec<u8>>,
-    thumbprint: String,
+dto! {
+    /// What a chosen system identity signs with: an exported PKCS#12, or the OS store itself
+    #[derive(Debug, Clone, PartialEq, Eq)] pub enum SystemIdentity { P12(ExportedIdentity), InPlace(InPlaceSigner), }
+    /// `ExternalSigner` of the Windows store
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct InPlaceSigner { pub chain_der: Vec<Vec<u8>>, thumbprint: String }
 }
 
 /// Scratch directory readable by this user only, removed when `work` settles
@@ -440,11 +396,9 @@ fn json_text(json: &str) -> &str {
     trim(json.strip_prefix('\u{feff}').unwrap_or(json))
 }
 
-/// `{ thumbprint, der }`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowsCertificate {
-    pub thumbprint: String,
-    pub der: Vec<u8>,
+dto! {
+    /// `{ thumbprint, der }`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct WindowsCertificate { pub thumbprint: String, pub der: Vec<u8> }
 }
 
 fn json_syntax(error: &JsonSyntaxError) -> Thrown {

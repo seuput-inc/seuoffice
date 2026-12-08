@@ -8,21 +8,9 @@ use std::sync::Arc;
 
 type R<T> = Result<T, NodeError>;
 
-#[derive(Debug)]
-pub(super) struct Directory {
-    pub(super) file: File,
-    pub(super) path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Version {
-    device: u64,
-    inode: u64,
-    size: u64,
-    seconds: i64,
-    nanos: i64,
-    changed: i64,
-    changed_nanos: i64,
+dto! {
+    #[derive(Debug)] pub(super) struct Directory { pub(super) file: File, pub(super) path: String }
+    #[derive(Debug, Clone, PartialEq, Eq)] pub(super) struct Version { device: u64, inode: u64, size: u64, seconds: i64, nanos: i64, changed: i64, changed_nanos: i64 }
 }
 
 pub(super) fn version(file: &File, path: &str) -> R<Version> {
@@ -43,22 +31,16 @@ impl Version {
     }
 }
 
-/// An exact source object opened beneath the captured document directory.
-#[derive(Clone, Debug)]
-pub(super) struct PinnedSource {
-    file: Arc<File>,
-    version: Version,
-    path: String,
+dto! {
+    /// An exact source object opened beneath the captured document directory.
+    #[derive(Clone, Debug)] pub(super) struct PinnedSource { file: Arc<File>, version: Version, path: String }
 }
 
 pub(super) fn pin_source(root: &str, path: &str) -> R<PinnedSource> {
     use std::path::{Component, Path};
     let relative = Path::new(path)
         .strip_prefix(Path::new(root))
-        .map_err(|_| NodeError {
-            code: None,
-            message: "asset source is outside its document directory".into(),
-        })?;
+        .map_err(|_| NodeError::plain("asset source is outside its document directory"))?;
     let mut components = relative.components().peekable();
     let mut root_components = Path::new(root).components();
     if root_components.next() != Some(Component::RootDir) {
@@ -106,10 +88,7 @@ pub(super) fn pin_source(root: &str, path: &str) -> R<PinnedSource> {
 impl PinnedSource {
     pub(super) fn validate(&self) -> R<()> {
         if version(&self.file, &self.path)? != self.version {
-            return Err(NodeError {
-                code: None,
-                message: "asset source changed after preparation".into(),
-            });
+            return Err(NodeError::plain("asset source changed after preparation"));
         }
         Ok(())
     }
@@ -237,10 +216,9 @@ fn move_exclusive(
         )
     } as i64;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    return Err(NodeError {
-        code: None,
-        message: "exclusive asset quarantine is unavailable on this platform".into(),
-    });
+    return Err(NodeError::plain(
+        "exclusive asset quarantine is unavailable on this platform",
+    ));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if result != 0 {
         return Err(node_error2(
@@ -316,10 +294,10 @@ impl Quarantine {
     }
 
     pub(super) fn same_object(&self, file: &File) -> R<bool> {
-        let object = self.object.as_ref().ok_or_else(|| NodeError {
-            code: None,
-            message: "quarantined object handle was not acquired".into(),
-        })?;
+        let object = self
+            .object
+            .as_ref()
+            .ok_or_else(|| NodeError::plain("quarantined object handle was not acquired"))?;
         Ok(version(object, &self.private.path)?.same_object(&version(file, &self.original.path)?))
     }
 
@@ -403,10 +381,9 @@ impl Directory {
                 .map_err(|e| node_error(&e, "fstat", &path))?;
             // SAFETY: geteuid has no arguments or side effects.
             if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
-                return Err(NodeError {
-                    code: None,
-                    message: format!("private asset staging owner or permissions changed: {path}"),
-                });
+                return Err(NodeError::plain(format!(
+                    "private asset staging owner or permissions changed: {path}"
+                )));
             }
             // Enforce 0700 on the captured newly-created directory, without
             // changing process umask or revisiting a mutable outer path.
@@ -510,10 +487,7 @@ impl Directory {
         let from = segment(source_name, &source.path)?;
         let to = segment(name, &self.path)?;
         if !source.matches(source_name, &version(file, &source.path)?, false)? {
-            return Err(NodeError {
-                code: None,
-                message: "private asset stage changed".into(),
-            });
+            return Err(NodeError::plain("private asset stage changed"));
         }
         // SAFETY: both directory descriptors and the validated component names remain live.
         let result = if replace {
@@ -553,10 +527,9 @@ impl Directory {
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
-                return Err(NodeError {
-                    code: None,
-                    message: "exclusive asset publication is unavailable on this platform".into(),
-                });
+                return Err(NodeError::plain(
+                    "exclusive asset publication is unavailable on this platform",
+                ));
             }
         };
         if result != 0 {
@@ -573,10 +546,7 @@ impl Directory {
         let path = jscompat::node_path::host::join(&[&self.path, name]);
         if let Some(expected) = expected {
             if !self.matches(name, expected, true)? {
-                return Err(NodeError {
-                    code: None,
-                    message: "asset object changed before removal".into(),
-                });
+                return Err(NodeError::plain("asset object changed before removal"));
             }
         } else if self.read(name)?.is_none() {
             return Err(node_error_named("ENOENT", "unlink", &path));
@@ -604,10 +574,9 @@ impl Directory {
         let held = version(&staged.file, &staged.path)?;
         let named = version(&current.file, &path)?;
         if !held.same_object(&named) {
-            return Err(NodeError {
-                code: None,
-                message: "private asset staging changed before removal".into(),
-            });
+            return Err(NodeError::plain(
+                "private asset staging changed before removal",
+            ));
         }
         let component = segment(name, &path)?;
         // SAFETY: the parent descriptor and the validated component remain

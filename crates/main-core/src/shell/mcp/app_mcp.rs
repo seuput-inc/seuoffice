@@ -47,9 +47,7 @@ use super::tools::document_tools::{
 use super::tools::hwp_tools::{HwpTextReader, create_hwp_tools};
 use super::tools::open_documents_tools::{OpenDocumentsDeps, create_open_document_tools};
 use super::tools::pdf_tools::{PdfTextReader, create_pdf_tools};
-use super::tools::session_tools::{
-    FamilyDriver, create_session_host, create_session_tools, js_object,
-};
+use super::tools::session_tools::{FamilyDriver, create_session_host, create_session_tools};
 use super::tools::sheets_tools::{SheetsToolDeps, create_sheets_tools, sheets_driver};
 use super::tools::slides_tools::{SlidesToolDeps, create_slides_tools, slides_driver};
 use crate::packages::mcp_sdk::server::{Command, StartError, StartId, StopId};
@@ -124,29 +122,15 @@ pub struct McpStatus {
 impl McpStatus {
     /// the status as the settings pane receives it
     pub fn to_json(&self) -> JsonValue {
-        js_object(vec![
-            ("running", JsonValue::Bool(self.running)),
-            ("enabled", JsonValue::Bool(self.enabled)),
-            ("port", JsonValue::Number(self.port)),
-            ("background", JsonValue::Bool(self.background)),
-            ("logging", JsonValue::Bool(self.logging)),
-            (
-                "url",
-                match &self.url {
-                    Some(url) => JsonValue::String(url.clone()),
-                    None => JsonValue::Null,
-                },
-            ),
-            (
-                "capabilities",
-                JsonValue::Array(
-                    self.capabilities
-                        .iter()
-                        .map(|name| JsonValue::String(name.clone()))
-                        .collect(),
-                ),
-            ),
-        ])
+        jobj! { "running" => self.running, "enabled" => self.enabled, "port" => self.port, "background" => self.background, "logging" => self.logging, "url" => match &self.url {
+            Some(url) => JsonValue::String(url.clone()),
+            None => JsonValue::Null,
+        }, "capabilities" => JsonValue::Array(
+            self.capabilities
+                .iter()
+                .map(|name| JsonValue::String(name.clone()))
+                .collect(),
+        ) }
     }
 }
 
@@ -194,20 +178,11 @@ enum Pending {
     Restart { op: OpId, stop: StopId, port: f64 },
 }
 
-/// the module variables the tools factory reads at each client session
-struct Shared<'h> {
-    deps: Option<Rc<McpRuntimeDeps<'h>>>,
-    settings: McpSettings,
-}
-
-/// the module state of `app-mcp.ts`
-pub struct McpRuntime<'h> {
-    host: Box<dyn McpRuntimeHost + 'h>,
-    shared: Rc<RefCell<Shared<'h>>>,
-    service: Option<McpServerService<'h>>,
-    logger: Option<McpLogger>,
-    pending: Vec<Pending>,
-    next_op: u32,
+dto! {
+    /// the module variables the tools factory reads at each client session
+    struct Shared<'h> { deps: Option<Rc<McpRuntimeDeps<'h>>>, settings: McpSettings }
+    /// the module state of `app-mcp.ts`
+    pub struct McpRuntime<'h> { host: Box<dyn McpRuntimeHost + 'h>, shared: Rc<RefCell<Shared<'h>>>, service: Option<McpServerService<'h>>, logger: Option<McpLogger>, pending: Vec<Pending>, next_op: u32 }
 }
 
 const NOT_CONFIGURED: &str = "MCP runtime not configured";

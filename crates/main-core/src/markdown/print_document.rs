@@ -18,15 +18,11 @@ use crate::packages::electron_utils::print_window::{
     release_job,
 };
 
-/// `MarkdownPrintOptions` of `apps/markdown/src/shared/print-options.ts`,
-/// which this module and `print-pdf.ts` take; `MARKDOWN_PRINT_OPTIONS` is
-/// [`MarkdownPrintOptions::default`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct MarkdownPrintOptions {
-    pub page_size: String,
-    pub margin_in: f64,
-    pub landscape: bool,
-    pub print_background: bool,
+dto! {
+    /// `MarkdownPrintOptions` of `apps/markdown/src/shared/print-options.ts`,
+    /// which this module and `print-pdf.ts` take; `MARKDOWN_PRINT_OPTIONS` is
+    /// [`MarkdownPrintOptions::default`].
+    #[derive(Debug, Clone, PartialEq)] pub struct MarkdownPrintOptions { pub page_size: String, pub margin_in: f64, pub landscape: bool, pub print_background: bool }
 }
 
 impl Default for MarkdownPrintOptions {
@@ -40,11 +36,9 @@ impl Default for MarkdownPrintOptions {
     }
 }
 
-/// `MarkdownPageRange`: a 1-based, inclusive page range.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MarkdownPageRange {
-    pub from: f64,
-    pub to: f64,
+dto! {
+    /// `MarkdownPageRange`: a 1-based, inclusive page range.
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct MarkdownPageRange { pub from: f64, pub to: f64 }
 }
 
 /// What the module calls on its throwaway `BrowserWindow` without waiting for
@@ -68,16 +62,7 @@ pub fn print_options(pages: Option<&MarkdownPageRange>, options: &MarkdownPrintO
         margins.insert(side.into(), number(margin));
     }
     let mut map = Map::new();
-    map.insert("silent".into(), Value::Bool(false));
-    map.insert(
-        "printBackground".into(),
-        Value::Bool(options.print_background),
-    );
-    map.insert("pageSize".into(), Value::from(options.page_size.as_str()));
-    map.insert("landscape".into(), Value::Bool(options.landscape));
-    map.insert("margins".into(), Value::Object(margins));
-    map.insert("header".into(), Value::from(""));
-    map.insert("footer".into(), Value::from(""));
+    sset!(map, "silent" => false, "printBackground" => options.print_background, "pageSize" => Value::from(options.page_size.as_str()), "landscape" => options.landscape, "margins" => Value::Object(margins), "header" => "", "footer" => "");
     if let Some(range) = pages {
         let mut one = Map::new();
         one.insert("from".into(), number(range.from));

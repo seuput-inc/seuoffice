@@ -26,7 +26,7 @@ use jscompat::{JsonValue, js_regex, trim};
 
 use super::document_tools::{DefaultSaveDir, sanitize_file_base, unique_path_in};
 use super::formats::{EditorFamily, family_label, format_family};
-use super::session_tools::{ObjectDraft, await_host, js_object, string_or_empty};
+use super::session_tools::{ObjectDraft, await_host, string_or_empty};
 use crate::packages::i18n::PRODUCT_NAME;
 use crate::packages::zod::z;
 use crate::shell::mcp::mcp_server::{HostCall, McpToolDefinition, Settled, ToolStep};
@@ -69,22 +69,9 @@ fn is_readable_kind(kind: TabKind) -> bool {
     )
 }
 
+str_enum!(
 /// `unsaved` of `OpenDocumentsControl.close`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unsaved {
-    Save,
-    Discard,
-}
-
-impl Unsaved {
-    /// the TypeScript's string
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Unsaved::Save => "save",
-            Unsaved::Discard => "discard",
-        }
-    }
-}
+    pub enum Unsaved (as_str) { Save => "save", Discard => "discard" });
 
 /// `OpenDocumentsControl`: the shell's view of the tabs the user has open. Its
 /// four methods wait for the tab manager and the editors' renderers, so on the
@@ -101,20 +88,12 @@ pub fn tab_json(tab: &OpenDocumentTab) -> JsonValue {
 /// `list()`: every editor tab the user can see (Home and chrome-free Present
 /// tabs excluded); answered with an array of tabs ([`tab_json`] shape)
 pub fn list_call() -> HostCall {
-    HostCall {
-        control: "OpenDocumentsControl",
-        method: "list",
-        args: Vec::new(),
-    }
+    HostCall::new("OpenDocumentsControl", "list", Vec::new())
 }
 
 /// `read(tab)`: live content of one open document, unsaved edits included
 pub fn read_call(tab: &OpenDocumentTab) -> HostCall {
-    HostCall {
-        control: "OpenDocumentsControl",
-        method: "read",
-        args: vec![tab_json(tab)],
-    }
+    HostCall::new("OpenDocumentsControl", "read", vec![tab_json(tab)])
 }
 
 /// `close(tab, { unsaved })`: settle the document's unsaved changes and close
@@ -127,10 +106,7 @@ pub fn close_call(tab: &OpenDocumentTab, unsaved: Unsaved) -> HostCall {
         method: "close",
         args: vec![
             tab_json(tab),
-            js_object(vec![(
-                "unsaved",
-                JsonValue::String(unsaved.as_str().to_owned()),
-            )]),
+            jobj! { "unsaved" => JsonValue::String(unsaved.as_str().to_owned()) },
         ],
     }
 }
@@ -140,11 +116,7 @@ pub fn close_call(tab: &OpenDocumentTab, unsaved: Unsaved) -> HostCall {
 /// the tab stays open, so the user can keep editing after the agent commits
 /// the file to disk. Answered with `{ savedPath }`.
 pub fn save_call(tab: &OpenDocumentTab) -> HostCall {
-    HostCall {
-        control: "OpenDocumentsControl",
-        method: "save",
-        args: vec![tab_json(tab)],
-    }
+    HostCall::new("OpenDocumentsControl", "save", vec![tab_json(tab)])
 }
 
 /// the `OpenDocumentTab[]` the host answered to `list()`
@@ -361,17 +333,9 @@ pub fn document_format(doc: &OpenDocumentTab) -> Result<String, String> {
 fn describe_document(doc: &OpenDocumentTab) -> Result<JsonValue, String> {
     let label = type_label(doc)?;
     let format = document_format(doc)?;
-    Ok(js_object(vec![
-        ("id", JsonValue::String(doc.id.clone())),
-        ("type", JsonValue::String(label.to_owned())),
-        ("kind", JsonValue::String(doc.kind.as_str().to_owned())),
-        ("format", JsonValue::String(format)),
-        ("title", JsonValue::String(doc.title.clone())),
-        ("path", path_of(doc)),
-        ("saved", JsonValue::Bool(doc.file_path.is_some())),
-        ("dirty", JsonValue::Bool(doc.dirty)),
-        ("active", JsonValue::Bool(doc.active)),
-    ]))
+    Ok(
+        jobj! { "id" => &doc.id, "type" => JsonValue::String(label.to_owned()), "kind" => JsonValue::String(doc.kind.as_str().to_owned()), "format" => format, "title" => &doc.title, "path" => path_of(doc), "saved" => JsonValue::Bool(doc.file_path.is_some()), "dirty" => doc.dirty, "active" => doc.active },
+    )
 }
 
 /// `doc.filePath ?? null`
@@ -437,24 +401,11 @@ pub fn create_open_document_tools<'h>(deps: OpenDocumentsDeps<'h>) -> Vec<McpToo
             "change it."
         )
         .to_owned(),
-        input_schema: Some(z::shape(vec![
-            (
-                "action",
-                z::enum_(&["list", "read", "save", "close"]).describe("what to do"),
-            ),
-            (
-                "target",
-                z::string()
+        input_schema: Some(zshape! { "action" => z::enum_(&["list", "read", "save", "close"]).describe("what to do"), "target" => z::string()
                     .optional()
-                    .describe("path or tab id of the document; required for \"read\" and \"close\""),
-            ),
-            (
-                "unsaved",
-                z::enum_(&["save", "discard"])
+                    .describe("path or tab id of the document; required for \"read\" and \"close\""), "unsaved" => z::enum_(&["save", "discard"])
                     .optional()
-                    .describe("\"close\" only: save before closing (default), or discard the changes"),
-            ),
-        ])),
+                    .describe("\"close\" only: save before closing (default), or discard the changes") }),
         handler: Box::new(move |args: JsonValue| {
             if !control {
                 return ToolStep::Done(Err(format!(
@@ -474,7 +425,7 @@ pub fn create_open_document_tools<'h>(deps: OpenDocumentsDeps<'h>) -> Vec<McpToo
                             .iter()
                             .map(describe_document)
                             .collect::<Result<Vec<_>, _>>()?;
-                        Ok(Some(js_object(vec![("documents", JsonValue::Array(rows))])))
+                        Ok(Some(jobj! { "documents" => JsonValue::Array(rows) }))
                     })())
                 });
             }

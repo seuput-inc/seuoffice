@@ -41,11 +41,9 @@ pub fn print_scale_option(scale: Option<&JsonValue>) -> Option<f64> {
     number(scale).filter(|x| x.is_finite() && *x > 0.0 && *x != 1.0)
 }
 
-/// The document's own paper size in twips.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PrintPaper {
-    pub width_twips: f64,
-    pub height_twips: f64,
+dto! {
+    /// The document's own paper size in twips.
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct PrintPaper { pub width_twips: f64, pub height_twips: f64 }
 }
 
 /// `validPrintPaper(paper)`: absent or malformed is `None`, never a wrong size.

@@ -1,32 +1,9 @@
 //! Prepared activation changes only tab state; adapters execute its ordered effects.
 use super::*;
 
-#[derive(Clone, Copy, Debug)]
-pub struct ActivationEnvironment {
-    pub window_destroyed: bool,
-    pub window_focused: bool,
-    pub window_size: (f64, f64),
-    pub ui_scale: f64,
-    pub no_spare_view: bool,
-    pub target_bleeds: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum TabActivationEffect<V, B> {
-    SetSpareTimer(f64),
-    ClearSpareTimer,
-    RemoveChild(V, B),
-    Close(V, B),
-    Visible(V, bool),
-    Bounds(V, Rect),
-    ActiveDocs(Option<V>),
-    ActiveSheets(V),
-    ActiveSlides(V),
-    Menu(TabKind),
-    Focus(V),
-    FocusShell,
-    Changed,
-    SplitChanged(Option<SplitViewState>),
+dto! {
+    #[derive(Clone, Copy, Debug)] pub struct ActivationEnvironment { pub window_destroyed: bool, pub window_focused: bool, pub window_size: (f64, f64), pub ui_scale: f64, pub no_spare_view: bool, pub target_bleeds: bool }
+    #[derive(Clone, Debug, PartialEq)] pub enum TabActivationEffect<V, B> { SetSpareTimer(f64), ClearSpareTimer, RemoveChild(V, B), Close(V, B), Visible(V, bool), Bounds(V, Rect), ActiveDocs(Option<V>), ActiveSheets(V), ActiveSlides(V), Menu(TabKind), Focus(V), FocusShell, Changed, SplitChanged(Option<SplitViewState>), }
 }
 
 impl<V, B> TabActivationEffect<V, B> {
@@ -68,33 +45,12 @@ impl<V, B> TabActivationEffect<V, B> {
 
 type TabStamp<V, B> = (String, TabKind, Option<V>, Option<B>, bool, Option<Opener>);
 
-#[derive(PartialEq)]
-struct ActivationStamp<V, B> {
-    active: String,
-    previous: Option<String>,
-    split: Option<SplitViewState>,
-    spare: Option<(V, B)>,
-    spare_timer: bool,
-    full_screen: Option<String>,
-    bleed: Vec<i64>,
-    tabs: Vec<TabStamp<V, B>>,
-}
-
-struct ActivationState<V, B> {
-    active: String,
-    previous: Option<String>,
-    split: Option<SplitViewState>,
-    spare: Option<(V, B)>,
-    spare_timer: bool,
-    bleed: Vec<i64>,
-}
-
-/// Non-Clone, one-shot tab-state transition plus an immutable ordered effect batch.
-/// Preparing this value does not change the manager or invoke a native effect.
-pub struct PreparedTabActivation<V, B> {
-    expected: ActivationStamp<V, B>,
-    next: ActivationState<V, B>,
-    effects: Vec<TabActivationEffect<V, B>>,
+dto! {
+    #[derive(PartialEq)] struct ActivationStamp<V, B> { active: String, previous: Option<String>, split: Option<SplitViewState>, spare: Option<(V, B)>, spare_timer: bool, full_screen: Option<String>, bleed: Vec<i64>, tabs: Vec<TabStamp<V, B>> }
+    struct ActivationState<V, B> { active: String, previous: Option<String>, split: Option<SplitViewState>, spare: Option<(V, B)>, spare_timer: bool, bleed: Vec<i64> }
+    /// Non-Clone, one-shot tab-state transition plus an immutable ordered effect batch.
+    /// Preparing this value does not change the manager or invoke a native effect.
+    pub struct PreparedTabActivation<V, B> { expected: ActivationStamp<V, B>, next: ActivationState<V, B>, effects: Vec<TabActivationEffect<V, B>> }
 }
 
 impl<V, B> PreparedTabActivation<V, B> {

@@ -22,29 +22,9 @@ use serde_json::Value;
 /// `TRANSLATION_MODES`: a plain translation, or an easy explanation.
 pub const TRANSLATION_MODES: [&str; 2] = ["translate", "easy"];
 
+str_enum!(
 /// `TranslationMode`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TranslationMode {
-    Translate,
-    Easy,
-}
-
-impl TranslationMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TranslationMode::Translate => "translate",
-            TranslationMode::Easy => "easy",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "translate" => Some(TranslationMode::Translate),
-            "easy" => Some(TranslationMode::Easy),
-            _ => None,
-        }
-    }
-}
+    pub enum TranslationMode (both) { Translate => "translate", Easy => "easy" });
 
 /// `isTranslationMode(v)`: `TRANSLATION_MODES.includes(v)`, so only a string is one.
 pub fn is_translation_mode(value: &Value) -> bool {
@@ -53,14 +33,9 @@ pub fn is_translation_mode(value: &Value) -> bool {
         .is_some_and(|text| TranslationMode::parse(text).is_some())
 }
 
-/// `JobKind`: every job kind
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JobKind {
-    AiRead,
-    Translate,
-    TranslatePage,
-    Highlight,
-    Summary,
+dto! {
+    /// `JobKind`: every job kind
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum JobKind { AiRead, Translate, TranslatePage, Highlight, Summary, }
 }
 
 /// `JOB_KINDS`
@@ -90,22 +65,9 @@ impl JobKind {
     }
 }
 
+str_enum!(
 /// the record field that holds a kind's second key
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyField {
-    Lang,
-    RunId,
-}
-
-impl KeyField {
-    /// the field's name in a record
-    pub fn as_str(self) -> &'static str {
-        match self {
-            KeyField::Lang => "lang",
-            KeyField::RunId => "runId",
-        }
-    }
-}
+    pub enum KeyField (as_str) { Lang => "lang", RunId => "runId" });
 
 /// the job kinds whose second key is the language
 const LANG_KEYED_JOBS: [JobKind; 3] =

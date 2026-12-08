@@ -1,10 +1,6 @@
-/// The editing commands available in a context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct EditFlags {
-    pub can_cut: bool,
-    pub can_copy: bool,
-    pub can_paste: bool,
-    pub can_select_all: bool,
+dto! {
+    /// The editing commands available in a context menu.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)] pub struct EditFlags { pub can_cut: bool, pub can_copy: bool, pub can_paste: bool, pub can_select_all: bool }
 }
 
 impl EditFlags {

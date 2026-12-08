@@ -273,13 +273,7 @@ fn open_named_directory(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum DataTarget {
-    Missing,
-    File { links: u32 },
-    Directory,
-    Reparse,
-}
+plain_enum! { #[derive(Debug, PartialEq, Eq)] pub(super) enum DataTarget { Missing, File { links: u32 }, Directory, Reparse, } }
 
 pub(super) fn inspect_data_target(
     data_dir: &File,
@@ -322,12 +316,7 @@ pub(super) struct DataReadFile {
     observed: Option<BY_HANDLE_FILE_INFORMATION>,
     display_path: String,
 }
-pub(super) enum DataReadTarget {
-    Missing,
-    Directory,
-    Reparse,
-    File(DataReadFile),
-}
+plain_enum! { pub(super) enum DataReadTarget { Missing, Directory, Reparse, File(DataReadFile), } }
 
 pub(super) fn open_data_read_target(
     data_dir: &File,
@@ -379,10 +368,7 @@ fn same_version(left: &BY_HANDLE_FILE_INFORMATION, right: &BY_HANDLE_FILE_INFORM
 /// Read only on a worker, not inside the owner gate.
 pub(super) fn read_data_target(target: &mut DataReadFile) -> Result<String, NodeError> {
     let Some(mut file) = target.file.take() else {
-        return Err(NodeError {
-            code: None,
-            message: "project data witness was already read".into(),
-        });
+        return Err(NodeError::plain("project data witness was already read"));
     };
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
@@ -424,10 +410,10 @@ pub(super) fn data_read_target_matches(
         DataReadTarget::Missing => Ok(current.is_none()),
         DataReadTarget::Directory | DataReadTarget::Reparse => Ok(false),
         DataReadTarget::File(file) => {
-            let expected = file.observed.as_ref().ok_or_else(|| NodeError {
-                code: None,
-                message: "project data witness was not read".into(),
-            })?;
+            let expected = file
+                .observed
+                .as_ref()
+                .ok_or_else(|| NodeError::plain("project data witness was not read"))?;
             Ok(current.as_ref().is_some_and(|info| {
                 info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
                     == 0
@@ -437,17 +423,9 @@ pub(super) fn data_read_target_matches(
     }
 }
 
-pub(super) struct DataDeleteFile {
-    file: File,
-    identity: BY_HANDLE_FILE_INFORMATION,
-    deleted: bool,
-    display_path: String,
-}
-pub(super) enum DataDeleteTarget {
-    Missing,
-    Directory,
-    Reparse,
-    File(DataDeleteFile),
+dto! {
+    pub(super) struct DataDeleteFile { file: File, identity: BY_HANDLE_FILE_INFORMATION, deleted: bool, display_path: String }
+    pub(super) enum DataDeleteTarget { Missing, Directory, Reparse, File(DataDeleteFile), }
 }
 
 pub(super) fn open_data_delete_target(
@@ -510,10 +488,7 @@ pub(super) fn data_delete_target_matches(
 
 pub(super) fn delete_data_target(target: &mut DataDeleteFile) -> Result<(), NodeError> {
     if target.deleted {
-        return Err(NodeError {
-            code: None,
-            message: "project data was already deleted".into(),
-        });
+        return Err(NodeError::plain("project data was already deleted"));
     }
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: the held handle is the captured target and has DELETE access.
@@ -536,20 +511,10 @@ pub(super) fn delete_data_target(target: &mut DataDeleteFile) -> Result<(), Node
     Ok(())
 }
 
-pub(super) struct DataAppendFile {
-    file: File,
-    display_path: String,
-}
-pub(super) enum DataAppendTarget {
-    Missing,
-    Directory,
-    Reparse,
-    HardLink,
-    File(DataAppendFile),
-}
-pub(super) enum DataAppendWrite {
-    Written(usize),
-    HardLink,
+dto! {
+    pub(super) struct DataAppendFile { file: File, display_path: String }
+    pub(super) enum DataAppendTarget { Missing, Directory, Reparse, HardLink, File(DataAppendFile), }
+    pub(super) enum DataAppendWrite { Written(usize), HardLink, }
 }
 
 pub(super) fn open_data_append_target(
@@ -634,21 +599,9 @@ pub(super) fn data_append_target_matches(
         }))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StageState {
-    Created,
-    WriteFailed,
-    Ready,
-    Published,
-    Cancelled,
-}
-
-pub(super) struct OwnedMetadataStage {
-    directory: File,
-    file: File,
-    target_name: String,
-    display_path: String,
-    state: StageState,
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq)] enum StageState { Created, WriteFailed, Ready, Published, Cancelled, }
+    pub(super) struct OwnedMetadataStage { directory: File, file: File, target_name: String, display_path: String, state: StageState }
 }
 
 impl OwnedMetadataStage {
@@ -675,10 +628,7 @@ impl OwnedMetadataStage {
 
     pub(super) fn cancel(mut self) -> Result<(), NodeError> {
         if matches!(self.state, StageState::Published | StageState::Cancelled) {
-            return Err(NodeError {
-                code: None,
-                message: "project metadata was already published".into(),
-            });
+            return Err(NodeError::plain("project metadata was already published"));
         }
         self.remove_unpublished()?;
         self.state = StageState::Cancelled;
@@ -718,10 +668,7 @@ pub(super) fn create_project_data_stage(
         .try_clone()
         .map_err(|error| node_error(&error, "open", project_path))?;
     let mut random = [0u8; 6];
-    getrandom::fill(&mut random).map_err(|error| NodeError {
-        code: None,
-        message: error.to_string(),
-    })?;
+    getrandom::fill(&mut random).map_err(|error| NodeError::plain(error.to_string()))?;
     let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let mut end = rel_name.len().min(200);
     while !rel_name.is_char_boundary(end) {
@@ -752,10 +699,7 @@ pub(super) fn write_project_data_stage(
     bytes: &[u8],
 ) -> Result<(), NodeError> {
     if stage.state != StageState::Created {
-        return Err(NodeError {
-            code: None,
-            message: "project data stage is not writable".into(),
-        });
+        return Err(NodeError::plain("project data stage is not writable"));
     }
     stage.state = StageState::WriteFailed;
     if let Err(error) = stage.file.write_all(bytes) {
@@ -794,10 +738,7 @@ pub(super) fn publish_project_data_exclusive(
     stage: &mut OwnedMetadataStage,
 ) -> Result<(), NodeError> {
     if stage.state != StageState::Ready {
-        return Err(NodeError {
-            code: None,
-            message: "project data stage is not ready".into(),
-        });
+        return Err(NodeError::plain("project data stage is not ready"));
     }
     rename_owned(
         &stage.file,
@@ -814,10 +755,7 @@ pub(super) fn prepare_project_data_exclusive_receipt(
     path: &std::path::Path,
 ) -> Result<file_commit::PreparedCommit, NodeError> {
     if stage.state != StageState::Ready {
-        return Err(NodeError {
-            code: None,
-            message: "project data stage is not ready".into(),
-        });
+        return Err(NodeError::plain("project data stage is not ready"));
     }
     file_commit::prepare_commit(
         &stage.file,
@@ -834,10 +772,7 @@ pub(super) fn publish_project_data_exclusive_receipt(
     plan: file_commit::PreparedCommit,
 ) -> Result<file_commit::FileCommitReceipt, NodeError> {
     if stage.state != StageState::Ready {
-        return Err(NodeError {
-            code: None,
-            message: "project data stage is not ready".into(),
-        });
+        return Err(NodeError::plain("project data stage is not ready"));
     }
     let receipt = plan
         .publish()
@@ -850,10 +785,7 @@ pub(super) fn publish_project_data_replace(
     stage: &mut OwnedMetadataStage,
 ) -> Result<(), NodeError> {
     if stage.state != StageState::Ready {
-        return Err(NodeError {
-            code: None,
-            message: "project data stage is not ready".into(),
-        });
+        return Err(NodeError::plain("project data stage is not ready"));
     }
     rename_owned(
         &stage.file,
@@ -932,12 +864,7 @@ mod tests {
     //   control. A read witness observes state; it does not freeze other writers.
     // - Namespace changes: test owner-gated serialized effects, not global inode CAS.
 
-    struct RestoreDacl {
-        file: File,
-        descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
-        acl: *mut windows_sys::Win32::Security::ACL,
-        protected: bool,
-    }
+    dto! { struct RestoreDacl { file: File, descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR, acl: *mut windows_sys::Win32::Security::ACL, protected: bool } }
     impl RestoreDacl {
         fn capture(path: &str) -> Self {
             use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};

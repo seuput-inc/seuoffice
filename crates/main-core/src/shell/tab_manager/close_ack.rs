@@ -1,9 +1,6 @@
 use super::*;
 
-pub struct PreparedDocsClose<V> {
-    id: String,
-    view: V,
-}
+dto! { pub struct PreparedDocsClose<V> { id: String, view: V } }
 impl<V> PreparedDocsClose<V> {
     pub fn id(&self) -> &str {
         &self.id
@@ -13,34 +10,12 @@ impl<V> PreparedDocsClose<V> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TabRemovalState {
-    pub activate: Option<String>,
-    pub layout: bool,
-    pub split_changed: bool,
-    pub changed: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum GeneratedRemovalSurvivor<V> {
-    Loaded {
-        id: String,
-        view: V,
-    },
-    Unloaded {
-        opener: Opener,
-        context: UnloadedTabOpenContext,
-    },
-    Viewless {
-        id: String,
-    },
-}
-
-/// The state that would result from removing one captured generated tab.
-/// This snapshot contains no authority to commit the removal.
-pub struct GeneratedRemovalPreview<V, B> {
-    manager: TabManager<V, B>,
-    removal: TabRemovalState,
+dto! {
+    #[derive(Clone, Debug, PartialEq, Eq)] pub struct TabRemovalState { pub activate: Option<String>, pub layout: bool, pub split_changed: bool, pub changed: bool }
+    #[derive(Clone, Debug, PartialEq)] pub enum GeneratedRemovalSurvivor<V> { Loaded { id: String, view: V, }, Unloaded { opener: Opener, context: UnloadedTabOpenContext, }, Viewless { id: String, }, }
+    /// The state that would result from removing one captured generated tab.
+    /// This snapshot contains no authority to commit the removal.
+    pub struct GeneratedRemovalPreview<V, B> { manager: TabManager<V, B>, removal: TabRemovalState }
 }
 
 impl<V, B> GeneratedRemovalPreview<V, B> {
@@ -82,11 +57,7 @@ impl<V: Clone + PartialEq, B: Clone + PartialEq> GeneratedRemovalPreview<V, B> {
     }
 }
 
-pub struct StagedDocsClose<V> {
-    close: PreparedDocsClose<V>,
-    pub removal: TabRemovalState,
-    pub closed_path: Option<String>,
-}
+dto! { pub struct StagedDocsClose<V> { close: PreparedDocsClose<V>, pub removal: TabRemovalState, pub closed_path: Option<String> } }
 
 impl<V> StagedDocsClose<V> {
     pub fn id(&self) -> &str {

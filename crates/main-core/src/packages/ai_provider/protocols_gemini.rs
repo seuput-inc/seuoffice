@@ -14,8 +14,7 @@ use jscompat::{JsonValue, json_parse, json_stringify, number_to_string};
 use super::fetch::{AiFetch, Init, KeyedFetchBase, keyed_fetch};
 use super::http_error::http_body_detail;
 use super::jsval::{
-    Obj, as_str, coalesce, js_string, js_string_or_empty, number, object, prop, prop2, slice_to,
-    text, value_key,
+    Obj, as_str, coalesce, js_string, js_string_or_empty, prop, prop2, slice_to, text, value_key,
 };
 use super::protocols_anthropic::{
     array_to_map, has_usage, items_or_empty, on_bytes_of, read, set_some, tool_defs, truthy,
@@ -41,12 +40,7 @@ fn merge_gemini_usage(target: &mut Obj, usage: Option<&JsonValue>) {
     };
     let input = usage_count(prop(usage, "promptTokenCount"));
     let output = usage_count(prop(usage, "candidatesTokenCount"));
-    if let Some(input) = input {
-        target.set("inputTokens", number(input));
-    }
-    if let Some(output) = output {
-        target.set("outputTokens", number(output));
-    }
+    jset!(*target, ?"inputTokens" => input, ?"outputTokens" => output);
 }
 
 // Gemini 3 rejects a model turn whose first functionCall lacks its thoughtSignature;
@@ -69,23 +63,7 @@ fn gemini_tool_call(rt: &Rt, part: &JsonValue) -> Obj {
         )),
     };
     let mut call = Obj::new();
-    call.set("id", text(rt.random_uuid()));
-    call.set(
-        "name",
-        coalesce(prop2(Some(part), "functionCall", "name"), None)
-            .cloned()
-            .unwrap_or_else(|| text("")),
-    );
-    call.set(
-        "input",
-        match args {
-            Some(args @ JsonValue::Object(_)) => args.clone(),
-            _ => JsonValue::Object(Obj::new()),
-        },
-    );
-    if let Some(error) = input_error {
-        call.set("inputError", text(error));
-    }
+    jset!(call, "id" => text(rt.random_uuid()), "name" => coalesce(prop2(Some(part), "functionCall", "name"), None) .cloned() .unwrap_or_else(|| text("")), "input" => match args { Some(args @ JsonValue::Object(_)) => args.clone(), _ => JsonValue::Object(Obj::new()), }, ?"inputError" => input_error);
     if let Some(signature) = signature
         && signature.truthy()
     {
@@ -117,18 +95,12 @@ fn gemini_contents(messages: &JsonValue) -> Result<Vec<JsonValue>, JsError> {
             if !has_images {
                 let mut part = Obj::new();
                 set_some(&mut part, "text", prop(m, "text"));
-                out.push(object(vec![
-                    ("role", text("user")),
-                    ("parts", JsonValue::Array(vec![JsonValue::Object(part)])),
-                ]));
+                out.push(jobj! { "role" => "user", "parts" => JsonValue::Array(vec![JsonValue::Object(part)]) });
                 continue;
             }
             let mut parts = Vec::new();
             if truthy(prop(m, "text")) {
-                parts.push(object(vec![(
-                    "text",
-                    prop(m, "text").cloned().unwrap_or(JsonValue::Null),
-                )]));
+                parts.push(jobj! { "text" => prop(m, "text").cloned().unwrap_or(JsonValue::Null) });
             }
             for img in array_to_map(
                 images,
@@ -137,21 +109,15 @@ fn gemini_contents(messages: &JsonValue) -> Result<Vec<JsonValue>, JsError> {
                 let mut inline = Obj::new();
                 set_some(&mut inline, "mime_type", read(img, "mime")?);
                 set_some(&mut inline, "data", read(img, "base64")?);
-                parts.push(object(vec![("inline_data", JsonValue::Object(inline))]));
+                parts.push(jobj! { "inline_data" => JsonValue::Object(inline) });
             }
-            out.push(object(vec![
-                ("role", text("user")),
-                ("parts", JsonValue::Array(parts)),
-            ]));
+            out.push(jobj! { "role" => "user", "parts" => JsonValue::Array(parts) });
             continue;
         }
         if as_str(role) == Some("assistant") {
             let mut parts = Vec::new();
             if truthy(prop(m, "text")) {
-                parts.push(object(vec![(
-                    "text",
-                    prop(m, "text").cloned().unwrap_or(JsonValue::Null),
-                )]));
+                parts.push(jobj! { "text" => prop(m, "text").cloned().unwrap_or(JsonValue::Null) });
             }
             for (i, call) in tool_call_entries(prop(m, "toolCalls"))?.iter().enumerate() {
                 let signature = match coalesce(read(call, "signature")?, None) {
@@ -173,12 +139,9 @@ fn gemini_contents(messages: &JsonValue) -> Result<Vec<JsonValue>, JsError> {
             }
             // Gemini rejects model turns with empty parts lists.
             if parts.is_empty() {
-                parts.push(object(vec![("text", text("(no content)"))]));
+                parts.push(jobj! { "text" => "(no content)" });
             }
-            out.push(object(vec![
-                ("role", text("model")),
-                ("parts", JsonValue::Array(parts)),
-            ]));
+            out.push(jobj! { "role" => "model", "parts" => JsonValue::Array(parts) });
             continue;
         }
         let mut parts = Vec::new();
@@ -192,15 +155,9 @@ fn gemini_contents(messages: &JsonValue) -> Result<Vec<JsonValue>, JsError> {
                 set_some(&mut response, "result", read(r, "output")?);
             }
             function_response.set("response", JsonValue::Object(response));
-            parts.push(object(vec![(
-                "functionResponse",
-                JsonValue::Object(function_response),
-            )]));
+            parts.push(jobj! { "functionResponse" => JsonValue::Object(function_response) });
         }
-        out.push(object(vec![
-            ("role", text("user")),
-            ("parts", JsonValue::Array(parts)),
-        ]));
+        out.push(jobj! { "role" => "user", "parts" => JsonValue::Array(parts) });
     }
     Ok(out)
 }
@@ -213,10 +170,9 @@ fn first_of(value: Option<&JsonValue>) -> Option<JsonValue> {
     }
 }
 
-/// What one chunk adds to a turn: the reasons it finished with.
-struct Finish {
-    stop_reason: Option<&'static str>,
-    abnormal: Option<JsonValue>,
+dto! {
+    /// What one chunk adds to a turn: the reasons it finished with.
+    struct Finish { stop_reason: Option<&'static str>, abnormal: Option<JsonValue> }
 }
 
 /// The `finishReason` of a chunk's first candidate, sorted as both paths sort it.
@@ -312,11 +268,10 @@ fn emit_gemini_json_message(rt: &Rt, body_text: &str, cb: &StreamCallbacks) -> R
     Ok(())
 }
 
-/// `GeminiRequestOptions`: per-endpoint request shaping resolved from the
-/// provider registry.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GeminiRequestOptions {
-    pub omit_temperature: Option<bool>,
+dto! {
+    /// `GeminiRequestOptions`: per-endpoint request shaping resolved from the
+    /// provider registry.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)] pub struct GeminiRequestOptions { pub omit_temperature: Option<bool> }
 }
 
 /// `streamGemini(config, system, messages, tools, maxTokens, cb, baseUrl,
@@ -344,10 +299,7 @@ pub async fn stream_gemini(
 
 /// `systemInstruction: { parts: [{ text: system }] }`
 fn system_instruction(system: &str) -> JsonValue {
-    object(vec![(
-        "parts",
-        JsonValue::Array(vec![object(vec![("text", text(system))])]),
-    )])
+    jobj! { "parts" => JsonValue::Array(vec![jobj! { "text" => text(system) }]) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -386,8 +338,7 @@ async fn gemini_turn(
         cb.session_id.as_deref(),
     ));
     let mut body = Obj::new();
-    body.set("systemInstruction", system_instruction(system));
-    body.set("contents", JsonValue::Array(gemini_contents(messages)?));
+    jset!(body, "systemInstruction" => system_instruction(system), "contents" => JsonValue::Array(gemini_contents(messages)?));
     let tool_list = tool_defs(tools);
     if !tool_list.is_empty() {
         let mut declarations = Vec::new();
@@ -405,20 +356,15 @@ async fn gemini_turn(
         }
         body.set(
             "tools",
-            JsonValue::Array(vec![object(vec![(
-                "functionDeclarations",
-                JsonValue::Array(declarations),
-            )])]),
+            JsonValue::Array(vec![
+                jobj! { "functionDeclarations" => JsonValue::Array(declarations) },
+            ]),
         );
     }
     // Google recommends the default temperature (1.0) for the Gemini 3
     // family: lower values may cause looping or degraded reasoning, so omit
     // our hard-coded 0.3 for those models via omitTemperature.
-    let mut generation_config = Obj::new();
-    if options.omit_temperature != Some(true) {
-        generation_config.set("temperature", number(0.3));
-    }
-    generation_config.set("maxOutputTokens", number(max_tokens));
+    let generation_config = jobj! { #obj if options.omit_temperature != Some(true) => "temperature" => 0.3, "maxOutputTokens" => max_tokens };
     body.set("generationConfig", JsonValue::Object(generation_config));
     let init = Init {
         request: Request {
@@ -552,24 +498,9 @@ pub async fn chat_gemini(
         ),
     ];
     headers.extend(opencode_session_headers(rt, Some(base_url), None));
-    let mut generation_config = Obj::new();
-    if options.omit_temperature != Some(true) {
-        generation_config.set("temperature", number(0.3));
-    }
-    let body = object(vec![
-        ("systemInstruction", system_instruction(system)),
-        (
-            "contents",
-            JsonValue::Array(vec![object(vec![
-                ("role", text("user")),
-                (
-                    "parts",
-                    JsonValue::Array(vec![object(vec![("text", text(user))])]),
-                ),
-            ])]),
-        ),
-        ("generationConfig", JsonValue::Object(generation_config)),
-    ]);
+    let generation_config =
+        jobj! { #obj if options.omit_temperature != Some(true) => "temperature" => 0.3 };
+    let body = jobj! { "systemInstruction" => system_instruction(system), "contents" => JsonValue::Array(vec![jobj! { "role" => "user", "parts" => JsonValue::Array(vec![jobj! { "text" => text(user) }]) }]), "generationConfig" => JsonValue::Object(generation_config) };
     let init = Init {
         request: Request {
             method: Some("POST".to_owned()),

@@ -38,19 +38,11 @@ pub fn clear_hidden_marks(html: &str) -> Result<String, MarksLeft> {
     Ok(cleared)
 }
 
-/// `MarkedExportChoice`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MarkedExportChoice {
-    Clear,
-    Cancel,
-}
-
-/// `MarkedExportPlan`
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum MarkedExportPlan {
-    Write { html: String },
-    Declined,
+dto! {
+    /// `MarkedExportChoice`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum MarkedExportChoice { Clear, Cancel, }
+    /// `MarkedExportPlan`
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)] #[serde(tag = "kind", rename_all = "lowercase")] pub enum MarkedExportPlan { Write { html: String }, Declined, }
 }
 
 /// `planMarkedExport(html, ask)`: what an export that cannot keep the hiding

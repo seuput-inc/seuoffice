@@ -21,10 +21,9 @@ pub struct AiRunGuardInput {
 /// `AiRunGuard`: the refusal for a run, or `None` when it may go.
 pub type AiRunGuard = Box<dyn Fn(&AiRunGuardInput) -> Option<String>>;
 
-/// The module variable of the TypeScript.
-#[derive(Default)]
-pub struct AiRunGuardSlot {
-    guard: Option<AiRunGuard>,
+dto! {
+    /// The module variable of the TypeScript.
+    #[derive(Default)] pub struct AiRunGuardSlot { guard: Option<AiRunGuard> }
 }
 
 impl AiRunGuardSlot {

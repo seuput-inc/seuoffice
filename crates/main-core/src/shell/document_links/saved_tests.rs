@@ -1,12 +1,7 @@
 use super::*;
 use std::cell::RefCell;
 
-#[derive(Clone)]
-struct Deps {
-    loaded: Rc<Cell<usize>>,
-    saved: Rc<RefCell<Vec<DocumentLinksFile>>>,
-    now: f64,
-}
+dto! { #[derive(Clone)] struct Deps { loaded: Rc<Cell<usize>>, saved: Rc<RefCell<Vec<DocumentLinksFile>>>, now: f64 } }
 impl Deps {
     fn new() -> Self {
         Self {

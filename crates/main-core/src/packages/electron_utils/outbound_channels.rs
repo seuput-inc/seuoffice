@@ -14,11 +14,9 @@ pub const MAX_CONFIRM_ADDRESSES: usize = 8;
 /// `MAX_CONFIRM_ADDRESS_LENGTH`
 pub const MAX_CONFIRM_ADDRESS_LENGTH: usize = 4096;
 
-/// What `confirmRequestOf` answers: `{ tool, addresses }`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConfirmRequest {
-    pub tool: String,
-    pub addresses: Vec<String>,
+dto! {
+    /// What `confirmRequestOf` answers: `{ tool, addresses }`.
+    #[derive(Debug, Clone, PartialEq)] pub struct ConfirmRequest { pub tool: String, pub addresses: Vec<String> }
 }
 
 /// `confirmRequestOf(raw)`

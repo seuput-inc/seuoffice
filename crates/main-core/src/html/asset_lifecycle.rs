@@ -14,25 +14,27 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::sync::LazyLock;
+use std::io;
 
-use icu_collator::options::CollatorOptions;
-use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
 use jscompat::node_path::host::{
     SEP, basename, dirname, extname, is_absolute, join, relative, resolve,
 };
 use jscompat::{
-    JsMap, JsObject, JsonValue, RegexLimit, decode_uri_component, inherited_string, is_js_space,
-    js_regex, json_parse, json_stringify_pretty, parse_int, slice_utf16, sort_by_number,
-    string_less_than, try_js_regex,
+    JsMap, JsObject, JsonValue, RegexLimit, decode_uri_component, js_regex, json_parse,
+    json_stringify_pretty, slice_utf16, sort_by_number, string_less_than,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::html::atomic_write::atomic_write_file;
 use crate::html::old_names::{ASSET_MANIFEST_FILENAME_WRITTEN, OLD_ASSET_MANIFEST_FILENAMES};
-use crate::node_fs::{NodeError, namespaced, node_error, node_error_fd};
+use crate::markdown::asset_scan::{
+    DestinationRange, HtmlQuote, encode_html_attribute_replacement, html_image_source_ranges_only,
+    scan_image_sources_units as scan_image_sources,
+};
+use crate::node_fs::{
+    NodeError, exists_sync, lstat, mkdir_recursive, namespaced, read_file, realpath,
+    rm_file_strict as rm, sha256_file, stat, write_file_new,
+};
 use crate::packages::i18n::existing_or_current;
 
 pub(crate) mod effects;
@@ -42,7 +44,7 @@ pub use effects::{CapturedAssetOutput, PreparedAssetOwnership, PrivateAssetPaylo
 pub const ASSET_MANIFEST_FILENAME: &str = ".seuoffice-assets.json";
 
 /// never a picture's name: the list, under its current or an earlier name
-fn is_manifest_name(name: &str) -> bool {
+pub(crate) fn is_manifest_name(name: &str) -> bool {
     name == ASSET_MANIFEST_FILENAME || OLD_ASSET_MANIFEST_FILENAMES.contains(&name)
 }
 
@@ -50,10 +52,7 @@ type Res<T> = Result<T, NodeError>;
 
 /// `new Error(message)`
 fn plain(message: impl Into<String>) -> NodeError {
-    NodeError {
-        code: None,
-        message: message.into(),
-    }
+    NodeError::plain(message)
 }
 
 /// `errorCode(error)`
@@ -66,80 +65,8 @@ fn limit(stop: RegexLimit) -> NodeError {
     plain(stop.to_string())
 }
 
-// ---------- the file system, as Node's promises API answers ----------
-
-fn lstat(path: &str) -> Res<fs::Metadata> {
-    fs::symlink_metadata(namespaced(path)).map_err(|e| node_error(&e, "lstat", path))
-}
-
-fn stat(path: &str) -> Res<fs::Metadata> {
-    fs::metadata(namespaced(path)).map_err(|e| node_error(&e, "stat", path))
-}
-
-fn realpath(path: &str) -> Res<String> {
-    let real = fs::canonicalize(namespaced(path)).map_err(|e| node_error(&e, "realpath", path))?;
-    let text = real.to_string_lossy().into_owned();
-    // the verbatim form std gives on Windows is not what Node's realpath answers
-    #[cfg(windows)]
-    if let Some(plain) = text.strip_prefix(r"\\?\")
-        && !plain.starts_with("UNC\\")
-    {
-        return Ok(plain.to_owned());
-    }
-    Ok(text)
-}
-
-/// `readFile(path)`: `open`, then `read`
-fn read_file(path: &str) -> Res<Vec<u8>> {
-    let mut file = fs::File::open(namespaced(path)).map_err(|e| node_error(&e, "open", path))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| node_error_fd(&e, "read"))?;
-    Ok(bytes)
-}
-
-/// `rm(path)` without options: `lstat`, a folder is refused, then `unlink`
-fn rm(path: &str) -> Res<()> {
-    let info = lstat(path)?;
-    if info.is_dir() {
-        return Err(NodeError {
-            code: Some("ERR_FS_EISDIR"),
-            message: format!("Path is a directory: rm returned EISDIR (is a directory) {path}"),
-        });
-    }
-    fs::remove_file(namespaced(path)).map_err(|e| node_error(&e, "unlink", path))
-}
-
-/// `mkdir(path, { recursive: true })`
-fn mkdir_recursive(path: &str) -> Res<()> {
-    fs::create_dir_all(namespaced(path)).map_err(|e| node_error(&e, "mkdir", path))
-}
-
-/// `copyFile(from, to, COPYFILE_EXCL)`
 fn copy_file_excl(from: &str, to: &str) -> Res<()> {
     crate::node_fs::copy_file(from, to, true)
-}
-
-/// `writeFile(path, bytes, { flag: 'wx' })`
-fn write_file_new(path: &str, bytes: &[u8]) -> Res<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(namespaced(path))
-        .map_err(|e| node_error(&e, "open", path))?;
-    file.write_all(bytes)
-        .map_err(|e| node_error_fd(&e, "write"))
-}
-
-/// `existsSync(path)`
-fn exists_sync(path: &str) -> bool {
-    fs::metadata(namespaced(path)).is_ok()
-}
-
-/// `sha256File(path)`
-fn sha256_file(path: &str) -> Res<String> {
-    let digest = Sha256::digest(read_file(path)?);
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 // ---------- JavaScript helpers ----------
@@ -192,14 +119,8 @@ fn union_sorted(first: &[String], second: &[String]) -> Vec<String> {
     out
 }
 
-static COLLATOR: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
-    Collator::try_new(CollatorPreferences::default(), CollatorOptions::default())
-        .expect("the compiled root collation")
-});
-
-/// `a.localeCompare(b)`, in the root collation
 fn locale_compare(a: &str, b: &str) -> f64 {
-    match COLLATOR.compare(a, b) {
+    match crate::common::locale_compare(a, b) {
         std::cmp::Ordering::Less => -1.0,
         std::cmp::Ordering::Equal => 0.0,
         std::cmp::Ordering::Greater => 1.0,
@@ -212,11 +133,9 @@ fn utf16_len(text: &str) -> usize {
 
 // ---------- the manifest ----------
 
-/// `OwnedAssetRecord`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OwnedAssetRecord {
-    pub name: String,
-    pub sha256: String,
+dto! {
+    /// `OwnedAssetRecord`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct OwnedAssetRecord { pub name: String, pub sha256: String }
 }
 
 /// `OwnedAssetManifest` (its `version` is always 1)
@@ -232,21 +151,12 @@ pub struct OwnedAssetManifest {
 impl OwnedAssetManifest {
     /// the object `OwnedAssetManifest` is, as JSON
     pub fn to_json(&self) -> serde_json::Value {
-        let mut out = serde_json::Map::new();
-        out.insert("version".into(), serde_json::Value::from(1));
-        out.insert(
-            "files".into(),
-            serde_json::to_value(&self.files).expect("records print"),
-        );
-        out.insert(
-            "documents".into(),
-            serde_json::to_value(&self.documents).expect("references print"),
-        );
-        out.insert(
-            "pending".into(),
-            serde_json::to_value(&self.pending).expect("references print"),
-        );
-        serde_json::Value::Object(out)
+        sobj! { "version" => serde_json::Value::from(1), "files" => serde_json::to_value(&self.files).expect("records print"), "documents" => serde_json::to_value(&self.documents).expect("references print"), "pending" => serde_json::to_value(&self.pending).expect("references print") }
+    }
+
+    /// alias matching the Markdown module's API
+    pub fn to_value(&self) -> serde_json::Value {
+        self.to_json()
     }
 
     fn to_js(&self) -> JsonValue {
@@ -296,35 +206,13 @@ impl OwnedAssetManifest {
     }
 }
 
-/// `AssetRewrite`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AssetRewrite {
-    pub from: String,
-    pub to: String,
-}
-
-/// `ReconcileResult`
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
-pub struct ReconcileResult {
-    pub deleted: Vec<String>,
-    pub preserved: Vec<String>,
-    pub errors: Vec<String>,
-}
-
-/// `PreparedSaveAsAssets`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PreparedSaveAsAssets {
-    #[serde(rename = "targetDocumentPath")]
-    pub target_document_path: String,
-    pub text: String,
-    #[serde(rename = "imageSources")]
-    pub image_sources: Vec<String>,
-    pub rewrites: Vec<AssetRewrite>,
-    pub created: Vec<OwnedAssetRecord>,
-    #[serde(skip)]
-    pub ownership: Option<PreparedAssetOwnership>,
-    #[serde(skip)]
-    pub staging_diagnostics: Vec<String>,
+dto! {
+    /// `AssetRewrite`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct AssetRewrite { pub from: String, pub to: String }
+    /// `ReconcileResult`
+    #[derive(Debug, Clone, Default, PartialEq, Serialize)] pub struct ReconcileResult { pub deleted: Vec<String>, pub preserved: Vec<String>, pub errors: Vec<String> }
+    /// `PreparedSaveAsAssets`
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct PreparedSaveAsAssets { #[serde(rename = "targetDocumentPath")] pub target_document_path: String, pub text: String, #[serde(rename = "imageSources")] pub image_sources: Vec<String>, pub rewrites: Vec<AssetRewrite>, pub created: Vec<OwnedAssetRecord>, #[serde(skip)] pub ownership: Option<PreparedAssetOwnership>, #[serde(skip)] pub staging_diagnostics: Vec<String> }
 }
 
 /// `emptyManifest()`
@@ -337,18 +225,18 @@ fn empty_manifest() -> OwnedAssetManifest {
 }
 
 /// `assetsDirFor(documentPath)`
-fn assets_dir_for(document_path: &str) -> String {
+pub(crate) fn assets_dir_for(document_path: &str) -> String {
     join(&[&dirname(&resolve(&[document_path])), "assets"])
 }
 
 /// `documentKey(documentPath)`
-fn document_key(document_path: &str) -> String {
+pub(crate) fn document_key(document_path: &str) -> String {
     basename(&resolve(&[document_path]), None)
 }
 
 /// `manifestPathIn(assetsDir)`: an assets folder an earlier version made keeps
 /// its list under the name it was given.
-fn manifest_path_in(assets_dir: &str) -> String {
+pub(crate) fn manifest_path_in(assets_dir: &str) -> String {
     let name = existing_or_current(
         ASSET_MANIFEST_FILENAME,
         &OLD_ASSET_MANIFEST_FILENAMES,
@@ -363,7 +251,7 @@ fn manifest_path_in(assets_dir: &str) -> String {
 }
 
 /// `isSafeAssetName(name)`
-fn is_safe_asset_name(name: &str) -> bool {
+pub(crate) fn is_safe_asset_name(name: &str) -> bool {
     let length = utf16_len(name);
     length > 0
         && length <= 180
@@ -393,7 +281,7 @@ fn replace_control_characters(value: &str) -> String {
 /// `sanitizeAssetName(input)`: path.win32.basename reads a leading `<letter>:`
 /// as a drive prefix and strips it before the sanitizer ever sees the colon, so
 /// colons are replaced first.
-fn sanitize_asset_name(input: &str) -> String {
+pub(crate) fn sanitize_asset_name(input: &str) -> String {
     let raw = basename(&input.replace('\\', "/").replace(':', "_"), None);
     let raw_ext = extname(&raw);
     let ext = if js_regex!(r"^\.[a-z0-9]{1,10}$", "i").test(&raw_ext) {
@@ -422,7 +310,7 @@ fn sanitize_asset_name(input: &str) -> String {
 }
 
 /// `nameWithSuffix(name, suffix)`
-fn name_with_suffix(name: &str, suffix: usize) -> String {
+pub(crate) fn name_with_suffix(name: &str, suffix: usize) -> String {
     if suffix == 0 {
         return name.to_owned();
     }
@@ -524,13 +412,28 @@ fn normalized_manifest(value: &JsonValue) -> Res<OwnedAssetManifest> {
     })
 }
 
+dto! {
+    /// Parameterization shared between HTML and Markdown asset lifecycles.
+    pub(crate) struct AssetDialect { pub kind: &'static str, pub dir_error: &'static str, pub exhausted_error: &'static str, pub scan_css: bool, pub is_sibling_name: fn(&str) -> bool, pub extract: fn(&str) -> Res<Vec<String>>, pub rewrite: fn(&str, &JsMap<String>) -> Res<String> }
+}
+
+const HTML_DIALECT: AssetDialect = AssetDialect {
+    kind: "html",
+    dir_error: "html assets path must be a real directory",
+    exhausted_error: "html asset name space exhausted",
+    scan_css: true,
+    is_sibling_name: |name| js_regex!(r"\.html?$", "i").test(name),
+    extract: |text| extract_html_image_sources(text).map_err(limit),
+    rewrite: |text, rewrites| rewrite_html_image_sources(text, rewrites).map_err(limit),
+};
+
 /// `existingAssetsDir(documentPath)`
-fn existing_assets_dir(document_path: &str) -> Res<Option<String>> {
+fn existing_assets_dir(document_path: &str, d: &AssetDialect) -> Res<Option<String>> {
     let assets_dir = assets_dir_for(document_path);
     match lstat(&assets_dir) {
         Ok(info) => {
             if !info.is_dir() || info.file_type().is_symlink() {
-                return Err(plain("html assets path must be a real directory"));
+                return Err(plain(d.dir_error));
             }
             Ok(Some(assets_dir))
         }
@@ -545,21 +448,21 @@ fn existing_assets_dir(document_path: &str) -> Res<Option<String>> {
 }
 
 /// `ensureAssetsDir(documentPath)`
-fn ensure_assets_dir(document_path: &str) -> Res<String> {
-    if let Some(existing) = existing_assets_dir(document_path)? {
+fn ensure_assets_dir(document_path: &str, d: &AssetDialect) -> Res<String> {
+    if let Some(existing) = existing_assets_dir(document_path, d)? {
         return Ok(existing);
     }
     let assets_dir = assets_dir_for(document_path);
     mkdir_recursive(&assets_dir)?;
     let info = lstat(&assets_dir)?;
     if !info.is_dir() || info.file_type().is_symlink() {
-        return Err(plain("html assets path must be a real directory"));
+        return Err(plain(d.dir_error));
     }
     Ok(assets_dir)
 }
 
 /// `assertSafeManifestFile(path)`
-fn assert_safe_manifest_file(path: &str) -> Res<()> {
+pub(crate) fn assert_safe_manifest_file(path: &str) -> Res<()> {
     match lstat(path) {
         Ok(info) => {
             if !info.is_file() || info.file_type().is_symlink() {
@@ -577,8 +480,12 @@ fn assert_safe_manifest_file(path: &str) -> Res<()> {
 }
 
 /// `readManifestUnlocked(documentPath, manifestPath)`
-fn read_manifest_unlocked(document_path: &str, manifest_path: &str) -> Res<OwnedAssetManifest> {
-    if existing_assets_dir(document_path)?.is_none() {
+fn read_manifest_unlocked(
+    document_path: &str,
+    manifest_path: &str,
+    d: &AssetDialect,
+) -> Res<OwnedAssetManifest> {
+    if existing_assets_dir(document_path, d)?.is_none() {
         return Ok(empty_manifest());
     }
     let read = assert_safe_manifest_file(manifest_path).and_then(|()| read_file(manifest_path));
@@ -602,8 +509,9 @@ fn write_manifest_unlocked(
     document_path: &str,
     manifest: &OwnedAssetManifest,
     manifest_path: &str,
+    d: &AssetDialect,
 ) -> Res<()> {
-    ensure_assets_dir(document_path)?;
+    ensure_assets_dir(document_path, d)?;
     let normalized = normalized_manifest(&manifest.to_js())?;
     let text = format!("{}\n", json_stringify_pretty(&normalized.to_js(), 2));
     assert_safe_manifest_file(manifest_path)?;
@@ -640,9 +548,9 @@ fn with_manifest_lock<T>(document_path: &str, run: impl FnOnce(&str) -> Res<T>) 
 }
 
 /// `addOwnedRecord(documentPath, record)`
-fn add_owned_record(document_path: &str, record: &OwnedAssetRecord) -> Res<()> {
+fn add_owned_record(document_path: &str, record: &OwnedAssetRecord, d: &AssetDialect) -> Res<()> {
     with_manifest_lock(document_path, |manifest_path| {
-        let mut manifest = read_manifest_unlocked(document_path, manifest_path)?;
+        let mut manifest = read_manifest_unlocked(document_path, manifest_path, d)?;
         let existing = manifest.files.iter().find(|file| file.name == record.name);
         if let Some(existing) = existing {
             if existing.sha256 != record.sha256 {
@@ -659,7 +567,7 @@ fn add_owned_record(document_path: &str, record: &OwnedAssetRecord) -> Res<()> {
             key,
             union_sorted(&current, std::slice::from_ref(&record.name)),
         );
-        write_manifest_unlocked(document_path, &manifest, manifest_path)
+        write_manifest_unlocked(document_path, &manifest, manifest_path, d)
     })
 }
 
@@ -668,8 +576,9 @@ fn create_owned_asset(
     document_path: &str,
     preferred_name: &str,
     create: &dyn Fn(&str) -> Res<()>,
+    d: &AssetDialect,
 ) -> Res<String> {
-    let assets_dir = ensure_assets_dir(document_path)?;
+    let assets_dir = ensure_assets_dir(document_path, d)?;
     let base = sanitize_asset_name(preferred_name);
     for suffix in 0..100_000 {
         let name = name_with_suffix(&base, suffix);
@@ -687,6 +596,7 @@ fn create_owned_asset(
                     name: name.clone(),
                     sha256,
                 },
+                d,
             )
         });
         return match added {
@@ -697,14 +607,39 @@ fn create_owned_asset(
             }
         };
     }
-    Err(plain("html asset name space exhausted"))
+    Err(plain(d.exhausted_error))
+}
+
+pub(crate) fn copy_image_into_owned_assets_with(
+    document_path: &str,
+    source_path: &str,
+    d: &AssetDialect,
+) -> Res<String> {
+    create_owned_asset(
+        document_path,
+        &basename(source_path, None),
+        &|target| copy_file_excl(source_path, target),
+        d,
+    )
+}
+
+pub(crate) fn write_image_into_owned_assets_with(
+    document_path: &str,
+    preferred_name: &str,
+    bytes: &[u8],
+    d: &AssetDialect,
+) -> Res<String> {
+    create_owned_asset(
+        document_path,
+        preferred_name,
+        &|target| write_file_new(target, bytes),
+        d,
+    )
 }
 
 /// `copyImageIntoOwnedAssets(documentPath, sourcePath)`
 pub fn copy_image_into_owned_assets(document_path: &str, source_path: &str) -> Res<String> {
-    create_owned_asset(document_path, &basename(source_path, None), &|target| {
-        copy_file_excl(source_path, target)
-    })
+    copy_image_into_owned_assets_with(document_path, source_path, &HTML_DIALECT)
 }
 
 /// `writeImageIntoOwnedAssets(documentPath, preferredName, bytes)`
@@ -713,15 +648,13 @@ pub fn write_image_into_owned_assets(
     preferred_name: &str,
     bytes: &[u8],
 ) -> Res<String> {
-    create_owned_asset(document_path, preferred_name, &|target| {
-        write_file_new(target, bytes)
-    })
+    write_image_into_owned_assets_with(document_path, preferred_name, bytes, &HTML_DIALECT)
 }
 
 // ---------- local sources ----------
 
 /// `decodeLocalSource(source)`
-fn decode_local_source(source: &str) -> Option<String> {
+pub(crate) fn decode_local_source(source: &str) -> Option<String> {
     let trimmed = jscompat::trim(source);
     if trimmed.is_empty()
         || trimmed.contains('\0')
@@ -769,7 +702,7 @@ pub fn resolve_safe_relative_image_path(document_path: &str, source: &str) -> Op
 }
 
 /// `ownedNameForSource(source)`
-fn owned_name_for_source(source: &str) -> Option<String> {
+pub(crate) fn owned_name_for_source(source: &str) -> Option<String> {
     let decoded = decode_local_source(source).filter(|decoded| !decoded.is_empty())?;
     let decoded = decoded.replace('\\', "/");
     let parts: Vec<&str> = decoded
@@ -788,637 +721,12 @@ fn owned_name_for_source(source: &str) -> Option<String> {
 
 // ---------- scanning text ----------
 
-/// `DestinationRange.htmlQuote`: `undefined` for a Markdown destination, `null`
-/// for an unquoted attribute, the quote for a quoted one
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HtmlQuote {
-    Markdown,
-    Unquoted,
-    Double,
-    Single,
-}
-
-/// `DestinationRange`
-#[derive(Debug, Clone)]
-struct DestinationRange {
-    start: usize,
-    end: usize,
-    source: String,
-    html_quote: HtmlQuote,
-}
-
-/// `ImageSourceScan`
-struct ImageSourceScan {
-    ranges: Vec<DestinationRange>,
-    ambiguous_html: bool,
-}
-
-/// `TextRange`
-#[derive(Debug, Clone, Copy)]
-struct TextRange {
-    start: usize,
-    end: usize,
-}
-
 fn units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
 fn text_of(units: &[u16]) -> String {
     String::from_utf16_lossy(units)
-}
-
-/// `text[index] === character`
-fn is_at(text: &[u16], index: usize, character: char) -> bool {
-    text.get(index).copied() == Some(character as u16)
-}
-
-/// `/\s/.test(text[index])` of a code unit
-fn is_space(unit: u16) -> bool {
-    char::from_u32(u32::from(unit)).is_some_and(is_js_space)
-}
-
-fn is_space_at(text: &[u16], index: usize) -> bool {
-    text.get(index).copied().is_some_and(is_space)
-}
-
-/// `text.startsWith(needle, index)`
-fn starts_with_at(text: &[u16], needle: &str, index: usize) -> bool {
-    let needle = units(needle);
-    text.get(index..index + needle.len())
-        .is_some_and(|part| part == needle.as_slice())
-}
-
-/// `text.indexOf(character, from)`
-fn index_of_unit(text: &[u16], character: char, from: usize) -> Option<usize> {
-    let slice = text.get(from..)?;
-    slice
-        .iter()
-        .position(|unit| *unit == character as u16)
-        .map(|found| found + from)
-}
-
-/// `text.indexOf(needle, from)`
-fn index_of_str(text: &[u16], needle: &str, from: usize) -> Option<usize> {
-    let needle = units(needle);
-    let slice = text.get(from..)?;
-    slice
-        .windows(needle.len())
-        .position(|window| window == needle.as_slice())
-        .map(|found| found + from)
-}
-
-/// `escapedAt(text, index)`
-fn escaped_at(text: &[u16], index: usize) -> bool {
-    let mut slashes = 0;
-    let mut i = index;
-    while i > 0 && is_at(text, i - 1, '\\') {
-        slashes += 1;
-        i -= 1;
-    }
-    slashes % 2 == 1
-}
-
-/// `imageDestinationRanges(markdown)`
-fn image_destination_ranges(markdown: &[u16]) -> Result<Vec<DestinationRange>, RegexLimit> {
-    let length = markdown.len();
-    let mut ranges: Vec<DestinationRange> = Vec::new();
-    let mut i = 0;
-    while i + 2 < length {
-        'body: {
-            if !is_at(markdown, i, '!') || !is_at(markdown, i + 1, '[') || escaped_at(markdown, i) {
-                break 'body;
-            }
-            let mut bracket_depth = 1;
-            let mut alt_end = i + 2;
-            while alt_end < length {
-                if !escaped_at(markdown, alt_end) {
-                    if is_at(markdown, alt_end, '[') {
-                        bracket_depth += 1;
-                    } else if is_at(markdown, alt_end, ']') {
-                        bracket_depth -= 1;
-                        if bracket_depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                alt_end += 1;
-            }
-            if bracket_depth != 0 {
-                break 'body;
-            }
-            let mut open = alt_end + 1;
-            while is_at(markdown, open, ' ') || is_at(markdown, open, '\t') {
-                open += 1;
-            }
-            if !is_at(markdown, open, '(') {
-                i = alt_end;
-                break 'body;
-            }
-
-            let mut close = open + 1;
-            let mut paren_depth = 1;
-            let mut quote: Option<u16> = None;
-            let mut angle = false;
-            while close < length {
-                let unit = markdown[close];
-                if !escaped_at(markdown, close) {
-                    if let Some(open_quote) = quote {
-                        if unit == open_quote {
-                            quote = None;
-                        }
-                    } else if angle {
-                        if unit == u16::from(b'>') {
-                            angle = false;
-                        }
-                    } else if unit == u16::from(b'"') || unit == u16::from(b'\'') {
-                        quote = Some(unit);
-                    } else if unit == u16::from(b'<') {
-                        angle = true;
-                    } else if unit == u16::from(b'(') {
-                        paren_depth += 1;
-                    } else if unit == u16::from(b')') {
-                        paren_depth -= 1;
-                        if paren_depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                close += 1;
-            }
-            if paren_depth != 0 {
-                break 'body;
-            }
-
-            let mut start = open + 1;
-            let mut end = close;
-            while start < end && is_space_at(markdown, start) {
-                start += 1;
-            }
-            while end > start && is_space_at(markdown, end - 1) {
-                end -= 1;
-            }
-            if is_at(markdown, start, '<') {
-                if let Some(angle_end) = index_of_unit(markdown, '>', start + 1)
-                    && angle_end > start
-                    && angle_end <= end
-                {
-                    start += 1;
-                    end = angle_end;
-                }
-            } else {
-                let raw = text_of(&markdown[start..end]);
-                let title = try_js_regex!(
-                    r#"\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))\s*$"#
-                )
-                .try_exec(&raw)?;
-                if let Some(title) = title {
-                    end = start + utf16_len(&raw[..title.start()]);
-                }
-                while end > start && is_space_at(markdown, end - 1) {
-                    end -= 1;
-                }
-            }
-            if end > start {
-                let source = js_regex!(r"\\([\\()[\]<> ])")
-                    .replace_all(&text_of(&markdown[start..end]), |found| {
-                        found.get(1).unwrap_or("").to_owned()
-                    });
-                ranges.push(DestinationRange {
-                    start,
-                    end,
-                    source,
-                    html_quote: HtmlQuote::Markdown,
-                });
-            }
-            i = close;
-        }
-        i += 1;
-    }
-    Ok(ranges)
-}
-
-/// `decodeHtmlImageSource(value)`: the source with the basic entities decoded,
-/// and whether an entity made the reading uncertain
-fn decode_html_image_source(value: &str) -> (String, bool) {
-    let mut ambiguous = false;
-    let source = js_regex!(r"&([^&;\s]+);").replace_all(value, |found| {
-        let entity = found.as_str();
-        let body = found.get(1).unwrap_or("");
-        if body.starts_with('#') {
-            let hexadecimal = matches!(body.chars().nth(1), Some('x' | 'X'));
-            let digits = &body[if hexadecimal { 2 } else { 1 }..];
-            let valid = if hexadecimal {
-                js_regex!(r"^[0-9a-f]+$", "i").test(digits)
-            } else {
-                js_regex!(r"^[0-9]+$").test(digits)
-            };
-            if digits.is_empty() || !valid {
-                ambiguous = true;
-                return entity.to_owned();
-            }
-            let code_point = parse_int(
-                digits,
-                if hexadecimal {
-                    jscompat::Radix::Sixteen
-                } else {
-                    jscompat::Radix::Ten
-                },
-            );
-            if code_point <= 0.0
-                || code_point > 1_114_111.0
-                || (55_296.0..=57_343.0).contains(&code_point)
-            {
-                ambiguous = true;
-                return entity.to_owned();
-            }
-            return char::from_u32(code_point as u32)
-                .map(String::from)
-                .unwrap_or_else(|| entity.to_owned());
-        }
-        // `BASIC_HTML_ENTITIES[body.toLowerCase()]` reads the prototype of the
-        // table too: its all-lower-case names are `constructor` (a function,
-        // which the replacement turns into its source text) and `__proto__`
-        // (the prototype object)
-        match body.to_lowercase().as_str() {
-            "amp" => "&".to_owned(),
-            "apos" => "'".to_owned(),
-            "gt" => ">".to_owned(),
-            "lt" => "<".to_owned(),
-            "nbsp" => "\u{a0}".to_owned(),
-            "quot" => "\"".to_owned(),
-            key => match inherited_string(key) {
-                Some(inherited) => inherited.to_owned(),
-                None => {
-                    // The complete HTML named-entity table is intentionally not
-                    // duplicated here. Unknown entities make sibling-GC parsing
-                    // uncertain and therefore trigger its retain-all fallback.
-                    ambiguous = true;
-                    entity.to_owned()
-                }
-            },
-        }
-    });
-    if js_regex!(r"&#(?:x[0-9a-f]*|[0-9]*)", "i").test(&source) {
-        ambiguous = true;
-    }
-    (source, ambiguous)
-}
-
-/// `parseHtmlImageTag(text, tagStart)`: `(nextIndex, range, ambiguous)`
-fn parse_html_image_tag(text: &[u16], tag_start: usize) -> (usize, Option<DestinationRange>, bool) {
-    let length = text.len();
-    let mut cursor = tag_start + 4;
-    let mut source_range: Option<DestinationRange> = None;
-    let mut ambiguous = false;
-
-    while cursor < length {
-        while cursor < length && is_space_at(text, cursor) {
-            cursor += 1;
-        }
-        if cursor >= length {
-            return (length, None, true);
-        }
-        if is_at(text, cursor, '>') {
-            let range = if ambiguous { None } else { source_range };
-            return (cursor + 1, range, ambiguous);
-        }
-        if is_at(text, cursor, '/') && is_at(text, cursor + 1, '>') {
-            let range = if ambiguous { None } else { source_range };
-            return (cursor + 2, range, ambiguous);
-        }
-        if is_at(text, cursor, '/') {
-            ambiguous = true;
-            cursor += 1;
-            continue;
-        }
-
-        let name_start = cursor;
-        while cursor < length
-            && !is_space_at(text, cursor)
-            && !is_at(text, cursor, '=')
-            && !is_at(text, cursor, '/')
-            && !is_at(text, cursor, '>')
-        {
-            cursor += 1;
-        }
-        if cursor == name_start {
-            ambiguous = true;
-            cursor += 1;
-            continue;
-        }
-        let attribute_name = text_of(&text[name_start..cursor]).to_lowercase();
-        while cursor < length && is_space_at(text, cursor) {
-            cursor += 1;
-        }
-        if !is_at(text, cursor, '=') {
-            if attribute_name == "src" {
-                ambiguous = true;
-            }
-            continue;
-        }
-
-        cursor += 1;
-        while cursor < length && is_space_at(text, cursor) {
-            cursor += 1;
-        }
-        if cursor >= length
-            || is_at(text, cursor, '>')
-            || (is_at(text, cursor, '/') && is_at(text, cursor + 1, '>'))
-        {
-            if attribute_name == "src" {
-                ambiguous = true;
-            }
-            continue;
-        }
-
-        let quote = if is_at(text, cursor, '"') {
-            HtmlQuote::Double
-        } else if is_at(text, cursor, '\'') {
-            HtmlQuote::Single
-        } else {
-            HtmlQuote::Unquoted
-        };
-        let value_start;
-        let value_end;
-        if quote != HtmlQuote::Unquoted {
-            value_start = cursor + 1;
-            let quote_char = if quote == HtmlQuote::Double {
-                '"'
-            } else {
-                '\''
-            };
-            match index_of_unit(text, quote_char, value_start) {
-                None => return (length, None, true),
-                Some(found) => value_end = found,
-            }
-            cursor = value_end + 1;
-        } else {
-            value_start = cursor;
-            while !(cursor >= length
-                || is_space_at(text, cursor)
-                || is_at(text, cursor, '>')
-                || (is_at(text, cursor, '/') && is_at(text, cursor + 1, '>')))
-            {
-                if ['"', '\'', '`', '<', '=']
-                    .iter()
-                    .any(|c| is_at(text, cursor, *c))
-                {
-                    ambiguous = true;
-                }
-                cursor += 1;
-            }
-            value_end = cursor;
-            if value_end == value_start && attribute_name == "src" {
-                ambiguous = true;
-            }
-        }
-
-        if attribute_name != "src" {
-            continue;
-        }
-        if source_range.is_some() {
-            ambiguous = true;
-            continue;
-        }
-        let (source, uncertain) = decode_html_image_source(&text_of(&text[value_start..value_end]));
-        if uncertain {
-            ambiguous = true;
-        }
-        source_range = Some(DestinationRange {
-            start: value_start,
-            end: value_end,
-            source,
-            html_quote: quote,
-        });
-    }
-    (length, None, true)
-}
-
-/// `positionInRanges(ranges, position)`
-fn position_in_ranges(ranges: &[TextRange], position: usize) -> Option<TextRange> {
-    let mut low: i64 = 0;
-    let mut high: i64 = ranges.len() as i64 - 1;
-    while low <= high {
-        let middle = (low + high) / 2;
-        let range = ranges[middle as usize];
-        if position < range.start {
-            high = middle - 1;
-        } else if position >= range.end {
-            low = middle + 1;
-        } else {
-            return Some(range);
-        }
-    }
-    None
-}
-
-/// `new RegExp('^ {0,3}\\' + marker + '{' + length + ',}[ \\t]*$').test(line)`:
-/// up to three spaces, a run of at least `length` markers, then spaces and
-/// tabs to the end
-fn closes_fence(line: &str, marker: char, length: usize) -> bool {
-    let rest = line.trim_start_matches(' ');
-    if line.len() - rest.len() > 3 {
-        return false;
-    }
-    let after = rest.trim_start_matches(marker);
-    let run = rest.len() - after.len();
-    run >= length && after.chars().all(|c| c == ' ' || c == '\t')
-}
-
-/// `markdownCodeRanges(markdown)`: fenced, indented and inline code ranges
-/// where image-looking text is not rendered content
-fn markdown_code_ranges(markdown: &[u16]) -> Vec<TextRange> {
-    let mut block_ranges: Vec<TextRange> = Vec::new();
-    let mut fence: Option<(char, usize, usize)> = None;
-    let mut offset = 0usize;
-    let text = text_of(markdown);
-    for found in js_regex!(r".*(?:\n|$)").find_iter(&text) {
-        let line_with_break = found.as_str();
-        if line_with_break.is_empty() {
-            continue;
-        }
-        let line = line_with_break
-            .strip_suffix('\n')
-            .unwrap_or(line_with_break);
-        let line_end = offset + utf16_len(line_with_break);
-        if let Some((marker, length, start)) = fence {
-            if closes_fence(line, marker, length) {
-                block_ranges.push(TextRange {
-                    start,
-                    end: line_end,
-                });
-                fence = None;
-            }
-        } else {
-            let open = js_regex!(r"^ {0,3}(`{3,}|~{3,})(.*)$").exec(line);
-            let opens = open.as_ref().and_then(|open| {
-                let run = open.get(1)?;
-                let rest = open.get(2)?;
-                let marker = run.chars().next()?;
-                (marker == '~' || !rest.contains('`')).then_some((marker, run.len()))
-            });
-            if let Some((marker, length)) = opens {
-                fence = Some((marker, length, offset));
-            } else if js_regex!(r"^(?: {4}|\t)").test(line) {
-                block_ranges.push(TextRange {
-                    start: offset,
-                    end: line_end,
-                });
-            }
-        }
-        offset = line_end;
-    }
-    if let Some((_, _, start)) = fence {
-        block_ranges.push(TextRange {
-            start,
-            end: markdown.len(),
-        });
-    }
-    sort_by_number(&mut block_ranges, |left, right| {
-        left.start as f64 - right.start as f64
-    });
-
-    let mut ranges = block_ranges.clone();
-    let mut index = 0usize;
-    while index < markdown.len() {
-        if let Some(block) = position_in_ranges(&block_ranges, index) {
-            index = block.end;
-            continue;
-        }
-        if !is_at(markdown, index, '`') || escaped_at(markdown, index) {
-            index += 1;
-            continue;
-        }
-        let mut run_end = index + 1;
-        while is_at(markdown, run_end, '`') {
-            run_end += 1;
-        }
-        let run_length = run_end - index;
-        let mut search = run_end;
-        let mut close_end: Option<usize> = None;
-        while search < markdown.len() {
-            if let Some(blocked) = position_in_ranges(&block_ranges, search) {
-                search = blocked.end;
-                continue;
-            }
-            let Some(next) = index_of_unit(markdown, '`', search) else {
-                break;
-            };
-            let mut next_end = next + 1;
-            while is_at(markdown, next_end, '`') {
-                next_end += 1;
-            }
-            if next_end - next == run_length {
-                close_end = Some(next_end);
-                break;
-            }
-            search = next_end;
-        }
-        match close_end {
-            Some(end) if end > 0 => {
-                ranges.push(TextRange { start: index, end });
-                index = end;
-            }
-            // An unmatched run is literal Markdown, so later HTML may still render.
-            _ => index = run_end,
-        }
-    }
-    sort_by_number(&mut ranges, |left, right| {
-        left.start as f64 - right.start as f64
-    });
-    ranges
-}
-
-/// `htmlImageSourceRanges(markdown, codeRanges)`
-fn html_image_source_ranges(markdown: &[u16], code_ranges: &[TextRange]) -> ImageSourceScan {
-    let length = markdown.len();
-    let mut ranges: Vec<DestinationRange> = Vec::new();
-    let mut ambiguous_html = false;
-    let mut index = 0usize;
-    while index < length {
-        if let Some(code) = position_in_ranges(code_ranges, index) {
-            index = code.end;
-            continue;
-        }
-        if !is_at(markdown, index, '<') {
-            index += 1;
-            continue;
-        }
-        if starts_with_at(markdown, "<!--", index) {
-            match index_of_str(markdown, "-->", index + 4) {
-                None => {
-                    if js_regex!(r"<img(?:\s|/|>)", "i").test(&text_of(&markdown[index + 4..])) {
-                        ambiguous_html = true;
-                    }
-                    break;
-                }
-                Some(comment_end) => {
-                    index = comment_end + 3;
-                    continue;
-                }
-            }
-        }
-        let is_img = markdown.get(index + 1..index + 4).is_some_and(|name| {
-            name.iter()
-                .zip(b"img")
-                .all(|(unit, letter)| *unit < 128 && (*unit as u8).to_ascii_lowercase() == *letter)
-        });
-        if !is_img
-            || (index + 4 < length
-                && !(is_space_at(markdown, index + 4)
-                    || is_at(markdown, index + 4, '/')
-                    || is_at(markdown, index + 4, '>')))
-        {
-            index += 1;
-            continue;
-        }
-        let (next_index, range, ambiguous) = parse_html_image_tag(markdown, index);
-        if ambiguous {
-            ambiguous_html = true;
-        }
-        if let Some(range) = range {
-            ranges.push(range);
-        }
-        index = index.max(next_index - 1) + 1;
-    }
-    ImageSourceScan {
-        ranges,
-        ambiguous_html,
-    }
-}
-
-/// `scanImageSources(markdown)`
-fn scan_image_sources(markdown: &[u16]) -> Result<ImageSourceScan, RegexLimit> {
-    let code_ranges = markdown_code_ranges(markdown);
-    let mut html = html_image_source_ranges(markdown, &code_ranges);
-    let mut ordered: Vec<DestinationRange> = image_destination_ranges(markdown)?
-        .into_iter()
-        .filter(|range| position_in_ranges(&code_ranges, range.start).is_none())
-        .collect();
-    ordered.append(&mut html.ranges);
-    sort_by_number(&mut ordered, |left, right| {
-        let by_start = left.start as f64 - right.start as f64;
-        if by_start != 0.0 {
-            by_start
-        } else {
-            left.end as f64 - right.end as f64
-        }
-    });
-    let mut ranges: Vec<DestinationRange> = Vec::new();
-    for range in ordered {
-        if let Some(previous) = ranges.last()
-            && range.start < previous.end
-        {
-            html.ambiguous_html = true;
-            continue;
-        }
-        ranges.push(range);
-    }
-    Ok(ImageSourceScan {
-        ranges,
-        ambiguous_html: html.ambiguous_html,
-    })
 }
 
 /// `isInDocDir(target, dir, separator)`: the html-asset:// serve gate. Root
@@ -1449,7 +757,7 @@ pub fn extract_html_image_sources(markdown: &str) -> Result<Vec<String>, RegexLi
 /// document, read with no Markdown semantics: an indented line is
 /// pretty-printed markup, not a code block, and `![alt](src)` is literal text.
 pub fn extract_document_image_sources(html: &str) -> Vec<String> {
-    html_image_source_ranges(&units(html), &[])
+    html_image_source_ranges_only(&units(html))
         .ranges
         .into_iter()
         .map(|range| range.source)
@@ -1528,29 +836,6 @@ pub fn extract_html_asset_references(html: &str) -> Result<Vec<String>, RegexLim
     Ok(sources)
 }
 
-/// `encodeHtmlAttributeReplacement(value, quote)`
-fn encode_html_attribute_replacement(value: &str, quote: HtmlQuote) -> String {
-    let mut encoded = String::new();
-    for character in value.chars() {
-        if character == '&' {
-            encoded.push_str("&amp;");
-        } else if character == '<' {
-            encoded.push_str("&lt;");
-        } else if quote == HtmlQuote::Double && character == '"' {
-            encoded.push_str("&quot;");
-        } else if quote == HtmlQuote::Single && character == '\'' {
-            encoded.push_str("&#39;");
-        } else if quote == HtmlQuote::Unquoted
-            && (is_js_space(character) || matches!(character, '"' | '\'' | '`' | '=' | '>'))
-        {
-            encoded.push_str(&format!("&#{};", character as u32));
-        } else {
-            encoded.push(character);
-        }
-    }
-    encoded
-}
-
 /// `rewriteImageRanges(markdown, ranges, rewrites)`
 fn rewrite_image_ranges(
     markdown: &[u16],
@@ -1605,18 +890,19 @@ pub fn rewrite_document_image_sources(html: &str, rewrites: &JsMap<String>) -> S
     let text = units(html);
     rewrite_image_ranges(
         &text,
-        &html_image_source_ranges(&text, &[]).ranges,
+        &html_image_source_ranges_only(&text).ranges,
         rewrites,
     )
 }
 
 // ---------- the siblings, the list and the files ----------
 
-/// `siblingHtmlReferences(documentPath, ownedNames, includeCurrent)`
-fn sibling_html_references(
+/// `siblingHtmlReferences` / `siblingMarkdownReferences`
+fn sibling_references(
     document_path: &str,
     owned_names: &HashSet<String>,
     include_current: bool,
+    d: &AssetDialect,
 ) -> HashSet<String> {
     let mut references: HashSet<String> = HashSet::new();
     let document_dir = dirname(&resolve(&[document_path]));
@@ -1627,21 +913,22 @@ fn sibling_html_references(
         Ok(entries) => entries,
         Err(_) => return owned_names.clone(),
     };
+    let mut named: Vec<(String, bool)> = Vec::with_capacity(entries.len());
     for entry in entries {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
-        if !is_file
-            || (!include_current && name == current_key)
-            || !js_regex!(r"\.html?$", "i").test(&name)
-        {
+        named.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.file_type().is_ok_and(|kind| kind.is_file()),
+        ));
+    }
+    named.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, is_file) in named {
+        if !is_file || (!include_current && name == current_key) || !(d.is_sibling_name)(&name) {
             continue;
         }
         let path = join(&[&document_dir, &name]);
         let Ok(info) = stat(&path) else {
             return owned_names.clone();
         };
-        // Refuse to load an unexpectedly huge sibling just for GC. Preserving
-        // all candidates is the safe fallback when its references are unknown.
         if info.len() > 16 * 1024 * 1024 {
             return owned_names.clone();
         }
@@ -1652,9 +939,6 @@ fn sibling_html_references(
         let Ok(scan) = scan_image_sources(&units(&text)) else {
             return owned_names.clone();
         };
-        // A browser may still recover an image source from malformed HTML in a
-        // way this deliberately small parser cannot prove. Keep every owned
-        // candidate rather than collecting a possibly referenced file.
         if scan.ambiguous_html {
             return owned_names.clone();
         }
@@ -1665,13 +949,13 @@ fn sibling_html_references(
                 references.insert(owned);
             }
         }
-        // A sibling may hold an asset open from a CSS url() the <img> scan
-        // cannot see; the same reference set drives its survival here.
-        for found in scan_css_urls(&text) {
-            if let Some(owned) = owned_name_for_source(&found.source)
-                && owned_names.contains(&owned)
-            {
-                references.insert(owned);
+        if d.scan_css {
+            for found in scan_css_urls(&text) {
+                if let Some(owned) = owned_name_for_source(&found.source)
+                    && owned_names.contains(&owned)
+                {
+                    references.insert(owned);
+                }
             }
         }
     }
@@ -1711,13 +995,17 @@ fn prune_references(table: &mut JsObject<Vec<String>>, should_drop: &dyn Fn(&str
 }
 
 /// `removeCreatedRecords(documentPath, created)`
-fn remove_created_records(document_path: &str, created: &[OwnedAssetRecord]) -> Res<()> {
+fn remove_created_records(
+    document_path: &str,
+    created: &[OwnedAssetRecord],
+    d: &AssetDialect,
+) -> Res<()> {
     if created.is_empty() {
         return Ok(());
     }
     let mut admit = |effect: &mut dyn FnMut() -> Res<()>| effect();
     let mut effects = Effects::new(&mut admit);
-    let mut session = Session::open(document_path, None, "html")?;
+    let mut session = Session::open(document_path, None, d.kind)?;
     remove_created_records_in(document_path, created, &mut session, &mut effects)
 }
 
@@ -1810,9 +1098,27 @@ pub fn prepare_assets_for_save_as_authorized(
     image_sources: &[String],
     admit: &mut AssetAdmission<'_>,
 ) -> Res<PreparedSaveAsAssets> {
+    prepare_assets_for_save_as_authorized_with(
+        source_document_path,
+        target_document_path,
+        text,
+        image_sources,
+        admit,
+        &HTML_DIALECT,
+    )
+}
+
+pub(crate) fn prepare_assets_for_save_as_authorized_with(
+    source_document_path: &str,
+    target_document_path: &str,
+    text: &str,
+    image_sources: &[String],
+    admit: &mut AssetAdmission<'_>,
+    d: &AssetDialect,
+) -> Res<PreparedSaveAsAssets> {
     let mut all_image_sources: Vec<String> = image_sources.to_vec();
     let mut known_sources: HashSet<String> = all_image_sources.iter().cloned().collect();
-    for source in extract_html_image_sources(text).map_err(limit)? {
+    for source in (d.extract)(text)? {
         if known_sources.contains(&source) {
             continue;
         }
@@ -1838,7 +1144,7 @@ pub fn prepare_assets_for_save_as_authorized(
     let mut created: Vec<OwnedAssetRecord> = Vec::new();
     let mut rewrites: JsMap<String> = JsMap::new();
     let mut effects = Effects::new(admit);
-    let mut session = Session::open(target_document_path, None, "html")?;
+    let mut session = Session::open(target_document_path, None, d.kind)?;
     session.ensure(&mut effects)?;
     let locked = with_manifest_lock(target_document_path, |manifest_path| {
         let mut manifest = read_manifest_scoped(&mut session, manifest_path)?;
@@ -1889,7 +1195,7 @@ pub fn prepare_assets_for_save_as_authorized(
                 }
             }
             let Some(copied) = copied else {
-                return Err(plain("html asset name space exhausted"));
+                return Err(plain(d.exhausted_error));
             };
             created.push(copied.clone());
             manifest.files.push(copied.clone());
@@ -1908,12 +1214,9 @@ pub fn prepare_assets_for_save_as_authorized(
             copied_by_real_path.set(safe_source.clone(), authored.clone());
             rewrites.set(source.clone(), authored);
         }
-        let rewritten_destinations: HashSet<String> = extract_html_image_sources(
-            &rewrite_html_image_sources(text, &rewrites).map_err(limit)?,
-        )
-        .map_err(limit)?
-        .into_iter()
-        .collect();
+        let rewritten_destinations: HashSet<String> = (d.extract)(&(d.rewrite)(text, &rewrites)?)?
+            .into_iter()
+            .collect();
         for destination in rewrites.values() {
             if !rewritten_destinations.contains(destination) {
                 return Err(plain(
@@ -1947,7 +1250,7 @@ pub fn prepare_assets_for_save_as_authorized(
         .collect();
     Ok(PreparedSaveAsAssets {
         target_document_path: target_document_path.to_owned(),
-        text: rewrite_html_image_sources(text, &rewrites).map_err(limit)?,
+        text: (d.rewrite)(text, &rewrites)?,
         image_sources: all_image_sources
             .iter()
             .map(|source| {
@@ -1966,16 +1269,31 @@ pub fn prepare_assets_for_save_as_authorized(
 
 /// `rollbackPreparedSaveAsAssets(plan)`
 pub fn rollback_prepared_save_as_assets(plan: &PreparedSaveAsAssets) -> Res<()> {
+    rollback_prepared_save_as_assets_with(plan, &HTML_DIALECT)
+}
+
+pub(crate) fn rollback_prepared_save_as_assets_with(
+    plan: &PreparedSaveAsAssets,
+    d: &AssetDialect,
+) -> Res<()> {
     if plan.ownership.is_some() {
-        rollback_prepared_save_as_assets_authorized(plan, &mut |effect| effect())
+        rollback_prepared_save_as_assets_authorized_with(plan, &mut |effect| effect(), d)
     } else {
-        remove_created_records(&plan.target_document_path, &plan.created)
+        remove_created_records(&plan.target_document_path, &plan.created, d)
     }
 }
 
 pub fn rollback_prepared_save_as_assets_authorized(
     plan: &PreparedSaveAsAssets,
     admit: &mut AssetAdmission<'_>,
+) -> Res<()> {
+    rollback_prepared_save_as_assets_authorized_with(plan, admit, &HTML_DIALECT)
+}
+
+pub(crate) fn rollback_prepared_save_as_assets_authorized_with(
+    plan: &PreparedSaveAsAssets,
+    admit: &mut AssetAdmission<'_>,
+    d: &AssetDialect,
 ) -> Res<()> {
     if plan.created.is_empty() {
         return Ok(());
@@ -1984,7 +1302,7 @@ pub fn rollback_prepared_save_as_assets_authorized(
         .ownership
         .as_ref()
         .ok_or_else(|| plain("prepared assets have no native ownership"))?;
-    let mut session = Session::open(&plan.target_document_path, Some(ownership), "html")?;
+    let mut session = Session::open(&plan.target_document_path, Some(ownership), d.kind)?;
     let mut effects = Effects::new(admit);
     let result = remove_created_records_in(
         &plan.target_document_path,
@@ -1999,8 +1317,15 @@ pub fn rollback_prepared_save_as_assets_authorized(
 
 /// `pendingOwnedAssetsForDocument(documentPath)`
 pub fn pending_owned_assets_for_document(document_path: &str) -> Vec<String> {
+    pending_owned_assets_for_document_with(document_path, &HTML_DIALECT)
+}
+
+pub(crate) fn pending_owned_assets_for_document_with(
+    document_path: &str,
+    d: &AssetDialect,
+) -> Vec<String> {
     with_manifest_lock(document_path, |manifest_path| {
-        let manifest = read_manifest_unlocked(document_path, manifest_path)?;
+        let manifest = read_manifest_unlocked(document_path, manifest_path, d)?;
         Ok(manifest
             .pending
             .get(&document_key(document_path))
@@ -2011,13 +1336,14 @@ pub fn pending_owned_assets_for_document(document_path: &str) -> Vec<String> {
 }
 
 /// `resolvePendingOwnedAssets(documentPath, pendingAtOperationStart)`
-fn resolve_pending_owned_assets(
+pub(crate) fn resolve_pending_owned_assets_with(
     document_path: &str,
     pending_at_operation_start: Option<&[String]>,
     admit: &mut AssetAdmission<'_>,
+    d: &AssetDialect,
 ) -> Res<ReconcileResult> {
     let mut effects = Effects::new(admit);
-    let mut session = Session::open(document_path, None, "html")?;
+    let mut session = Session::open(document_path, None, d.kind)?;
     let mut result = ReconcileResult::default();
     let locked = with_manifest_lock(document_path, |manifest_path| {
         let mut manifest = read_manifest_scoped(&mut session, manifest_path)?;
@@ -2053,7 +1379,7 @@ fn resolve_pending_owned_assets(
             .map(|record| record.name.clone())
             .collect();
         let mut referenced = referenced_names(&manifest);
-        referenced.extend(sibling_html_references(document_path, &owned_names, true));
+        referenced.extend(sibling_references(document_path, &owned_names, true, d));
 
         let mut relinquished: HashSet<String> = HashSet::new();
         for name in &pending_names {
@@ -2119,7 +1445,7 @@ pub fn discard_pending_owned_assets_authorized(
     document_path: &str,
     admit: &mut AssetAdmission<'_>,
 ) -> Res<ReconcileResult> {
-    resolve_pending_owned_assets(document_path, None, admit)
+    resolve_pending_owned_assets_with(document_path, None, admit, &HTML_DIALECT)
 }
 
 /// `resolveSourcePendingAfterSaveAs(sourceDocumentPath, pendingAtSaveStart)`:
@@ -2145,7 +1471,12 @@ pub fn resolve_source_pending_after_save_as_authorized(
     pending_at_save_start: &[String],
     admit: &mut AssetAdmission<'_>,
 ) -> Res<ReconcileResult> {
-    resolve_pending_owned_assets(source_document_path, Some(pending_at_save_start), admit)
+    resolve_pending_owned_assets_with(
+        source_document_path,
+        Some(pending_at_save_start),
+        admit,
+        &HTML_DIALECT,
+    )
 }
 
 /// `reconcileOwnedAssets(documentPath, imageSources, options)`
@@ -2169,8 +1500,24 @@ pub fn reconcile_owned_assets_authorized(
     pending_names: Option<&[String]>,
     admit: &mut AssetAdmission<'_>,
 ) -> Res<ReconcileResult> {
+    reconcile_owned_assets_authorized_with(
+        document_path,
+        image_sources,
+        pending_names,
+        admit,
+        &HTML_DIALECT,
+    )
+}
+
+pub(crate) fn reconcile_owned_assets_authorized_with(
+    document_path: &str,
+    image_sources: &[String],
+    pending_names: Option<&[String]>,
+    admit: &mut AssetAdmission<'_>,
+    d: &AssetDialect,
+) -> Res<ReconcileResult> {
     let mut effects = Effects::new(admit);
-    let mut session = Session::open(document_path, None, "html")?;
+    let mut session = Session::open(document_path, None, d.kind)?;
     let mut result = ReconcileResult::default();
     let locked = with_manifest_lock(document_path, |manifest_path| {
         let mut manifest = read_manifest_scoped(&mut session, manifest_path)?;
@@ -2244,7 +1591,7 @@ pub fn reconcile_owned_assets_authorized(
         }
 
         let mut referenced = referenced_names(&manifest);
-        referenced.extend(sibling_html_references(document_path, &owned_names, false));
+        referenced.extend(sibling_references(document_path, &owned_names, false, d));
         let mut deleted: HashSet<String> = HashSet::new();
         for record in &valid_records {
             if referenced.contains(&record.name) {
@@ -2300,11 +1647,25 @@ pub fn rename_owned_asset_document_authorized(
     new_document_path: &str,
     admit: &mut AssetAdmission<'_>,
 ) -> Res<()> {
+    rename_owned_asset_document_authorized_with(
+        old_document_path,
+        new_document_path,
+        admit,
+        &HTML_DIALECT,
+    )
+}
+
+pub(crate) fn rename_owned_asset_document_authorized_with(
+    old_document_path: &str,
+    new_document_path: &str,
+    admit: &mut AssetAdmission<'_>,
+    d: &AssetDialect,
+) -> Res<()> {
     if resolve(&[&dirname(old_document_path)]) != resolve(&[&dirname(new_document_path)]) {
         return Ok(());
     }
     let mut effects = Effects::new(admit);
-    let mut session = Session::open(new_document_path, None, "html")?;
+    let mut session = Session::open(new_document_path, None, d.kind)?;
     let result = with_manifest_lock(new_document_path, |manifest_path| {
         let mut manifest = read_manifest_scoped(&mut session, manifest_path)?;
         let old_key = document_key(old_document_path);
@@ -2341,6 +1702,13 @@ pub fn rename_owned_asset_document_authorized(
 
 /// `readOwnedAssetManifest(documentPath)`
 pub fn read_owned_asset_manifest(document_path: &str) -> Option<OwnedAssetManifest> {
-    let assets_dir = existing_assets_dir(document_path).ok()??;
-    read_manifest_unlocked(document_path, &manifest_path_in(&assets_dir)).ok()
+    read_owned_asset_manifest_with(document_path, &HTML_DIALECT)
+}
+
+pub(crate) fn read_owned_asset_manifest_with(
+    document_path: &str,
+    d: &AssetDialect,
+) -> Option<OwnedAssetManifest> {
+    let assets_dir = existing_assets_dir(document_path, d).ok()??;
+    read_manifest_unlocked(document_path, &manifest_path_in(&assets_dir), d).ok()
 }

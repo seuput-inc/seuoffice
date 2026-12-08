@@ -31,12 +31,9 @@ pub fn skill_drop_re() -> &'static JsRegex {
     js_regex!(r"(?:^|[\\/])skill\.md$|\.zip$", "i")
 }
 
-/// What `partitionDropPayload` answers, its keys in the order of the literal.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct DropPartition {
-    pub supported: Vec<String>,
-    pub skill_files: Vec<String>,
-    pub unsupported_exts: Vec<String>,
+dto! {
+    /// What `partitionDropPayload` answers, its keys in the order of the literal.
+    #[derive(Debug, Clone, PartialEq, Default)] pub struct DropPartition { pub supported: Vec<String>, pub skill_files: Vec<String>, pub unsupported_exts: Vec<String> }
 }
 
 /// `partitionDropPayload(raw)`: strings only, trimmed, deduped, capped, then

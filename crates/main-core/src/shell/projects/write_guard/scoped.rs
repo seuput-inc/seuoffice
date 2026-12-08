@@ -1,15 +1,6 @@
 use super::*;
 
-pub struct ChatsDirectory {
-    pub(super) guard: ProjectWriteGuard,
-    pub(super) root_handle: fs::File,
-    pub(super) data_handle: fs::File,
-    pub(super) directory_handle: fs::File,
-    pub(super) root_path: String,
-    pub(super) data_name: String,
-    pub(super) data_path: String,
-    pub(super) directory_path: String,
-}
+dto! { pub struct ChatsDirectory { pub(super) guard: ProjectWriteGuard, pub(super) root_handle: fs::File, pub(super) data_handle: fs::File, pub(super) directory_handle: fs::File, pub(super) root_path: String, pub(super) data_name: String, pub(super) data_path: String, pub(super) directory_path: String } }
 
 fn authorized<T>(
     authorize: &mut Authorize<'_>,
@@ -97,11 +88,7 @@ fn open_child(
         .metadata()
         .map_err(|error| node_error(&error, "fstat", path))?;
     if held.dev() != stat_dev(&info) || held.ino() != info.st_ino {
-        return Err(NodeError {
-            code: None,
-            message: "project data directory changed".into(),
-        }
-        .into());
+        return Err(NodeError::plain("project data directory changed").into());
     }
     Ok(Some(directory))
 }
@@ -409,11 +396,7 @@ impl ChatsDirectory {
                     || held.dev() != stat_dev(&info)
                     || held.ino() != info.st_ino
                 {
-                    return Err(NodeError {
-                        code: None,
-                        message: "chat append target changed".into(),
-                    }
-                    .into());
+                    return Err(NodeError::plain("chat append target changed").into());
                 }
                 let remaining = &bytes[offset..];
                 // SAFETY: file is open for append; remaining is a live readable slice.
@@ -427,11 +410,7 @@ impl ChatsDirectory {
             });
             match result {
                 Ok(0) => {
-                    return Err(NodeError {
-                        code: None,
-                        message: "chat append made no progress".into(),
-                    }
-                    .into());
+                    return Err(NodeError::plain("chat append made no progress").into());
                 }
                 Ok(written) => offset += written,
                 Err(WriteGuardError::Fs(error)) if error.code == Some("EINTR") => {}
@@ -473,11 +452,9 @@ impl ChatsDirectory {
                 staging_windows::DataAppendTarget::Reparse => {
                     Err(ProjectWriteRefused::new(ProjectWriteRefusal::Link, &path).into())
                 }
-                staging_windows::DataAppendTarget::Missing => Err(NodeError {
-                    code: Some("ENOENT"),
-                    message: "chat append target was not created".into(),
+                staging_windows::DataAppendTarget::Missing => {
+                    Err(NodeError::with_code("ENOENT", "chat append target was not created").into())
                 }
-                .into()),
             }
         })?;
         let bytes = text.as_bytes();
@@ -492,11 +469,7 @@ impl ChatsDirectory {
                         &file,
                     )?
                 {
-                    return Err(NodeError {
-                        code: None,
-                        message: "chat append target changed".into(),
-                    }
-                    .into());
+                    return Err(NodeError::plain("chat append target changed").into());
                 }
                 match staging_windows::append_data_target(&mut file, &bytes[offset..])? {
                     staging_windows::DataAppendWrite::Written(written) => Ok(written),
@@ -506,11 +479,7 @@ impl ChatsDirectory {
                 }
             })?;
             if written == 0 {
-                return Err(NodeError {
-                    code: None,
-                    message: "chat append made no progress".into(),
-                }
-                .into());
+                return Err(NodeError::plain("chat append made no progress").into());
             }
             offset += written;
         }
@@ -602,10 +571,7 @@ mod tests {
         assert!(
             scope
                 .append_authorized("chat.jsonl", "message\n", &mut |_| {
-                    Err(NodeError {
-                        code: None,
-                        message: "owner revoked".into(),
-                    })
+                    Err(NodeError::plain("owner revoked"))
                 })
                 .is_err()
         );

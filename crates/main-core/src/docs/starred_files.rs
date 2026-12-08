@@ -8,12 +8,10 @@ use jscompat::{JsMap, JsObject, JsonValue, json_parse, trim};
 use crate::node_fs::NodeError;
 use crate::packages::electron_utils::atomic_write::write_json_atomic;
 
-/// `StarredItem`: one starred file; `group` is the user-named group it belongs
-/// to (`None` = ungrouped).
-#[derive(Debug, Clone, PartialEq)]
-pub struct StarredItem {
-    pub path: String,
-    pub group: Option<String>,
+dto! {
+    /// `StarredItem`: one starred file; `group` is the user-named group it belongs
+    /// to (`None` = ungrouped).
+    #[derive(Debug, Clone, PartialEq)] pub struct StarredItem { pub path: String, pub group: Option<String> }
 }
 
 impl StarredItem {
@@ -26,12 +24,7 @@ impl StarredItem {
 
     /// `{ path }` or `{ path, group }`
     fn to_json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        object.set("path", JsonValue::String(self.path.clone()));
-        if let Some(group) = &self.group {
-            object.set("group", JsonValue::String(group.clone()));
-        }
-        JsonValue::Object(object)
+        jobj! { "path" => &self.path, ?"group" => &self.group }
     }
 }
 
@@ -99,11 +92,7 @@ pub fn write_starred_items_with(
     write: &mut dyn FnMut(&str, &JsonValue) -> Result<(), NodeError>,
 ) -> Result<(), NodeError> {
     let mut store = JsObject::new();
-    store.set("version", JsonValue::Number(1.0));
-    store.set(
-        "items",
-        JsonValue::Array(items.iter().map(StarredItem::to_json).collect()),
-    );
+    jset!(store, "version" => 1.0, "items" => JsonValue::Array(items.iter().map(StarredItem::to_json).collect()));
     write(file_path, &JsonValue::Object(store))
 }
 

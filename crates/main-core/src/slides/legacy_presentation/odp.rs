@@ -21,31 +21,13 @@ impl Drops {
         *self.0.entry(name.to_owned()).or_default() += 1;
     }
 }
-struct Context<'a, 'b> {
-    styles: &'a Styles,
-    drops: Drops,
-    images: usize,
-    stop: &'a Stop<'b>,
-}
-#[derive(Clone, PartialEq)]
-struct Run {
-    text: String,
-    format: TextProps,
-    href: Option<String>,
-}
-enum Image {
-    Inline(String),
-    File(String),
-}
-struct PendingImage {
-    href: String,
-    bounds: EmuRect,
-    slide: usize,
-}
-struct ReadyImage<'a, 'b> {
-    pending: PendingImage,
-    entry: &'a ooxml_pkg::jszip::SelectiveEntry<'b>,
-    order: usize,
+
+dto! {
+    struct Context<'a, 'b> { styles: &'a Styles, drops: Drops, images: usize, stop: &'a Stop<'b> }
+    #[derive(Clone, PartialEq)] struct Run { text: String, format: TextProps, href: Option<String> }
+    enum Image { Inline(String), File(String), }
+    struct PendingImage { href: String, bounds: EmuRect, slide: usize }
+    struct ReadyImage<'a, 'b> { pending: PendingImage, entry: &'a ooxml_pkg::jszip::SelectiveEntry<'b>, order: usize }
 }
 fn image_ref(frame: &XElement) -> Option<Image> {
     let image = xml::descendant(frame, "draw:image")?;

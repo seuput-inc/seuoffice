@@ -6,6 +6,7 @@
 //! caller's: [`ChunkCoalescer::due_ms`] is when it fires, and [`ChunkCoalescer::fire`]
 //! is its callback.
 
+use crate::common::JsonExt;
 use jscompat::{JsObject, JsonValue};
 
 /// gather window; two frames at 60 Hz
@@ -43,10 +44,7 @@ fn merged_type(chunk: &Chunk) -> Option<&str> {
 }
 
 fn text_of(chunk: &Chunk) -> Option<&str> {
-    match chunk.get("text") {
-        Some(JsonValue::String(text)) => Some(text),
-        _ => None,
-    }
+    chunk.str_field("text")
 }
 
 impl<F: FnMut(Chunk)> ChunkCoalescer<F> {

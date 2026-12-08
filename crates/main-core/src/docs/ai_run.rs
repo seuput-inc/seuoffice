@@ -56,17 +56,12 @@ impl AiRunTarget {
                 provider,
                 config,
                 metered,
-            } => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("settings", settings.clone()),
-                ("provider", text(provider.as_str())),
-                ("config", config.clone()),
-                ("metered", JsonValue::Bool(*metered)),
-            ]),
-            AiRunTarget::Refused { refusal } => object(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("refusal", refusal.clone()),
-            ]),
+            } => {
+                jobj! { "ok" => true, "settings" => settings.clone(), "provider" => text(provider.as_str()), "config" => config.clone(), "metered" => *metered }
+            }
+            AiRunTarget::Refused { refusal } => {
+                jobj! { "ok" => false, "refusal" => refusal.clone() }
+            }
         }
     }
 }
@@ -137,7 +132,7 @@ pub fn resolve_ai_run(
 ) -> Result<AiRunTarget, JsTypeError> {
     let Some(sanitized) = sanitize_ai_settings(host, request_settings)? else {
         return Ok(AiRunTarget::Refused {
-            refusal: object(vec![("error", text(AI_INVALID_SETTINGS_ERROR))]),
+            refusal: jobj! { "error" => text(AI_INVALID_SETTINGS_ERROR) },
         });
     };
     let settings = normalize_ai_settings(codec, Some(&sanitized), None);
@@ -165,7 +160,7 @@ pub fn resolve_ai_run(
             let config = prop(&settings, "providers")
                 .and_then(|p| prop(p, provider))
                 .cloned()
-                .unwrap_or_else(|| object(vec![("apiKey", text("")), ("model", text(""))]));
+                .unwrap_or_else(|| jobj! { "apiKey" => "", "model" => "" });
             Ok(AiRunTarget::Ok {
                 settings,
                 provider: provider.clone(),
@@ -176,11 +171,10 @@ pub fn resolve_ai_run(
     }
 }
 
-/// `subscriptionStreamCallbacks(requestId, send)`: the stream callbacks that
-/// pass what a subscription CLI reports on to the renderer.
-pub struct SubscriptionStreamCallbacks<'a> {
-    request_id: String,
-    send: &'a mut dyn FnMut(JsonValue),
+dto! {
+    /// `subscriptionStreamCallbacks(requestId, send)`: the stream callbacks that
+    /// pass what a subscription CLI reports on to the renderer.
+    pub struct SubscriptionStreamCallbacks<'a> { request_id: String, send: &'a mut dyn FnMut(JsonValue) }
 }
 
 pub fn subscription_stream_callbacks<'a>(
@@ -196,19 +190,16 @@ pub fn subscription_stream_callbacks<'a>(
 impl SubscriptionStreamCallbacks<'_> {
     /// `onSubscriptionUsage(usage)`
     pub fn on_subscription_usage(&mut self, usage: &JsonValue) {
-        (self.send)(object(vec![
-            ("requestId", text(self.request_id.as_str())),
-            ("type", text("subscription-usage")),
-            ("subscriptionUsage", usage.clone()),
-        ]));
+        (self.send)(
+            jobj! { "requestId" => text(self.request_id.as_str()), "type" => "subscription-usage", "subscriptionUsage" => usage.clone() },
+        );
     }
 
     /// `onInputTruncated()`
     pub fn on_input_truncated(&mut self) {
-        (self.send)(object(vec![
-            ("requestId", text(self.request_id.as_str())),
-            ("type", text("input-truncated")),
-        ]));
+        (self.send)(
+            jobj! { "requestId" => text(self.request_id.as_str()), "type" => "input-truncated" },
+        );
     }
 }
 
@@ -226,9 +217,7 @@ pub fn ai_stream_error_chunk(
         text(thrown_to_string(err)?)
     };
     let mut chunk = Obj::new();
-    chunk.set("requestId", text(request_id));
-    chunk.set("type", text("error"));
-    chunk.set("error", message);
+    jset!(chunk, "requestId" => text(request_id), "type" => "error", "error" => message);
     chunk.assign(&ai_stream_error_fields(err, now_ms));
     Ok(JsonValue::Object(chunk))
 }

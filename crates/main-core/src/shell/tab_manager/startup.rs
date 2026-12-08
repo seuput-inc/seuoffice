@@ -13,13 +13,7 @@ type StampRow<V> = (
 );
 type BindOpeners<'a> = dyn FnMut(&[(Opener, String)]) -> Result<(), String> + 'a;
 
-#[derive(PartialEq)]
-struct Stamp<V> {
-    rows: Vec<StampRow<V>>,
-    active: String,
-    split: Option<SplitViewState>,
-    next_id: u64,
-}
+dto! { #[derive(PartialEq)] struct Stamp<V> { rows: Vec<StampRow<V>>, active: String, split: Option<SplitViewState>, next_id: u64 } }
 
 impl<V: Clone + PartialEq, B: Clone + PartialEq> TabManager<V, B> {
     fn startup_stamp(&self) -> Stamp<V> {
@@ -195,30 +189,11 @@ impl<V: Clone + PartialEq, B: Clone + PartialEq> TabManager<V, B> {
     }
 }
 
-pub struct PreparedStartupMutation<V> {
-    expected: Stamp<V>,
-    mutation: Mutation,
-}
-
-pub struct PreparedStartupHydration<V> {
-    expected: Stamp<V>,
-    specs: Vec<UnloadedTabSpec>,
-}
-
-enum Mutation {
-    Add {
-        spec: UnloadedTabSpec,
-        title: String,
-    },
-    Reorder {
-        id: String,
-        index: f64,
-    },
-}
-
-pub struct StartupMutationResult {
-    pub id: Option<String>,
-    pub changed: bool,
+dto! {
+    pub struct PreparedStartupMutation<V> { expected: Stamp<V>, mutation: Mutation }
+    pub struct PreparedStartupHydration<V> { expected: Stamp<V>, specs: Vec<UnloadedTabSpec> }
+    enum Mutation { Add { spec: UnloadedTabSpec, title: String, }, Reorder { id: String, index: f64, }, }
+    pub struct StartupMutationResult { pub id: Option<String>, pub changed: bool }
 }
 
 #[cfg(test)]

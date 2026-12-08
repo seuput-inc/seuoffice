@@ -17,11 +17,7 @@ fn admitted<T>(admit: &mut Admission<'_>, operation: impl FnOnce() -> T) -> Resu
     value.ok_or_else(|| "project rename effect was not admitted".into())
 }
 
-pub(super) struct StagedJson {
-    target: PathBuf,
-    temporary: PathBuf,
-    published: bool,
-}
+dto! { pub(super) struct StagedJson { target: PathBuf, temporary: PathBuf, published: bool } }
 impl StagedJson {
     pub(super) fn prepare(
         path: &Path,
@@ -83,8 +79,8 @@ pub(super) trait RenameIo {
     ) -> Result<(), String>;
 }
 
-pub(super) struct NativeIo<'a, 'b> {
-    pub(super) admit: &'a mut Admission<'b>,
+dto! {
+    pub(super) struct NativeIo<'a, 'b> { pub(super) admit: &'a mut Admission<'b> }
 }
 impl RenameIo for NativeIo<'_, '_> {
     fn json(&mut self, path: &Path, value: &Value) -> Result<(), String> {
@@ -114,18 +110,9 @@ impl RenameIo for NativeIo<'_, '_> {
     }
 }
 
-enum Operation {
-    Json(StagedJson),
-    Trash {
-        source: PathBuf,
-        directory: PathBuf,
-        target: PathBuf,
-    },
-    Forget((String, String)),
-}
-struct PrepareIo<'a, 'b> {
-    operations: Vec<Operation>,
-    admit: &'a mut Admission<'b>,
+dto! {
+    enum Operation { Json(StagedJson), Trash { source: PathBuf, directory: PathBuf, target: PathBuf, }, Forget((String, String)), }
+    struct PrepareIo<'a, 'b> { operations: Vec<Operation>, admit: &'a mut Admission<'b> }
 }
 impl RenameIo for PrepareIo<'_, '_> {
     fn json(&mut self, path: &Path, value: &Value) -> Result<(), String> {
@@ -152,12 +139,10 @@ impl RenameIo for PrepareIo<'_, '_> {
     }
 }
 
-/// Capture only while the shared store is briefly borrowed. Preparing the
-/// original algorithm performs all reads, JSON encoding and temp IO off-lock.
-pub struct RenameContext {
-    base: PathBuf,
-    revision: Arc<AtomicU64>,
-    expected: u64,
+dto! {
+    /// Capture only while the shared store is briefly borrowed. Preparing the
+    /// original algorithm performs all reads, JSON encoding and temp IO off-lock.
+    pub struct RenameContext { base: PathBuf, revision: Arc<AtomicU64>, expected: u64 }
 }
 impl RenameContext {
     pub fn prepare(self, old: &str, new: &str, admit: &mut Admission<'_>) -> PreparedRename {
@@ -182,16 +167,9 @@ impl RenameContext {
     }
 }
 
-pub struct PreparedRename {
-    base: PathBuf,
-    expected: u64,
-    operations: Vec<Operation>,
-    terminal: Option<String>,
-    started: bool,
-}
-pub enum RenameCommit {
-    Retry,
-    Applied(Result<(), String>),
+dto! {
+    pub struct PreparedRename { base: PathBuf, expected: u64, operations: Vec<Operation>, terminal: Option<String>, started: bool }
+    pub enum RenameCommit { Retry, Applied(Result<(), String>), }
 }
 impl PreparedRename {
     /// Enter the request's native admission first, then try_lock the shared

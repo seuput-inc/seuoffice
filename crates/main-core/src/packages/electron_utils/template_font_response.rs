@@ -4,13 +4,10 @@
 use crate::packages::ui::template_font_file_of;
 use jscompat::node_path::host::join;
 
-/// The `Response` the TypeScript builds: its status, its headers in the order
-/// they were given, and its body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TemplateFontResponse {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+dto! {
+    /// The `Response` the TypeScript builds: its status, its headers in the order
+    /// they were given, and its body.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct TemplateFontResponse { pub status: u16, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
 }
 
 /// `FONT_MIME`

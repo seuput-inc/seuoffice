@@ -188,11 +188,7 @@ pub fn updater_i18n() -> I18n {
 /// `manualDownloadUrlFor`: where a manual install starts, the repository's own
 /// release pages, never a URL taken from remotely fetched update metadata
 pub fn manual_download_url_for(version: Option<&str>) -> String {
-    #[derive(serde::Deserialize)]
-    struct Repository<'a> {
-        owner: &'a str,
-        repo: &'a str,
-    }
+    dto! { #[derive(serde::Deserialize)] struct Repository<'a> { owner: &'a str, repo: &'a str } }
     static RELEASES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let repo: Repository<'_> = serde_json::from_str(include_str!(
             "../../../../apps/shell/update-repository.json"
@@ -220,11 +216,9 @@ const NO_RELEASE_ERROR_CODES: [&str; 6] = [
     "HTTP_ERROR_404",
 ];
 
-/// what electron-updater rejects with: its `code` (when a string) and `message`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UpdateError {
-    pub code: Option<String>,
-    pub message: String,
+dto! {
+    /// what electron-updater rejects with: its `code` (when a string) and `message`
+    #[derive(Debug, Clone, PartialEq)] pub struct UpdateError { pub code: Option<String>, pub message: String }
 }
 
 /// `isNoReleaseError`
@@ -234,82 +228,20 @@ pub fn is_no_release_error(err: &UpdateError) -> bool {
         .is_some_and(|code| NO_RELEASE_ERROR_CODES.contains(&code))
 }
 
-/// `UpdatePhase`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum UpdatePhase {
-    #[serde(rename = "available")]
-    Available,
-    #[serde(rename = "downloading")]
-    Downloading,
-    #[serde(rename = "downloaded")]
-    Downloaded,
-    #[serde(rename = "error")]
-    Error,
-    #[serde(rename = "manual")]
-    Manual,
-    #[serde(rename = "install-failed")]
-    InstallFailed,
+dto! {
+    /// `UpdatePhase`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] pub enum UpdatePhase { #[serde(rename = "available")] Available, #[serde(rename = "downloading")] Downloading, #[serde(rename = "downloaded")] Downloaded, #[serde(rename = "error")] Error, #[serde(rename = "manual")] Manual, #[serde(rename = "install-failed")] InstallFailed, }
 }
 
-impl UpdatePhase {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            UpdatePhase::Available => "available",
-            UpdatePhase::Downloading => "downloading",
-            UpdatePhase::Downloaded => "downloaded",
-            UpdatePhase::Error => "error",
-            UpdatePhase::Manual => "manual",
-            UpdatePhase::InstallFailed => "install-failed",
-        }
-    }
-}
+impl_str_enum!(as_str UpdatePhase { Available => "available", Downloading => "downloading", Downloaded => "downloaded", Error => "error", Manual => "manual", InstallFailed => "install-failed" });
 
-/// `UpdateUiStrings`, its keys in the order of the interface
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateUiStrings {
-    pub title: String,
-    pub headline: String,
-    pub desc: String,
-    pub download: String,
-    pub later: String,
-    pub install: String,
-    pub downloading: String,
-    pub failed: String,
-    pub retry: String,
-    pub manual_desc: String,
-    pub install_failed_desc: String,
-    pub visible_install_desc: String,
-    pub restart_desc: String,
-    pub open_download: String,
-    pub notes_label: String,
-    pub notes_on_git_hub: String,
-    pub notes_truncated: String,
-}
-
-/// `UpdateUiState`, its keys in the order `initialState` writes them
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateUiState {
-    pub phase: UpdatePhase,
-    pub version: String,
-    pub current_version: String,
-    pub percent: f64,
-    pub lang: String,
-    pub strings: UpdateUiStrings,
-    pub release_notes: Option<UpdateReleaseNotes>,
-    pub visible_install: bool,
-}
-
-/// the `patch` of `pushUpdateState`, its keys in the order the literals write them
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateStatePatch {
-    pub phase: UpdatePhase,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub percent: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub visible_install: Option<bool>,
+dto! {
+    /// `UpdateUiStrings`, its keys in the order of the interface
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct UpdateUiStrings { pub title: String, pub headline: String, pub desc: String, pub download: String, pub later: String, pub install: String, pub downloading: String, pub failed: String, pub retry: String, pub manual_desc: String, pub install_failed_desc: String, pub visible_install_desc: String, pub restart_desc: String, pub open_download: String, pub notes_label: String, pub notes_on_git_hub: String, pub notes_truncated: String }
+    /// `UpdateUiState`, its keys in the order `initialState` writes them
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct UpdateUiState { pub phase: UpdatePhase, pub version: String, pub current_version: String, pub percent: f64, pub lang: String, pub strings: UpdateUiStrings, pub release_notes: Option<UpdateReleaseNotes>, pub visible_install: bool }
+    /// the `patch` of `pushUpdateState`, its keys in the order the literals write them
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct UpdateStatePatch { pub phase: UpdatePhase, #[serde(skip_serializing_if = "Option::is_none")] pub percent: Option<f64>, #[serde(skip_serializing_if = "Option::is_none")] pub visible_install: Option<bool> }
 }
 
 /// what electron-updater emits
@@ -333,11 +265,9 @@ pub enum UpdaterEvent {
     },
 }
 
-/// `result?.isUpdateAvailable` and `result.updateInfo?.version` of `checkForUpdates()`
-#[derive(Debug, Clone, PartialEq)]
-pub struct CheckResult {
-    pub is_update_available: bool,
-    pub update_version: Option<String>,
+dto! {
+    /// `result?.isUpdateAvailable` and `result.updateInfo?.version` of `checkForUpdates()`
+    #[derive(Debug, Clone, PartialEq)] pub struct CheckResult { pub is_update_available: bool, pub update_version: Option<String> }
 }
 
 /// What the shell does next: the awaits of the TypeScript that take time.
@@ -388,13 +318,9 @@ pub enum Timer {
     FakeProgress,
 }
 
-/// the update window's callbacks
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateAction {
-    Download,
-    Install,
-    Later,
-    OpenDownload,
+dto! {
+    /// the update window's callbacks
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum UpdateAction { Download, Install, Later, OpenDownload, }
 }
 
 /// what `initAutoUpdater` and the update flow read and do outside this module
@@ -488,12 +414,9 @@ type Clock = Box<dyn FnMut() -> f64>;
 /// the step log of the update, writing each line through the env
 type Steps = UpdateSteps<Box<dyn FnMut(&str)>, Clock>;
 
-/// `log`, `updateLog` and `step`
-struct Logger {
-    env: Rc<dyn UpdaterEnv>,
-    update_log: RefCell<Option<UpdateLog<Clock>>>,
-    steps: RefCell<Option<Steps>>,
-    step_lines: Rc<RefCell<Vec<String>>>,
+dto! {
+    /// `log`, `updateLog` and `step`
+    struct Logger { env: Rc<dyn UpdaterEnv>, update_log: RefCell<Option<UpdateLog<Clock>>>, steps: RefCell<Option<Steps>>, step_lines: Rc<RefCell<Vec<String>>> }
 }
 
 impl Logger {
@@ -519,11 +442,9 @@ impl Logger {
     }
 }
 
-/// what the unpacked new version of a Mac install is
-#[derive(Debug, Clone, PartialEq)]
-struct MacStaged {
-    version: String,
-    app: String,
+dto! {
+    /// what the unpacked new version of a Mac install is
+    #[derive(Debug, Clone, PartialEq)] struct MacStaged { version: String, app: String }
 }
 
 /// the state `initAutoUpdater` closes over

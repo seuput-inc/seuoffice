@@ -43,16 +43,10 @@ pub struct NewDocumentPlacement {
     pub dir: String,
 }
 
-/// `NewDocumentOpener`: who opened a create flow: the home ask, or an editor
-/// window
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum NewDocumentOpener {
-    Home,
-    #[serde(rename_all = "camelCase")]
-    Window {
-        web_contents_id: i64,
-    },
+dto! {
+    /// `NewDocumentOpener`: who opened a create flow: the home ask, or an editor
+    /// window
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(tag = "kind", rename_all = "lowercase")] pub enum NewDocumentOpener { Home, #[serde(rename_all = "camelCase")] Window { web_contents_id: i64, }, }
 }
 
 /// `NEW_DOCUMENT_NAME_ATTEMPTS`: names tried for one new document before
@@ -150,16 +144,9 @@ pub struct NewDocumentPlacer<G: NewDocumentsGuide> {
     prepared_slots: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
-struct PresetEntry {
-    identity: std::rc::Rc<std::cell::Cell<bool>>,
-    placement: Option<NewDocumentPlacement>,
-}
-
-pub struct PreparedNewDocumentPreset {
-    id: i64,
-    entry: Option<PresetEntry>,
-    expected: Option<std::rc::Rc<std::cell::Cell<bool>>>,
-    slots: std::rc::Rc<std::cell::Cell<usize>>,
+dto! {
+    struct PresetEntry { identity: std::rc::Rc<std::cell::Cell<bool>>, placement: Option<NewDocumentPlacement> }
+    pub struct PreparedNewDocumentPreset { id: i64, entry: Option<PresetEntry>, expected: Option<std::rc::Rc<std::cell::Cell<bool>>>, slots: std::rc::Rc<std::cell::Cell<usize>> }
 }
 
 impl Drop for PreparedNewDocumentPreset {
@@ -168,10 +155,7 @@ impl Drop for PreparedNewDocumentPreset {
     }
 }
 
-pub struct ValidatedNewDocumentPreset<'a, G: NewDocumentsGuide> {
-    placer: &'a mut NewDocumentPlacer<G>,
-    prepared: PreparedNewDocumentPreset,
-}
+dto! { pub struct ValidatedNewDocumentPreset<'a, G: NewDocumentsGuide> { placer: &'a mut NewDocumentPlacer<G>, prepared: PreparedNewDocumentPreset } }
 
 impl<G: NewDocumentsGuide> ValidatedNewDocumentPreset<'_, G> {
     pub fn commit(mut self) -> NewDocumentPresetReceipt {
@@ -187,17 +171,9 @@ impl<G: NewDocumentsGuide> ValidatedNewDocumentPreset<'_, G> {
     }
 }
 
-pub struct NewDocumentPresetReceipt {
-    id: i64,
-    identity: std::rc::Rc<std::cell::Cell<bool>>,
-    previous: Option<PresetEntry>,
-    restored: bool,
-}
-
-pub struct NewDocumentPlacementSeed {
-    preset: Option<NewDocumentPlacement>,
-    document: Option<String>,
-    platform: String,
+dto! {
+    pub struct NewDocumentPresetReceipt { id: i64, identity: std::rc::Rc<std::cell::Cell<bool>>, previous: Option<PresetEntry>, restored: bool }
+    pub struct NewDocumentPlacementSeed { preset: Option<NewDocumentPlacement>, document: Option<String>, platform: String }
 }
 
 impl NewDocumentPlacementSeed {
@@ -228,10 +204,9 @@ impl NewDocumentPlacementSeed {
     }
 }
 
-/// Placement captured on core; filename selection and filesystem writes run on a worker.
-pub struct NewDocumentWrite {
-    placement: NewDocumentPlacement,
-    file_name: String,
+dto! {
+    /// Placement captured on core; filename selection and filesystem writes run on a worker.
+    pub struct NewDocumentWrite { placement: NewDocumentPlacement, file_name: String }
 }
 
 impl NewDocumentWrite {
@@ -285,11 +260,7 @@ impl NewDocumentWrite {
             match write(&self.placement.project_id, &target, bytes) {
                 Ok(commit) if commit.path() == std::path::Path::new(&target) => return Ok(commit),
                 Ok(_) => {
-                    return Err(NodeError {
-                        code: None,
-                        message: "project commit path changed".into(),
-                    }
-                    .into());
+                    return Err(NodeError::plain("project commit path changed").into());
                 }
                 Err(WriteGuardError::Refused(refused))
                     if refused.reason == ProjectWriteRefusal::Exists => {}

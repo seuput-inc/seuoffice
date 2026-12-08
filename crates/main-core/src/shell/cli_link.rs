@@ -10,7 +10,7 @@
 use std::fs;
 
 use jscompat::node_path::host::join;
-use jscompat::{JsObject, JsonValue, js_regex, truthy};
+use jscompat::{JsonValue, js_regex, truthy};
 
 use crate::node_fs::{NodeError, node_error};
 use crate::shell::app_settings::{read_app_settings, write_app_setting};
@@ -105,12 +105,8 @@ fn install(host: &dyn CliLinkHost, settings_path: &str) -> Result<(), String> {
         line.push_str(&format!("; not on PATH, add it with: {hint}"));
     }
     host.log(&line);
-    let mut record = JsObject::new();
-    record.set("version", JsonValue::String(version));
-    record.set("status", JsonValue::String(outcome.status.clone()));
-    if let Some(location) = location {
-        record.set("location", JsonValue::String(location.to_owned()));
-    }
+    let record =
+        jobj! { #obj "version" => version, "status" => &outcome.status, ?"location" => location };
     write_app_setting(settings_path, SETTING_KEY, Some(JsonValue::Object(record)))
         .map_err(|e| e.message)?;
     Ok(())

@@ -19,11 +19,9 @@ const FPDF_PAGEOBJ_FORM: i32 = 5;
 /// ApplyRedaction as the permanent post-removal fill.
 const PDF_ANNOTATION_OVERLAY_COLOR: i32 = 2;
 
-/// PDF user-space rectangle. Callers retain original page indices until the redaction copy is made.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RedactionRegion {
-    pub page_index: f64,
-    pub rect: [f64; 4],
+dto! {
+    /// PDF user-space rectangle. Callers retain original page indices until the redaction copy is made.
+    #[derive(Debug, Clone, PartialEq)] pub struct RedactionRegion { pub page_index: f64, pub rect: [f64; 4] }
 }
 
 fn err(message: String) -> PdfiumError {

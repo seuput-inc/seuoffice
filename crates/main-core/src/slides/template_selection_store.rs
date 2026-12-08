@@ -31,11 +31,9 @@ pub struct TemplateSelectionStoreOptions {
     pub now: Option<Box<dyn Fn() -> f64>>,
 }
 
-/// A stored record: the selection plus when it was last read or written (what the cap goes by)
-#[derive(Debug, Clone, PartialEq)]
-struct StoredSelection {
-    selection: TemplateSelection,
-    used_at: f64,
+dto! {
+    /// A stored record: the selection plus when it was last read or written (what the cap goes by)
+    #[derive(Debug, Clone, PartialEq)] struct StoredSelection { selection: TemplateSelection, used_at: f64 }
 }
 
 /// `Map<string, StoredSelection>`: insertion order, a key set again keeps its place
@@ -114,11 +112,7 @@ fn system_now() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
-pub struct TemplateSelectionStore {
-    file_path: String,
-    max_documents: f64,
-    now: Box<dyn Fn() -> f64>,
-}
+dto! { pub struct TemplateSelectionStore { file_path: String, max_documents: f64, now: Box<dyn Fn() -> f64> } }
 
 impl TemplateSelectionStore {
     /// `new TemplateSelectionStore(userDataDir, options)`
@@ -390,16 +384,14 @@ impl TemplateSelectionStore {
             object.set(key.clone(), stored_json(entry));
         }
         let mut file = JsObject::new();
-        file.set("version", JsonValue::Number(1.0));
-        file.set("documents", JsonValue::Object(object));
+        jset!(file, "version" => 1.0, "documents" => JsonValue::Object(object));
         write(&self.file_path, &JsonValue::Object(file))
     }
 }
 
-/// Immutable IO inputs. Moving a saved selection does not change unsaved memory.
-pub struct TemplateSelectionMove {
-    file_path: String,
-    max_documents: f64,
+dto! {
+    /// Immutable IO inputs. Moving a saved selection does not change unsaved memory.
+    pub struct TemplateSelectionMove { file_path: String, max_documents: f64 }
 }
 
 impl TemplateSelectionMove {
@@ -433,43 +425,17 @@ impl TemplateSelectionStore {
 
 /// `{ kind, key, adjustments, updatedAt, usedAt }`
 fn stored_json(entry: &StoredSelection) -> JsonValue {
-    let mut object = JsObject::new();
-    object.set(
-        "kind",
-        JsonValue::String(entry.selection.kind.as_str().to_owned()),
-    );
-    object.set("key", JsonValue::String(entry.selection.key.clone()));
-    object.set(
-        "adjustments",
-        JsonValue::Array(
-            entry
-                .selection
-                .adjustments
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
-    );
-    object.set("updatedAt", JsonValue::Number(entry.selection.updated_at));
-    object.set("usedAt", JsonValue::Number(entry.used_at));
-    JsonValue::Object(object)
+    jobj! { "kind" => JsonValue::String(entry.selection.kind.as_str().to_owned()), "key" => &entry.selection.key, "adjustments" => JsonValue::Array( entry .selection .adjustments .iter() .cloned() .map(JsonValue::String) .collect(), ), "updatedAt" => entry.selection.updated_at, "usedAt" => entry.used_at }
 }
 
-/// A document as its window holds it: `path` is '' until it has been saved.
-/// `id` is its identity, what the `WeakMap` keys by.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TemplateSelectionDocument {
-    pub id: u64,
-    pub path: String,
-}
-
-/// The store as the editor uses it: a saved document is remembered on disk
-/// under its path, one that has no path yet only in memory. Nothing here
-/// fails: a failed write costs the memory of one document.
-pub struct TemplateSelectionMemory {
-    pub store: TemplateSelectionStore,
-    unsaved: HashMap<u64, TemplateSelection>,
+dto! {
+    /// A document as its window holds it: `path` is '' until it has been saved.
+    /// `id` is its identity, what the `WeakMap` keys by.
+    #[derive(Debug, Clone, PartialEq)] pub struct TemplateSelectionDocument { pub id: u64, pub path: String }
+    /// The store as the editor uses it: a saved document is remembered on disk
+    /// under its path, one that has no path yet only in memory. Nothing here
+    /// fails: a failed write costs the memory of one document.
+    pub struct TemplateSelectionMemory { pub store: TemplateSelectionStore, unsaved: HashMap<u64, TemplateSelection> }
 }
 
 impl TemplateSelectionMemory {

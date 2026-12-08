@@ -136,10 +136,7 @@ pub struct RerankError(pub String);
 /// machine; `Err` is what its promise rejects with.
 pub type Sendable<'a> = &'a mut dyn FnMut(&[String]) -> Result<Vec<String>, String>;
 
-struct CacheEntry {
-    at: f64,
-    result: FileSearchRerank,
-}
+dto! { struct CacheEntry { at: f64, result: FileSearchRerank } }
 
 /// What `rerank` leaves to the caller.
 #[derive(Debug, Clone, PartialEq)]
@@ -152,13 +149,9 @@ pub enum RerankStart {
     Judge(JudgeJob),
 }
 
-/// The request `judge` runs.
-#[derive(Debug, Clone, PartialEq)]
-pub struct JudgeJob {
-    cache_key: String,
-    q: String,
-    hits: Vec<ExcerptHit>,
-    opts: DecisionCallOptions,
+dto! {
+    /// The request `judge` runs.
+    #[derive(Debug, Clone, PartialEq)] pub struct JudgeJob { cache_key: String, q: String, hits: Vec<ExcerptHit>, opts: DecisionCallOptions }
 }
 
 impl JudgeJob {
@@ -381,12 +374,7 @@ pub struct ProbeResult {
 
 impl ProbeResult {
     pub fn to_json(&self) -> Value {
-        let mut out = Map::new();
-        out.insert("ok".into(), Value::Bool(self.ok));
-        if let Some(error) = &self.error {
-            out.insert("error".into(), error.clone());
-        }
-        Value::Object(out)
+        sobj! { "ok" => self.ok, ?"error" => &self.error }
     }
 }
 

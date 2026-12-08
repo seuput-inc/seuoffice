@@ -11,7 +11,7 @@ use super::child::{Ended, capture};
 use super::font_locate::Platform;
 
 use jscompat::node_path::host;
-use jscompat::{JsObject, JsonValue, json_parse};
+use jscompat::{JsonValue, json_parse};
 use std::time::Duration;
 
 /// helper output caps: a page render is a few MB, JSON a few hundred KB
@@ -34,16 +34,11 @@ pub struct OcrEnv {
     pub resources_path: Option<String>,
 }
 
-/// An `OcrEngine` the spawn wrapper builds: the helper to run
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelperEngine {
-    helper_path: String,
-}
-
-/// The memo of `ensureOcrEngine`: not looked up yet, none, or an engine
-#[derive(Debug, Default)]
-pub struct OcrBridge {
-    engine: Option<Option<HelperEngine>>,
+dto! {
+    /// An `OcrEngine` the spawn wrapper builds: the helper to run
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct HelperEngine { helper_path: String }
+    /// The memo of `ensureOcrEngine`: not looked up yet, none, or an engine
+    #[derive(Debug, Default)] pub struct OcrBridge { engine: Option<Option<HelperEngine>> }
 }
 
 fn exists(path: &str) -> bool {
@@ -123,13 +118,8 @@ impl HelperEngine {
 }
 
 fn line_out(l: &JsonValue) -> Result<JsonValue, Thrown> {
-    let mut out: JsObject<JsonValue> = JsObject::new();
-    if let Some(text) = read(Some(l), "t")? {
-        out.set("text", text);
-    }
-    if let Some(confidence) = read(Some(l), "c")? {
-        out.set("confidence", confidence);
-    }
+    let mut out =
+        jobj! { #obj ?"text" => read(Some(l), "t")?, ?"confidence" => read(Some(l), "c")? };
     let b = read(Some(l), "b")?;
     out.set(
         "box",
@@ -143,10 +133,7 @@ fn line_out(l: &JsonValue) -> Result<JsonValue, Thrown> {
         };
         let mut mapped = Vec::with_capacity(items.len());
         for c in items {
-            let mut item: JsObject<JsonValue> = JsObject::new();
-            if let Some(text) = read(Some(c), "t")? {
-                item.set("text", text);
-            }
+            let mut item = jobj! { #obj ?"text" => read(Some(c), "t")? };
             let cb = read(Some(c), "b")?;
             item.set(
                 "box",

@@ -66,11 +66,9 @@ pub fn metered_login_fingerprint(detection: &SubscriptionDetection) -> Option<St
     ))
 }
 
-/// What [`reconcile_metered_acceptance`] answers
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MeteredOutcome {
-    pub metered_accepted: bool,
-    pub clear: bool,
+dto! {
+    /// What [`reconcile_metered_acceptance`] answers
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct MeteredOutcome { pub metered_accepted: bool, pub clear: bool }
 }
 
 /// `reconcileMeteredAcceptance(detection, stored)`: whether a stored
@@ -119,11 +117,7 @@ pub fn create_metered_acceptance_file_store(
     })
 }
 
-struct FileStore {
-    rt: Rt,
-    dir: String,
-    file: String,
-}
+dto! { struct FileStore { rt: Rt, dir: String, file: String } }
 
 impl MeteredAcceptanceStore for FileStore {
     fn read(&self) -> LocalBoxFuture<Result<Obj, JsError>> {

@@ -13,11 +13,10 @@ use jscompat::{JsMap, js_regex, to_number};
 
 use super::task::{JsError, Rt};
 
-/// The module state of `output-cap.ts`: the ceiling learned per endpoint and
-/// model.
-#[derive(Debug, Clone, Default)]
-pub struct OutputCaps {
-    model_caps: JsMap<f64>,
+dto! {
+    /// The module state of `output-cap.ts`: the ceiling learned per endpoint and
+    /// model.
+    #[derive(Debug, Clone, Default)] pub struct OutputCaps { model_caps: JsMap<f64> }
 }
 
 impl OutputCaps {

@@ -46,7 +46,7 @@ use std::rc::Rc;
 
 use jscompat::{JsMap, JsonValue, json_stringify};
 
-use super::jsval::{Obj, as_str, object, prop, prop2, spread, text, without};
+use super::jsval::{Obj, as_str, prop, prop2, spread, text, without};
 use super::provider_selection::subscription_off_in;
 use super::providers::AI_SUBSCRIPTION_PROVIDERS;
 use super::subscription_contract::{
@@ -97,19 +97,14 @@ pub struct SubscriptionStatusServiceDeps {
     pub timeout_ms: Option<f64>,
 }
 
-/// The answer of `setMeteredAccepted` and `setOff`: `{ ok, statuses }`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SubscriptionServiceResult {
-    pub ok: bool,
-    pub statuses: JsonValue,
+dto! {
+    /// The answer of `setMeteredAccepted` and `setOff`: `{ ok, statuses }`
+    #[derive(Debug, Clone, PartialEq)] pub struct SubscriptionServiceResult { pub ok: bool, pub statuses: JsonValue }
 }
 
 impl SubscriptionServiceResult {
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("ok", JsonValue::Bool(self.ok)),
-            ("statuses", self.statuses.clone()),
-        ])
+        jobj! { "ok" => self.ok, "statuses" => self.statuses.clone() }
     }
 }
 
@@ -176,8 +171,7 @@ fn to_status(
         };
     let accepted = detection.state == "metered" && metered_accepted;
     let mut out = Obj::new();
-    out.set("provider", text(detection.provider.clone()));
-    out.set("state", text(detection.state.clone()));
+    jset!(out, "provider" => text(detection.provider.clone()), "state" => text(detection.state.clone()));
     if let Some(version) = truthy_text(&detection.version) {
         out.set("version", text(version.clone()));
     }
@@ -187,9 +181,7 @@ fn to_status(
     if let Some(plan) = truthy_text(&detection.plan_name) {
         out.set("planName", text(plan.clone()));
     }
-    if let Some(account) = account {
-        out.set("account", text(account));
-    }
+    jset!(out, ?"account" => account);
     if usable(&detection.state, accepted)
         && let Some(models @ JsonValue::Array(list)) = models
         && !list.is_empty()
@@ -202,9 +194,7 @@ fn to_status(
     {
         out.set("error", text(error.clone()));
     }
-    if let Some(path) = program_path {
-        out.set("programPath", text(path));
-    }
+    jset!(out, ?"programPath" => program_path);
     JsonValue::Object(out)
 }
 
@@ -237,14 +227,9 @@ struct ServiceState {
     login_failures: JsMap<JsonValue>,
 }
 
-/// `SubscriptionStatusService`
-#[derive(Clone)]
-pub struct SubscriptionStatusService {
-    rt: Rt,
-    deps: Rc<SubscriptionStatusServiceDeps>,
-    detect: SubscriptionDetector,
-    launch: LaunchState,
-    st: Rc<RefCell<ServiceState>>,
+dto! {
+    /// `SubscriptionStatusService`
+    #[derive(Clone)] pub struct SubscriptionStatusService { rt: Rt, deps: Rc<SubscriptionStatusServiceDeps>, detect: SubscriptionDetector, launch: LaunchState, st: Rc<RefCell<ServiceState>> }
 }
 
 /// `createSubscriptionStatusService(deps)`; `status` is the state the default

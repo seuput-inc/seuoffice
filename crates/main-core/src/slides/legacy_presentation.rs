@@ -11,14 +11,10 @@ mod xml;
 pub const PPT_MAX_BYTES: usize = 256 * 1024 * 1024;
 pub const PPT_MAX_STREAM_BYTES: usize = 128 * 1024 * 1024;
 
-/// Conversion metadata matches the original byte codecs. The shell displays
-/// legacy PPT warnings, not ODF's diagnostic drop counters as new dialogs.
-#[derive(Debug)]
-pub struct PresentationConversion {
-    pub bytes: Vec<u8>,
-    pub slides: usize,
-    pub warnings: Vec<String>,
-    pub dropped: Vec<(String, usize)>,
+dto! {
+    /// Conversion metadata matches the original byte codecs. The shell displays
+    /// legacy PPT warnings, not ODF's diagnostic drop counters as new dialogs.
+    #[derive(Debug)] pub struct PresentationConversion { pub bytes: Vec<u8>, pub slides: usize, pub warnings: Vec<String>, pub dropped: Vec<(String, usize)> }
 }
 type Converted = PresentationConversion;
 

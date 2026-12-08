@@ -119,13 +119,9 @@ fn channel(name: &str) -> &'static str {
         .map_or("", |(_, channel)| *channel)
 }
 
-/// What `registerSubscriptionIpc` registered
-pub struct SubscriptionIpc {
-    rt: Rt,
-    deps: Rc<SubscriptionIpcDeps>,
-    image: Rc<RefCell<ImageBackendState>>,
-    stop_listening: Rc<dyn Fn()>,
-    stop_clearing: Rc<dyn Fn()>,
+dto! {
+    /// What `registerSubscriptionIpc` registered
+    pub struct SubscriptionIpc { rt: Rt, deps: Rc<SubscriptionIpcDeps>, image: Rc<RefCell<ImageBackendState>>, stop_listening: Rc<dyn Fn()>, stop_clearing: Rc<dyn Fn()> }
 }
 
 /// `registerSubscriptionIpc(ipcMain, deps)`, without the registering itself:
@@ -418,13 +414,12 @@ impl SubscriptionIpc {
     }
 }
 
-/// `SubscriptionIpcSetup.chatGptSignIn`: how the system browser is opened
-/// (the host function of [`super::chatgpt_oauth::OPEN_BROWSER_CALL`]), and
-/// what it shows once it is back on this PC, in the app's language. Without
-/// it the ChatGPT login answers `unsupported`.
-#[derive(Clone)]
-pub struct ChatGptSignInSetup {
-    pub pages: Rc<dyn Fn() -> Result<ChatGptPages, JsError>>,
+dto! {
+    /// `SubscriptionIpcSetup.chatGptSignIn`: how the system browser is opened
+    /// (the host function of [`super::chatgpt_oauth::OPEN_BROWSER_CALL`]), and
+    /// what it shows once it is back on this PC, in the app's language. Without
+    /// it the ChatGPT login answers `unsupported`.
+    #[derive(Clone)] pub struct ChatGptSignInSetup { pub pages: Rc<dyn Fn() -> Result<ChatGptPages, JsError>> }
 }
 
 /// `loginWindowText`: the window's words
@@ -479,15 +474,9 @@ struct PendingLogin {
 
 type Login = Rc<RefCell<PendingLogin>>;
 
-/// What the closures of `createSubscriptionIpcDeps` close over
-struct Ctx {
-    rt: Rt,
-    launch: LaunchState,
-    setup: SubscriptionIpcSetup,
-    service: SubscriptionStatusService,
-    chat_gpt: ChatGptConnection,
-    logins: RefCell<JsMap<Login>>,
-    platform: String,
+dto! {
+    /// What the closures of `createSubscriptionIpcDeps` close over
+    struct Ctx { rt: Rt, launch: LaunchState, setup: SubscriptionIpcSetup, service: SubscriptionStatusService, chat_gpt: ChatGptConnection, logins: RefCell<JsMap<Login>>, platform: String }
 }
 
 /// `setup.getSettings().providers?.[provider]?.cliPath`
@@ -501,13 +490,7 @@ fn cli_path_of(setup: &SubscriptionIpcSetup, provider: &str) -> Result<Option<St
 
 fn sign_in_failure_json(failed: &ChatGptSignInFailed) -> JsonValue {
     let mut out = Obj::new();
-    out.set("reason", text(failed.reason.as_str()));
-    if let Some(step) = failed.step {
-        out.set("step", text(step));
-    }
-    if let Some(status) = failed.http_status {
-        out.set("httpStatus", JsonValue::Number(status));
-    }
+    jset!(out, "reason" => text(failed.reason.as_str()), ?"step" => failed.step, ?"httpStatus" => failed.http_status);
     if let Some(error) = failed.oauth_error.as_ref().filter(|e| !e.is_empty()) {
         out.set("oauthError", text(error.clone()));
     }
@@ -900,10 +883,9 @@ pub fn create_subscription_ipc_deps(
     }
 }
 
-/// `sharedRegistration`: the registration of the process, which the caller owns
-#[derive(Default)]
-pub struct SubscriptionIpcShared {
-    registration: Option<(Rc<SubscriptionIpcDeps>, Rc<SubscriptionIpc>)>,
+dto! {
+    /// `sharedRegistration`: the registration of the process, which the caller owns
+    #[derive(Default)] pub struct SubscriptionIpcShared { registration: Option<(Rc<SubscriptionIpcDeps>, Rc<SubscriptionIpc>)> }
 }
 
 impl SubscriptionIpcShared {

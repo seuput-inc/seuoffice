@@ -8,22 +8,13 @@
 
 use super::index::{SEARCH_BACKENDS, search_env_key};
 use super::media_tools::read_ai_settings_file;
-use crate::packages::ai_provider::jsval::{as_str, object, prop, prop2, str_trim, text, value_key};
+use crate::packages::ai_provider::jsval::{as_str, prop, prop2, str_trim, text, value_key};
 use crate::packages::ai_provider::search_settings::AI_SEARCH_PROVIDERS;
 use jscompat::{JsonValue, trim};
 
-/// `SearchOptions`: every key spelled out, and the backend that runs first
-#[derive(Debug, Clone, PartialEq)]
-pub struct SearchOptions {
-    pub serper_key: String,
-    pub serply_key: String,
-    pub searchapi_key: String,
-    pub tavily_key: String,
-    pub parallel_key: String,
-    pub exa_key: String,
-    pub firecrawl_key: String,
-    pub keenable_key: String,
-    pub prefer: &'static str,
+dto! {
+    /// `SearchOptions`: every key spelled out, and the backend that runs first
+    #[derive(Debug, Clone, PartialEq)] pub struct SearchOptions { pub serper_key: String, pub serply_key: String, pub searchapi_key: String, pub tavily_key: String, pub parallel_key: String, pub exa_key: String, pub firecrawl_key: String, pub keenable_key: String, pub prefer: &'static str }
 }
 
 impl SearchOptions {
@@ -45,17 +36,7 @@ impl SearchOptions {
 
     /// The object the TypeScript builds, its keys in the order it writes them.
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("serperKey", text(self.serper_key.as_str())),
-            ("serplyKey", text(self.serply_key.as_str())),
-            ("searchapiKey", text(self.searchapi_key.as_str())),
-            ("tavilyKey", text(self.tavily_key.as_str())),
-            ("parallelKey", text(self.parallel_key.as_str())),
-            ("exaKey", text(self.exa_key.as_str())),
-            ("firecrawlKey", text(self.firecrawl_key.as_str())),
-            ("keenableKey", text(self.keenable_key.as_str())),
-            ("prefer", text(self.prefer)),
-        ])
+        jobj! { "serperKey" => text(self.serper_key.as_str()), "serplyKey" => text(self.serply_key.as_str()), "searchapiKey" => text(self.searchapi_key.as_str()), "tavilyKey" => text(self.tavily_key.as_str()), "parallelKey" => text(self.parallel_key.as_str()), "exaKey" => text(self.exa_key.as_str()), "firecrawlKey" => text(self.firecrawl_key.as_str()), "keenableKey" => text(self.keenable_key.as_str()), "prefer" => text(self.prefer) }
     }
 
     /// `{ ...NO_SEARCH_KEYS, [`${provider}Key`]: key, prefer: provider }`
@@ -193,10 +174,7 @@ pub fn test_search_provider(
 ) -> SearchAnswer {
     let api_key = trim(api_key);
     if api_key.is_empty() && provider != "parallel" && provider != "keenable" {
-        return Ok(object(vec![
-            ("ok", JsonValue::Bool(false)),
-            ("error", text("API key is empty")),
-        ]));
+        return Ok(jobj! { "ok" => false, "error" => "API key is empty" });
     }
     let key = |id: &str| {
         if provider == id {
@@ -225,7 +203,7 @@ pub fn test_search_provider(
     let answer = backend.web_search(KEY_TEST_QUERY, 1.0, &options)?;
     let method = prop(&answer, "method");
     if as_str(method) == Some(provider) {
-        return Ok(object(vec![("ok", JsonValue::Bool(true))]));
+        return Ok(jobj! { "ok" => true });
     }
     let error = if as_str(method) == Some("error") {
         match prop(&answer, "error") {
@@ -238,8 +216,5 @@ pub fn test_search_provider(
             value_key(method)
         ))
     };
-    Ok(object(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("error", error),
-    ]))
+    Ok(jobj! { "ok" => false, "error" => error })
 }

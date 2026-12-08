@@ -33,32 +33,20 @@ impl ByteLength for Vec<u8> {
     }
 }
 
-/// Identity of one live document view, including its non-reusable lifetime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MediaOwner {
-    pub view: u32,
-    pub generation: u64,
-}
-
-/// A capability captured on the core thread and invalidated on document teardown.
-#[derive(Clone, Debug)]
-pub struct MediaPermit {
-    owner: MediaOwner,
-    active: Arc<PermitLifetime>,
+dto! {
+    /// Identity of one live document view, including its non-reusable lifetime.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct MediaOwner { pub view: u32, pub generation: u64 }
+    /// A capability captured on the core thread and invalidated on document teardown.
+    #[derive(Clone, Debug)] pub struct MediaPermit { owner: MediaOwner, active: Arc<PermitLifetime> }
 }
 
 type LossCallback = Box<dyn FnOnce() + Send + 'static>;
 
-struct LossListener {
-    callback: Mutex<Option<LossCallback>>,
+dto! {
+    struct LossListener { callback: Mutex<Option<LossCallback>> }
+    struct PermitGate { listeners: Vec<Arc<LossListener>> }
 }
-struct PermitGate {
-    listeners: Vec<Arc<LossListener>>,
-}
-struct PermitLifetime {
-    active: AtomicBool,
-    gate: Mutex<PermitGate>,
-}
+dto! { struct PermitLifetime { active: AtomicBool, gate: Mutex<PermitGate> } }
 
 impl std::fmt::Debug for PermitLifetime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -68,10 +56,9 @@ impl std::fmt::Debug for PermitLifetime {
     }
 }
 
-/// Retain this registration while its document loss must be observed.
-pub struct MediaLossSubscription {
-    lifetime: Weak<PermitLifetime>,
-    listener: Weak<LossListener>,
+dto! {
+    /// Retain this registration while its document loss must be observed.
+    pub struct MediaLossSubscription { lifetime: Weak<PermitLifetime>, listener: Weak<LossListener> }
 }
 
 impl Drop for MediaLossSubscription {
@@ -230,12 +217,7 @@ impl Drop for DeferredMediaLoss {
     }
 }
 
-pub struct AdmittedMediaRetirement<'a> {
-    permit: &'a MediaPermit,
-    successor: &'a MediaPermit,
-    gate: &'a mut PermitGate,
-    notifications: &'a mut DeferredMediaLoss,
-}
+dto! { pub struct AdmittedMediaRetirement<'a> { permit: &'a MediaPermit, successor: &'a MediaPermit, gate: &'a mut PermitGate, notifications: &'a mut DeferredMediaLoss } }
 
 impl AdmittedMediaRetirement<'_> {
     fn retire(&mut self, expected: &MediaPermit) -> Result<(), String> {
@@ -251,12 +233,11 @@ impl AdmittedMediaRetirement<'_> {
     }
 }
 
-/// Prepare before entering any enclosing native authority gate. Captured
-/// permits are canonicalized here; with_active never allocates or looks up a
-/// current document. Construct on the execution thread (guard storage is !Send).
-pub struct MediaPermitGatePlan<'a> {
-    permits: Vec<&'a MediaPermit>,
-    guards: Vec<std::sync::MutexGuard<'a, PermitGate>>,
+dto! {
+    /// Prepare before entering any enclosing native authority gate. Captured
+    /// permits are canonicalized here; with_active never allocates or looks up a
+    /// current document. Construct on the execution thread (guard storage is !Send).
+    pub struct MediaPermitGatePlan<'a> { permits: Vec<&'a MediaPermit>, guards: Vec<std::sync::MutexGuard<'a, PermitGate>> }
 }
 
 impl<'a> MediaPermitGatePlan<'a> {
@@ -340,31 +321,11 @@ impl<'a> MediaPermitGatePlan<'a> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct MediaViewLease {
-    view: u32,
-    state: std::sync::Arc<std::sync::Mutex<LeaseState>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaViewRetirement {
-    Active,
-    Retired,
-    Replaced,
-}
-
-#[derive(Debug)]
-struct LeaseState {
-    live: bool,
-    current: MediaPermit,
-    pending: Option<MediaPermit>,
-    retirement: MediaViewRetirement,
-}
-
-#[derive(Clone, Debug)]
-pub struct PreparedMediaCandidate {
-    state: Weak<Mutex<LeaseState>>,
-    permit: MediaPermit,
+dto! {
+    #[derive(Clone, Debug)] pub struct MediaViewLease { view: u32, state: std::sync::Arc<std::sync::Mutex<LeaseState>> }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum MediaViewRetirement { Active, Retired, Replaced, }
+    #[derive(Debug)] struct LeaseState { live: bool, current: MediaPermit, pending: Option<MediaPermit>, retirement: MediaViewRetirement }
+    #[derive(Clone, Debug)] pub struct PreparedMediaCandidate { state: Weak<Mutex<LeaseState>>, permit: MediaPermit }
 }
 impl PreparedMediaCandidate {
     pub fn permit(&self) -> &MediaPermit {
@@ -372,11 +333,7 @@ impl PreparedMediaCandidate {
     }
 }
 
-pub struct StagedMediaTransition<'a> {
-    state: &'a mut LeaseState,
-    old: &'a MediaPermit,
-    successor: &'a MediaPermit,
-}
+dto! { pub struct StagedMediaTransition<'a> { state: &'a mut LeaseState, old: &'a MediaPermit, successor: &'a MediaPermit } }
 impl StagedMediaTransition<'_> {
     pub fn commit(self, retirement: &mut AdmittedMediaRetirement<'_>) -> Result<(), String> {
         if !retirement.successor.same_session(self.successor) || !self.successor.is_active() {
@@ -389,13 +346,7 @@ impl StagedMediaTransition<'_> {
     }
 }
 
-pub struct PreparedMediaStage<'a> {
-    state: &'a mut LeaseState,
-    old: &'a MediaPermit,
-    prior: Option<&'a MediaPermit>,
-    candidate: &'a MediaPermit,
-    retire_prior: bool,
-}
+dto! { pub struct PreparedMediaStage<'a> { state: &'a mut LeaseState, old: &'a MediaPermit, prior: Option<&'a MediaPermit>, candidate: &'a MediaPermit, retire_prior: bool } }
 impl PreparedMediaStage<'_> {
     pub fn retirement_target(&self) -> &MediaPermit {
         if self.retire_prior {
@@ -650,19 +601,11 @@ struct Entry<B> {
     timer: u64,
 }
 
-struct Timer {
-    id: u64,
-    token: String,
-    due_ms: f64,
-}
-
-/// The `pending` map (insertion-ordered), `pendingBytes`, and the timers of
-/// the entries.
-pub struct ByteHandoffs<B> {
-    pending: Vec<Entry<B>>,
-    pending_bytes: u64,
-    timers: Vec<Timer>,
-    next_timer: u64,
+dto! {
+    struct Timer { id: u64, token: String, due_ms: f64 }
+    /// The `pending` map (insertion-ordered), `pendingBytes`, and the timers of
+    /// the entries.
+    pub struct ByteHandoffs<B> { pending: Vec<Entry<B>>, pending_bytes: u64, timers: Vec<Timer>, next_timer: u64 }
 }
 
 impl<B> Default for ByteHandoffs<B> {

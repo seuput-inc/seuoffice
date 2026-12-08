@@ -5,7 +5,7 @@
 //! (`providers::provider_ids`) and each adapter's `meta` is that catalog
 //! entry; the `vision` capability is in `registry_vision.rs`.
 
-use super::jsval::{Obj, as_str, js_string, length16, object, prop, text, value_key};
+use super::jsval::{Obj, as_str, js_string, length16, prop, text, value_key};
 use super::providers::DEEPSEEK_V41_FLASH;
 use super::task::JsError;
 use jscompat::{JsonValue, js_regex, trim};
@@ -54,23 +54,7 @@ pub struct ResolvedEndpoint {
 impl ResolvedEndpoint {
     /// The object the TypeScript builds, its keys in the order set.
     pub fn to_json(&self) -> JsonValue {
-        let mut out = vec![
-            ("protocol", text(self.protocol)),
-            ("baseUrl", text(self.base_url.clone())),
-        ];
-        if let Some(b) = self.omit_temperature {
-            out.push(("omitTemperature", JsonValue::Bool(b)));
-        }
-        if let Some(b) = self.use_max_completion_tokens {
-            out.push(("useMaxCompletionTokens", JsonValue::Bool(b)));
-        }
-        if let Some(extras) = &self.body_extras {
-            out.push(("bodyExtras", JsonValue::Object(extras.clone())));
-        }
-        if let Some(model) = &self.model {
-            out.push(("model", text(model.clone())));
-        }
-        object(out)
+        jobj! { "protocol" => text(self.protocol), "baseUrl" => text(self.base_url.clone()), ?"omitTemperature" => self.omit_temperature, ?"useMaxCompletionTokens" => self.use_max_completion_tokens, ?"bodyExtras" => self.body_extras.as_ref(), ?"model" => self.model.as_deref() }
     }
 }
 
@@ -191,11 +175,9 @@ fn opencode_endpoint(
     })
 }
 
-/// The `extras` of `fixedEndpoint`.
-#[derive(Default)]
-struct Extras {
-    omit_temperature: bool,
-    use_max_completion_tokens: bool,
+dto! {
+    /// The `extras` of `fixedEndpoint`.
+    #[derive(Default)] struct Extras { omit_temperature: bool, use_max_completion_tokens: bool }
 }
 
 /// `fixedEndpoint(protocol, baseUrl, extras)(config)`

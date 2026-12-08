@@ -34,11 +34,10 @@ pub trait McpSecretCodec {
     fn open(&self, sealed: &str) -> Result<Option<String>, CodecThrow>;
 }
 
-/// `safeStorageMcpCodec(storage, platform)`: Electron safeStorage under the
-/// same rule as the Drive token. `platform` is `process.platform` by default.
-pub struct SafeStorageMcpCodec<'h> {
-    pub storage: Rc<dyn SafeStorageLike + 'h>,
-    pub platform: String,
+dto! {
+    /// `safeStorageMcpCodec(storage, platform)`: Electron safeStorage under the
+    /// same rule as the Drive token. `platform` is `process.platform` by default.
+    pub struct SafeStorageMcpCodec<'h> { pub storage: Rc<dyn SafeStorageLike + 'h>, pub platform: String }
 }
 
 /// `isSealedSecret(value)` of a string

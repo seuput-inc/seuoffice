@@ -9,89 +9,12 @@ use crate::shell::launch_recovery::{
 use crate::shell::renderer_disposal::Failure;
 use std::collections::HashMap;
 
-#[derive(Debug)]
-pub enum LaunchNeed {
-    Prepare {
-        user_data: String,
-        paths: Vec<String>,
-        reopened_by_installer: bool,
-    },
-    RecordDecisions(Vec<(RecoveryIdentity, RecoveryLaunchDecision)>),
-    Hydrate(Vec<UnloadedTabSpec>),
-    SessionChanged,
-    CloseTab(String),
-    AddUnloaded(UnloadedTabSpec),
-    Reorder {
-        id: String,
-        slot: usize,
-    },
-    OpenHome,
-    BeginSplit {
-        a: String,
-        b: String,
-        orientation: String,
-        ratio: f64,
-        focus: String,
-    },
-    Activate(String),
-    OpenPaths(Vec<String>),
-    RestoreSplitOrHome,
-    Settled,
-}
-
-pub enum LaunchReply {
-    Prepared(Result<LaunchPlan, Failure>),
-    Decisions(Vec<Failure>),
-    Hydrated(Result<Vec<String>, Failure>),
-    Added(Result<String, Failure>),
-    Completed(Result<(), Failure>),
-}
-
-pub enum LaunchStep {
-    Need(LaunchNeed, LaunchMachine),
-    AwaitList(Vec<RecoveryListItem>, LaunchMachine),
-    Done(Result<(), Failure>),
-}
-
-enum Phase {
-    Prepare,
-    Hydrate,
-    SessionChanged,
-    HomeForList,
-    Decisions,
-    Remove(String),
-    AddReplacement {
-        planned: PlannedTab,
-        old: Option<String>,
-        slot: Option<usize>,
-    },
-    ReorderReplacement {
-        key: String,
-        old: Option<String>,
-        new: String,
-    },
-    CloseReplacement {
-        key: String,
-        new: String,
-    },
-    AddAppend(PlannedTab),
-    Split,
-    Activate,
-    LayoutTail,
-    PlainTail,
-    FallbackHome,
-    Settled,
-    PlainSettled,
-    AwaitList,
-}
-
-pub struct LaunchMachine {
-    paths: Vec<String>,
-    ids: HashMap<String, String>,
-    plan: Option<LaunchPlan>,
-    outcome: Option<LaunchOutcome>,
-    cursor: usize,
-    phase: Phase,
+dto! {
+    #[derive(Debug)] pub enum LaunchNeed { Prepare { user_data: String, paths: Vec<String>, reopened_by_installer: bool, }, RecordDecisions(Vec<(RecoveryIdentity, RecoveryLaunchDecision)>), Hydrate(Vec<UnloadedTabSpec>), SessionChanged, CloseTab(String), AddUnloaded(UnloadedTabSpec), Reorder { id: String, slot: usize, }, OpenHome, BeginSplit { a: String, b: String, orientation: String, ratio: f64, focus: String, }, Activate(String), OpenPaths(Vec<String>), RestoreSplitOrHome, Settled, }
+    pub enum LaunchReply { Prepared(Result<LaunchPlan, Failure>), Decisions(Vec<Failure>), Hydrated(Result<Vec<String>, Failure>), Added(Result<String, Failure>), Completed(Result<(), Failure>), }
+    pub enum LaunchStep { Need(LaunchNeed, LaunchMachine), AwaitList(Vec<RecoveryListItem>, LaunchMachine), Done(Result<(), Failure>), }
+    enum Phase { Prepare, Hydrate, SessionChanged, HomeForList, Decisions, Remove(String), AddReplacement { planned: PlannedTab, old: Option<String>, slot: Option<usize>, }, ReorderReplacement { key: String, old: Option<String>, new: String, }, CloseReplacement { key: String, new: String, }, AddAppend(PlannedTab), Split, Activate, LayoutTail, PlainTail, FallbackHome, Settled, PlainSettled, AwaitList, }
+    pub struct LaunchMachine { paths: Vec<String>, ids: HashMap<String, String>, plan: Option<LaunchPlan>, outcome: Option<LaunchOutcome>, cursor: usize, phase: Phase }
 }
 
 impl LaunchMachine {

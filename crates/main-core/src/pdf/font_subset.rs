@@ -13,11 +13,9 @@
 
 use jscompat::number_to_string;
 
-/// What the TypeScript throws: an `Error` (no `code`) or a Node error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Thrown {
-    pub code: Option<&'static str>,
-    pub message: String,
+dto! {
+    /// What the TypeScript throws: an `Error` (no `code`) or a Node error.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct Thrown { pub code: Option<&'static str>, pub message: String }
 }
 
 impl Thrown {
@@ -275,11 +273,9 @@ fn read_cff_index(b: &[u8], p: f64) -> Result<(Vec<(f64, f64)>, f64), Thrown> {
     Ok((items, data_start + read_off(count)?))
 }
 
-/// Operator -> last operands of a CFF DICT: only the operators the caller reads
-struct CffDict {
-    cid_keyed: bool,
-    charset: Option<Vec<f64>>,
-    char_strings: Option<Vec<f64>>,
+dto! {
+    /// Operator -> last operands of a CFF DICT: only the operators the caller reads
+    struct CffDict { cid_keyed: bool, charset: Option<Vec<f64>>, char_strings: Option<Vec<f64>> }
 }
 
 fn parse_cff_dict(b: &[u8], start: f64, end: f64) -> Result<CffDict, Thrown> {

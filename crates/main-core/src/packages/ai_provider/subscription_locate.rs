@@ -369,19 +369,9 @@ fn node_arch() -> &'static str {
     }
 }
 
-/// `Context`
-struct Ctx<'a> {
-    rt: &'a Rt,
-    state: &'a LocateState,
-    provider: String,
-    layout: ProviderLayout,
-    env: Option<&'a [(String, String)]>,
-    platform: String,
-    arch: String,
-    node_runtime: Option<&'a SubscriptionNodeRuntime>,
-    application_dirs: Option<&'a [String]>,
-    common_dirs: Option<&'a [String]>,
-    read_version: Option<&'a SubscriptionVersionReader>,
+dto! {
+    /// `Context`
+    struct Ctx<'a> { rt: &'a Rt, state: &'a LocateState, provider: String, layout: ProviderLayout, env: Option<&'a [(String, String)]>, platform: String, arch: String, node_runtime: Option<&'a SubscriptionNodeRuntime>, application_dirs: Option<&'a [String]>, common_dirs: Option<&'a [String]>, read_version: Option<&'a SubscriptionVersionReader> }
 }
 
 impl Ctx<'_> {
@@ -1131,11 +1121,10 @@ async fn read_version(cx: &Ctx<'_>, program: &SubscriptionProgram) -> Option<Str
     }
 }
 
-/// `distinctFiles(programs)`: one program per file: PATH and the common
-/// directories can lead to the same one
-struct DistinctFiles {
-    programs: ProgramStream,
-    files: Vec<String>,
+dto! {
+    /// `distinctFiles(programs)`: one program per file: PATH and the common
+    /// directories can lead to the same one
+    struct DistinctFiles { programs: ProgramStream, files: Vec<String> }
 }
 
 impl DistinctFiles {

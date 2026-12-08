@@ -89,13 +89,10 @@ pub fn slice_bounds(len: usize, start: f64, end: f64) -> Range<usize> {
 /// this the context says "N more, use search"
 pub const PROJECT_CONTEXT_FILES_LIMIT: f64 = 500.0;
 
-/// `VisibleFile`: a listed file and where it is on disk. `path` comes first
-/// in the object the TypeScript builds, then the keys of `ProjectFileEntry`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct VisibleFile {
-    pub path: String,
-    #[serde(flatten)]
-    pub entry: ProjectFileEntry,
+dto! {
+    /// `VisibleFile`: a listed file and where it is on disk. `path` comes first
+    /// in the object the TypeScript builds, then the keys of `ProjectFileEntry`.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct VisibleFile { pub path: String, #[serde(flatten)] pub entry: ProjectFileEntry }
 }
 
 /// `newestFirst(a, b)`: newest first; equal times by path so the order is
@@ -157,23 +154,15 @@ impl<T: VisibleFileLister + ?Sized> VisibleFileLister for Box<T> {
 /// file added or removed meanwhile shows after this.
 pub const PROJECT_FILE_LIST_CACHE_MS: f64 = 5_000.0;
 
-/// one remembered walk
-struct Walk {
-    root: String,
-    at: f64,
-    files: Vec<VisibleFile>,
-}
-
-/// `createCachedFileLister(options)`: `list` with each project's walk
-/// remembered for `ttl`, keyed by the root and the visibility rule
-/// (`ruleKey`), so an `ignore` edit is a new key and never served a stale
-/// list. A visibility without a `ruleKey` is never cached. A failed walk is
-/// not kept.
-pub struct CachedFileLister<L, C> {
-    ttl: f64,
-    clock: C,
-    list: L,
-    walks: JsMap<Walk>,
+dto! {
+    /// one remembered walk
+    struct Walk { root: String, at: f64, files: Vec<VisibleFile> }
+    /// `createCachedFileLister(options)`: `list` with each project's walk
+    /// remembered for `ttl`, keyed by the root and the visibility rule
+    /// (`ruleKey`), so an `ignore` edit is a new key and never served a stale
+    /// list. A visibility without a `ruleKey` is never cached. A failed walk is
+    /// not kept.
+    pub struct CachedFileLister<L, C> { ttl: f64, clock: C, list: L, walks: JsMap<Walk> }
 }
 
 impl<L: VisibleFileLister, C: CacheClock> CachedFileLister<L, C> {
@@ -380,11 +369,9 @@ pub fn to_entry(file: &VisibleFile) -> ProjectFileEntry {
 /// (spec 5.13); tunable
 pub const PROJECT_MENTION_FILES_LIMIT: f64 = 50.0;
 
-/// an item of the `@` list: `{ path, title }`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct MentionFile {
-    pub path: String,
-    pub title: String,
+dto! {
+    /// an item of the `@` list: `{ path, title }`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct MentionFile { pub path: String, pub title: String }
 }
 
 /// `projectMentionFiles(visibility, limit, list)`: the `@` list's "files of
@@ -412,13 +399,11 @@ pub fn project_mention_files(
         .collect())
 }
 
-/// `createContextFiles(options)`: the guide's `contextFiles`: the newest
-/// `limit` visible files with their "not on this PC" mark, and how many were
-/// left out.
-pub struct ContextFilesSource<R, L> {
-    resolve: R,
-    limit: f64,
-    list: L,
+dto! {
+    /// `createContextFiles(options)`: the guide's `contextFiles`: the newest
+    /// `limit` visible files with their "not on this PC" mark, and how many were
+    /// left out.
+    pub struct ContextFilesSource<R, L> { resolve: R, limit: f64, list: L }
 }
 
 impl<R: CloudOnlyResolver, L: VisibleFileLister> ContextFilesSource<R, L> {

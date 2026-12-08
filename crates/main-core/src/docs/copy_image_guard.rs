@@ -31,13 +31,9 @@ pub fn valid_copy_image_data_url(data_url: Option<&JsonValue>) -> bool {
     true
 }
 
-/// `{ width?, height? }`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DisplaySize {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub width: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub height: Option<f64>,
+dto! {
+    /// `{ width?, height? }`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct DisplaySize { #[serde(skip_serializing_if = "Option::is_none")] pub width: Option<f64>, #[serde(skip_serializing_if = "Option::is_none")] pub height: Option<f64> }
 }
 
 /// `typeof n === 'number' && Number.isFinite(n) && n > 0`, then

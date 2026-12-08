@@ -12,15 +12,11 @@ fn tab_strip_height(scale: f64) -> f64 {
     math_round(TAB_STRIP_HEIGHT * scale)
 }
 
-/// Electron's `TitleBarOverlay` as `tabStripOverlay` writes it: the keys in
-/// the order of the literals. `height` is a JavaScript number (NaN prints as
-/// `null`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct TitleBarOverlay {
-    pub color: &'static str,
-    #[serde(rename = "symbolColor")]
-    pub symbol_color: &'static str,
-    pub height: jscompat::JsNum,
+dto! {
+    /// Electron's `TitleBarOverlay` as `tabStripOverlay` writes it: the keys in
+    /// the order of the literals. `height` is a JavaScript number (NaN prints as
+    /// `null`).
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct TitleBarOverlay { pub color: &'static str, #[serde(rename = "symbolColor")] pub symbol_color: &'static str, pub height: jscompat::JsNum }
 }
 
 /// `tabStripOverlay(dark, uiScale = 1)`

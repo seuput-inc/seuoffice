@@ -11,13 +11,11 @@ use super::ipc::HwpFormat;
 use super::section_tails::{RestoreSkip, SectionTails, restore_section_tails};
 use super::tab_widths::write_tab_widths;
 
-/// What a save corrects against the file the view opened: kept when the file
-/// is read (section tails and field kinds of an `.hwp`), applied to what the
-/// engine exports.
-#[derive(Debug, Clone, Default)]
-pub struct SaveBase {
-    pub tails: Option<SectionTails>,
-    pub kinds: Option<FieldKinds>,
+dto! {
+    /// What a save corrects against the file the view opened: kept when the file
+    /// is read (section tails and field kinds of an `.hwp`), applied to what the
+    /// engine exports.
+    #[derive(Debug, Clone, Default)] pub struct SaveBase { pub tails: Option<SectionTails>, pub kinds: Option<FieldKinds> }
 }
 
 pub struct SaveFixResult<'a> {

@@ -6,6 +6,7 @@
 //! written as the object `{"$bytes": byteLength}` (what the Node-API adapter
 //! hands over for one), and only its length is ever read.
 
+use crate::common::JsonExt;
 use jscompat::{JsObject, JsonValue, json_parse, json_stringify};
 
 use super::handoff_editors::is_handoff_editor;
@@ -108,10 +109,7 @@ fn bytes_len(value: Option<&JsonValue>) -> Option<f64> {
     if object.len() != 1 {
         return None;
     }
-    match object.get("$bytes") {
-        Some(JsonValue::Number(n)) => Some(*n),
-        _ => None,
-    }
+    object.f64_field("$bytes")
 }
 
 fn string(s: &str) -> JsonValue {
@@ -133,13 +131,9 @@ pub fn invoke_of(value: Option<&JsonValue>) -> Option<&'static str> {
     }
 }
 
-/// What `editorsValueOf` answers: `undefined`, `'all'`, a list, or `null`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum EditorsValue {
-    Undefined,
-    All,
-    List(Vec<String>),
-    Malformed,
+dto! {
+    /// What `editorsValueOf` answers: `undefined`, `'all'`, a list, or `null`.
+    #[derive(Debug, Clone, PartialEq)] pub enum EditorsValue { Undefined, All, List(Vec<String>), Malformed, }
 }
 
 /// `editorsValueOf(value)`
@@ -224,11 +218,7 @@ pub fn save_input_of(value: Option<&JsonValue>) -> Option<JsonValue> {
     if let Some(name) = name {
         out.set("name", string(name));
     }
-    out.set("description", string(description));
-    out.set("body", string(body));
-    if let Some(editors) = editors.truthy_json() {
-        out.set("editors", editors);
-    }
+    jset!(out, "description" => string(description), "body" => string(body), ?"editors" => editors.truthy_json());
     if field(value, "turnOffSameName") == Some(&JsonValue::Bool(true)) {
         out.set("turnOffSameName", JsonValue::Bool(true));
     }
@@ -249,8 +239,7 @@ fn template_of(value: Option<&JsonValue>) -> Result<Option<JsonValue>, ()> {
         _ => return Err(()),
     }
     let mut out = JsObject::new();
-    out.set("bytes", raw.cloned().unwrap_or(JsonValue::Null));
-    out.set("fileName", string(file_name));
+    jset!(out, "bytes" => raw.cloned().unwrap_or(JsonValue::Null), "fileName" => string(file_name));
     Ok(Some(JsonValue::Object(out)))
 }
 
@@ -272,14 +261,7 @@ pub fn card_save_input_of(value: Option<&JsonValue>) -> Option<JsonValue> {
         return None;
     }
     let mut out = JsObject::new();
-    out.set("title", string(title));
-    out.set("name", string(name));
-    out.set("description", string(description));
-    out.set("body", string(body));
-    out.set("invoke", string(invoke));
-    if let Some(template) = template {
-        out.set("template", template);
-    }
+    jset!(out, "title" => string(title), "name" => string(name), "description" => string(description), "body" => string(body), "invoke" => string(invoke), ?"template" => template);
     if let Some(target_id) = target_id {
         out.set("targetId", string(&target_id));
     }
@@ -343,11 +325,9 @@ pub fn install_request_of(value: Option<&JsonValue>) -> Option<JsonValue> {
             }
         }
     }
-    let mut out = JsObject::new();
-    out.set("token", string(token));
-    out.set("selected", JsonValue::Array(selected));
-    out.set("onCollision", JsonValue::Object(on_collision));
-    Some(JsonValue::Object(out))
+    Some(
+        jobj! { "token" => string(token), "selected" => JsonValue::Array(selected), "onCollision" => JsonValue::Object(on_collision) },
+    )
 }
 
 /// `skillViewsOf(value)`
@@ -374,10 +354,7 @@ pub fn skills_result_of(value: Option<&JsonValue>) -> JsonValue {
     {
         return value.cloned().unwrap_or(JsonValue::Null);
     }
-    let mut out = JsObject::new();
-    out.set("ok", JsonValue::Bool(false));
-    out.set("reason", string("failed"));
-    JsonValue::Object(out)
+    jobj! { "ok" => false, "reason" => string("failed") }
 }
 
 /// `chipsOf(value)`
@@ -395,9 +372,7 @@ fn chips_of(value: Option<&JsonValue>) -> Option<JsonValue> {
         let source = text(field(item, "source"), 64)?;
         let title = text(field(item, "title"), 10_000)?;
         let mut chip = JsObject::new();
-        chip.set("id", string(&id));
-        chip.set("source", string(source));
-        chip.set("title", string(title));
+        jset!(chip, "id" => string(&id), "source" => string(source), "title" => string(title));
         chips.push(JsonValue::Object(chip));
     }
     Some(JsonValue::Array(chips))
@@ -409,14 +384,9 @@ pub fn template_open_input_of(value: Option<&JsonValue>) -> Option<JsonValue> {
     let skill_id = skill_id_of(field(value, "skillId"))?;
     let request = text(field(value, "text"), USER_SKILL_HANDOFF_TEXT_MAX)?;
     let chips = chips_of(field(value, "chips"))?;
-    let mut out = JsObject::new();
-    out.set("skillId", string(&skill_id));
-    out.set("text", string(request));
-    out.set("chips", chips);
-    if field(value, "withCurrent") == Some(&JsonValue::Bool(true)) {
-        out.set("withCurrent", JsonValue::Bool(true));
-    }
-    Some(JsonValue::Object(out))
+    Some(
+        jobj! { "skillId" => string(&skill_id), "text" => string(request), "chips" => chips, if field(value, "withCurrent") == Some(&JsonValue::Bool(true)) => "withCurrent" => true },
+    )
 }
 
 /// `plainDataOf(value)`: `Ok(None)` is `undefined`, `Ok(Some(Null))` and
@@ -460,18 +430,9 @@ pub fn preview_input_of(value: Option<&JsonValue>) -> Option<JsonValue> {
     if draft == Some(JsonValue::Null) {
         return None;
     }
-    let mut out = JsObject::new();
-    out.set("bytes", raw_bytes.cloned().unwrap_or(JsonValue::Null));
-    out.set("fileName", string(file_name));
-    out.set("title", string(title));
-    out.set("tabTitle", string(tab_title));
-    out.set("text", string(request));
-    out.set("originalRedacted", JsonValue::Bool(*original_redacted));
-    out.set("proposal", proposal);
-    if let Some(draft) = draft {
-        out.set("draft", draft);
-    }
-    Some(JsonValue::Object(out))
+    Some(
+        jobj! { "bytes" => raw_bytes.cloned().unwrap_or(JsonValue::Null), "fileName" => string(file_name), "title" => string(title), "tabTitle" => string(tab_title), "text" => string(request), "originalRedacted" => *original_redacted, "proposal" => proposal, ?"draft" => draft },
+    )
 }
 
 /// `handoffTargetOf(value)`
@@ -500,8 +461,7 @@ pub fn preview_ended_of(value: Option<&JsonValue>) -> Option<JsonValue> {
         raw => text(raw, 10_000),
     };
     let mut out = JsObject::new();
-    out.set("previewId", string(preview_id));
-    out.set("outcome", string(outcome));
+    jset!(out, "previewId" => string(preview_id), "outcome" => string(outcome));
     if let Some(skill_id) = skill_id {
         out.set("skillId", string(&skill_id));
     }

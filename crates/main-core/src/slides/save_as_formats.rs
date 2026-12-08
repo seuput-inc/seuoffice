@@ -5,18 +5,11 @@ use serde::Serialize;
 
 use crate::packages::electron_utils::numbered_export_paths::{RangeError, numbered_export_paths};
 
-/// `SlidesSaveAsPick`: `{ kind, path }`
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SlidesSaveAsPick {
-    pub kind: &'static str,
-    pub path: String,
-}
-
-/// one file type of the dialog: `{ name, extensions }`
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FileFilter {
-    pub name: String,
-    pub extensions: Vec<String>,
+dto! {
+    /// `SlidesSaveAsPick`: `{ kind, path }`
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct SlidesSaveAsPick { pub kind: &'static str, pub path: String }
+    /// one file type of the dialog: `{ name, extensions }`
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct FileFilter { pub name: String, pub extensions: Vec<String> }
 }
 
 fn filter(name: &str, extension: &str) -> FileFilter {
@@ -76,10 +69,9 @@ pub fn resolve_slides_save_as_pick(file_path: &str) -> SlidesSaveAsPick {
     }
 }
 
-/// `SaveAsImageTargets`: a `Map<number, string>` of the target authorized per tab
-#[derive(Debug, Default)]
-pub struct SaveAsImageTargets {
-    targets: Vec<(f64, String)>,
+dto! {
+    /// `SaveAsImageTargets`: a `Map<number, string>` of the target authorized per tab
+    #[derive(Debug, Default)] pub struct SaveAsImageTargets { targets: Vec<(f64, String)> }
 }
 
 /// `Map` keys compare by SameValueZero: NaN is NaN, -0 is 0

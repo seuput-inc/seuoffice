@@ -36,11 +36,7 @@ pub const TEMPLATE_FONT_FACE_REGISTRATIONS: [(&str, &str, &str); 13] = [
     ("Archivo Black", "ArchivoBlack-Regular.ttf", "400"),
 ];
 
-struct AppHost<'a> {
-    is_packaged: bool,
-    get_app_path: &'a dyn Fn() -> String,
-    resources_path: &'a str,
-}
+dto! { struct AppHost<'a> { is_packaged: bool, get_app_path: &'a dyn Fn() -> String, resources_path: &'a str } }
 
 impl TemplateFontsHost for AppHost<'_> {
     fn is_packaged(&self) -> bool {
@@ -71,12 +67,10 @@ pub fn sheets_template_fonts_dir(
     })
 }
 
-/// What `installStandaloneTemplateFontProtocol()` registers: the handler of
-/// `TEMPLATE_FONT_SCHEME` over the folder it was installed with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TemplateFontProtocol {
-    pub scheme: &'static str,
-    dir: String,
+dto! {
+    /// What `installStandaloneTemplateFontProtocol()` registers: the handler of
+    /// `TEMPLATE_FONT_SCHEME` over the folder it was installed with.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct TemplateFontProtocol { pub scheme: &'static str, dir: String }
 }
 
 /// `installStandaloneTemplateFontProtocol()`: the folder is read first, then

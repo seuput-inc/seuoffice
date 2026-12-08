@@ -1,9 +1,7 @@
 //! `apps/docs/src/main/hwp-export-strings.ts`: the confirmation box of the
 //! HWP export. `en` defines the key set. Non-ASCII text is written as escapes.
 
-use jscompat::JsObject;
-
-use crate::packages::i18n::{I18n, create_i18n};
+use crate::packages::i18n::I18n;
 
 /// `HWP_EXPORT_STRINGS` as `(key, en, ko)`, the keys in the order of the
 /// TypeScript's dictionaries (both list them alike).
@@ -164,11 +162,5 @@ pub const HWP_EXPORT_STRINGS: &[(&str, &str, &str)] = &[
 
 /// `createI18n(HWP_EXPORT_STRINGS)`
 pub fn hwp_export_i18n() -> I18n {
-    let mut en = JsObject::new();
-    let mut ko = JsObject::new();
-    for (key, en_text, ko_text) in HWP_EXPORT_STRINGS {
-        en.set(*key, (*en_text).to_owned());
-        ko.set(*key, (*ko_text).to_owned());
-    }
-    create_i18n(en, ko)
+    crate::common::i18n_from_triples(HWP_EXPORT_STRINGS)
 }

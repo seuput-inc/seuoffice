@@ -83,14 +83,9 @@ pub struct KbFile {
     pub size_bytes: u64,
 }
 
-/// `KbSearchHit`: search result as the model sees it
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct KbSearchHit {
-    pub path: String,
-    pub name: String,
-    pub ext: String,
-    pub folder: String,
-    pub snippet: String,
+dto! {
+    /// `KbSearchHit`: search result as the model sees it
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct KbSearchHit { pub path: String, pub name: String, pub ext: String, pub folder: String, pub snippet: String }
 }
 
 /// One hit of the index as the knowledge search reads it
@@ -124,17 +119,12 @@ pub type KbSearchWithin<'a> =
 /// `KB_TEXT_CACHE_MAX`
 const KB_TEXT_CACHE_MAX: usize = 8;
 
-/// one entry of `kbTextCache`
-struct CachedText {
-    stamp: String,
-    text: Arc<str>,
-}
-
-/// `kbTextCache`: text extraction cache, keyed by path, invalidated by
-/// mtime+size. Insertion order is the eviction order.
-#[derive(Default)]
-pub struct KbTextCache {
-    entries: JsMap<CachedText>,
+dto! {
+    /// one entry of `kbTextCache`
+    struct CachedText { stamp: String, text: Arc<str> }
+    /// `kbTextCache`: text extraction cache, keyed by path, invalidated by
+    /// mtime+size. Insertion order is the eviction order.
+    #[derive(Default)] pub struct KbTextCache { entries: JsMap<CachedText> }
 }
 
 impl KbTextCache {
@@ -368,14 +358,11 @@ pub const KB_GROUP_EMPTY: &str = "knowledge-base group has no starred files";
 /// dropped (and then refused) past this
 pub const KB_SCOPES_MAX: f64 = 16.0;
 
-/// `KbStarredReach`: the starred part of a scope: every starred file, one
-/// group's, or none (the project scope of an editor's AI panel, which reads
-/// its project folder only)
-#[derive(Debug, Clone, PartialEq)]
-pub enum KbStarredReach {
-    All,
-    None,
-    Group(String),
+plain_enum! {
+    /// `KbStarredReach`: the starred part of a scope: every starred file, one
+    /// group's, or none (the project scope of an editor's AI panel, which reads
+    /// its project folder only)
+    #[derive(Debug, Clone, PartialEq)] pub enum KbStarredReach { All, None, Group(String), }
 }
 
 /// `HeldScope`
@@ -388,15 +375,13 @@ struct HeldScope {
     project_id: Option<ProjectId>,
 }
 
-/// `KbRunScopes`: the scopes of runs (decision 0020). A scope covers a starred
-/// group, a project folder (kind "project folder", decision 0088), or both:
-/// the home ask with a project chosen reads the project folder plus its
-/// starred scope (all or one group). What a scope covers never changes after
-/// it is opened.
-pub struct KbRunScopes {
-    scopes: JsMap<HeldScope>,
-    new_scope: Box<dyn FnMut() -> String + Send>,
-    max: f64,
+dto! {
+    /// `KbRunScopes`: the scopes of runs (decision 0020). A scope covers a starred
+    /// group, a project folder (kind "project folder", decision 0088), or both:
+    /// the home ask with a project chosen reads the project folder plus its
+    /// starred scope (all or one group). What a scope covers never changes after
+    /// it is opened.
+    pub struct KbRunScopes { scopes: JsMap<HeldScope>, new_scope: Box<dyn FnMut() -> String + Send>, max: f64 }
 }
 
 impl Default for KbRunScopes {
@@ -730,30 +715,16 @@ pub fn read_knowledge_or_project_page(
 
 // ---- create_document: the ask panel's one write path ----
 
-/// `KbCreateFormat`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum KbCreateFormat {
-    Md,
-    Docx,
+plain_enum! {
+    /// `KbCreateFormat`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum KbCreateFormat { Md, Docx, }
 }
 
-impl KbCreateFormat {
-    /// the format as the file's extension and the request spell it
-    pub fn as_str(self) -> &'static str {
-        match self {
-            KbCreateFormat::Md => "md",
-            KbCreateFormat::Docx => "docx",
-        }
-    }
-}
+impl_str_enum!(as_str KbCreateFormat { Md => "md", Docx => "docx" });
 
-/// `KbCreateRequest`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct KbCreateRequest {
-    pub title: String,
-    pub format: KbCreateFormat,
-    pub content: String,
+dto! {
+    /// `KbCreateRequest`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct KbCreateRequest { pub title: String, pub format: KbCreateFormat, pub content: String }
 }
 
 /// `KB_CREATE_MAX_CHARS`: keep in step with `CREATE_DOCUMENT_MAX_CHARS` in
@@ -823,10 +794,9 @@ pub trait KbCreateDeps {
     fn project(&mut self) -> Option<&mut dyn KbCreateProject>;
 }
 
-/// `{ path }` that `createKnowledgeDocument` answers
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct KbCreated {
-    pub path: String,
+dto! {
+    /// `{ path }` that `createKnowledgeDocument` answers
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct KbCreated { pub path: String }
 }
 
 /// `createKnowledgeDocument(deps, req)`

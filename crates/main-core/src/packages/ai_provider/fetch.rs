@@ -77,11 +77,9 @@ impl AiFetchState {
 /// The state every call reads.
 pub type AiFetch = Rc<RefCell<AiFetchState>>;
 
-/// A `RequestInit`: what is sent, and the signal.
-#[derive(Clone, Default)]
-pub struct Init {
-    pub request: Request,
-    pub signal: Option<Signal>,
+dto! {
+    /// A `RequestInit`: what is sent, and the signal.
+    #[derive(Clone, Default)] pub struct Init { pub request: Request, pub signal: Option<Signal> }
 }
 
 /// `headerRecord(given)`: the headers as a plain record: a name given twice
@@ -186,10 +184,9 @@ async fn is_transient_refusal(rt: &Rt, response: &Response) -> bool {
 /// `blocked`.
 pub type AiFetchResend = &'static str;
 
-/// `AiFetchWatch`: told before each resend.
-#[derive(Clone, Default)]
-pub struct AiFetchWatch {
-    pub on_resend: Option<Rc<dyn Fn(AiFetchResend)>>,
+dto! {
+    /// `AiFetchWatch`: told before each resend.
+    #[derive(Clone, Default)] pub struct AiFetchWatch { pub on_resend: Option<Rc<dyn Fn(AiFetchResend)>> }
 }
 
 fn resend(watch: Option<&AiFetchWatch>, why: AiFetchResend) {
@@ -246,25 +243,9 @@ fn is_redirect_status(status: f64) -> bool {
 /// `MAX_DOWNLOAD_REDIRECTS`
 pub const MAX_DOWNLOAD_REDIRECTS: f64 = 5.0;
 
+str_enum!(
 /// `AiRedirectRefusal`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AiRedirectRefusal {
-    NotFollowed,
-    TooMany,
-    Insecure,
-    Unreadable,
-}
-
-impl AiRedirectRefusal {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AiRedirectRefusal::NotFollowed => "not-followed",
-            AiRedirectRefusal::TooMany => "too-many",
-            AiRedirectRefusal::Insecure => "insecure",
-            AiRedirectRefusal::Unreadable => "unreadable",
-        }
-    }
-}
+    pub enum AiRedirectRefusal (as_str) { NotFollowed => "not-followed", TooMany => "too-many", Insecure => "insecure", Unreadable => "unreadable" });
 
 /// `new AiRedirectRefusedError(target, reason)`
 pub fn ai_redirect_refused_error(target: &str, reason: AiRedirectRefusal) -> JsError {
@@ -346,11 +327,7 @@ pub fn fetch_seeing_redirects(first: KeyedFetchBase, seeing: KeyedFetchBase) -> 
     KeyedFetchBase::SeeingRedirects(Box::new(first), Box::new(seeing))
 }
 
-struct Unfollowed {
-    response: Response,
-    redirected: bool,
-    location: Option<String>,
-}
+dto! { struct Unfollowed { response: Response, redirected: bool, location: Option<String> } }
 
 /// `askUnfollowed(base, url, init, watch)`
 async fn ask_unfollowed(

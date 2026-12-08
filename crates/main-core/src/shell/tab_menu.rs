@@ -18,22 +18,9 @@ pub struct TabSummary {
     pub file_path: Option<String>,
 }
 
-/// The call a menu entry makes on `TabMenuActions` when it is clicked.
-#[derive(Debug, Clone, PartialEq)]
-pub enum MenuClick {
-    Save(String),
-    SaveAs(String),
-    Print(String),
-    OpenInNewWindow(String),
-    SplitBeside(String),
-    Rename(String),
-    Duplicate(String),
-    CopyText(String),
-    Reveal(String),
-    OpenDefault(String),
-    Move(String, i64),
-    CloseTabs(Vec<String>),
-    ReopenClosed,
+dto! {
+    /// The call a menu entry makes on `TabMenuActions` when it is clicked.
+    #[derive(Debug, Clone, PartialEq)] pub enum MenuClick { Save(String), SaveAs(String), Print(String), OpenInNewWindow(String), SplitBeside(String), Rename(String), Duplicate(String), CopyText(String), Reveal(String), OpenDefault(String), Move(String, i64), CloseTabs(Vec<String>), ReopenClosed, }
 }
 
 /// One `MenuItemConstructorOptions` the template holds.

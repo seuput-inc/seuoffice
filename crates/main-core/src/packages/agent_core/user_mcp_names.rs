@@ -37,29 +37,9 @@ pub fn reserved_mcp_server_names() -> Vec<String> {
     names
 }
 
+str_enum!(
 /// `ServerNameProblem`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServerNameProblem {
-    Empty,
-    TooLong,
-    BadChar,
-    DoubleUnderscore,
-    EdgeUnderscore,
-    Reserved,
-}
-
-impl ServerNameProblem {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ServerNameProblem::Empty => "empty",
-            ServerNameProblem::TooLong => "too-long",
-            ServerNameProblem::BadChar => "bad-char",
-            ServerNameProblem::DoubleUnderscore => "double-underscore",
-            ServerNameProblem::EdgeUnderscore => "edge-underscore",
-            ServerNameProblem::Reserved => "reserved",
-        }
-    }
-}
+    pub enum ServerNameProblem (as_str) { Empty => "empty", TooLong => "too-long", BadChar => "bad-char", DoubleUnderscore => "double-underscore", EdgeUnderscore => "edge-underscore", Reserved => "reserved" });
 
 /// `text.length`
 fn length(text: &str) -> f64 {
@@ -162,13 +142,10 @@ where
     }
 }
 
-/// `ServerNameSource`: where a server is reached or what it runs, for a name
-/// when the given one has no usable letter.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ServerNameSource {
-    pub url: Option<String>,
-    pub command: Option<String>,
-    pub args: Option<Vec<String>>,
+dto! {
+    /// `ServerNameSource`: where a server is reached or what it runs, for a name
+    /// when the given one has no usable letter.
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct ServerNameSource { pub url: Option<String>, pub command: Option<String>, pub args: Option<Vec<String>> }
 }
 
 /// Host labels that say nothing about the server
@@ -309,25 +286,9 @@ pub fn is_mcp_tool_name(name: &str) -> bool {
     name.starts_with(MCP_TOOL_PREFIX)
 }
 
+str_enum!(
 /// `ToolNameProblem`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolNameProblem {
-    Empty,
-    TooLong,
-    Collision,
-    ServerName,
-}
-
-impl ToolNameProblem {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ToolNameProblem::Empty => "empty",
-            ToolNameProblem::TooLong => "too-long",
-            ToolNameProblem::Collision => "collision",
-            ToolNameProblem::ServerName => "server-name",
-        }
-    }
-}
+    pub enum ToolNameProblem (as_str) { Empty => "empty", TooLong => "too-long", Collision => "collision", ServerName => "server-name" });
 
 /// `McpToolNameEntry`, the keys in this order
 #[derive(Debug, Clone, PartialEq)]

@@ -23,10 +23,7 @@ pub type AssetAdmission<'a> =
     dyn FnMut(&mut dyn FnMut() -> Result<(), NodeError>) -> Result<(), NodeError> + 'a;
 type R<T> = Result<T, NodeError>;
 fn refused(message: &str) -> NodeError {
-    NodeError {
-        code: None,
-        message: message.into(),
-    }
+    NodeError::plain(message)
 }
 /// `copyFile(from, to)` refused for the system error `code`: Node names both paths.
 fn copyfile_error(code: &'static str, from: &str, to: &str) -> NodeError {
@@ -37,10 +34,7 @@ fn copyfile_error(code: &'static str, from: &str, to: &str) -> NodeError {
     }
 }
 
-pub(crate) struct Effects<'a, 'f> {
-    admit: &'a mut AssetAdmission<'f>,
-    denied: Option<NodeError>,
-}
+dto! { pub(crate) struct Effects<'a, 'f> { admit: &'a mut AssetAdmission<'f>, denied: Option<NodeError> } }
 impl<'a, 'f> Effects<'a, 'f> {
     pub(crate) fn new(admit: &'a mut AssetAdmission<'f>) -> Self {
         Self {
@@ -122,12 +116,7 @@ pub(crate) fn manifest_lock(document: &str) -> Arc<Mutex<()>> {
     lock
 }
 
-#[derive(Debug)]
-struct AssetDirectory {
-    parent: native::Directory,
-    parent_path: String,
-    directory: native::Directory,
-}
+dto! { #[derive(Debug)] struct AssetDirectory { parent: native::Directory, parent_path: String, directory: native::Directory } }
 impl AssetDirectory {
     fn check(&self) -> R<()> {
         if !self.parent.matches_path(&self.parent_path, true)? {
@@ -154,11 +143,7 @@ impl PartialEq for PreparedAssetOwnership {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct PinnedSource {
-    inner: Arc<native::PinnedSource>,
-    path: String,
-}
+dto! { #[derive(Clone)] pub(crate) struct PinnedSource { inner: Arc<native::PinnedSource>, path: String } }
 impl PinnedSource {
     pub(crate) fn capture(root: &str, path: &str) -> R<Self> {
         Ok(Self {
@@ -337,12 +322,7 @@ fn create_private_stage(
     })
 }
 
-pub(crate) struct Session {
-    document: String,
-    directory: Option<Arc<AssetDirectory>>,
-    manifest: Option<(String, Option<native::Version>)>,
-    diagnostics: Vec<String>,
-}
+dto! { pub(crate) struct Session { document: String, directory: Option<Arc<AssetDirectory>>, manifest: Option<(String, Option<native::Version>)>, diagnostics: Vec<String> } }
 impl Drop for Session {
     fn drop(&mut self) {
         // Session is owned by the worker operation, never by an admission
@@ -782,17 +762,7 @@ fn cleanup_stage<T>(stage: &mut Stage, result: R<T>) -> R<T> {
     }
 }
 
-struct ManifestWriter<'a, 'b, 'f> {
-    directory: Arc<AssetDirectory>,
-    name: String,
-    path: String,
-    expected: Option<native::Version>,
-    rescue: String,
-    rescue_expected: R<Option<native::Version>>,
-    stage: Stage,
-    effects: &'a mut Effects<'b, 'f>,
-    diagnostics: Vec<String>,
-}
+dto! { struct ManifestWriter<'a, 'b, 'f> { directory: Arc<AssetDirectory>, name: String, path: String, expected: Option<native::Version>, rescue: String, rescue_expected: R<Option<native::Version>>, stage: Stage, effects: &'a mut Effects<'b, 'f>, diagnostics: Vec<String> } }
 impl ManifestWriter<'_, '_, '_> {
     fn validate(&self, name: &str, expected: &Option<native::Version>) -> R<()> {
         self.directory.check()?;

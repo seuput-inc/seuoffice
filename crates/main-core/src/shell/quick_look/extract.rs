@@ -21,12 +21,9 @@ const MAX_THUMBNAIL_BYTES: usize = 5 * 1024 * 1024;
 const MAX_PLAIN_CHARS: usize = 12_000;
 const MAX_CACHE_ENTRIES: usize = 24;
 
-/// `ParsedFile` of `@seuoffice/file-parse`, what the preview reads of it
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedFile {
-    pub ok: bool,
-    pub text: Option<String>,
-    pub error: Option<String>,
+dto! {
+    /// `ParsedFile` of `@seuoffice/file-parse`, what the preview reads of it
+    #[derive(Debug, Clone, PartialEq)] pub struct ParsedFile { pub ok: bool, pub text: Option<String>, pub error: Option<String> }
 }
 
 /// One ZIP archive that passed the inflation gate

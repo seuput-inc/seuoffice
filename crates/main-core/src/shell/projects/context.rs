@@ -50,12 +50,9 @@ fn source_text(texts: &HashedTexts, source: ProjectInstructionsSource) -> Option
     }
 }
 
-/// The `instructions` object of `TrustedContext`
-#[derive(Debug, Clone, PartialEq)]
-pub struct TrustedInstructions {
-    pub text: String,
-    pub sources: Vec<ProjectInstructionsSource>,
-    pub data_dir: String,
+dto! {
+    /// The `instructions` object of `TrustedContext`
+    #[derive(Debug, Clone, PartialEq)] pub struct TrustedInstructions { pub text: String, pub sources: Vec<ProjectInstructionsSource>, pub data_dir: String }
 }
 
 /// The `memory` object of `TrustedContext`

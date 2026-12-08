@@ -27,24 +27,12 @@ use super::toml::parse_toml;
 use crate::packages::agent_core::user_mcp_names::{
     MCP_SERVER_NAME_MAX, ServerNameSource, is_valid_server_name, suggest_server_name_from,
 };
-use crate::packages::ai_provider::jsval::{object, text};
+use crate::packages::ai_provider::jsval::text;
 use crate::shell::mcp_servers_api::{McpServerKind, McpTransport};
 
+str_enum!(
 /// `PastedServer['problem']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PastedProblem {
-    NoTarget,
-    UnsupportedType,
-}
-
-impl PastedProblem {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PastedProblem::NoTarget => "no-target",
-            PastedProblem::UnsupportedType => "unsupported-type",
-        }
-    }
-}
+    pub enum PastedProblem (as_str) { NoTarget => "no-target", UnsupportedType => "unsupported-type" });
 
 /// `PastedServer`
 #[derive(Debug, Clone, PartialEq)]
@@ -95,66 +83,17 @@ fn optional_text(value: &Option<String>) -> JsonValue {
 impl PastedServer {
     /// The value as it crosses to a screen, keys in the interface's order.
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("pastedName", text(self.pasted_name.as_str())),
-            ("name", text(self.name.as_str())),
-            ("nameChanged", JsonValue::Bool(self.name_changed)),
-            ("kind", text(self.kind.as_str())),
-            ("url", text(self.url.as_str())),
-            ("transport", text(self.transport.as_str())),
-            ("headers", strings_object(&self.headers)),
-            ("command", text(self.command.as_str())),
-            ("args", string_array(&self.args)),
-            ("env", strings_object(&self.env)),
-            ("keyNeeded", JsonValue::Bool(self.key_needed)),
-            ("keyEnvVar", optional_text(&self.key_env_var)),
-            ("headerVars", strings_object(&self.header_vars)),
-            ("envVars", strings_object(&self.env_vars)),
-            ("typeIgnored", optional_text(&self.type_ignored)),
-            ("ignored", string_array(&self.ignored)),
-            (
-                "problem",
-                self.problem.map_or(JsonValue::Null, |p| text(p.as_str())),
-            ),
-        ])
+        jobj! { "pastedName" => text(self.pasted_name.as_str()), "name" => text(self.name.as_str()), "nameChanged" => self.name_changed, "kind" => text(self.kind.as_str()), "url" => text(self.url.as_str()), "transport" => text(self.transport.as_str()), "headers" => strings_object(&self.headers), "command" => text(self.command.as_str()), "args" => string_array(&self.args), "env" => strings_object(&self.env), "keyNeeded" => self.key_needed, "keyEnvVar" => optional_text(&self.key_env_var), "headerVars" => strings_object(&self.header_vars), "envVars" => strings_object(&self.env_vars), "typeIgnored" => optional_text(&self.type_ignored), "ignored" => string_array(&self.ignored), "problem" => self.problem.map_or(JsonValue::Null, |p| text(p.as_str())) }
     }
 }
 
+str_enum!(
 /// `PasteResult['format']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PasteFormat {
-    Json,
-    JsonBare,
-    Toml,
-}
+    pub enum PasteFormat (as_str) { Json => "json", JsonBare => "json-bare", Toml => "toml" });
 
-impl PasteFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PasteFormat::Json => "json",
-            PasteFormat::JsonBare => "json-bare",
-            PasteFormat::Toml => "toml",
-        }
-    }
-}
-
+str_enum!(
 /// `PasteResult['error']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PasteError {
-    Empty,
-    Unreadable,
-    NoServers,
-}
-
-impl PasteError {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PasteError::Empty => "empty",
-            PasteError::Unreadable => "unreadable",
-            PasteError::NoServers => "no-servers",
-        }
-    }
-}
+    pub enum PasteError (as_str) { Empty => "empty", Unreadable => "unreadable", NoServers => "no-servers" });
 
 /// `PasteResult`
 #[derive(Debug, Clone, PartialEq)]
@@ -180,24 +119,11 @@ impl PasteResult {
                 format,
                 servers,
                 ignored,
-            } => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("format", text(format.as_str())),
-                (
-                    "servers",
-                    JsonValue::Array(servers.iter().map(PastedServer::to_json).collect()),
-                ),
-                ("ignored", string_array(ignored)),
-            ]),
+            } => {
+                jobj! { "ok" => true, "format" => text(format.as_str()), "servers" => JsonValue::Array(servers.iter().map(PastedServer::to_json).collect()), "ignored" => string_array(ignored) }
+            }
             PasteResult::Failed { error, line } => {
-                let mut entries = vec![
-                    ("ok", JsonValue::Bool(false)),
-                    ("error", text(error.as_str())),
-                ];
-                if let Some(line) = line {
-                    entries.push(("line", JsonValue::Number(*line as f64)));
-                }
-                object(entries)
+                jobj! { "ok" => false, "error" => text(error.as_str()), ?"line" => line }
             }
         }
     }

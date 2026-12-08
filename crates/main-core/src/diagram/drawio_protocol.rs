@@ -115,13 +115,9 @@ pub fn content_type_of(path: &str) -> &'static str {
     mime_by_ext(&ext).unwrap_or("application/octet-stream")
 }
 
-/// `DrawioTarget`
-#[derive(Debug, Clone, PartialEq)]
-pub enum DrawioTarget {
-    File { path: String, relative: String },
-    Bridge,
-    Print { token: String },
-    Refused { status: u16 },
+dto! {
+    /// `DrawioTarget`
+    #[derive(Debug, Clone, PartialEq)] pub enum DrawioTarget { File { path: String, relative: String }, Bridge, Print { token: String }, Refused { status: u16 }, }
 }
 
 /// What an address names: a file under `root`, the bridge, a print page, or

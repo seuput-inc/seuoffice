@@ -16,37 +16,18 @@ const TAB_STRIP_HEIGHT: f64 = 40.0;
 /// Share of the first pane (a) a new split starts with.
 pub const SPLIT_EVEN_RATIO: f64 = 0.5;
 
-/// `Rect` of `shared/tab-drag-geometry.ts`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
+dto! {
+    /// `Rect` of `shared/tab-drag-geometry.ts`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct Rect { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
 }
 
+str_enum!(
 /// `SplitOrientation`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplitOrientation {
-    Side,
-    Stack,
-}
+    pub enum SplitOrientation (as_str) { Side => "side", Stack => "stack" });
 
-impl SplitOrientation {
-    /// the TypeScript's string
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SplitOrientation::Side => "side",
-            SplitOrientation::Stack => "stack",
-        }
-    }
-}
-
-/// `PaneRects`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PaneRects {
-    pub a: Rect,
-    pub b: Rect,
+dto! {
+    /// `PaneRects`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct PaneRects { pub a: Rect, pub b: Rect }
 }
 
 /// `splitAvailablePx`: space the two panes share along the split axis,
@@ -144,29 +125,13 @@ pub fn split_drop_zone(x: f64, y: f64, width: f64, height: f64) -> Option<SplitO
     None
 }
 
+str_enum!(
 /// `'a' | 'b'`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pane {
-    A,
-    B,
-}
+    pub enum Pane (as_str) { A => "a", B => "b" });
 
-impl Pane {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Pane::A => "a",
-            Pane::B => "b",
-        }
-    }
-}
-
-/// The fields of `SplitViewState` that `SplitDragContext.split` picks.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DragSplit {
-    pub a_tab_id: String,
-    pub b_tab_id: String,
-    pub orientation: SplitOrientation,
-    pub focus: Pane,
+dto! {
+    /// The fields of `SplitViewState` that `SplitDragContext.split` picks.
+    #[derive(Debug, Clone, PartialEq)] pub struct DragSplit { pub a_tab_id: String, pub b_tab_id: String, pub orientation: SplitOrientation, pub focus: Pane }
 }
 
 /// `SplitDragContext.dragged`
@@ -190,15 +155,9 @@ pub struct SplitDragContext {
     pub dropped: SplitOrientation,
 }
 
-/// `SplitDropIntent`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplitDropIntent {
-    Create(SplitOrientation),
-    Replace,
-    Reorient(SplitOrientation),
-    Focus,
-    Flip(SplitOrientation),
-    Noop,
+dto! {
+    /// `SplitDropIntent`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum SplitDropIntent { Create(SplitOrientation), Replace, Reorient(SplitOrientation), Focus, Flip(SplitOrientation), Noop, }
 }
 
 /// `decideSplitDrop`: `None` is "no split intent".
@@ -236,26 +195,9 @@ pub fn decide_split_drop(ctx: &SplitDragContext) -> Option<SplitDropIntent> {
     })
 }
 
+str_enum!(
 /// `SplitActivationMode`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplitActivationMode {
-    Normal,
-    Pane,
-    ReplacePane,
-    Cover,
-}
-
-impl SplitActivationMode {
-    /// the TypeScript's string
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SplitActivationMode::Normal => "normal",
-            SplitActivationMode::Pane => "pane",
-            SplitActivationMode::ReplacePane => "replace-pane",
-            SplitActivationMode::Cover => "cover",
-        }
-    }
-}
+    pub enum SplitActivationMode (as_str) { Normal => "normal", Pane => "pane", ReplacePane => "replace-pane", Cover => "cover" });
 
 /// `activationMode(split, tab)`: `split` is the pair of pane tab ids; `tab`
 /// is `{ id, kind, present? }` with `present` true only where the TypeScript

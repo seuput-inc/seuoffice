@@ -26,39 +26,16 @@ pub trait SweepTimers {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferError(pub &'static str);
 
-/// `WorkbookSaveEditsBegin`: the fields the store reads.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SaveEditsBegin {
-    pub session_id: String,
-    pub transfer_id: String,
-    pub total: f64,
-}
-
-/// One chunk of `addChunk`'s request.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SaveEditsChunk {
-    pub session_id: String,
-    pub transfer_id: String,
-    pub seq: f64,
-    pub edits: Vec<Value>,
-}
-
-struct PendingTransfer {
-    transfer_id: String,
-    session_id: String,
-    total: f64,
-    chunks: Vec<Vec<Value>>,
-    received: f64,
-    last_activity_ms: f64,
-}
-
-/// Accumulates the ordered edit chunks of large saves, one store per sheets
-/// tab. The TypeScript re-interns the `sheetId` strings of the edits to save
-/// memory; a copy of a string is the same value here.
-pub struct SaveEditsTransferStore<T: SweepTimers> {
-    transfers: Vec<PendingTransfer>,
-    sweep_timer: bool,
-    timers: T,
+dto! {
+    /// `WorkbookSaveEditsBegin`: the fields the store reads.
+    #[derive(Debug, Clone, PartialEq)] pub struct SaveEditsBegin { pub session_id: String, pub transfer_id: String, pub total: f64 }
+    /// One chunk of `addChunk`'s request.
+    #[derive(Debug, Clone, PartialEq)] pub struct SaveEditsChunk { pub session_id: String, pub transfer_id: String, pub seq: f64, pub edits: Vec<Value> }
+    struct PendingTransfer { transfer_id: String, session_id: String, total: f64, chunks: Vec<Vec<Value>>, received: f64, last_activity_ms: f64 }
+    /// Accumulates the ordered edit chunks of large saves, one store per sheets
+    /// tab. The TypeScript re-interns the `sheetId` strings of the edits to save
+    /// memory; a copy of a string is the same value here.
+    pub struct SaveEditsTransferStore<T: SweepTimers> { transfers: Vec<PendingTransfer>, sweep_timer: bool, timers: T }
 }
 
 impl<T: SweepTimers> SaveEditsTransferStore<T> {

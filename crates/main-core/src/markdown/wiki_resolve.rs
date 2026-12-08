@@ -14,11 +14,9 @@ use jscompat::{JsMap, trim};
 use crate::node_fs::{NodeError, namespaced, node_error};
 use crate::shell::recent_files::StatInfo;
 
-/// `Listing`
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Listing {
-    pub files: Vec<String>,
-    pub dirs: Vec<String>,
+dto! {
+    /// `Listing`
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct Listing { pub files: Vec<String>, pub dirs: Vec<String> }
 }
 
 /// `WikiFs`: a filesystem the resolver walks.
@@ -60,17 +58,11 @@ const LISTING_TTL_MS: f64 = 2000.0;
 
 const MAX_CACHED_DIRS: usize = 8000;
 
-struct CachedListing {
-    listing: Listing,
-    mtime_ms: f64,
-    checked_at: f64,
-}
-
-/// `nodeFs()`: the real filesystem; listings are cached per instance and
-/// revalidated by directory mtime. `now_ms` is `Date.now()`.
-pub struct NodeWikiFs<'a> {
-    now_ms: &'a dyn Fn() -> f64,
-    cache: HashMap<String, CachedListing>,
+dto! {
+    struct CachedListing { listing: Listing, mtime_ms: f64, checked_at: f64 }
+    /// `nodeFs()`: the real filesystem; listings are cached per instance and
+    /// revalidated by directory mtime. `now_ms` is `Date.now()`.
+    pub struct NodeWikiFs<'a> { now_ms: &'a dyn Fn() -> f64, cache: HashMap<String, CachedListing> }
 }
 
 pub fn node_fs(now_ms: &dyn Fn() -> f64) -> NodeWikiFs<'_> {
@@ -212,11 +204,7 @@ fn slashes(path: &str) -> String {
     path.split(SEP).collect::<Vec<_>>().join("/")
 }
 
-struct Pending {
-    raw: String,
-    name: String,
-    fragment: String,
-}
+dto! { struct Pending { raw: String, name: String, fragment: String } }
 
 /// `resolveWikiLinks(targets, options, fs)`: every link in one walk.
 pub fn resolve_wiki_links(

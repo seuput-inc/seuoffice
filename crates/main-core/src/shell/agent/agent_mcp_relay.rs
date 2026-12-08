@@ -44,6 +44,7 @@
 //! `startAgentMcpRelays` ends with [`RelayDone::Started`] and `stop()` with
 //! [`RelayDone::Stopped`] in the [`RelayStep`] of the call that finished them.
 
+use crate::common::JsonExt;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -82,18 +83,11 @@ pub struct AgentRelayAskRequest {
     pub input: JsonValue,
 }
 
-/// `AgentRelayAnswer`'s `scope`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentRelayScope {
-    Once,
-    Session,
-}
-
-/// `AgentRelayAnswer`: `{ allow: false }` or `{ allow: true, scope }`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentRelayAnswer {
-    Deny,
-    Allow(AgentRelayScope),
+dto! {
+    /// `AgentRelayAnswer`'s `scope`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum AgentRelayScope { Once, Session, }
+    /// `AgentRelayAnswer`: `{ allow: false }` or `{ allow: true, scope }`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum AgentRelayAnswer { Deny, Allow(AgentRelayScope), }
 }
 
 /// `AgentRelayAsk`: ask the person. The `signal` of the TypeScript aborting is
@@ -125,13 +119,9 @@ pub struct AgentRelayPlan {
     pub tools: Vec<AgentRelayToolPlan>,
 }
 
-/// `AgentMcpRelay` of the agent session types: what the program is given
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentMcpRelay {
-    pub name: String,
-    pub url: String,
-    pub token: String,
-    pub tools: Vec<String>,
+dto! {
+    /// `AgentMcpRelay` of the agent session types: what the program is given
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentMcpRelay { pub name: String, pub url: String, pub token: String, pub tools: Vec<String> }
 }
 
 /// `offered(permission)`
@@ -206,10 +196,7 @@ pub fn agent_relay_plans(list: &[JsonValue]) -> Vec<AgentRelayPlan> {
         plans.push(AgentRelayPlan {
             server: name,
             keep_results_inside: truthy_field(server, "keepResultsInside"),
-            instructions: match server.get("instructions").as_deref() {
-                Some(JsonValue::String(text)) => Some(text.clone()),
-                _ => None,
-            },
+            instructions: server.str_field("instructions").map(str::to_owned),
             tools,
         });
     }
@@ -261,16 +248,7 @@ fn error_result(text: &str) -> JsonValue {
 }
 
 fn call_tool_result(text: &str, is_error: bool) -> JsonValue {
-    object(vec![
-        (
-            "content",
-            JsonValue::Array(vec![object(vec![
-                ("type", JsonValue::String("text".to_owned())),
-                ("text", JsonValue::String(text.to_owned())),
-            ])]),
-        ),
-        ("isError", JsonValue::Bool(is_error)),
-    ])
+    jobj! { "content" => JsonValue::Array(vec![jobj! { "type" => "text", "text" => JsonValue::String(text.to_owned()) }]), "isError" => is_error }
 }
 
 /// `relayResultOf(answer)`: the hub's answer as the program gets it: a
@@ -311,16 +289,10 @@ pub fn object_schema(schema: &JsonValue) -> JsonValue {
     JsonValue::Object(out)
 }
 
-/// the tool as the hub lists it now
-struct CurrentTool {
-    permission: String,
-    pending: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum CallPhase {
-    Asking,
-    InFlight,
+dto! {
+    /// the tool as the hub lists it now
+    struct CurrentTool { permission: String, pending: bool }
+    #[derive(Clone, Copy, PartialEq)] enum CallPhase { Asking, InFlight, }
 }
 
 /// a `tools/call` whose answer waits
@@ -436,12 +408,9 @@ fn relay_server<'h>(
 ) -> Box<dyn SessionServer + 'h> {
     let instructions = relay_instructions(&plan);
     let mut server = Server::new(
-        object(vec![
-            ("name", JsonValue::String(plan.server.clone())),
-            ("version", JsonValue::String(ctx.version.clone())),
-        ]),
+        jobj! { "name" => &plan.server, "version" => &ctx.version },
         ServerOptions {
-            capabilities: Some(object(vec![("tools", object(Vec::new()))])),
+            capabilities: Some(jobj! { "tools" => object(Vec::new()) }),
             instructions,
         },
     );
@@ -458,14 +427,10 @@ fn relay_server<'h>(
                     .is_some_and(|now| offered(&now.permission) && !now.pending)
             })
             .map(|tool| {
-                object(vec![
-                    ("name", JsonValue::String(tool.relay_name.clone())),
-                    ("description", JsonValue::String(tool.description.clone())),
-                    ("inputSchema", object_schema(&tool.input_schema)),
-                ])
+                jobj! { "name" => &tool.relay_name, "description" => &tool.description, "inputSchema" => object_schema(&tool.input_schema) }
             })
             .collect();
-        Ok(object(vec![("tools", JsonValue::Array(tools))]))
+        Ok(jobj! { "tools" => JsonValue::Array(tools) })
     });
     server
         .set_request_handler(RequestSchema::ListTools, list)
@@ -536,11 +501,9 @@ fn relay_server<'h>(
     Box::new(server)
 }
 
-/// a command of the service with this index
-#[derive(Debug, Clone, PartialEq)]
-pub struct ServiceCommand {
-    pub service: usize,
-    pub command: Command,
+dto! {
+    /// a command of the service with this index
+    #[derive(Debug, Clone, PartialEq)] pub struct ServiceCommand { pub service: usize, pub command: Command }
 }
 
 fn tagged(service: usize, commands: Vec<Command>) -> Vec<ServiceCommand> {
@@ -559,28 +522,13 @@ pub enum RelayDone {
     Stopped,
 }
 
-/// the commands of a step, and what the step finished
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct RelayStep {
-    pub commands: Vec<ServiceCommand>,
-    pub done: Option<RelayDone>,
-}
-
-#[derive(Clone, PartialEq)]
-enum Stage {
-    Starting,
-    Running,
-}
-
-/// what happens when the services of a `stop()` have stopped
-enum AfterStop {
-    Stopped,
-    StartFailed(String),
-}
-
-struct StopWait {
-    remaining: Vec<(usize, StopId)>,
-    then: AfterStop,
+dto! {
+    /// the commands of a step, and what the step finished
+    #[derive(Debug, Clone, PartialEq, Default)] pub struct RelayStep { pub commands: Vec<ServiceCommand>, pub done: Option<RelayDone> }
+    #[derive(Clone, PartialEq)] enum Stage { Starting, Running, }
+    /// what happens when the services of a `stop()` have stopped
+    enum AfterStop { Stopped, StartFailed(String), }
+    struct StopWait { remaining: Vec<(usize, StopId)>, then: AfterStop }
 }
 
 /// `AgentMcpRelaysDeps`
@@ -593,16 +541,9 @@ pub struct AgentMcpRelaysDeps<'h> {
     pub host: Rc<dyn AgentMcpHost>,
 }
 
-/// `AgentMcpRelays`: a session's relays. The caller stops them when the session ends.
-pub struct AgentMcpRelays<'h> {
-    ctx: Rc<RelayContext<'h>>,
-    host: Rc<dyn AgentMcpHost>,
-    plans: Vec<Rc<AgentRelayPlan>>,
-    services: Vec<McpServerService<'h>>,
-    tokens: Vec<String>,
-    relays: Vec<AgentMcpRelay>,
-    stage: Stage,
-    waits: Vec<StopWait>,
+dto! {
+    /// `AgentMcpRelays`: a session's relays. The caller stops them when the session ends.
+    pub struct AgentMcpRelays<'h> { ctx: Rc<RelayContext<'h>>, host: Rc<dyn AgentMcpHost>, plans: Vec<Rc<AgentRelayPlan>>, services: Vec<McpServerService<'h>>, tokens: Vec<String>, relays: Vec<AgentMcpRelay>, stage: Stage, waits: Vec<StopWait> }
 }
 
 impl<'h> AgentMcpRelays<'h> {

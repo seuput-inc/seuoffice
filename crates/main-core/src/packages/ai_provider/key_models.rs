@@ -22,7 +22,7 @@ use jscompat::{
 
 use super::effort::{AI_EFFORTS, AiModelEffort, ai_model_effort_of};
 use super::fetch::{AiFetch, Init, KeyedFetchBase, keyed_fetch, with_user_agent};
-use super::jsval::{Obj, as_record, assign, coalesce, length16, object, prop, string_list, text};
+use super::jsval::{Obj, as_record, assign, coalesce, length16, prop, string_list, text};
 use super::key_effort::takes_key_effort;
 use super::protocols_shared::{CappedReadOptions, endpoint_url, read_capped_response_text};
 use super::providers::{current_model_id, opencode_session_headers};
@@ -94,11 +94,9 @@ pub struct Listed {
     pub effort: Option<AiModelEffort>,
 }
 
-/// `Pick<AiProviderConfig, 'apiKey' | 'baseUrl'>`
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct KeyListConfig {
-    pub api_key: String,
-    pub base_url: Option<String>,
+dto! {
+    /// `Pick<AiProviderConfig, 'apiKey' | 'baseUrl'>`
+    #[derive(Debug, Clone, PartialEq, Default)] pub struct KeyListConfig { pub api_key: String, pub base_url: Option<String> }
 }
 
 /// What a vendor's list says about one model's effort levels, in any of the
@@ -123,7 +121,7 @@ fn listed_effort_of(entry: &Obj) -> Option<AiModelEffort> {
             })
             .collect();
         if !levels.is_empty() {
-            return ai_model_effort_of(Some(&object(vec![("efforts", string_list(&levels))])));
+            return ai_model_effort_of(Some(&jobj! { "efforts" => string_list(&levels) }));
         }
     }
     // OpenRouter: `reasoning.supported_efforts` (null means "any")
@@ -155,10 +153,7 @@ fn model_effort_of(
     default_effort: Option<&JsonValue>,
 ) -> Option<AiModelEffort> {
     let mut raw = Obj::new();
-    raw.set("efforts", efforts.clone());
-    if let Some(default_effort) = default_effort {
-        raw.set("defaultEffort", default_effort.clone());
-    }
+    jset!(raw, "efforts" => efforts.clone(), ?"defaultEffort" => default_effort);
     ai_model_effort_of(Some(&JsonValue::Object(raw)))
 }
 
@@ -554,13 +549,7 @@ pub struct KeyModelListing {
 
 impl KeyModelListing {
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            (
-                "models",
-                JsonValue::Array(self.models.iter().map(|m| text(m.clone())).collect()),
-            ),
-            ("efforts", JsonValue::Object(self.efforts.clone())),
-        ])
+        jobj! { "models" => JsonValue::Array(self.models.iter().map(|m| text(m.clone())).collect()), "efforts" => JsonValue::Object(self.efforts.clone()) }
     }
 }
 
@@ -644,11 +633,7 @@ async fn list_inner(
 ) -> Result<Option<KeyModelListing>, JsError> {
     // the endpoint a chat with this key would use, stored base URL included
     let mut wanted = Obj::new();
-    wanted.set("apiKey", text(api_key));
-    wanted.set("model", text(""));
-    if let Some(base_url) = config.base_url.as_deref().filter(|b| !b.is_empty()) {
-        wanted.set("baseUrl", text(base_url));
-    }
+    jset!(wanted, "apiKey" => text(api_key), "model" => "", ?"baseUrl" => config.base_url.as_deref().filter(|b| !b.is_empty()));
     let endpoint = resolve_endpoint(provider, &JsonValue::Object(wanted))?;
     let base = endpoint.base_url.as_str();
     let mut listed = match endpoint.protocol {

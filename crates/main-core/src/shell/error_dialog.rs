@@ -22,13 +22,9 @@ pub enum ErrorValue {
     Other(Value),
 }
 
-/// the `options` literal: its keys in the order it writes them
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ErrorBoxOptions {
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub message: String,
-    pub detail: String,
+dto! {
+    /// the `options` literal: its keys in the order it writes them
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct ErrorBoxOptions { #[serde(rename = "type")] pub kind: &'static str, pub message: String, pub detail: String }
 }
 
 /// the box to show, and which overload of `showMessageBox` carries it
@@ -39,10 +35,9 @@ pub struct ErrorBox {
     pub over_parent: bool,
 }
 
-/// `let showing = false`
-#[derive(Debug, Default)]
-pub struct ErrorDialog {
-    showing: bool,
+dto! {
+    /// `let showing = false`
+    #[derive(Debug, Default)] pub struct ErrorDialog { showing: bool }
 }
 
 /// `String(err)` for a value that is not an `Error`

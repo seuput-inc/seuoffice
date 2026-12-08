@@ -34,50 +34,17 @@ pub const MAX_HISTORY: usize = 50;
 /// `MAX_AI_SNAPSHOTS`
 pub const MAX_AI_SNAPSHOTS: usize = 20;
 
+str_enum!(
 /// `OpLogEntry['source']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpSource {
-    Edit,
-    Batch,
-    Script,
-    Generate,
-    Reset,
-}
+    pub enum OpSource (as_str) { Edit => "edit", Batch => "batch", Script => "script", Generate => "generate", Reset => "reset" });
 
-impl OpSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            OpSource::Edit => "edit",
-            OpSource::Batch => "batch",
-            OpSource::Script => "script",
-            OpSource::Generate => "generate",
-            OpSource::Reset => "reset",
-        }
-    }
-}
-
-/// One record handed to `journalOps`: the op (opaque here) and its optional keys.
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpRecord<O> {
-    pub op: O,
-    pub slide_id: Option<String>,
-    pub created: Option<Vec<O>>,
-}
-
-/// One op of a journal entry: `{ op, slideId?, created? }`
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpEntry<O> {
-    pub op: O,
-    pub slide_id: Option<String>,
-    pub created: Option<Vec<O>>,
-}
-
-/// `OpLogEntry`
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpLogEntry<O> {
-    pub seq: u64,
-    pub source: OpSource,
-    pub ops: Vec<OpEntry<O>>,
+dto! {
+    /// One record handed to `journalOps`: the op (opaque here) and its optional keys.
+    #[derive(Debug, Clone, PartialEq)] pub struct OpRecord<O> { pub op: O, pub slide_id: Option<String>, pub created: Option<Vec<O>> }
+    /// One op of a journal entry: `{ op, slideId?, created? }`
+    #[derive(Debug, Clone, PartialEq)] pub struct OpEntry<O> { pub op: O, pub slide_id: Option<String>, pub created: Option<Vec<O>> }
+    /// `OpLogEntry`
+    #[derive(Debug, Clone, PartialEq)] pub struct OpLogEntry<O> { pub seq: u64, pub source: OpSource, pub ops: Vec<OpEntry<O>> }
 }
 
 /// The live deck a session's snapshots are taken from and handed back to.
@@ -91,12 +58,9 @@ pub trait Deck<S> {
     fn restore_snapshot(&mut self, fresh: S) -> Result<bool, Self::Error>;
 }
 
-/// `historyBatch`
-#[derive(Debug, Clone, PartialEq)]
-pub struct HistoryBatch<S> {
-    pub depth: u32,
-    pub undo_start: usize,
-    pub before: S,
+dto! {
+    /// `historyBatch`
+    #[derive(Debug, Clone, PartialEq)] pub struct HistoryBatch<S> { pub depth: u32, pub undo_start: usize, pub before: S }
 }
 
 /// What `setImmediate` would have been given.
@@ -108,10 +72,9 @@ pub enum Scheduled {
     DeckBroadcast,
 }
 
-/// The module's `nextAiSnapshotId`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionIds {
-    next_ai_snapshot_id: u64,
+dto! {
+    /// The module's `nextAiSnapshotId`.
+    #[derive(Debug, Clone, PartialEq)] pub struct SessionIds { next_ai_snapshot_id: u64 }
 }
 
 impl Default for SessionIds {
@@ -146,11 +109,9 @@ pub trait PartPath {
     fn part_path(&self) -> Option<&str>;
 }
 
-/// `SlideUpdate`: the slide order and the render slides that changed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SlideUpdate<R> {
-    pub order: Vec<String>,
-    pub slides: Vec<R>,
+dto! {
+    /// `SlideUpdate`: the slide order and the render slides that changed.
+    #[derive(Debug, Clone, PartialEq)] pub struct SlideUpdate<R> { pub order: Vec<String>, pub slides: Vec<R> }
 }
 
 /// What the `slides:deck-changed` flush comes to.
@@ -563,12 +524,10 @@ pub fn plan_deck_broadcast<R: PartPath + Clone>(
     }
 }
 
-/// A slide as `buildSlideUpdate` sees it: its part path, and whether any of
-/// its elements or decorations holds a slide-number field.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SlideRef {
-    pub path: String,
-    pub has_number: bool,
+dto! {
+    /// A slide as `buildSlideUpdate` sees it: its part path, and whether any of
+    /// its elements or decorations holds a slide-number field.
+    #[derive(Debug, Clone, PartialEq)] pub struct SlideRef { pub path: String, pub has_number: bool }
 }
 
 /// `buildSlideUpdate(session, before, changed)`: the new order and the
@@ -622,10 +581,9 @@ pub fn dialog_parent<'a, W>(focused: Option<&'a W>, shell_window: Option<&'a W>)
     focused.or(shell_window)
 }
 
-/// `fontMetrics`: lazily built, shared process-wide.
-#[derive(Debug, Default)]
-pub struct FontMetrics<T> {
-    metrics: Option<T>,
+dto! {
+    /// `fontMetrics`: lazily built, shared process-wide.
+    #[derive(Debug, Default)] pub struct FontMetrics<T> { metrics: Option<T> }
 }
 
 impl<T> FontMetrics<T> {
@@ -690,12 +648,9 @@ pub fn retint_svg_rules(
     })
 }
 
-/// What `archive.resolveSlideChain(path)` answers, as far as the module reads it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SlideChain {
-    pub layout_path: Option<String>,
-    pub master_path: Option<String>,
-    pub theme_path: Option<String>,
+dto! {
+    /// What `archive.resolveSlideChain(path)` answers, as far as the module reads it.
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct SlideChain { pub layout_path: Option<String>, pub master_path: Option<String>, pub theme_path: Option<String> }
 }
 
 /// The archive calls of the module: bytes are shared handles, so two reads of
@@ -796,28 +751,13 @@ fn mime_text(mime: &DisplayMime) -> String {
     }
 }
 
-struct MediaSource {
-    opened: u64,
-    bytes: Rc<Vec<u8>>,
-    media_ref: String,
-    slide_path: Option<String>,
-}
-
-/// `mediaSources`, `mediaUrls` and `byteVersions` with `nextByteVersion`.
-/// A deck (`opened`) is named by an id the caller chooses.
-#[derive(Default)]
-pub struct MediaRegistry {
-    sources: JsMap<MediaSource>,
-    urls: Vec<(u64, JsMap<String>)>,
-    versions: Vec<(Rc<Vec<u8>>, u64)>,
-    next_byte_version: u64,
-}
-
-/// What `readSlideMedia` answers.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SlideMedia {
-    pub body: Vec<u8>,
-    pub mime: String,
+dto! {
+    struct MediaSource { opened: u64, bytes: Rc<Vec<u8>>, media_ref: String, slide_path: Option<String> }
+    /// `mediaSources`, `mediaUrls` and `byteVersions` with `nextByteVersion`.
+    /// A deck (`opened`) is named by an id the caller chooses.
+    #[derive(Default)] pub struct MediaRegistry { sources: JsMap<MediaSource>, urls: Vec<(u64, JsMap<String>)>, versions: Vec<(Rc<Vec<u8>>, u64)>, next_byte_version: u64 }
+    /// What `readSlideMedia` answers.
+    #[derive(Debug, Clone, PartialEq)] pub struct SlideMedia { pub body: Vec<u8>, pub mime: String }
 }
 
 impl MediaRegistry {
@@ -973,11 +913,7 @@ mod history_failure_tests {
     use super::{Deck, Session};
     use std::cell::Cell;
 
-    struct FallibleDeck {
-        value: i32,
-        fail_snapshot: Cell<bool>,
-        fail_restore: bool,
-    }
+    dto! { struct FallibleDeck { value: i32, fail_snapshot: Cell<bool>, fail_restore: bool } }
     impl Deck<(i32, bool)> for FallibleDeck {
         type Error = &'static str;
         fn take_snapshot(&self, dirty: bool) -> Result<(i32, bool), Self::Error> {

@@ -33,22 +33,9 @@ impl Drop for SecretDigest {
     }
 }
 
-struct Encryptor {
-    cipher: String,
-    chaining: String,
-    hash: String,
-    salt: Vec<u8>,
-}
-
-struct Agile {
-    package: Encryptor,
-    package_block_size: usize,
-    password: Encryptor,
-    spin_count: u64,
-    key_bits: f64,
-    verifier_input: Vec<u8>,
-    verifier_value: Vec<u8>,
-    key_value: Vec<u8>,
+dto! {
+    struct Encryptor { cipher: String, chaining: String, hash: String, salt: Vec<u8> }
+    struct Agile { package: Encryptor, package_block_size: usize, password: Encryptor, spin_count: u64, key_bits: f64, verifier_input: Vec<u8>, verifier_value: Vec<u8>, key_value: Vec<u8> }
 }
 
 fn attributes(start: &BytesStart<'_>) -> Result<Attributes> {

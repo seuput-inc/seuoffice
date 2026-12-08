@@ -14,13 +14,9 @@ use crate::pdf::font_locate::{
     FontEnv, FontIndex, font_dirs, font_files, is_canonical_record, norm,
 };
 
-/// `extraDirs`, `dirsGeneration`, `index` and `appIndex` of `sfnt.ts`.
-pub struct FontScan {
-    env: FontEnv,
-    extra_dirs: Vec<String>,
-    generation: u64,
-    index: Option<FontIndex>,
-    app_index: Option<FontIndex>,
+dto! {
+    /// `extraDirs`, `dirsGeneration`, `index` and `appIndex` of `sfnt.ts`.
+    pub struct FontScan { env: FontEnv, extra_dirs: Vec<String>, generation: u64, index: Option<FontIndex>, app_index: Option<FontIndex> }
 }
 
 impl FontScan {

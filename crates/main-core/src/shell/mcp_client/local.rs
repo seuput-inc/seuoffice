@@ -78,6 +78,7 @@
 //! [`on_timeout`]: LocalMcpConnection::on_timeout
 //! [`RuntimeResolution`]: super::local_launch::RuntimeResolution
 
+use crate::common::JsonExt;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -94,7 +95,7 @@ use super::store::McpServerConfig;
 use crate::packages::agent_core::user_mcp_result::{
     MCP_RESULT_MAX_CHARS, ShapedMcpResult, shape_mcp_result,
 };
-use crate::packages::ai_provider::jsval::{object, text};
+use crate::packages::ai_provider::jsval::text;
 use crate::packages::ai_provider::subscription_process::{
     KillHost, KillTreeOptions, kill_process_tree,
 };
@@ -127,11 +128,9 @@ const EXIT_WAIT_MS: f64 = 5_000.0;
 /// Pages of a tool list read before giving up on a server that never ends it
 const MAX_LIST_PAGES: u32 = 100;
 
-/// `LocalMcpFailure`: why a server is not usable right now
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalMcpFailure {
-    StartFailed,
-    RuntimeMissing,
+plain_enum! {
+    /// `LocalMcpFailure`: why a server is not usable right now
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum LocalMcpFailure { StartFailed, RuntimeMissing, }
 }
 
 impl LocalMcpFailure {
@@ -150,11 +149,9 @@ impl LocalMcpFailure {
     }
 }
 
-/// `LocalLaunchProblem | 'did-not-start'`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalMcpProblem {
-    Launch(LocalLaunchProblem),
-    DidNotStart,
+dto! {
+    /// `LocalLaunchProblem | 'did-not-start'`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum LocalMcpProblem { Launch(LocalLaunchProblem), DidNotStart, }
 }
 
 impl LocalMcpProblem {
@@ -187,55 +184,29 @@ impl LocalMcpState {
     /// The state as the TypeScript's object, keys in its order
     pub fn to_json(&self) -> JsonValue {
         match self {
-            LocalMcpState::Idle => object(vec![("state", text("idle"))]),
-            LocalMcpState::Starting => object(vec![("state", text("starting"))]),
-            LocalMcpState::Running => object(vec![("state", text("running"))]),
-            LocalMcpState::ReviewRequired => object(vec![("state", text("review-required"))]),
+            LocalMcpState::Idle => jobj! { "state" => "idle" },
+            LocalMcpState::Starting => jobj! { "state" => "starting" },
+            LocalMcpState::Running => jobj! { "state" => "running" },
+            LocalMcpState::ReviewRequired => jobj! { "state" => "review-required" },
             LocalMcpState::Failed {
                 reason,
                 problem,
                 message,
-            } => object(vec![
-                ("state", text("failed")),
-                ("reason", text(reason.as_str())),
-                ("problem", text(problem.as_str())),
-                ("message", text(message.as_str())),
-            ]),
+            } => {
+                jobj! { "state" => "failed", "reason" => text(reason.as_str()), "problem" => text(problem.as_str()), "message" => text(message.as_str()) }
+            }
         }
     }
 }
 
+str_enum!(
 /// `LocalMcpErrorReason`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalMcpErrorReason {
-    Disabled,
-    ReviewRequired,
-    StartFailed,
-    RuntimeMissing,
-    Unreachable,
-    Timeout,
-}
+    pub enum LocalMcpErrorReason (as_str) { Disabled => "disabled", ReviewRequired => "review-required", StartFailed => "start-failed", RuntimeMissing => "runtime-missing", Unreachable => "unreachable", Timeout => "timeout" });
 
-impl LocalMcpErrorReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LocalMcpErrorReason::Disabled => "disabled",
-            LocalMcpErrorReason::ReviewRequired => "review-required",
-            LocalMcpErrorReason::StartFailed => "start-failed",
-            LocalMcpErrorReason::RuntimeMissing => "runtime-missing",
-            LocalMcpErrorReason::Unreachable => "unreachable",
-            LocalMcpErrorReason::Timeout => "timeout",
-        }
-    }
-}
-
-/// `LocalMcpError`: a failure to start or reach the server; its message names
-/// no secret
-#[derive(Debug, Clone, PartialEq)]
-pub struct LocalMcpError {
-    pub reason: LocalMcpErrorReason,
-    pub message: String,
-    pub problem: Option<LocalMcpProblem>,
+dto! {
+    /// `LocalMcpError`: a failure to start or reach the server; its message names
+    /// no secret
+    #[derive(Debug, Clone, PartialEq)] pub struct LocalMcpError { pub reason: LocalMcpErrorReason, pub message: String, pub problem: Option<LocalMcpProblem> }
 }
 
 impl LocalMcpError {
@@ -249,33 +220,16 @@ impl LocalMcpError {
 
     /// The error as a case writes it
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("error", text("LocalMcpError")),
-            ("reason", text(self.reason.as_str())),
-            ("message", text(self.message.as_str())),
-            (
-                "problem",
-                self.problem.map_or(JsonValue::Null, |p| text(p.as_str())),
-            ),
-        ])
+        jobj! { "error" => "LocalMcpError", "reason" => text(self.reason.as_str()), "message" => text(self.message.as_str()), "problem" => self.problem.map_or(JsonValue::Null, |p| text(p.as_str())) }
     }
 }
 
-/// What a call of the connection rejects with: the caller's own abort
-/// (`AbortError`, "The call was cancelled") or a [`LocalMcpError`]
-#[derive(Debug, Clone, PartialEq)]
-pub enum CallFailure {
-    Aborted,
-    Local(LocalMcpError),
-}
-
-/// Which method a call is
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallKind {
-    Ensure,
-    List,
-    Tool,
-    Stop,
+dto! {
+    /// What a call of the connection rejects with: the caller's own abort
+    /// (`AbortError`, "The call was cancelled") or a [`LocalMcpError`]
+    #[derive(Debug, Clone, PartialEq)] pub enum CallFailure { Aborted, Local(LocalMcpError), }
+    /// Which method a call is
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum CallKind { Ensure, List, Tool, Stop, }
 }
 
 /// What a call resolves with
@@ -393,12 +347,10 @@ pub struct LocalMcpOptions {
     pub app_aborted: bool,
 }
 
-/// `StderrTail`: lines of standard error, the last few only; a line never
-/// grows without bound
-struct StderrTail {
-    lines: Vec<String>,
-    partial: String,
-    max: usize,
+dto! {
+    /// `StderrTail`: lines of standard error, the last few only; a line never
+    /// grows without bound
+    struct StderrTail { lines: Vec<String>, partial: String, max: usize }
 }
 
 impl StderrTail {
@@ -476,10 +428,7 @@ struct ChildIo {
     buffer: ReadBuffer,
 }
 
-struct ChildSlot {
-    client: Client,
-    io: ChildIo,
-}
+dto! { struct ChildSlot { client: Client, io: ChildIo } }
 
 /// `endTree()`: end the process tree once
 fn end_tree(host: &mut dyn LocalMcpHost, io: &mut ChildIo) {
@@ -503,12 +452,10 @@ enum ClientEvent {
     ToolsChanged,
 }
 
-/// The host of one `Client` call: the child's pipe is written through the
-/// connection's host, what the client reports is collected in `events`
-struct ProcHost<'a> {
-    host: &'a mut dyn LocalMcpHost,
-    io: &'a mut ChildIo,
-    events: &'a mut Vec<ClientEvent>,
+dto! {
+    /// The host of one `Client` call: the child's pipe is written through the
+    /// connection's host, what the client reports is collected in `events`
+    struct ProcHost<'a> { host: &'a mut dyn LocalMcpHost, io: &'a mut ChildIo, events: &'a mut Vec<ClientEvent> }
 }
 
 impl FetchHost for ProcHost<'_> {}
@@ -586,25 +533,11 @@ impl ClientHost for ProcHost<'_> {
     }
 }
 
-/// what a request of the client stands for
-enum OpKind {
-    Connect(ChildId),
-    Page(CallId),
-    Tool(CallId),
-}
-
-/// what a call does once the server runs
-enum Work {
-    Ensure,
-    List {
-        cursor: Option<String>,
-        page: u32,
-        tools: Vec<ListedTool>,
-    },
-    Tool {
-        name: String,
-        args: JsonValue,
-    },
+dto! {
+    /// what a request of the client stands for
+    enum OpKind { Connect(ChildId), Page(CallId), Tool(CallId), }
+    /// what a call does once the server runs
+    enum Work { Ensure, List { cursor: Option<String>, page: u32, tools: Vec<ListedTool>, }, Tool { name: String, args: JsonValue, }, }
 }
 
 struct Call {
@@ -622,18 +555,11 @@ struct Call {
     child: Option<ChildId>,
 }
 
-/// an abort listener of the SDK, kept for the signal of `call`
-struct SignalRef {
-    call: CallId,
-    child: ChildId,
-    op: OpId,
-}
-
-/// why a call did not get its answer
-enum Failure {
-    Aborted,
-    Local(LocalMcpError),
-    Client(ClientError),
+dto! {
+    /// an abort listener of the SDK, kept for the signal of `call`
+    struct SignalRef { call: CallId, child: ChildId, op: OpId }
+    /// why a call did not get its answer
+    enum Failure { Aborted, Local(LocalMcpError), Client(ClientError), }
 }
 
 struct StartCtx {
@@ -659,11 +585,9 @@ enum ExitThen {
     },
 }
 
-/// `Promise.race([current.gone, timer])`: whichever comes first
-struct ExitWait {
-    child: ChildId,
-    timer: u64,
-    then: ExitThen,
+dto! {
+    /// `Promise.race([current.gone, timer])`: whichever comes first
+    struct ExitWait { child: ChildId, timer: u64, then: ExitThen }
 }
 
 /// one `stop()` under way
@@ -741,10 +665,7 @@ impl LocalMcpConnection {
         LocalMcpConnection {
             server_id: initial.id.clone(),
             server: initial,
-            client_info: object(vec![
-                ("name", text(options.client_name.as_str())),
-                ("version", text(options.client_version.as_str())),
-            ]),
+            client_info: jobj! { "name" => text(options.client_name.as_str()), "version" => text(options.client_version.as_str()) },
             registry: options.registry,
             base_env: options.base_env,
             system_env: options.system_env,
@@ -1358,10 +1279,9 @@ impl LocalMcpConnection {
                 self.request_page(host, id, child);
                 return;
             }
-            Work::Tool { name, args } => object(vec![
-                ("name", text(name.as_str())),
-                ("arguments", args.clone()),
-            ]),
+            Work::Tool { name, args } => {
+                jobj! { "name" => text(name.as_str()), "arguments" => args.clone() }
+            }
         };
         let op = self.new_op(OpKind::Tool(id));
         let options = self.request_options(has_signal);
@@ -1392,10 +1312,7 @@ impl LocalMcpConnection {
         let Work::List { cursor, .. } = &call.work else {
             return;
         };
-        let mut params = JsObject::new();
-        if let Some(cursor) = cursor.as_deref().filter(|c| !c.is_empty()) {
-            params.set("cursor", text(cursor));
-        }
+        let params = jobj! { #obj ?"cursor" => cursor.as_deref().filter(|c| !c.is_empty()) };
         let params = JsonValue::Object(params);
         let has_signal = call.has_signal;
         let op = self.new_op(OpKind::Page(id));
@@ -2033,14 +1950,8 @@ fn listed_tools(result: &JsonValue) -> Vec<ListedTool> {
     tools
         .iter()
         .map(|tool| {
-            let name = match tool.get("name").as_deref() {
-                Some(JsonValue::String(name)) => name.clone(),
-                _ => String::new(),
-            };
-            let description = match tool.get("description").as_deref() {
-                Some(JsonValue::String(description)) => Some(description.clone()),
-                _ => None,
-            };
+            let name = tool.str_field("name").unwrap_or_default().to_owned();
+            let description = tool.str_field("description").map(str::to_owned);
             ListedTool {
                 name,
                 description,
@@ -2134,25 +2045,18 @@ pub fn conn_outcome(kind: CallKind, outcome: Result<CallOutcome, CallFailure>) -
     }
 }
 
-/// a call whose start waits for the next step, in case its signal is announced aborted
-enum Deferred {
-    Ensure(CallId),
-    List(CallId),
-    Tool(CallId, String, JsonValue),
-}
-
-/// The hub's `LocalConnection` over a [`LocalMcpConnection`] and its host.
-/// Every operation's `AbortSignal` is [`CallSignal::Live`]; a signal the hub
-/// announces aborted right after the start (`abort(op)` before anything else)
-/// is [`CallSignal::Aborted`]: the start of an operation waits for the next
-/// method or event so that this order is the TypeScript's (nothing starts
-/// under an aborted signal). The connection reports state changes and tool
-/// changes to the host under `conn` (the listener number); the host routes
-/// them to `McpHub::on_local_state_changed` / `on_tools_changed`.
-pub struct LocalMcpAdapter<'h> {
-    conn: LocalMcpConnection,
-    host: Rc<RefCell<dyn LocalMcpHost + 'h>>,
-    deferred: Option<Deferred>,
+dto! {
+    /// a call whose start waits for the next step, in case its signal is announced aborted
+    enum Deferred { Ensure(CallId), List(CallId), Tool(CallId, String, JsonValue), }
+    /// The hub's `LocalConnection` over a [`LocalMcpConnection`] and its host.
+    /// Every operation's `AbortSignal` is [`CallSignal::Live`]; a signal the hub
+    /// announces aborted right after the start (`abort(op)` before anything else)
+    /// is [`CallSignal::Aborted`]: the start of an operation waits for the next
+    /// method or event so that this order is the TypeScript's (nothing starts
+    /// under an aborted signal). The connection reports state changes and tool
+    /// changes to the host under `conn` (the listener number); the host routes
+    /// them to `McpHub::on_local_state_changed` / `on_tools_changed`.
+    pub struct LocalMcpAdapter<'h> { conn: LocalMcpConnection, host: Rc<RefCell<dyn LocalMcpHost + 'h>>, deferred: Option<Deferred> }
 }
 
 impl<'h> LocalMcpAdapter<'h> {

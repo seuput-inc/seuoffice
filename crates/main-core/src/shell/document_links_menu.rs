@@ -9,12 +9,9 @@ use serde::Serialize;
 
 use crate::shell::document_links::{DocumentLinkMenuModel, LinkMenuEntry};
 
-/// `DocumentLinkMenuLabels`
-#[derive(Debug, Clone, PartialEq)]
-pub struct DocumentLinkMenuLabels {
-    pub make: String,
-    pub sources: String,
-    pub derived: String,
+dto! {
+    /// `DocumentLinkMenuLabels`
+    #[derive(Debug, Clone, PartialEq)] pub struct DocumentLinkMenuLabels { pub make: String, pub sources: String, pub derived: String }
 }
 
 /// `onMake` and `onOpen` of `DocumentLinkMenuInput`
@@ -23,11 +20,9 @@ pub trait DocumentLinkMenuHandlers {
     fn on_open(&mut self, path: &str);
 }
 
-/// what an item's `click` does
-#[derive(Debug, Clone, PartialEq)]
-pub enum MenuClick {
-    Make,
-    Open(String),
+dto! {
+    /// what an item's `click` does
+    #[derive(Debug, Clone, PartialEq)] pub enum MenuClick { Make, Open(String), }
 }
 
 impl MenuClick {
@@ -39,26 +34,10 @@ impl MenuClick {
     }
 }
 
-/// `MenuItemConstructorOptions`, the keys these entries use, in the order any
-/// of the entries writes them.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct MenuItem {
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub item_type: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sublabel: Option<String>,
-    #[serde(rename = "toolTip", skip_serializing_if = "Option::is_none")]
-    pub tool_tip: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub submenu: Option<Vec<MenuItem>>,
-    #[serde(skip)]
-    pub click: Option<MenuClick>,
+dto! {
+    /// `MenuItemConstructorOptions`, the keys these entries use, in the order any
+    /// of the entries writes them.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct MenuItem { #[serde(rename = "type", skip_serializing_if = "Option::is_none")] pub item_type: Option<&'static str>, #[serde(skip_serializing_if = "Option::is_none")] pub id: Option<&'static str>, #[serde(skip_serializing_if = "Option::is_none")] pub label: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub sublabel: Option<String>, #[serde(rename = "toolTip", skip_serializing_if = "Option::is_none")] pub tool_tip: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub enabled: Option<bool>, #[serde(skip_serializing_if = "Option::is_none")] pub submenu: Option<Vec<MenuItem>>, #[serde(skip)] pub click: Option<MenuClick> }
 }
 
 impl MenuItem {

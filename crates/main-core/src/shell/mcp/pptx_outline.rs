@@ -18,20 +18,11 @@
 
 use jscompat::{JsObject, JsonValue, js_regex, json_parse, trim};
 
-use super::tools::session_tools::js_object;
-
-/// `PptxSourceFormat`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PptxSourceFormat {
-    Markdown,
-    Json,
-}
-
-/// `OutlineParagraph['bullet']`: char = `•` bullet, number = `1.` bullet
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutlineBullet {
-    Char,
-    Number,
+dto! {
+    /// `PptxSourceFormat`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum PptxSourceFormat { Markdown, Json, }
+    /// `OutlineParagraph['bullet']`: char = `•` bullet, number = `1.` bullet
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum OutlineBullet { Char, Number, }
 }
 
 /// `OutlineParagraph`
@@ -57,11 +48,9 @@ impl OutlineParagraph {
     }
 }
 
-/// `OutlineSlide`
-#[derive(Debug, Clone, PartialEq)]
-pub struct OutlineSlide {
-    pub title: Option<String>,
-    pub paragraphs: Vec<OutlineParagraph>,
+dto! {
+    /// `OutlineSlide`
+    #[derive(Debug, Clone, PartialEq)] pub struct OutlineSlide { pub title: Option<String>, pub paragraphs: Vec<OutlineParagraph> }
 }
 
 /// standard 16:9 title placeholder in document-space EMU (matches createBlankPptx): x, y, cx, cy
@@ -273,17 +262,12 @@ fn text(value: &str) -> JsonValue {
 
 /// `{ x, y, cx, cy }`
 fn offset(box_: [f64; 4]) -> JsonValue {
-    js_object(vec![
-        ("x", num(box_[0])),
-        ("y", num(box_[1])),
-        ("cx", num(box_[2])),
-        ("cy", num(box_[3])),
-    ])
+    jobj! { "x" => num(box_[0]), "y" => num(box_[1]), "cx" => num(box_[2]), "cy" => num(box_[3]) }
 }
 
 /// `{ slide: n }`
 fn slide_target(slide: usize) -> JsonValue {
-    js_object(vec![("slide", num(slide as f64))])
+    jobj! { "slide" => num(slide as f64) }
 }
 
 /// `outlineToOps(slides)`: map parsed slides to one flat op sequence.
@@ -306,22 +290,12 @@ pub fn outline_to_ops(slides: &[OutlineSlide]) -> Result<Vec<JsonValue>, String>
     }
     let mut ops: Vec<JsonValue> = Vec::new();
     for index in 1..slides.len() {
-        ops.push(js_object(vec![
-            ("op", text("addBlankSlide")),
-            ("target", slide_target(index - 1)),
-        ]));
+        ops.push(jobj! { "op" => "addBlankSlide", "target" => slide_target(index - 1) });
     }
     for (index, slide) in slides.iter().enumerate() {
         if let Some(title) = slide.title.as_deref().filter(|title| !title.is_empty()) {
-            let run = js_object(vec![
-                ("text", text(title)),
-                ("bold", JsonValue::Bool(true)),
-                ("fontSize", num(36.0)),
-            ]);
-            let paragraph = js_object(vec![
-                ("runs", JsonValue::Array(vec![run])),
-                ("align", text("left")),
-            ]);
+            let run = jobj! { "text" => text(title), "bold" => true, "fontSize" => num(36.0) };
+            let paragraph = jobj! { "runs" => JsonValue::Array(vec![run]), "align" => "left" };
             ops.push(textbox(index, TITLE, vec![paragraph]));
         }
         if !slide.paragraphs.is_empty() {
@@ -334,24 +308,12 @@ pub fn outline_to_ops(slides: &[OutlineSlide]) -> Result<Vec<JsonValue>, String>
 
 /// an `addElement` textbox op
 fn textbox(slide: usize, box_: [f64; 4], paragraphs: Vec<JsonValue>) -> JsonValue {
-    js_object(vec![
-        ("op", text("addElement")),
-        ("target", slide_target(slide)),
-        ("kind", text("textbox")),
-        ("offset", offset(box_)),
-        ("paragraphs", JsonValue::Array(paragraphs)),
-        ("bodyPr", js_object(vec![("autoFit", text("shrink"))])),
-    ])
+    jobj! { "op" => "addElement", "target" => slide_target(slide), "kind" => "textbox", "offset" => offset(box_), "paragraphs" => JsonValue::Array(paragraphs), "bodyPr" => jobj! { "autoFit" => "shrink" } }
 }
 
 /// `bodyParagraph(p)`
 fn body_paragraph(p: &OutlineParagraph) -> JsonValue {
-    let mut run = JsObject::new();
-    run.set("text", text(&p.text));
-    run.set("fontSize", num(20.0));
-    if p.bold == Some(true) {
-        run.set("bold", JsonValue::Bool(true));
-    }
+    let run = jobj! { #obj "text" => text(&p.text), "fontSize" => num(20.0), if p.bold == Some(true) => "bold" => true };
     let runs = JsonValue::Array(vec![JsonValue::Object(run)]);
     let mut out = JsObject::new();
     out.set("runs", runs);
@@ -365,17 +327,13 @@ fn body_paragraph(p: &OutlineParagraph) -> JsonValue {
     out.set(
         "bullet",
         match bullet {
-            OutlineBullet::Number => js_object(vec![
-                ("type", text("number")),
-                ("numType", text("arabicPeriod")),
-            ]),
+            OutlineBullet::Number => jobj! { "type" => "number", "numType" => "arabicPeriod" },
             OutlineBullet::Char => {
-                js_object(vec![("type", text("char")), ("char", text("\u{2022}"))])
+                jobj! { "type" => "char", "char" => "\u{2022}" }
             }
         },
     );
-    out.set("marL", num(BULLET_STEP * (level + 1.0)));
-    out.set("indent", num(-BULLET_STEP));
+    jset!(out, "marL" => num(BULLET_STEP * (level + 1.0)), "indent" => num(-BULLET_STEP));
     if level != 0.0 {
         out.set("level", num(level));
     }

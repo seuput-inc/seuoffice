@@ -7,7 +7,7 @@
 //! reads as absent here, where the TypeScript would throw a `TypeError`; no
 //! caller holds such a value (the settings pass `normalizeAiSettings`).
 
-use super::jsval::{object, prop, prop2, str_trim, text, value_key};
+use super::jsval::{prop, prop2, str_trim, text, value_key};
 use super::providers::{AI_PROVIDERS, AI_SUBSCRIPTION_PROVIDERS, is_subscription_cli};
 use jscompat::JsonValue;
 
@@ -37,11 +37,9 @@ impl AiProviderChoice {
     /// The object the TypeScript builds, its keys in the order it writes them.
     pub fn to_json(&self) -> JsonValue {
         match self {
-            AiProviderChoice::Connected { provider, metered } => object(vec![
-                ("connected", JsonValue::Bool(true)),
-                ("provider", text(provider.as_str())),
-                ("metered", JsonValue::Bool(*metered)),
-            ]),
+            AiProviderChoice::Connected { provider, metered } => {
+                jobj! { "connected" => true, "provider" => text(provider.as_str()), "metered" => *metered }
+            }
             AiProviderChoice::NotConnected {
                 selection,
                 provider,
@@ -49,23 +47,7 @@ impl AiProviderChoice {
                 error_kind,
                 detail,
             } => {
-                let mut entries = vec![
-                    ("connected", JsonValue::Bool(false)),
-                    ("selection", text(selection.as_str())),
-                ];
-                if let Some(p) = provider {
-                    entries.push(("provider", text(p.as_str())));
-                }
-                if let Some(r) = reason {
-                    entries.push(("reason", text(*r)));
-                }
-                if let Some(k) = error_kind {
-                    entries.push(("errorKind", text(*k)));
-                }
-                if let Some(d) = detail {
-                    entries.push(("detail", d.clone()));
-                }
-                object(entries)
+                jobj! { "connected" => false, "selection" => text(selection.as_str()), ?"provider" => provider, ?"reason" => reason, ?"errorKind" => error_kind, ?"detail" => detail }
             }
         }
     }
@@ -86,11 +68,9 @@ pub fn subscription_off_in(settings: &JsonValue, provider: Option<&JsonValue>) -
         )
 }
 
-/// `'subscription' | 'metered' | null`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubscriptionConnection {
-    Subscription,
-    Metered,
+dto! {
+    /// `'subscription' | 'metered' | null`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum SubscriptionConnection { Subscription, Metered, }
 }
 
 /// `subscriptionConnection(settings, status)`: how a subscription provider

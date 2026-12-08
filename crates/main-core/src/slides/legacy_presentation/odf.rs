@@ -5,11 +5,7 @@ use super::{
 use ooxml_pkg::jszip::{CappedReadError, SelectiveArchive, SelectiveEntry};
 
 const PART_LIMIT: usize = 64 * 1024 * 1024;
-pub(super) struct Odf<'a> {
-    pub content: Vec<XNode>,
-    pub styles: Option<Vec<XNode>>,
-    archive: SelectiveArchive<'a>,
-}
+dto! { pub(super) struct Odf<'a> { pub content: Vec<XNode>, pub styles: Option<Vec<XNode>>, archive: SelectiveArchive<'a> } }
 fn xml_part(entry: &SelectiveEntry<'_>) -> Result<String, String> {
     let bytes = entry
         .read_capped(PART_LIMIT)

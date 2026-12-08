@@ -21,14 +21,10 @@ const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
-/// An attribute of the tree parse5 builds: `namespace` is empty where parse5
-/// has none.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Attr {
-    pub namespace: String,
-    pub prefix: Option<String>,
-    pub name: String,
-    pub value: String,
+dto! {
+    /// An attribute of the tree parse5 builds: `namespace` is empty where parse5
+    /// has none.
+    #[derive(Debug, Clone, PartialEq)] pub struct Attr { pub namespace: String, pub prefix: Option<String>, pub name: String, pub value: String }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,12 +39,7 @@ pub struct Element {
     pub content: Option<Vec<Node>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Node {
-    Text(String),
-    Comment(String),
-    Element(Element),
-}
+plain_enum! { #[derive(Debug, Clone, PartialEq)] pub enum Node { Text(String), Comment(String), Element(Element), } }
 
 /// `parseFragment(html)`: the children of the fragment.
 pub fn parse_fragment(html: &str) -> Vec<Node> {

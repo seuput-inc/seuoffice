@@ -10,7 +10,7 @@
 
 use jscompat::JsonValue;
 
-use super::jsval::{Obj, js_string_checked, object, text, without};
+use super::jsval::{Obj, js_string_checked, text, without};
 use super::task::JsError;
 
 /// `GEMINI_SCHEMA_KEYS`: fields the Gemini `Schema` proto knows; anything
@@ -43,13 +43,11 @@ const GEMINI_SCHEMA_KEYS: [&str; 22] = [
 /// `MAX_DEPTH`: recursion guard for pathological `$ref` cycles.
 const MAX_DEPTH: usize = 32;
 
-/// Where `resolveRef` stands: on a value of the schema, or on
-/// `Object.prototype`, which `'__proto__' in node` reaches and which has no
-/// enumerable key.
-#[derive(Clone, Copy)]
-enum Node<'a> {
-    Value(&'a JsonValue),
-    ObjectPrototype,
+plain_enum! {
+    /// Where `resolveRef` stands: on a value of the schema, or on
+    /// `Object.prototype`, which `'__proto__' in node` reaches and which has no
+    /// enumerable key.
+    #[derive(Clone, Copy)] enum Node<'a> { Value(&'a JsonValue), ObjectPrototype, }
 }
 
 /// `resolveRef(root, ref)`: a local JSON pointer (`#/definitions/x`,
@@ -151,7 +149,7 @@ fn convert(
                     JsonValue::Array(
                         non_null
                             .iter()
-                            .map(|t| object(vec![("type", text(*t))]))
+                            .map(|t| jobj! { "type" => text(*t) })
                             .collect(),
                     ),
                 );
@@ -215,7 +213,7 @@ fn convert(
                         ref_stack,
                     )?));
                 }
-                object(vec![("anyOf", JsonValue::Array(any_of))])
+                jobj! { "anyOf" => JsonValue::Array(any_of) }
             }
             single => JsonValue::Object(convert(Some(single), root, depth + 1, ref_stack)?),
         };
@@ -223,7 +221,7 @@ fn convert(
     } else if matches!(out.get("type"), Some(JsonValue::String(t)) if t == "array") {
         // The proto has no optional-`items` array; the API refuses the whole
         // request without one. Fill in the schema it documents as accepting.
-        out.set("items", object(vec![("type", text("object"))]));
+        out.set("items", jobj! { "type" => "object" });
     }
     let any_of = match out.get("anyOf") {
         Some(JsonValue::Array(alternatives)) => {

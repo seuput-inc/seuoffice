@@ -29,11 +29,9 @@ pub type Rect = [f64; 4];
 /// tolerance only absorbs float32 round-trips.
 pub const MATCH_TOL: f64 = 2.0;
 
-/// `PageObj`, as far as the module reads it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PageObj {
-    pub index: i32,
-    pub kind: i32,
+dto! {
+    /// `PageObj`, as far as the module reads it.
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct PageObj { pub index: i32, pub kind: i32 }
 }
 
 /// `ImageObj`: an image object, page-owned or drawn inside a Form XObject
@@ -168,13 +166,10 @@ pub fn unpremultiply_bgra(mut bgra: Vec<u8>) -> Vec<u8> {
     bgra
 }
 
-/// What `decodeImage` answers: a PNG/JPEG as straight-alpha BGRA (PDFium
-/// splits alpha into a soft mask itself).
-#[derive(Debug, Clone, PartialEq)]
-pub struct DecodedImage {
-    pub width: f64,
-    pub height: f64,
-    pub bgra: Vec<u8>,
+dto! {
+    /// What `decodeImage` answers: a PNG/JPEG as straight-alpha BGRA (PDFium
+    /// splits alpha into a soft mask itself).
+    #[derive(Debug, Clone, PartialEq)] pub struct DecodedImage { pub width: f64, pub height: f64, pub bgra: Vec<u8> }
 }
 
 /// `decodeImage(b64)` after `nativeImage.createFromBuffer`: `is_empty` is
@@ -218,27 +213,13 @@ pub struct ImageEditInput {
     pub rotate: Option<f64>,
 }
 
-/// `ImageEditFailure`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SkippedImageEdit {
-    pub edit_index: usize,
-    pub page_index: f64,
-    pub reason: String,
-}
-
-/// What `applyImageEdits` leaves for the caller: save when `changed`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImageEditsOutcome {
-    pub changed: bool,
-    pub skipped: Vec<SkippedImageEdit>,
-}
-
-/// `PageImageRef`
-#[derive(Debug, Clone, PartialEq)]
-pub struct PageImageRef {
-    pub page_index: i32,
-    pub rect: Rect,
-    pub above_text: bool,
+dto! {
+    /// `ImageEditFailure`
+    #[derive(Debug, Clone, PartialEq)] pub struct SkippedImageEdit { pub edit_index: usize, pub page_index: f64, pub reason: String }
+    /// What `applyImageEdits` leaves for the caller: save when `changed`.
+    #[derive(Debug, Clone, PartialEq)] pub struct ImageEditsOutcome { pub changed: bool, pub skipped: Vec<SkippedImageEdit> }
+    /// `PageImageRef`
+    #[derive(Debug, Clone, PartialEq)] pub struct PageImageRef { pub page_index: i32, pub rect: Rect, pub above_text: bool }
 }
 
 /// The PDFium calls the module makes, at the grain of the TypeScript. A page
@@ -281,10 +262,9 @@ pub trait ImagePdf {
     fn replace_bitmap(&mut self, page: u32, obj: u32, edit: &ImageEditInput) -> Result<(), String>;
 }
 
-/// `resolveImage` guard: the lazily loaded exclusivity census of a document.
-struct Guard {
-    tree_loaded: bool,
-    page_index: f64,
+dto! {
+    /// `resolveImage` guard: the lazily loaded exclusivity census of a document.
+    struct Guard { tree_loaded: bool, page_index: f64 }
 }
 
 /// `formExclusivity(bytes)` for one guarded lookup.

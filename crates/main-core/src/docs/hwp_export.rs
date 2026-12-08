@@ -10,60 +10,23 @@ use jscompat::number_to_string;
 use super::hwp_export_strings::hwp_export_i18n;
 use crate::packages::i18n::Lang;
 
+str_enum!(
 /// `HwpFormat`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HwpFormat {
-    Hwp,
-    Hwpx,
-}
+    pub enum HwpFormat (as_str) { Hwp => "hwp", Hwpx => "hwpx" });
 
-impl HwpFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HwpFormat::Hwp => "hwp",
-            HwpFormat::Hwpx => "hwpx",
-        }
-    }
-}
-
-/// `Loss`: what a conversion left out or changed. `count` is a double.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Loss {
-    pub feature: String,
-    pub kind: String,
-    pub count: f64,
-}
-
-/// `HwpConversion`
-#[derive(Debug, Clone, PartialEq)]
-pub struct HwpConversion {
-    pub bytes: Vec<u8>,
-    pub losses: Vec<Loss>,
-}
-
-/// `HwpExportJob`
-#[derive(Debug, Clone, PartialEq)]
-pub struct HwpExportJob {
-    pub docx: Vec<u8>,
-    pub format: HwpFormat,
-    pub wasm_path: String,
-}
-
-/// `HwpExportReply`
-#[derive(Debug, Clone, PartialEq)]
-pub enum HwpExportReply {
-    Ok { bytes: Vec<u8>, losses: Vec<Loss> },
-    Failed { code: String, error: String },
-}
-
-/// What a thrown value is to the flow: a refusal of the package
-/// (`HwpExportFailure`, with its code), an `Error`, or another value
-/// (`String(err)`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum HwpError {
-    Failure { code: String, message: String },
-    Error(String),
-    Other(String),
+dto! {
+    /// `Loss`: what a conversion left out or changed. `count` is a double.
+    #[derive(Debug, Clone, PartialEq)] pub struct Loss { pub feature: String, pub kind: String, pub count: f64 }
+    /// `HwpConversion`
+    #[derive(Debug, Clone, PartialEq)] pub struct HwpConversion { pub bytes: Vec<u8>, pub losses: Vec<Loss> }
+    /// `HwpExportJob`
+    #[derive(Debug, Clone, PartialEq)] pub struct HwpExportJob { pub docx: Vec<u8>, pub format: HwpFormat, pub wasm_path: String }
+    /// `HwpExportReply`
+    #[derive(Debug, Clone, PartialEq)] pub enum HwpExportReply { Ok { bytes: Vec<u8>, losses: Vec<Loss> }, Failed { code: String, error: String }, }
+    /// What a thrown value is to the flow: a refusal of the package
+    /// (`HwpExportFailure`, with its code), an `Error`, or another value
+    /// (`String(err)`).
+    #[derive(Debug, Clone, PartialEq)] pub enum HwpError { Failure { code: String, message: String }, Error(String), Other(String), }
 }
 
 impl HwpError {
@@ -76,12 +39,9 @@ impl HwpError {
     }
 }
 
-/// An event of the worker the handlers of `convertInWorker` listen to.
-#[derive(Debug, Clone, PartialEq)]
-pub enum WorkerEvent {
-    Message(HwpExportReply),
-    Error(String),
-    Exit(f64),
+dto! {
+    /// An event of the worker the handlers of `convertInWorker` listen to.
+    #[derive(Debug, Clone, PartialEq)] pub enum WorkerEvent { Message(HwpExportReply), Error(String), Exit(f64), }
 }
 
 /// `WorkerLike`
@@ -123,18 +83,9 @@ pub fn convert_in_worker<W: HwpWorker>(
     outcome
 }
 
-/// `HwpExportOutcome`
-#[derive(Debug, Clone, PartialEq)]
-pub enum HwpExportOutcome {
-    Ok {
-        path: String,
-    },
-    Canceled,
-    Failed {
-        code: String,
-        error: String,
-        path: Option<String>,
-    },
+dto! {
+    /// `HwpExportOutcome`
+    #[derive(Debug, Clone, PartialEq)] pub enum HwpExportOutcome { Ok { path: String, }, Canceled, Failed { code: String, error: String, path: Option<String>, }, }
 }
 
 /// `HwpExportSteps`

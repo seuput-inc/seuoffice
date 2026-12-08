@@ -26,10 +26,9 @@ pub fn normalize_source_text(runs: &[InlineRun]) -> String {
     trim(&collapsed).to_owned()
 }
 
-/// the fields of a `TextUnit` that `translationBlockKeys` reads
-pub struct KeyUnit<'a> {
-    pub runs: &'a [InlineRun],
-    pub page_fingerprint: &'a str,
+dto! {
+    /// the fields of a `TextUnit` that `translationBlockKeys` reads
+    pub struct KeyUnit<'a> { pub runs: &'a [InlineRun], pub page_fingerprint: &'a str }
 }
 
 /// `translationBlockKeys(units)`: one key per unit, in the given (reading) order

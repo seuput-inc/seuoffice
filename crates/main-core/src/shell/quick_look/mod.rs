@@ -22,39 +22,9 @@ pub use parse::{
     parse_slides_from_text,
 };
 
+str_enum!(
 /// `QuickLookFamily`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    Docx,
-    Xlsx,
-    Pptx,
-    Pdf,
-    Hwp,
-    Xmind,
-    Md,
-    Html,
-    Image,
-    Text,
-    Unsupported,
-}
-
-impl Family {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Family::Docx => "docx",
-            Family::Xlsx => "xlsx",
-            Family::Pptx => "pptx",
-            Family::Pdf => "pdf",
-            Family::Hwp => "hwp",
-            Family::Xmind => "xmind",
-            Family::Md => "md",
-            Family::Html => "html",
-            Family::Image => "image",
-            Family::Text => "text",
-            Family::Unsupported => "unsupported",
-        }
-    }
-}
+    pub enum Family (as_str) { Docx => "docx", Xlsx => "xlsx", Pptx => "pptx", Pdf => "pdf", Hwp => "hwp", Xmind => "xmind", Md => "md", Html => "html", Image => "image", Text => "text", Unsupported => "unsupported" });
 
 /// `FAMILY_BY_EXT[ext]` of an extension already cleaned
 fn family_by_ext(ext: &str) -> Option<Family> {
@@ -94,87 +64,28 @@ pub fn is_quick_look_supported_path(file_path: &str) -> bool {
     family_by_ext(&base[dot + 1..].to_lowercase()).is_some()
 }
 
+str_enum!(
 /// `QuickLookErrorCode`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorCode {
-    Missing,
-    Encrypted,
-    Unsupported,
-    Unreadable,
+    pub enum ErrorCode (as_str) { Missing => "missing", Encrypted => "encrypted", Unsupported => "unsupported", Unreadable => "unreadable" });
+
+dto! {
+    /// `QuickLookSheet`
+    #[derive(Debug, Clone, PartialEq)] pub struct Sheet { pub name: String, pub rows: Vec<Vec<String>>, pub truncated_rows: bool, pub truncated_cols: bool }
+    /// `QuickLookSlide`
+    #[derive(Debug, Clone, PartialEq)] pub struct Slide { pub number: f64, pub title: String, pub bullets: Vec<String>, pub notes: Vec<String> }
 }
 
-impl ErrorCode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ErrorCode::Missing => "missing",
-            ErrorCode::Encrypted => "encrypted",
-            ErrorCode::Unsupported => "unsupported",
-            ErrorCode::Unreadable => "unreadable",
-        }
-    }
-}
-
-/// `QuickLookSheet`
-#[derive(Debug, Clone, PartialEq)]
-pub struct Sheet {
-    pub name: String,
-    pub rows: Vec<Vec<String>>,
-    pub truncated_rows: bool,
-    pub truncated_cols: bool,
-}
-
-/// `QuickLookSlide`
-#[derive(Debug, Clone, PartialEq)]
-pub struct Slide {
-    pub number: f64,
-    pub title: String,
-    pub bullets: Vec<String>,
-    pub notes: Vec<String>,
-}
-
+str_enum!(
 /// `QuickLookDocBlock['kind']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockKind {
-    Heading,
-    Paragraph,
-    Bullet,
-    Table,
-    Code,
-}
+    pub enum BlockKind (as_str) { Heading => "heading", Paragraph => "paragraph", Bullet => "bullet", Table => "table", Code => "code" });
 
-impl BlockKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BlockKind::Heading => "heading",
-            BlockKind::Paragraph => "paragraph",
-            BlockKind::Bullet => "bullet",
-            BlockKind::Table => "table",
-            BlockKind::Code => "code",
-        }
-    }
-}
-
-/// `QuickLookDocBlock`
-#[derive(Debug, Clone, PartialEq)]
-pub struct DocBlock {
-    pub kind: BlockKind,
-    pub level: Option<u32>,
-    pub text: Option<String>,
-    pub rows: Option<Vec<Vec<String>>>,
-}
-
-/// `QuickLookMindmapNode`
-#[derive(Debug, Clone, PartialEq)]
-pub struct MindmapNode {
-    pub depth: u32,
-    pub text: String,
-}
-
-/// `QuickLookMindmapSheet`
-#[derive(Debug, Clone, PartialEq)]
-pub struct MindmapSheet {
-    pub title: String,
-    pub nodes: Vec<MindmapNode>,
+dto! {
+    /// `QuickLookDocBlock`
+    #[derive(Debug, Clone, PartialEq)] pub struct DocBlock { pub kind: BlockKind, pub level: Option<u32>, pub text: Option<String>, pub rows: Option<Vec<Vec<String>>> }
+    /// `QuickLookMindmapNode`
+    #[derive(Debug, Clone, PartialEq)] pub struct MindmapNode { pub depth: u32, pub text: String }
+    /// `QuickLookMindmapSheet`
+    #[derive(Debug, Clone, PartialEq)] pub struct MindmapSheet { pub title: String, pub nodes: Vec<MindmapNode> }
 }
 
 /// `QuickLookPayload`; [`QuickLookPayload::to_json`] writes the keys in the
@@ -235,23 +146,13 @@ impl DocBlock {
 
 impl Sheet {
     pub fn to_json(&self) -> Value {
-        let mut o = Map::new();
-        o.insert("name".into(), self.name.clone().into());
-        o.insert("rows".into(), rows_json(&self.rows));
-        o.insert("truncatedRows".into(), self.truncated_rows.into());
-        o.insert("truncatedCols".into(), self.truncated_cols.into());
-        Value::Object(o)
+        sobj! { "name" => &self.name, "rows" => rows_json(&self.rows), "truncatedRows" => self.truncated_rows, "truncatedCols" => self.truncated_cols }
     }
 }
 
 impl Slide {
     pub fn to_json(&self) -> Value {
-        let mut o = Map::new();
-        o.insert("number".into(), number(self.number));
-        o.insert("title".into(), self.title.clone().into());
-        o.insert("bullets".into(), strings_json(&self.bullets));
-        o.insert("notes".into(), strings_json(&self.notes));
-        Value::Object(o)
+        sobj! { "number" => number(self.number), "title" => &self.title, "bullets" => strings_json(&self.bullets), "notes" => strings_json(&self.notes) }
     }
 }
 
@@ -261,29 +162,17 @@ impl MindmapSheet {
             .nodes
             .iter()
             .map(|node| {
-                let mut o = Map::new();
-                o.insert("depth".into(), node.depth.into());
-                o.insert("text".into(), node.text.clone().into());
-                Value::Object(o)
+                sobj! { "depth" => node.depth, "text" => &node.text }
             })
             .collect();
-        let mut o = Map::new();
-        o.insert("title".into(), self.title.clone().into());
-        o.insert("nodes".into(), Value::Array(nodes));
-        Value::Object(o)
+        sobj! { "title" => &self.title, "nodes" => Value::Array(nodes) }
     }
 }
 
 impl QuickLookPayload {
     pub fn to_json(&self) -> Value {
         let mut o = Map::new();
-        o.insert("ok".into(), self.ok.into());
-        o.insert("path".into(), self.path.clone().into());
-        o.insert("name".into(), self.name.clone().into());
-        o.insert("ext".into(), self.ext.clone().into());
-        o.insert("family".into(), self.family.as_str().into());
-        o.insert("sizeBytes".into(), number(self.size_bytes));
-        o.insert("mtimeMs".into(), number(self.mtime_ms));
+        sset!(o, "ok" => self.ok, "path" => &self.path, "name" => &self.name, "ext" => &self.ext, "family" => self.family.as_str(), "sizeBytes" => number(self.size_bytes), "mtimeMs" => number(self.mtime_ms));
         if let Some(url) = &self.thumbnail_data_url {
             o.insert("thumbnailDataUrl".into(), url.clone().into());
         }

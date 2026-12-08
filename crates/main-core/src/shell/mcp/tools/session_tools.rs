@@ -32,10 +32,9 @@ use crate::packages::i18n::PRODUCT_NAME;
 use crate::packages::zod::z;
 use crate::shell::mcp::mcp_server::{HostCall, McpToolDefinition, Settled, ToolHandler, ToolStep};
 
-/// `options` of a [`resolve_target_call`]: `{ focus?: boolean }`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ResolveOptions {
-    pub focus: Option<bool>,
+dto! {
+    /// `options` of a [`resolve_target_call`]: `{ focus?: boolean }`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)] pub struct ResolveOptions { pub focus: Option<bool> }
 }
 
 /// `TargetResolver`: resolve a document reference (tab id, or path) to the
@@ -63,10 +62,7 @@ pub fn resolve_target_call(
         JsonValue::String(family.as_str().to_owned()),
     ];
     if let Some(options) = options {
-        let mut entries = JsObject::new();
-        if let Some(focus) = options.focus {
-            entries.set("focus", JsonValue::Bool(focus));
-        }
+        let entries = jobj! { #obj ?"focus" => options.focus };
         args.push(JsonValue::Object(entries));
     }
     HostCall {
@@ -91,19 +87,13 @@ pub trait FamilyDriver {
     fn save(&self, wc_id: i64, path: &str, overwrite: bool) -> HostCall;
 }
 
-/// `ActiveSession`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActiveSession {
-    pub family: SessionFamily,
-    pub wc_id: i64,
-}
-
-/// `SessionHost`: the one active session, shared between the generic
-/// lifecycle tools and the per-family content tools. Created per server so
-/// tests and restarts start clean.
-#[derive(Debug, Default)]
-pub struct SessionHost {
-    active: Option<ActiveSession>,
+dto! {
+    /// `ActiveSession`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct ActiveSession { pub family: SessionFamily, pub wc_id: i64 }
+    /// `SessionHost`: the one active session, shared between the generic
+    /// lifecycle tools and the per-family content tools. Created per server so
+    /// tests and restarts start clean.
+    #[derive(Debug, Default)] pub struct SessionHost { active: Option<ActiveSession> }
 }
 
 /// The session host as the tool factories take it.
@@ -313,10 +303,9 @@ pub fn create_session_tools<'h>(
              Then add content with that family's tools (docs: insert_content / replace_blocks / apply_ops; slides: apply_slide_ops; sheets: apply_sheet_ops) and finish with save_session. \
              One session is active at a time — a new create_session replaces it. The user watches each step in the app."
         ),
-        input_schema: Some(z::shape(vec![(
-            "family",
-            z::enum_(&families).describe("which editor to open"),
-        )])),
+        input_schema: Some(
+            zshape! { "family" => z::enum_(&families).describe("which editor to open") },
+        ),
         handler: Box::new(move |args: JsonValue| {
             let family_arg = args.get("family");
             let driver = match family_arg.as_deref() {
@@ -338,18 +327,12 @@ pub fn create_session_tools<'h>(
                     Err(message) => return ToolStep::Done(Err(message)),
                 };
                 host.borrow_mut().begin(family, wc_id);
-                ToolStep::Done(Ok(Some(js_object(vec![
-                    ("ok", JsonValue::Bool(true)),
-                    ("family", JsonValue::String(family.as_str().to_owned())),
-                    ("sessionId", JsonValue::Number(wc_id as f64)),
-                    (
-                        "message",
-                        JsonValue::String(format!(
-                            "A new empty {} is open in {PRODUCT_NAME}. Add content, then call save_session.",
-                            family_label(family.editor())
-                        )),
-                    ),
-                ]))))
+                ToolStep::Done(Ok(Some(
+                    jobj! { "ok" => true, "family" => JsonValue::String(family.as_str().to_owned()), "sessionId" => wc_id as f64, "message" => JsonValue::String(format!(
+                        "A new empty {} is open in {PRODUCT_NAME}. Add content, then call save_session.",
+                        family_label(family.editor())
+                    )) },
+                )))
             })
         }),
     };
@@ -365,15 +348,9 @@ pub fn create_session_tools<'h>(
             "the output step."
         )
         .to_owned(),
-        input_schema: Some(z::shape(vec![
-            ("path", z::string().describe("absolute output path for the file")),
-            (
-                "overwrite",
-                z::boolean()
+        input_schema: Some(zshape! { "path" => z::string().describe("absolute output path for the file"), "overwrite" => z::boolean()
                     .optional()
-                    .describe("allow replacing an existing file at `path`; default false"),
-            ),
-        ])),
+                    .describe("allow replacing an existing file at `path`; default false") }),
         handler: Box::new(move |args: JsonValue| {
             // everything before `await driver.save(..)` runs without the host
             let prepared = (|| {
@@ -520,14 +497,13 @@ pub fn spread(target: &mut JsObject<JsonValue>, source: &JsonValue) {
     }
 }
 
-/// An object literal under construction, `{ a: x, b: y, ...detail }`, whose
-/// own values may be `undefined` (`None`): such a key holds its place in the
-/// key order (a later spread of the same key fills it where it is) and is left
-/// out of the JSON [`ObjectDraft::finish`] writes, as `JSON.stringify` leaves
-/// it out.
-#[derive(Default)]
-pub struct ObjectDraft {
-    entries: JsObject<Option<JsonValue>>,
+dto! {
+    /// An object literal under construction, `{ a: x, b: y, ...detail }`, whose
+    /// own values may be `undefined` (`None`): such a key holds its place in the
+    /// key order (a later spread of the same key fills it where it is) and is left
+    /// out of the JSON [`ObjectDraft::finish`] writes, as `JSON.stringify` leaves
+    /// it out.
+    #[derive(Default)] pub struct ObjectDraft { entries: JsObject<Option<JsonValue>> }
 }
 
 impl ObjectDraft {

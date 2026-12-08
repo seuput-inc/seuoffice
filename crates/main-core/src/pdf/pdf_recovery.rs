@@ -38,25 +38,9 @@ use crate::packages::electron_utils::recovery_store::{
 };
 use crate::shell::recent_files::StatInfo;
 
+str_enum!(
 /// `PdfRecoveryWriteResult`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PdfRecoveryWriteResult {
-    Written,
-    Superseded,
-    Skipped,
-    Failed,
-}
-
-impl PdfRecoveryWriteResult {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PdfRecoveryWriteResult::Written => "written",
-            PdfRecoveryWriteResult::Superseded => "superseded",
-            PdfRecoveryWriteResult::Skipped => "skipped",
-            PdfRecoveryWriteResult::Failed => "failed",
-        }
-    }
-}
+    pub enum PdfRecoveryWriteResult (as_str) { Written => "written", Superseded => "superseded", Skipped => "skipped", Failed => "failed" });
 
 /// a working file older than this, in the working folder, belongs to no open tab
 pub const PDF_RECOVERY_WORK_FILE_MAX_AGE_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
@@ -116,25 +100,11 @@ pub trait PdfRecoveryDeps {
     fn warn(&self, message: &str, detail: &str);
 }
 
-/// `openUntitled`'s request
-#[derive(Debug, Clone, PartialEq)]
-pub struct PdfOpenUntitledRequest {
-    pub copy: RecoveryIdentity,
-    pub title: String,
-    pub save_as_default_path: Option<String>,
-}
-
-#[derive(Clone)]
-struct Restored {
-    path: String,
-    bytes: Rc<Vec<u8>>,
-}
-
-struct UntitledDoc {
-    path: String,
-    identity: RecoveryIdentity,
-    title: String,
-    save_as_default_path: Option<String>,
+dto! {
+    /// `openUntitled`'s request
+    #[derive(Debug, Clone, PartialEq)] pub struct PdfOpenUntitledRequest { pub copy: RecoveryIdentity, pub title: String, pub save_as_default_path: Option<String> }
+    #[derive(Clone)] struct Restored { path: String, bytes: Rc<Vec<u8>> }
+    struct UntitledDoc { path: String, identity: RecoveryIdentity, title: String, save_as_default_path: Option<String> }
 }
 
 struct ViewRecovery {
@@ -190,18 +160,17 @@ fn rm_force(path: &str) -> Result<(), NodeError> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(node_error(&error, "lstat", path)),
-        Ok(meta) if meta.is_dir() => Err(NodeError {
-            code: Some("ERR_FS_EISDIR"),
-            message: format!("Path is a directory: rm returned EISDIR (is a directory) {path}"),
-        }),
+        Ok(meta) if meta.is_dir() => Err(NodeError::with_code(
+            "ERR_FS_EISDIR",
+            format!("Path is a directory: rm returned EISDIR (is a directory) {path}"),
+        )),
         Ok(_) => fs::remove_file(path).map_err(|error| node_error(&error, "unlink", path)),
     }
 }
 
-/// `createPdfRecovery(deps)`
-pub struct PdfRecovery<D: PdfRecoveryDeps> {
-    deps: D,
-    views: RefCell<JsMap<View>>,
+dto! {
+    /// `createPdfRecovery(deps)`
+    pub struct PdfRecovery<D: PdfRecoveryDeps> { deps: D, views: RefCell<JsMap<View>> }
 }
 
 impl<D: PdfRecoveryDeps> PdfRecovery<D> {

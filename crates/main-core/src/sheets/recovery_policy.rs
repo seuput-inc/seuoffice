@@ -82,21 +82,11 @@ pub fn session_recovery_identity(session: &RecoverySessionShape) -> Option<Recov
     }))
 }
 
-/// what decides whether an opened file is a CSV or converted session
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ConvertedOpenShape {
-    pub csv_source_path: Option<String>,
-    pub suggest_save_as: Option<String>,
-    pub unsaved_new: Option<bool>,
-    pub password: Option<String>,
-    pub recovery_identity: Option<RecoveryIdentity>,
-}
-
-/// what [`converted_session_recovery`] answers
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConvertedRecovery {
-    pub recovery_identity: RecoveryUntitledIdentity,
-    pub recovery_original_path: String,
+dto! {
+    /// what decides whether an opened file is a CSV or converted session
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct ConvertedOpenShape { pub csv_source_path: Option<String>, pub suggest_save_as: Option<String>, pub unsaved_new: Option<bool>, pub password: Option<String>, pub recovery_identity: Option<RecoveryIdentity> }
+    /// what [`converted_session_recovery`] answers
+    #[derive(Debug, Clone, PartialEq)] pub struct ConvertedRecovery { pub recovery_identity: RecoveryUntitledIdentity, pub recovery_original_path: String }
 }
 
 /// The recovery copy a CSV or converted (.xls/.tsv) session keeps: an

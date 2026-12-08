@@ -45,6 +45,7 @@
 //! TypeScript; there is no Rust Ajv, so it is behind
 //! [`ClientHost::compile_output_schema`] and [`ClientHost::validate_output`].
 
+use crate::common::JsonExt;
 use std::collections::VecDeque;
 
 use jscompat::{JsObject, JsonValue, json_stringify};
@@ -141,21 +142,11 @@ pub mod net {
         }
     }
 
-    /// `RequestInit.redirect`
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Redirect {
-        Follow,
-        Manual,
-        Error,
-    }
-
-    /// the `RequestInit` fields the SDK sets (a signal is the host's business)
-    #[derive(Debug, Clone, Default, PartialEq)]
-    pub struct FetchInit {
-        pub method: Option<String>,
-        pub headers: Option<Headers>,
-        pub body: Option<String>,
-        pub redirect: Option<Redirect>,
+    dto! {
+        /// `RequestInit.redirect`
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum Redirect { Follow, Manual, Error, }
+        /// the `RequestInit` fields the SDK sets (a signal is the host's business)
+        #[derive(Debug, Clone, Default, PartialEq)] pub struct FetchInit { pub method: Option<String>, pub headers: Option<Headers>, pub body: Option<String>, pub redirect: Option<Redirect> }
     }
 
     /// what `fetch` rejects with
@@ -619,18 +610,12 @@ impl AbortReason {
     }
 }
 
-/// An `AbortSignal` handed to an operation: `aborted` is its reason when it
-/// is already aborted. A later abort is [`Client::on_abort`].
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Signal {
-    pub aborted: Option<AbortReason>,
-}
-
-/// `RequestOptions`: `timeout` (ms, 60 000 when `None`) and `signal`
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RequestOptions {
-    pub timeout: Option<f64>,
-    pub signal: Option<Signal>,
+dto! {
+    /// An `AbortSignal` handed to an operation: `aborted` is its reason when it
+    /// is already aborted. A later abort is [`Client::on_abort`].
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct Signal { pub aborted: Option<AbortReason> }
+    /// `RequestOptions`: `timeout` (ms, 60 000 when `None`) and `signal`
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct RequestOptions { pub timeout: Option<f64>, pub signal: Option<Signal> }
 }
 
 /// How an operation settled.
@@ -781,12 +766,11 @@ pub trait Transport {
     }
 }
 
-/// A transport whose bytes the caller moves: [`ClientHost::write`] sends,
-/// and the events of the pipe come in through [`Client::on_message`] and its
-/// siblings.
-#[derive(Debug, Default)]
-pub struct ExternalTransport {
-    events: VecDeque<TransportEvent>,
+dto! {
+    /// A transport whose bytes the caller moves: [`ClientHost::write`] sends,
+    /// and the events of the pipe come in through [`Client::on_message`] and its
+    /// siblings.
+    #[derive(Debug, Default)] pub struct ExternalTransport { events: VecDeque<TransportEvent> }
 }
 
 impl ExternalTransport {
@@ -841,15 +825,10 @@ struct Pending {
     orphan: bool,
 }
 
-struct ConnectCtx {
-    op: OpId,
-    options: RequestOptions,
-}
-
-/// why a request is cancelled
-enum CancelReason {
-    Timeout(f64),
-    Abort(AbortReason),
+dto! {
+    struct ConnectCtx { op: OpId, options: RequestOptions }
+    /// why a request is cancelled
+    enum CancelReason { Timeout(f64), Abort(AbortReason), }
 }
 
 /// `Client`
@@ -878,14 +857,6 @@ pub struct Client {
     output_validators: Vec<(String, u64)>,
     known_task_tools: Vec<String>,
     required_task_tools: Vec<String>,
-}
-
-fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
-    let mut out = JsObject::new();
-    for (key, value) in entries {
-        out.set(key, value);
-    }
-    JsonValue::Object(out)
 }
 
 fn text(value: &str) -> JsonValue {
@@ -1115,11 +1086,7 @@ impl Client {
             host.settle(op, Ok(Settled::Connected));
             return;
         }
-        let params = object(vec![
-            ("protocolVersion", text(LATEST_PROTOCOL_VERSION)),
-            ("capabilities", self.capabilities.clone()),
-            ("clientInfo", self.client_info.clone()),
-        ]);
+        let params = jobj! { "protocolVersion" => text(LATEST_PROTOCOL_VERSION), "capabilities" => self.capabilities.clone(), "clientInfo" => self.client_info.clone() };
         self.request(
             host,
             op,
@@ -1132,10 +1099,10 @@ impl Client {
 
     /// the `initialize` result arrived and parsed
     fn after_initialize(&mut self, host: &mut dyn ClientHost, op: OpId, result: JsonValue) {
-        let version = match result.get("protocolVersion").as_deref() {
-            Some(JsonValue::String(version)) => version.clone(),
-            _ => String::new(),
-        };
+        let version = result
+            .str_field("protocolVersion")
+            .unwrap_or_default()
+            .to_owned();
         if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version.as_str()) {
             let error = ClientError::plain(&format!(
                 "Server's protocol version is not supported: {version}"
@@ -1148,10 +1115,7 @@ impl Client {
         if let Some(transport) = self.transport.as_mut() {
             transport.set_protocol_version(&version);
         }
-        self.instructions = match result.get("instructions").as_deref() {
-            Some(JsonValue::String(text)) => Some(text.clone()),
-            _ => None,
-        };
+        self.instructions = result.str_field("instructions").map(str::to_owned);
         match self.notification(host, "notifications/initialized", None) {
             Ok(()) => host.settle(op, Ok(Settled::Connected)),
             Err(error) => self.reject(host, op, &Kind::Initialize, error),
@@ -1177,10 +1141,7 @@ impl Client {
         params: JsonValue,
         options: &RequestOptions,
     ) {
-        let name = match params.get("name").as_deref() {
-            Some(JsonValue::String(name)) => Some(name.clone()),
-            _ => None,
-        };
+        let name = params.str_field("name").map(str::to_owned);
         if let Some(name) = &name
             && self.required_task_tools.contains(name)
         {
@@ -1223,10 +1184,7 @@ impl Client {
             _ => Vec::new(),
         };
         for tool in &tools {
-            let name = match tool.get("name").as_deref() {
-                Some(JsonValue::String(name)) => name.clone(),
-                _ => String::new(),
-            };
+            let name = tool.str_field("name").unwrap_or_default().to_owned();
             if let Some(schema) = tool.get("outputSchema")
                 && schema.truthy()
             {
@@ -1450,10 +1408,7 @@ impl Client {
         if let Some(error) = response.get("error") {
             let code = jscompat::to_primitive(error.get("code").as_deref())
                 .map_or(f64::NAN, |code| code.to_number());
-            let message = match error.get("message").as_deref() {
-                Some(JsonValue::String(message)) => message.clone(),
-                _ => String::new(),
-            };
+            let message = error.str_field("message").unwrap_or_default().to_owned();
             let data = error.get("data").map(|data| data.into_owned());
             let failure = ClientError::Mcp(mcp_error_from(code, &message, data));
             self.reject(host, entry.op, &entry.kind, failure);
@@ -1479,10 +1434,7 @@ impl Client {
     fn on_request(&mut self, host: &mut dyn ClientHost, request: JsonValue) {
         let id = request.get("id").map(|id| id.into_owned());
         let id = id.unwrap_or(JsonValue::Null);
-        let method = match request.get("method").as_deref() {
-            Some(JsonValue::String(method)) => method.clone(),
-            _ => String::new(),
-        };
+        let method = request.str_field("method").unwrap_or_default().to_owned();
         let outcome = if method == "ping" {
             match schema::safe_parse(&schema::ping_request(), &request) {
                 Ok(_) => HandlerOutcome::Result(Some(JsonValue::Object(JsObject::new()))),
@@ -1520,7 +1472,7 @@ impl Client {
         let response = match outcome {
             HandlerOutcome::Result(result) => match result {
                 Some(result) => types::result_response(id, result),
-                None => object(vec![("jsonrpc", text("2.0")), ("id", id)]),
+                None => jobj! { "jsonrpc" => "2.0", "id" => id },
             },
             HandlerOutcome::Error(error) => {
                 let code = match error.code {
@@ -1557,10 +1509,10 @@ impl Client {
 
     /// `_onnotification(notification)`
     fn on_notification(&mut self, host: &mut dyn ClientHost, notification: JsonValue) {
-        let method = match notification.get("method").as_deref() {
-            Some(JsonValue::String(method)) => method.clone(),
-            _ => String::new(),
-        };
+        let method = notification
+            .str_field("method")
+            .unwrap_or_default()
+            .to_owned();
         let handler = match method.as_str() {
             "notifications/cancelled" => Some(schema::cancelled_notification()),
             "notifications/progress" => Some(schema::progress_notification()),
@@ -1639,7 +1591,7 @@ impl Client {
             .map(|index| self.pending.remove(index));
         let (error, reason_text) = match reason {
             CancelReason::Timeout(timeout) => {
-                let data = object(vec![("timeout", JsonValue::Number(timeout))]);
+                let data = jobj! { "timeout" => timeout };
                 let error =
                     McpError::new(error_code::REQUEST_TIMEOUT, "Request timed out", Some(data));
                 let reason_text = format!("McpError: {}", error.message);
@@ -1662,15 +1614,8 @@ impl Client {
         // rejection (and the close and abort that follow it)
         let deferred = send_cancel && self.transport.as_ref().is_some_and(|t| t.defers_send());
         let cancelled = send_cancel.then(|| {
-            let params = object(vec![
-                ("requestId", JsonValue::Number(id as f64)),
-                ("reason", JsonValue::String(reason_text)),
-            ]);
-            object(vec![
-                ("jsonrpc", text("2.0")),
-                ("method", text("notifications/cancelled")),
-                ("params", params),
-            ])
+            let params = jobj! { "requestId" => id as f64, "reason" => reason_text };
+            jobj! { "jsonrpc" => "2.0", "method" => "notifications/cancelled", "params" => params }
         });
         let mut sent = None;
         if let Some(cancelled) = &cancelled
@@ -1813,7 +1758,7 @@ fn mcp_error_from(code: f64, message: &str, data: Option<JsonValue>) -> McpError
         && let Some(elicitations) = data.get("elicitations")
         && elicitations.truthy()
     {
-        let only = object(vec![("elicitations", elicitations.into_owned())]);
+        let only = jobj! { "elicitations" => elicitations.into_owned() };
         return McpError::new(code, message, Some(only));
     }
     McpError::new(code, message, data)

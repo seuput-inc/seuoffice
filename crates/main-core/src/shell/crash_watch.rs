@@ -26,35 +26,9 @@ use crate::shell::renderer_disposal::{Failure, RendererDisposal};
 /// `CrashMemory`: the memory figures an entry may carry, in the order they were set
 pub type CrashMemory = JsObject<JsonValue>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CrashStringKey {
-    CrashTitle,
-    CrashBody,
-    CrashReopen,
-    CrashReload,
-    CrashClose,
-    CrashLater,
-}
+str_enum!(pub enum CrashStringKey (as_str) { CrashTitle => "crashTitle", CrashBody => "crashBody", CrashReopen => "crashReopen", CrashReload => "crashReload", CrashClose => "crashClose", CrashLater => "crashLater" });
 
-impl CrashStringKey {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CrashStringKey::CrashTitle => "crashTitle",
-            CrashStringKey::CrashBody => "crashBody",
-            CrashStringKey::CrashReopen => "crashReopen",
-            CrashStringKey::CrashReload => "crashReload",
-            CrashStringKey::CrashClose => "crashClose",
-            CrashStringKey::CrashLater => "crashLater",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CrashedDocument {
-    pub kind: String,
-    pub title: String,
-    pub file_path: Option<String>,
-}
+dto! { #[derive(Debug, Clone, PartialEq)] pub struct CrashedDocument { pub kind: String, pub title: String, pub file_path: Option<String> } }
 
 /// the part of a `WebContents` the watch reads
 pub trait CrashContents {
@@ -101,28 +75,13 @@ pub trait CrashWatchHost {
     fn warn_unhandled_rejection(&self, error: &str);
 }
 
-/// `RenderProcessGoneDetails`: the fields the watch reads
-#[derive(Debug, Clone, PartialEq)]
-pub struct RenderGone {
-    pub reason: String,
-    pub exit_code: f64,
-}
-
-/// the details of `child-process-gone`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChildGone {
-    pub reason: String,
-    pub exit_code: f64,
-    pub kind: String,
-}
-
-/// what a gone renderer's prompt does when the user presses its first button
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CrashAction {
-    Reload,
-    Reopen,
-    ReopenUntitled,
-    Close,
+dto! {
+    /// `RenderProcessGoneDetails`: the fields the watch reads
+    #[derive(Debug, Clone, PartialEq)] pub struct RenderGone { pub reason: String, pub exit_code: f64 }
+    /// the details of `child-process-gone`
+    #[derive(Debug, Clone, PartialEq)] pub struct ChildGone { pub reason: String, pub exit_code: f64, pub kind: String }
+    /// what a gone renderer's prompt does when the user presses its first button
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum CrashAction { Reload, Reopen, ReopenUntitled, Close, }
 }
 
 /// the box of `promptForCrashedDocument`, and what it was built from
@@ -146,11 +105,7 @@ pub enum CrashWatchError {
     Rejected(Failure),
 }
 
-impl From<InvalidTimeValue> for CrashWatchError {
-    fn from(e: InvalidTimeValue) -> Self {
-        CrashWatchError::InvalidTime(e)
-    }
-}
+impl_from_err!(InvalidTimeValue => CrashWatchError : |e| CrashWatchError::InvalidTime(e));
 
 /// `shouldPromptForGoneRenderer`: the app's own kills do not warrant telling the user
 pub fn should_prompt_for_gone_renderer(reason: &str) -> bool {
@@ -245,13 +200,9 @@ pub fn is_heap_short(heap_mb: f64, heap_limit_mb: f64) -> bool {
     heap_limit_mb > 0.0 && heap_mb > heap_limit_mb * HEAP_SHORT_SHARE
 }
 
-/// `MemoryProbe`: the cheap figures each sample looks at
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MemoryProbe {
-    pub free_mb: f64,
-    pub total_mb: f64,
-    pub heap_mb: f64,
-    pub heap_limit_mb: f64,
+dto! {
+    /// `MemoryProbe`: the cheap figures each sample looks at
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct MemoryProbe { pub free_mb: f64, pub total_mb: f64, pub heap_mb: f64, pub heap_limit_mb: f64 }
 }
 
 impl MemoryProbe {
@@ -293,12 +244,9 @@ pub trait LowMemoryHost {
     fn clock_ms(&self) -> f64;
 }
 
-/// `startLowMemoryWatch`: the state of its timer's callback
-#[derive(Debug)]
-pub struct LowMemoryWatch {
-    cooldown_ms: f64,
-    last_at: f64,
-    sample_ms: f64,
+dto! {
+    /// `startLowMemoryWatch`: the state of its timer's callback
+    #[derive(Debug)] pub struct LowMemoryWatch { cooldown_ms: f64, last_at: f64, sample_ms: f64 }
 }
 
 impl LowMemoryWatch {
@@ -344,10 +292,9 @@ impl LowMemoryWatch {
     }
 }
 
-/// `startCrashWatch`: the `prompting` set and the options
-pub struct CrashWatch<H: CrashWatchHost> {
-    host: H,
-    prompting: HashSet<i64>,
+dto! {
+    /// `startCrashWatch`: the `prompting` set and the options
+    pub struct CrashWatch<H: CrashWatchHost> { host: H, prompting: HashSet<i64> }
 }
 
 impl<H: CrashWatchHost> CrashWatch<H> {

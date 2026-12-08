@@ -5,38 +5,12 @@ use jscompat::js_regex;
 use jscompat::node_path::host::extname;
 use serde::Serialize;
 
-/// `DocumentTabKind` of `apps/shell/src/shared/tabs-api.ts`, written as its string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DocumentTabKind {
-    Docs,
-    Sheets,
-    Slides,
-    Pdf,
-    Markdown,
-    Html,
-    Mindmap,
-    Hwp,
-    Epub,
-    Diagram,
+plain_enum! {
+    /// `DocumentTabKind` of `apps/shell/src/shared/tabs-api.ts`, written as its string.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum DocumentTabKind { Docs, Sheets, Slides, Pdf, Markdown, Html, Mindmap, Hwp, Epub, Diagram, }
 }
 
-impl DocumentTabKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DocumentTabKind::Docs => "docs",
-            DocumentTabKind::Sheets => "sheets",
-            DocumentTabKind::Slides => "slides",
-            DocumentTabKind::Pdf => "pdf",
-            DocumentTabKind::Markdown => "markdown",
-            DocumentTabKind::Html => "html",
-            DocumentTabKind::Mindmap => "mindmap",
-            DocumentTabKind::Hwp => "hwp",
-            DocumentTabKind::Epub => "epub",
-            DocumentTabKind::Diagram => "diagram",
-        }
-    }
-}
+impl_str_enum!(as_str DocumentTabKind { Docs => "docs", Sheets => "sheets", Slides => "slides", Pdf => "pdf", Markdown => "markdown", Html => "html", Mindmap => "mindmap", Hwp => "hwp", Epub => "epub", Diagram => "diagram" });
 
 // shared by the open route, the open-dialog filter and the rename gate so they cannot drift
 pub fn docx_re() -> &'static JsRegex {

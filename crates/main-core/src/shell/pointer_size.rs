@@ -67,10 +67,9 @@ pub fn apply_pointer_size_to(contents: &dyn StyleTarget, px: u32) {
     contents.execute_javascript(&pointer_size_script(px));
 }
 
-/// `let current: number | null = null`
-#[derive(Debug, Default)]
-pub struct PointerSize {
-    current: Option<u32>,
+dto! {
+    /// `let current: number | null = null`
+    #[derive(Debug, Default)] pub struct PointerSize { current: Option<u32> }
 }
 
 impl PointerSize {

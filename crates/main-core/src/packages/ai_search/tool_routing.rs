@@ -12,9 +12,7 @@
 use crate::packages::ai_provider::image_backend::{
     AiImageBackend, ImageBackendState, resolve_image_backend,
 };
-use crate::packages::ai_provider::jsval::{
-    Obj, as_str, object, prop, prop2, spread, str_trim, text,
-};
+use crate::packages::ai_provider::jsval::{Obj, as_str, prop, prop2, spread, str_trim, text};
 use crate::packages::ai_provider::media::{MediaCapability, get_media_provider_meta};
 use crate::packages::ai_provider::media_active::active_media_config;
 use crate::packages::ai_provider::provider_selection::{
@@ -25,11 +23,9 @@ use crate::packages::ai_provider::registry_vision::{model_lacks_vision, provider
 use crate::packages::ai_provider::subscription_contract::off_subscription_status;
 use jscompat::JsonValue;
 
-/// `AiToolCallPath`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AiToolCallPath {
-    Screen,
-    Headless,
+plain_enum! {
+    /// `AiToolCallPath`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum AiToolCallPath { Screen, Headless, }
 }
 
 /// `AiToolCallContext`: who is asking
@@ -152,11 +148,9 @@ pub fn image_generation_unavailable_message(
     )
 }
 
-/// `AiKeyMediaRoute`: `{ kind: 'key', provider, config }`
-#[derive(Debug, Clone, PartialEq)]
-pub struct AiKeyMediaRoute {
-    pub provider: &'static str,
-    pub config: JsonValue,
+dto! {
+    /// `AiKeyMediaRoute`: `{ kind: 'key', provider, config }`
+    #[derive(Debug, Clone, PartialEq)] pub struct AiKeyMediaRoute { pub provider: &'static str, pub config: JsonValue }
 }
 
 /// `AiImageAnalysisRoute`
@@ -179,11 +173,9 @@ impl AiImageAnalysisRoute {
     pub fn to_json(&self) -> JsonValue {
         match self {
             AiImageAnalysisRoute::Key(route) => route.to_json(),
-            AiImageAnalysisRoute::Chat { provider, billing } => object(vec![
-                ("kind", text("chat")),
-                ("provider", text(provider.as_str())),
-                ("billing", text(*billing)),
-            ]),
+            AiImageAnalysisRoute::Chat { provider, billing } => {
+                jobj! { "kind" => "chat", "provider" => text(provider.as_str()), "billing" => text(*billing) }
+            }
             AiImageAnalysisRoute::None { message } => none_json(message),
         }
     }
@@ -191,23 +183,17 @@ impl AiImageAnalysisRoute {
 
 impl AiKeyMediaRoute {
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("kind", text("key")),
-            ("provider", text(self.provider)),
-            ("config", self.config.clone()),
-        ])
+        jobj! { "kind" => "key", "provider" => text(self.provider), "config" => self.config.clone() }
     }
 }
 
 fn none_json(message: &str) -> JsonValue {
-    object(vec![("kind", text("none")), ("message", text(message))])
+    jobj! { "kind" => "none", "message" => text(message) }
 }
 
-/// `AiVideoAnalysisRoute`
-#[derive(Debug, Clone, PartialEq)]
-pub enum AiVideoAnalysisRoute {
-    Key(AiKeyMediaRoute),
-    None { message: String },
+dto! {
+    /// `AiVideoAnalysisRoute`
+    #[derive(Debug, Clone, PartialEq)] pub enum AiVideoAnalysisRoute { Key(AiKeyMediaRoute), None { message: String }, }
 }
 
 impl AiVideoAnalysisRoute {

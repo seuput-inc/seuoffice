@@ -11,18 +11,10 @@ use crate::node_fs::code_of;
 /// data-folder file holding the last installer start
 pub const INSTALL_ATTEMPT_FILE: &str = "update-install-attempt.json";
 
-/// `InstallAttempt`; the fields serialize in the order of the TypeScript
-/// literals that write it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct InstallAttempt {
-    pub version: String,
-    #[serde(rename = "fromVersion")]
-    pub from_version: String,
-    pub visible: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tries: Option<JsNum>,
-    #[serde(rename = "startedAt", skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<String>,
+dto! {
+    /// `InstallAttempt`; the fields serialize in the order of the TypeScript
+    /// literals that write it.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct InstallAttempt { pub version: String, #[serde(rename = "fromVersion")] pub from_version: String, pub visible: bool, #[serde(skip_serializing_if = "Option::is_none")] pub tries: Option<JsNum>, #[serde(rename = "startedAt", skip_serializing_if = "Option::is_none")] pub started_at: Option<String> }
 }
 
 /// `isInstallAttempt`

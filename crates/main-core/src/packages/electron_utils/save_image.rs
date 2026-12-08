@@ -35,14 +35,9 @@ fn ext_by_mime(key: &str) -> &'static str {
     }
 }
 
-/// `SaveImageResult`
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct SaveImageResult {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+dto! {
+    /// `SaveImageResult`
+    #[derive(Debug, Clone, PartialEq, serde::Serialize)] pub struct SaveImageResult { pub ok: bool, #[serde(skip_serializing_if = "Option::is_none")] pub path: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub error: Option<String> }
 }
 
 /// `isSavableImageUrl(url)`: file:// would let a page read arbitrary local
@@ -81,11 +76,9 @@ pub fn suggest_image_file_name(url: &str, mime: Option<&str>) -> String {
 /// image, checked on the encoded text before allocating
 const MAX_DATA_URL_PAYLOAD_CHARS: u64 = (MAX_REMOTE_IMAGE_BYTES * 4).div_ceil(3);
 
-/// what `decodeDataUrl` answers
-#[derive(Debug, Clone, PartialEq)]
-pub struct DecodedImage {
-    pub bytes: Vec<u8>,
-    pub mime: Option<String>,
+dto! {
+    /// what `decodeDataUrl` answers
+    #[derive(Debug, Clone, PartialEq)] pub struct DecodedImage { pub bytes: Vec<u8>, pub mime: Option<String> }
 }
 
 /// `decodeDataUrl(url)`: `None` for a malformed or oversized data URL. A
@@ -142,10 +135,9 @@ fn fetch_image_bytes(url: &str, fetch: NetFetch<'_>) -> Result<DecodedImage, Str
     })
 }
 
-/// `opts` of `saveImageFromUrl`
-pub struct SaveImageOptions<'a> {
-    pub title: &'a str,
-    pub fallback_dir: Option<&'a str>,
+dto! {
+    /// `opts` of `saveImageFromUrl`
+    pub struct SaveImageOptions<'a> { pub title: &'a str, pub fallback_dir: Option<&'a str> }
 }
 
 /// The first half of `saveImageFromUrl`: the URL check and `fetchImageBytes`.
@@ -196,15 +188,9 @@ pub fn save_fetched_image<D: Dialog>(
     let name = suggest_image_file_name(url, mime.as_deref());
     let ext = &name[name.rfind('.').map_or(0, |dot| dot + 1)..];
     let mut filter = JsObject::new();
-    filter.set("name", JsonValue::String(ext.to_uppercase()));
-    filter.set(
-        "extensions",
-        JsonValue::Array(vec![JsonValue::String(ext.to_owned())]),
-    );
+    jset!(filter, "name" => JsonValue::String(ext.to_uppercase()), "extensions" => JsonValue::Array(vec![JsonValue::String(ext.to_owned())]));
     let mut options = JsObject::new();
-    options.set("title", JsonValue::String(opts.title.to_owned()));
-    options.set("defaultPath", JsonValue::String(name.clone()));
-    options.set("filters", JsonValue::Array(vec![JsonValue::Object(filter)]));
+    jset!(options, "title" => JsonValue::String(opts.title.to_owned()), "defaultPath" => &name, "filters" => JsonValue::Array(vec![JsonValue::Object(filter)]));
     let fallback = opts.fallback_dir.map(FallbackDir::Dir);
     let picked = show_save_dialog_with_memory(memory, dialog, parent, &options, fallback.as_ref());
     let field = |key: &str| match &picked {

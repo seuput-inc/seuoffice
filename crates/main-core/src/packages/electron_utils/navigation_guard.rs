@@ -11,10 +11,9 @@ pub trait WillNavigateEvent {
     fn prevent_default(&mut self);
 }
 
-/// What a window-open handler answers: `{ action: 'deny' }`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowOpenAction {
-    Deny,
+dto! {
+    /// What a window-open handler answers: `{ action: 'deny' }`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum WindowOpenAction { Deny, }
 }
 
 /// `(event) => ...` of `contents.on('will-navigate', ...)`; the second

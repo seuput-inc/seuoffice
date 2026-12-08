@@ -126,11 +126,9 @@ pub fn launch_fingerprint(launch: &LaunchShape) -> String {
     ]))))
 }
 
-/// `PlanShape.env`: a variable name with where it comes from
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlanEnv {
-    pub name: String,
-    pub origin: String,
+dto! {
+    /// `PlanShape.env`: a variable name with where it comes from
+    #[derive(Debug, Clone, PartialEq)] pub struct PlanEnv { pub name: String, pub origin: String }
 }
 
 /// `PlanShape`: the resolved launch the confirmation shows, as far as approval reads it

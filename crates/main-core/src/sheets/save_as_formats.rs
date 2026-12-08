@@ -2,11 +2,9 @@
 
 use jscompat::js_regex;
 
-/// One dialog file type: `{ name, extensions }`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SaveAsFilter {
-    pub name: String,
-    pub extensions: Vec<&'static str>,
+dto! {
+    /// One dialog file type: `{ name, extensions }`.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct SaveAsFilter { pub name: String, pub extensions: Vec<&'static str> }
 }
 
 /// The labels of the dialog's file types (`FilterLabel`).
@@ -75,33 +73,11 @@ fn has_extension(file_path: &str) -> bool {
     after.contains('.')
 }
 
+str_enum!(
 /// What the person picked (`SheetsSaveAsPick`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SaveAsKind {
-    Workbook,
-    Csv,
-    Ods,
-    Pdf,
-    NeedsExtension,
-}
+    pub enum SaveAsKind (as_str) { Workbook => "workbook", Csv => "csv", Ods => "ods", Pdf => "pdf", NeedsExtension => "needs-extension" });
 
-impl SaveAsKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SaveAsKind::Workbook => "workbook",
-            SaveAsKind::Csv => "csv",
-            SaveAsKind::Ods => "ods",
-            SaveAsKind::Pdf => "pdf",
-            SaveAsKind::NeedsExtension => "needs-extension",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SheetsSaveAsPick {
-    pub kind: SaveAsKind,
-    pub path: String,
-}
+dto! { #[derive(Debug, Clone, PartialEq, Eq)] pub struct SheetsSaveAsPick { pub kind: SaveAsKind, pub path: String } }
 
 /// What the person picked. A typed .pdf, .ods or .csv selects that copy where
 /// it is offered; anything else is the workbook, whose extension is added when
@@ -139,11 +115,10 @@ pub fn resolve_sheets_save_as_pick(
     }
 }
 
-/// `SaveAsExportTargets`: one-shot authorization of a Save As › PDF target,
-/// by webContents id (a `Map` key: NaN is NaN, -0 is 0).
-#[derive(Debug, Default)]
-pub struct SaveAsExportTargets {
-    targets: Vec<(f64, String)>,
+dto! {
+    /// `SaveAsExportTargets`: one-shot authorization of a Save As › PDF target,
+    /// by webContents id (a `Map` key: NaN is NaN, -0 is 0).
+    #[derive(Debug, Default)] pub struct SaveAsExportTargets { targets: Vec<(f64, String)> }
 }
 
 fn same_id(a: f64, b: f64) -> bool {

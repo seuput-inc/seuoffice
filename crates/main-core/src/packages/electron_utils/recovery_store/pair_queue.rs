@@ -11,51 +11,15 @@ use crate::node_fs::NodeError;
 
 type Action = Box<dyn FnOnce(RecoveryPairTurn) + Send + 'static>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TurnKind {
-    Operation,
-    Delete,
-}
-
-struct Job {
-    kind: TurnKind,
-    action: Action,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RecoveryPairPhase {
-    #[default]
-    Clean,
-    WriteIntent,
-    MetadataPublished,
-    CopyPublished,
-    DeleteIntent,
-    CopyRemoved,
-    MetadataRemoved,
-}
-
-#[derive(Default)]
-struct State {
-    phase: RecoveryPairPhase,
-    running: bool,
-    jobs: VecDeque<Job>,
-}
-
-pub struct RecoveryPairQueue {
-    state: Mutex<State>,
-    epoch: AtomicU64,
-}
-
-/// The queue admits the next operation only after this turn is dropped.
-pub struct RecoveryPairTurn {
-    queue: Arc<RecoveryPairQueue>,
-    kind: TurnKind,
-}
-
-#[derive(Clone)]
-pub struct RecoveryPairTicket {
-    queue: Arc<RecoveryPairQueue>,
-    epoch: u64,
+dto! {
+    #[derive(Clone, Copy, PartialEq, Eq)] enum TurnKind { Operation, Delete, }
+    struct Job { kind: TurnKind, action: Action }
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub enum RecoveryPairPhase { #[default] Clean, WriteIntent, MetadataPublished, CopyPublished, DeleteIntent, CopyRemoved, MetadataRemoved, }
+    #[derive(Default)] struct State { phase: RecoveryPairPhase, running: bool, jobs: VecDeque<Job> }
+    pub struct RecoveryPairQueue { state: Mutex<State>, epoch: AtomicU64 }
+    /// The queue admits the next operation only after this turn is dropped.
+    pub struct RecoveryPairTurn { queue: Arc<RecoveryPairQueue>, kind: TurnKind }
+    #[derive(Clone)] pub struct RecoveryPairTicket { queue: Arc<RecoveryPairQueue>, epoch: u64 }
 }
 
 static QUEUES: LazyLock<Mutex<HashMap<String, Arc<RecoveryPairQueue>>>> =
@@ -91,10 +55,7 @@ impl RecoveryPairTicket {
 }
 
 fn error(message: &str) -> NodeError {
-    NodeError {
-        code: None,
-        message: message.to_owned(),
-    }
+    NodeError::plain(message.to_owned())
 }
 
 impl RecoveryPairQueue {

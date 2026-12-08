@@ -7,39 +7,16 @@ use super::{RecoveryPinnedSnapshot, conditional_entry::CapturedEntryCleanup};
 use crate::node_fs::NodeError;
 use file_commit::PrivateDirectory;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PairCleanupOutcome {
-    Deleted,
-    Superseded,
-}
-
-#[derive(Clone, Copy)]
-enum Phase {
-    Copy,
-    Metadata,
-    DeleteCopy,
-    DeleteMetadata,
-    RollbackMetadata,
-    RollbackCopy,
-    Directory(PairCleanupOutcome),
-    Done(PairCleanupOutcome),
-}
-
-/// Keep this value across failures. It retains the original snapshot and every
-/// moved entry until deletion or the full inverse actually completes.
-pub struct ConditionalPairCleanup {
-    _snapshot: Arc<RecoveryPinnedSnapshot>,
-    directory: PrivateDirectory,
-    copy: Option<CapturedEntryCleanup>,
-    metadata: Option<CapturedEntryCleanup>,
-    phase: Phase,
+dto! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum PairCleanupOutcome { Deleted, Superseded, }
+    #[derive(Clone, Copy)] enum Phase { Copy, Metadata, DeleteCopy, DeleteMetadata, RollbackMetadata, RollbackCopy, Directory(PairCleanupOutcome), Done(PairCleanupOutcome), }
+    /// Keep this value across failures. It retains the original snapshot and every
+    /// moved entry until deletion or the full inverse actually completes.
+    pub struct ConditionalPairCleanup { _snapshot: Arc<RecoveryPinnedSnapshot>, directory: PrivateDirectory, copy: Option<CapturedEntryCleanup>, metadata: Option<CapturedEntryCleanup>, phase: Phase }
 }
 
 fn error(message: impl Into<String>) -> NodeError {
-    NodeError {
-        code: None,
-        message: message.into(),
-    }
+    NodeError::plain(message)
 }
 
 impl ConditionalPairCleanup {
@@ -424,10 +401,7 @@ mod tests {
         let cleanup = ConditionalPairCleanup::new(snapshot, &directory).unwrap();
         let after_effect: Admission = Arc::new(|effect| {
             let _ = effect();
-            Err(NodeError {
-                code: None,
-                message: "after effect".into(),
-            })
+            Err(NodeError::plain("after effect"))
         });
         let (_, mut cleanup) = match cleanup.step_owned(&after_effect) {
             Err(value) => *value,

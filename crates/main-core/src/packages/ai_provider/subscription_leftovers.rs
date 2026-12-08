@@ -88,18 +88,11 @@ pub struct LeftoverCleanupResult {
     pub skipped: Vec<f64>,
 }
 
-/// `LeftoverRecord.owner`
-#[derive(Debug, Clone, PartialEq)]
-pub struct LeftoverOwner {
-    pub pid: f64,
-    pub started_at: f64,
-}
-
-/// `LeftoverRecord`: nothing here identifies the user or the conversation
-#[derive(Debug, Clone, PartialEq)]
-pub struct LeftoverRecord {
-    pub owner: LeftoverOwner,
-    pub children: Vec<LeftoverChildRecord>,
+dto! {
+    /// `LeftoverRecord.owner`
+    #[derive(Debug, Clone, PartialEq)] pub struct LeftoverOwner { pub pid: f64, pub started_at: f64 }
+    /// `LeftoverRecord`: nothing here identifies the user or the conversation
+    #[derive(Debug, Clone, PartialEq)] pub struct LeftoverRecord { pub owner: LeftoverOwner, pub children: Vec<LeftoverChildRecord> }
 }
 
 /// `STARTED_BEFORE_RECORD_MS`: the recorded start is taken right after spawn
@@ -381,12 +374,10 @@ pub async fn init_subscription_child_tracking(
 
 // ── Asking the system about processes ──
 
-/// `ProcessInspectionDeps`: stand-ins for the tests; the system this process
-/// runs on when absent
-#[derive(Debug, Clone, Default)]
-pub struct ProcessInspectionDeps {
-    pub platform: Option<String>,
-    pub env: Option<Vec<(String, String)>>,
+dto! {
+    /// `ProcessInspectionDeps`: stand-ins for the tests; the system this process
+    /// runs on when absent
+    #[derive(Debug, Clone, Default)] pub struct ProcessInspectionDeps { pub platform: Option<String>, pub env: Option<Vec<(String, String)>> }
 }
 
 /// `runTool(command, args, env, options)`: the exit code and the output of a

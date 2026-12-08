@@ -19,38 +19,18 @@ use super::cli_runner::{CliRunOptions, CliRunOutcome, CliRunner, cli_error};
 use crate::node_fs::{NodeError, mkdtemp_random};
 use crate::pdf::node_io::{rm_recursive_force, tmpdir, write_file_mode};
 
-/// The `Error` the TypeScript throws: its message and, when it is a Node
-/// system error (a failed write of the staged input), its `code`. A caller
-/// that only needs the message takes it through `?` into a `String`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CliError {
-    pub message: String,
-    pub code: Option<String>,
+dto! {
+    /// The `Error` the TypeScript throws: its message and, when it is a Node
+    /// system error (a failed write of the staged input), its `code`. A caller
+    /// that only needs the message takes it through `?` into a `String`.
+    #[derive(Debug, Clone, PartialEq)] pub struct CliError { pub message: String, pub code: Option<String> }
 }
 
-impl From<String> for CliError {
-    fn from(message: String) -> Self {
-        CliError {
-            message,
-            code: None,
-        }
-    }
-}
+impl_from_err!(String => CliError : |message| CliError { message, code: None, });
 
-impl From<NodeError> for CliError {
-    fn from(error: NodeError) -> Self {
-        CliError {
-            message: error.message,
-            code: error.code.map(str::to_owned),
-        }
-    }
-}
+impl_from_err!(NodeError => CliError : |error| CliError { message: error.message, code: error.code.map(str::to_owned), });
 
-impl From<CliError> for String {
-    fn from(error: CliError) -> Self {
-        error.message
-    }
-}
+impl_from_err!(CliError => String : |error| error.message);
 
 /// `withTempDir(fn)`: run `f` with a scratch directory that is always removed
 /// afterwards. A removal that fails replaces the result, as a `finally` that
@@ -354,15 +334,9 @@ pub fn sheet_links_via_cli(
     Ok(require_ok(&outcome)?.clone())
 }
 
-/// `opts` of `convertViaCli`
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ConvertOptions<'a> {
-    pub path: &'a str,
-    pub to: &'a str,
-    pub out: Option<&'a str>,
-    pub overwrite: bool,
-    pub password: Option<&'a str>,
-    pub sheet: Option<&'a str>,
+dto! {
+    /// `opts` of `convertViaCli`
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct ConvertOptions<'a> { pub path: &'a str, pub to: &'a str, pub out: Option<&'a str>, pub overwrite: bool, pub password: Option<&'a str>, pub sheet: Option<&'a str> }
 }
 
 /// `convertViaCli(runner, opts)`: `convert <path> --to <format> [--out

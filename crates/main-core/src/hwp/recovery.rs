@@ -93,11 +93,9 @@ pub const FLUSH_TIMEOUT_MS: f64 = 10_000.0;
 /// taken to stay open and its unsaved changes need a copy again.
 pub const DONT_SAVE_HOLD_MS: f64 = 5_000.0;
 
-/// `{ name, format }` of `HwpRecoveryHost.untitledCopyOf`
-#[derive(Debug, Clone, PartialEq)]
-pub struct UntitledCopy {
-    pub name: String,
-    pub format: HwpFormat,
+dto! {
+    /// `{ name, format }` of `HwpRecoveryHost.untitledCopyOf`
+    #[derive(Debug, Clone, PartialEq)] pub struct UntitledCopy { pub name: String, pub format: HwpFormat }
 }
 
 /// `HwpRecoveryHost`: what this module reads of hwp-main's per-view state
@@ -169,48 +167,17 @@ pub enum RecoveryBeginResult {
     Began(HwpFormat),
 }
 
+str_enum!(
 /// `RecoveryWriteOutcome`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryWriteOutcome {
-    Written,
-    Superseded,
-    Refused,
-}
+    pub enum RecoveryWriteOutcome (as_str) { Written => "written", Superseded => "superseded", Refused => "refused" });
 
-impl RecoveryWriteOutcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RecoveryWriteOutcome::Written => "written",
-            RecoveryWriteOutcome::Superseded => "superseded",
-            RecoveryWriteOutcome::Refused => "refused",
-        }
-    }
-}
-
-/// `RecoveryOpenedResult`; `notice` None is the TypeScript's `null`
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecoveryOpenedResult {
-    pub restored: bool,
-    pub notice: Option<String>,
-}
-/// The state-only decision made before any recovery copy or original is read.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PreparedRecoveryRead {
-    Original,
-    Untitled(RecoveryIdentity),
-    File {
-        identity: RecoveryIdentity,
-        decision: Option<RecoveryOpenDecision>,
-    },
-}
-
-/// What `hwp:recovery-write` hands to a worker between its checks and its write.
-pub struct RecoveryWriteJob {
-    pub format: HwpFormat,
-    pub base: SaveBase,
-    identity: RecoveryIdentity,
-    ticket: RecoveryWriteTicket,
-    title: String,
+dto! {
+    /// `RecoveryOpenedResult`; `notice` None is the TypeScript's `null`
+    #[derive(Debug, Clone, PartialEq)] pub struct RecoveryOpenedResult { pub restored: bool, pub notice: Option<String> }
+    /// The state-only decision made before any recovery copy or original is read.
+    #[derive(Debug, Clone, PartialEq)] pub enum PreparedRecoveryRead { Original, Untitled(RecoveryIdentity), File { identity: RecoveryIdentity, decision: Option<RecoveryOpenDecision>, }, }
+    /// What `hwp:recovery-write` hands to a worker between its checks and its write.
+    pub struct RecoveryWriteJob { pub format: HwpFormat, pub base: SaveBase, identity: RecoveryIdentity, ticket: RecoveryWriteTicket, title: String }
 }
 
 /// `SettingsPathProvider` over the one folder `readHwpDefaultFormat` asks for
@@ -1395,10 +1362,7 @@ mod tests {
         }
     }
 
-    struct FakeDialog {
-        answer: Cell<f64>,
-        asked: Cell<u32>,
-    }
+    dto! { struct FakeDialog { answer: Cell<f64>, asked: Cell<u32> } }
     impl MessageBox<FakeWindow> for FakeDialog {
         fn show_message_box_over(&self, _: &FakeWindow, options: &MessageBoxOptions) -> f64 {
             self.show_message_box(options)
@@ -1409,18 +1373,7 @@ mod tests {
         }
     }
 
-    struct FakeElectron {
-        dir: PathBuf,
-        headless: Cell<bool>,
-        destroyed: RefCell<HashSet<i64>>,
-        resets: RefCell<Vec<i64>>,
-        flushes: RefCell<Vec<(i64, u64)>>,
-        reloads: RefCell<Vec<i64>>,
-        timers: RefCell<Vec<(RecoveryTimer, bool)>>,
-        warns: RefCell<Vec<String>>,
-        uuid: Cell<u32>,
-        dialog: FakeDialog,
-    }
+    dto! { struct FakeElectron { dir: PathBuf, headless: Cell<bool>, destroyed: RefCell<HashSet<i64>>, resets: RefCell<Vec<i64>>, flushes: RefCell<Vec<(i64, u64)>>, reloads: RefCell<Vec<i64>>, timers: RefCell<Vec<(RecoveryTimer, bool)>>, warns: RefCell<Vec<String>>, uuid: Cell<u32>, dialog: FakeDialog } }
 
     impl FakeElectron {
         fn new() -> Self {
@@ -1508,14 +1461,7 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct FakeHost {
-        save_paths: RefCell<BTreeMap<i64, String>>,
-        untitled: RefCell<BTreeMap<i64, UntitledCopy>>,
-        open_paths: RefCell<BTreeMap<i64, String>>,
-        dirty: RefCell<HashSet<i64>>,
-        queued: RefCell<Vec<(i64, String, Option<UntitledCopy>)>>,
-    }
+    dto! { #[derive(Default)] struct FakeHost { save_paths: RefCell<BTreeMap<i64, String>>, untitled: RefCell<BTreeMap<i64, UntitledCopy>>, open_paths: RefCell<BTreeMap<i64, String>>, dirty: RefCell<HashSet<i64>>, queued: RefCell<Vec<(i64, String, Option<UntitledCopy>)>> } }
 
     impl HwpRecoveryHost for FakeHost {
         fn save_path_of(&self, wc_id: i64) -> Option<String> {
@@ -1549,12 +1495,7 @@ mod tests {
         }
     }
 
-    struct Rig {
-        e: FakeElectron,
-        host: Rc<FakeHost>,
-        shared: SharedRecoveryState,
-        rec: HwpRecovery,
-    }
+    dto! { struct Rig { e: FakeElectron, host: Rc<FakeHost>, shared: SharedRecoveryState, rec: HwpRecovery } }
 
     fn rig() -> Rig {
         let host = Rc::new(FakeHost::default());
@@ -2035,12 +1976,7 @@ mod tests {
             1,
             &old,
             &new,
-            &mut |_effect| {
-                Err(NodeError {
-                    code: None,
-                    message: "revoked".into(),
-                })
-            },
+            &mut |_effect| Err(NodeError::plain("revoked")),
         );
         assert_eq!(result.unwrap_err().message, "revoked");
         assert!(r.copy_exists(&old));
@@ -2068,10 +2004,7 @@ mod tests {
                 })
                 .is_some()
                 {
-                    return Err(NodeError {
-                        code: None,
-                        message: "revoked".into(),
-                    });
+                    return Err(NodeError::plain("revoked"));
                 }
                 effect();
                 Ok(())
@@ -2100,12 +2033,7 @@ mod tests {
             store.delete_copy_authorized(
                 &file_identity(&path),
                 RecoveryDeleteReason::Saved,
-                &mut |_effect| {
-                    Err(NodeError {
-                        code: None,
-                        message: "revoked".into(),
-                    })
-                },
+                &mut |_effect| Err(NodeError::plain("revoked")),
             )
         });
         assert_eq!(result.unwrap_err().message, "revoked");
@@ -2130,12 +2058,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-            let result = plan.write_authorized(&mut |_effect| {
-                Err(NodeError {
-                    code: None,
-                    message: "revoked".into(),
-                })
-            });
+            let result = plan.write_authorized(&mut |_effect| Err(NodeError::plain("revoked")));
             assert_eq!(result.unwrap_err().message, "revoked");
             assert_eq!(
                 store.copy_info(&identity).unwrap().unwrap().state,
@@ -2272,12 +2195,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let result = plan.publish_authorized(&mut |_| {
-            Err(NodeError {
-                code: None,
-                message: "revoked".into(),
-            })
-        });
+        let result = plan.publish_authorized(&mut |_| Err(NodeError::plain("revoked")));
         assert_eq!(result.unwrap_err().message, "revoked");
         assert_eq!(std::fs::read(&source).unwrap(), content);
         assert!(!directory.join("untitled").exists());
@@ -2337,12 +2255,7 @@ mod tests {
         let mut copied = false;
         let result = plan.write_via_owned(
             &zip_bytes(4),
-            &mut |_, _| {
-                Err(NodeError {
-                    code: None,
-                    message: "revoked".into(),
-                })
-            },
+            &mut |_, _| Err(NodeError::plain("revoked")),
             &mut |_, _| {
                 copied = true;
                 Ok(())
@@ -2374,10 +2287,7 @@ mod tests {
         let mut revoked = false;
         let result = plan.remove_owned(&mut |effect| {
             if revoked {
-                return Err(NodeError {
-                    code: None,
-                    message: "revoked".into(),
-                });
+                return Err(NodeError::plain("revoked"));
             }
             effect();
             revoked = true;

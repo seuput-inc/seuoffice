@@ -41,29 +41,13 @@ pub fn template_font_file_of(url: &str) -> Option<String> {
 
 // ---- slides-ai-fonts.ts ----
 
-use crate::packages::ai_provider::jsval::{as_record, as_str, length16, object, text};
+use crate::packages::ai_provider::jsval::{as_record, as_str, length16, text};
 use jscompat::{JsonValue, trim};
 
+str_enum!(
 /// `SlidesAiFontMode`: auto: the model picks; sans/serif: every text in that
 /// face; serifTitle: serif titles over sans body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlidesAiFontMode {
-    Auto,
-    Sans,
-    Serif,
-    SerifTitle,
-}
-
-impl SlidesAiFontMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SlidesAiFontMode::Auto => "auto",
-            SlidesAiFontMode::Sans => "sans",
-            SlidesAiFontMode::Serif => "serif",
-            SlidesAiFontMode::SerifTitle => "serifTitle",
-        }
-    }
-}
+    pub enum SlidesAiFontMode (as_str) { Auto => "auto", Sans => "sans", Serif => "serif", SerifTitle => "serifTitle" });
 
 /// `SLIDES_AI_FONT_MODES`
 pub const SLIDES_AI_FONT_MODES: [SlidesAiFontMode; 4] = [
@@ -86,20 +70,14 @@ pub struct SlidesAiFonts {
 impl SlidesAiFonts {
     /// The object the TypeScript builds: `mode`, `sans`, `serif`.
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("mode", text(self.mode.as_str())),
-            ("sans", text(self.sans.as_str())),
-            ("serif", text(self.serif.as_str())),
-        ])
+        jobj! { "mode" => text(self.mode.as_str()), "sans" => text(self.sans.as_str()), "serif" => text(self.serif.as_str()) }
     }
 }
 
-/// `SlidesAiFontRoles`: the two theme roles a deck has: title text and every
-/// other text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SlidesAiFontRoles {
-    pub title: String,
-    pub body: String,
+dto! {
+    /// `SlidesAiFontRoles`: the two theme roles a deck has: title text and every
+    /// other text.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct SlidesAiFontRoles { pub title: String, pub body: String }
 }
 
 /// `SLIDES_AI_FONTS_KEY`

@@ -14,11 +14,9 @@ const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordproce
 const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const PPTX_MIME: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 
-/// The Office file a Google format is exported to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GoogleExport {
-    pub mime: &'static str,
-    pub extension: &'static str,
+dto! {
+    /// The Office file a Google format is exported to.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct GoogleExport { pub mime: &'static str, pub extension: &'static str }
 }
 
 /// `GOOGLE_EXPORTS`: Google's own formats and the Office file each one is
