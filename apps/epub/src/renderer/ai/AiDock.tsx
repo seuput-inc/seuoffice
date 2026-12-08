@@ -19,6 +19,8 @@ import {
   rememberAiPanelOpen,
   useSplitPaneRole,
 } from '@seuoffice/ui'
+import '@seuoffice/ui/ai-panel.css'
+import '@seuoffice/ui/markdown.css'
 import '@seuoffice/ui/ai-model-picker.css'
 import '@seuoffice/ui/ai-queue-strip.css'
 import '@seuoffice/ui/ai-usage.css'

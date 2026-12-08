@@ -1,12 +1,9 @@
+import { commonStrings, mergeAppStrings } from '@seuoffice/i18n'
 import { aiStrings } from './strings-ai'
 import { appStrings } from './strings-app'
 
 /**
- * Every dictionary of the editor, merged per language. A new domain (the AI
- * panel's `i18n/ai/`) gets its own aggregator and is spread in here beside
- * `appStrings`; the per-language shards are never merged into one object.
+ * Every dictionary of the editor, merged per language on top of `@seuoffice/i18n`
+ * common strings.
  */
-export const strings = {
-  en: { ...appStrings.en, ...aiStrings.en },
-  ko: { ...appStrings.ko, ...aiStrings.ko },
-}
+export const strings = mergeAppStrings(commonStrings, appStrings, aiStrings)
