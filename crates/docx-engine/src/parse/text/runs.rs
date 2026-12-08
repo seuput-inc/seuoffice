@@ -226,6 +226,9 @@ pub fn note_numbers_of(
     for (i, n) in endnotes.iter().enumerate() {
         out.set(format!("endnote:{}", n.id), JsNum((i + 1) as f64));
     }
+    if footnotes.is_empty() && endnotes.is_empty() {
+        return out;
+    }
     let props = |kind: NoteKind| match kind {
         NoteKind::Footnote => footnote_props,
         NoteKind::Endnote => endnote_props,

@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use jscompat::{TryJsRegex, js_regex, regex_escape, try_js_regex};
+use jscompat::{js_regex, try_js_regex};
 use ooxml_pkg::Package;
 
 use super::rels::{
@@ -108,49 +108,131 @@ fn is_owned_part(path: &str) -> bool {
         || path.starts_with("word/diagrams/")
 }
 
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_attr_name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_attr_name_char(b: u8) -> bool {
+    is_word_byte(b) || b == b'.' || b == b'-'
+}
+
+fn is_rid_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].eq_ignore_ascii_case(&b'r')
+        && bytes[1].eq_ignore_ascii_case(&b'i')
+        && bytes[2].eq_ignore_ascii_case(&b'd')
+        && bytes[3..].iter().all(|&b| is_attr_name_char(b))
+}
+
 /// `referencedRelationshipIds`: the relationship ids actually referenced by
 /// the source XML. Prefixes are discovered from namespace declarations so
 /// strict OOXML and non-"r" prefixes remain safe; a missing declaration still
 /// gets the conventional "r".
 pub fn referenced_relationship_ids(xml: &str) -> Result<HashSet<String>, String> {
     let mut prefixes: Vec<String> = vec!["r".to_owned()];
-    let namespace = try_js_regex!(
-        r#"\bxmlns:([A-Za-z_][\w.-]*)\s*=\s*(?:"([^"]*\/relationships)"|'([^']*\/relationships)')"#,
-        "g"
-    );
-    for found in namespace.try_find_iter(xml) {
-        let prefix = found.map_err(thrown)?.get(1).unwrap_or_default().to_owned();
-        if !prefixes.contains(&prefix) {
-            prefixes.push(prefix);
+    if xml.contains("/relationships") && xml.contains("xmlns:") {
+        let namespace = try_js_regex!(
+            r#"\bxmlns:([A-Za-z_][\w.-]*)\s*=\s*(?:"([^"]*\/relationships)"|'([^']*\/relationships)')"#,
+            "g"
+        );
+        for found in namespace.try_find_iter(xml) {
+            let prefix = found.map_err(thrown)?.get(1).unwrap_or_default().to_owned();
+            if !prefixes.contains(&prefix) {
+                prefixes.push(prefix);
+            }
         }
     }
     let mut ids = HashSet::new();
-    for prefix in &prefixes {
-        let attribute = TryJsRegex::new(
-            &format!(
-                r#"\b{}:[A-Za-z_][\w.-]*\s*=\s*(?:"([^"]*)"|'([^']*)')"#,
-                regex_escape(prefix)
-            ),
-            "g",
-        )
-        .map_err(thrown)?;
-        for found in attribute.try_find_iter(xml) {
-            let found = found.map_err(thrown)?;
-            ids.insert(decode_xml_entities(
-                found.get(1).or_else(|| found.get(2)).unwrap_or_default(),
-            ));
+    let bytes = xml.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    while let Some(rel) = xml[pos..].find('=') {
+        let eq = pos + rel;
+        // Skip optional whitespace after '=' to locate the opening quote.
+        let mut q = eq + 1;
+        while q < len && bytes[q].is_ascii_whitespace() {
+            q += 1;
         }
-    }
-    // Legacy VML/Office producers occasionally put a package relationship id in
-    // a non-r namespace attribute (for example o:relid): keep any id still
-    // present as an exact XML attribute value.
-    let attribute = try_js_regex!(r#"\s[A-Za-z_][\w.:-]*\s*=\s*(?:"([^"]*)"|'([^']*)')"#, "g");
-    for found in attribute.try_find_iter(xml) {
-        let found = found.map_err(thrown)?;
-        let value = decode_xml_entities(found.get(1).or_else(|| found.get(2)).unwrap_or_default());
-        if js_regex!(r"^rId[\w.-]*$", "i").test(&value) {
-            ids.insert(value);
+        if q >= len || (bytes[q] != b'"' && bytes[q] != b'\'') {
+            pos = eq + 1;
+            continue;
         }
+        let quote = bytes[q];
+        let val_start = q + 1;
+        let Some(val_rel) = xml[val_start..].find(quote as char) else {
+            pos = val_start;
+            continue;
+        };
+        let val_end = val_start + val_rel;
+        let raw_val = &xml[val_start..val_end];
+
+        // Walk backward from '=' over optional whitespace, then the attribute name.
+        let mut name_end = eq;
+        while name_end > 0 && bytes[name_end - 1].is_ascii_whitespace() {
+            name_end -= 1;
+        }
+        let mut name_start = name_end;
+        while name_start > 0
+            && (is_attr_name_char(bytes[name_start - 1]) || bytes[name_start - 1] == b':')
+        {
+            name_start -= 1;
+        }
+        if name_start < name_end {
+            let full_name = &xml[name_start..name_end];
+            // 1. Check `<prefix>:<local>` where `<prefix>` is a relationship namespace prefix
+            //    at a word boundary (matches `\b<prefix>:[A-Za-z_][\w.-]*`).
+            let mut matched_prefix = false;
+            if let Some(colon) = full_name.rfind(':') {
+                let local = &full_name[colon + 1..];
+                if !local.is_empty()
+                    && is_attr_name_start(local.as_bytes()[0])
+                    && local.bytes().all(is_attr_name_char)
+                {
+                    let before_colon = &full_name[..colon];
+                    for prefix in &prefixes {
+                        if let Some(rem) = before_colon.strip_suffix(prefix.as_str()) {
+                            let prefix_abs_start = name_start + rem.len();
+                            let word_boundary =
+                                prefix_abs_start == 0 || !is_word_byte(bytes[prefix_abs_start - 1]);
+                            if word_boundary {
+                                matched_prefix = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if matched_prefix {
+                if raw_val.contains('&') {
+                    ids.insert(decode_xml_entities(raw_val));
+                } else {
+                    ids.insert(raw_val.to_owned());
+                }
+            } else if name_start > 0
+                && bytes[name_start - 1].is_ascii_whitespace()
+                && is_attr_name_start(bytes[name_start])
+            {
+                // 2. Legacy VML/Office producers occasionally put a package relationship id
+                //    in a non-r namespace attribute (e.g. o:relid="rId7").
+                let first = raw_val.as_bytes().first().copied();
+                if matches!(first, Some(b'r' | b'R' | b'&')) {
+                    if raw_val.contains('&') {
+                        let decoded = decode_xml_entities(raw_val);
+                        if is_rid_value(&decoded) {
+                            ids.insert(decoded);
+                        }
+                    } else if is_rid_value(raw_val) {
+                        ids.insert(raw_val.to_owned());
+                    }
+                }
+            }
+        }
+        pos = val_end + 1;
     }
     Ok(ids)
 }
@@ -466,4 +548,25 @@ pub fn cleanup_docx_owned_resources(
         zip.set_file(content_types_path.to_owned(), cleaned.into_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn referenced_relationship_ids_scans_standard_custom_and_legacy_attrs() {
+        let xml = r#"<w:document xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <a:blip r:embed="rId1" r:link="rId2"/>
+            <w:hyperlink rel:id='rId3'/>
+            <v:imagedata o:relid="rId4" id="rId5" other="notAnId"/>
+            <w:headerReference r:id="rId&#x36;"/>
+        </w:document>"#;
+        let ids = referenced_relationship_ids(xml).unwrap();
+        for expected in ["rId1", "rId2", "rId3", "rId4", "rId5", "rId6"] {
+            assert!(ids.contains(expected), "missing {expected} in {ids:?}");
+        }
+        assert!(!ids.contains("notAnId"));
+    }
 }

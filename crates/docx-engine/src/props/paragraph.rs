@@ -68,11 +68,26 @@ pub fn layout_run_content_besides_breaks() -> &'static JsRegex {
 
 /// w:pPr is skipped so tab-stop definitions (w:tabs > w:tab) do not count.
 pub fn has_layout_run_content(node: &XNode, pattern: &JsRegex) -> bool {
+    if std::ptr::eq(pattern, layout_run_content()) {
+        return has_layout_run_content_fast(node, true);
+    }
+    if std::ptr::eq(pattern, layout_run_content_besides_breaks()) {
+        return has_layout_run_content_fast(node, false);
+    }
     node.children().iter().any(|child| match child.name() {
         Some("w:pPr" | "w:rPr") => false,
         name => {
             name.is_some_and(|name| pattern.test(name)) || has_layout_run_content(child, pattern)
         }
+    })
+}
+
+fn has_layout_run_content_fast(node: &XNode, include_br: bool) -> bool {
+    node.children().iter().any(|child| match child.name() {
+        Some("w:pPr" | "w:rPr") => false,
+        Some("w:br") if include_br => true,
+        Some("w:cr" | "w:tab" | "w:sym" | "w:footnoteReference" | "w:endnoteReference") => true,
+        _ => has_layout_run_content_fast(child, include_br),
     })
 }
 
@@ -87,6 +102,9 @@ pub struct CommentMarkers {
 
 /// Comment ids where only one end of the range falls in this paragraph.
 pub fn cross_para_comment_markers(xml: &str) -> CommentMarkers {
+    if !xml.contains("<w:commentRange") {
+        return CommentMarkers::default();
+    }
     let ids = |regex: &JsRegex| -> Vec<&str> {
         regex
             .find_iter(xml)
@@ -125,6 +143,9 @@ pub struct BookmarkNames {
 /// User bookmark names starting in this paragraph; Word internals (`_Toc`,
 /// `_Ref`, `_GoBack`) split out as hidden.
 pub fn bookmark_names_of(xml: &str) -> BookmarkNames {
+    if !xml.contains("<w:bookmarkStart") {
+        return BookmarkNames::default();
+    }
     let mut names: Vec<String> = Vec::new();
     let mut hidden: Vec<String> = Vec::new();
     for found in
@@ -146,9 +167,42 @@ pub fn bookmark_names_of(xml: &str) -> BookmarkNames {
     }
 }
 
+/// Next `<w:pPr(?=[\s/>])` or `</w:pPr\s*>` in `text` at or after `from`.
+/// Returns `(start, end, is_close)`.
+fn next_ppr_tag(text: &str, from: usize) -> Option<(usize, usize, bool)> {
+    let bytes = text.as_bytes();
+    let mut pos = from;
+    while let Some(rel) = text[pos..].find('<') {
+        let start = pos + rel;
+        let rest = &text[start + 1..];
+        if let Some(after) = rest.strip_prefix("w:pPr") {
+            let next = after.chars().next();
+            if next.is_some_and(|c| c == '/' || c == '>' || jscompat::is_js_space(c)) {
+                return Some((start, start + 6, false));
+            }
+        } else if rest.strip_prefix("/w:pPr").is_some() {
+            let mut idx = start + 7;
+            while let Some(c) = text[idx..].chars().next() {
+                if !jscompat::is_js_space(c) {
+                    break;
+                }
+                idx += c.len_utf8();
+            }
+            if bytes.get(idx) == Some(&b'>') {
+                return Some((start, idx + 1, true));
+            }
+        }
+        pos = start + 1;
+    }
+    None
+}
+
 /// Exact `<w:pPr>...</w:pPr>` slice of a paragraph (depth-aware: pPrChange
 /// nests another w:pPr inside). `None` when the paragraph has no properties.
 pub fn raw_ppr_of(xml: &str) -> Option<&str> {
+    if !xml.contains("<w:pPr") {
+        return None;
+    }
     // tags are found in the XML with its comments and CDATA blanked, so their
     // text is never a tag; the slice is of the XML itself
     let masked = mask_opaque(xml);
@@ -160,19 +214,16 @@ pub fn raw_ppr_of(xml: &str) -> Option<&str> {
     }
     let mut depth = 0i64;
     let mut at = start;
-    while let Some(found) = js_regex!(r"<w:pPr(?=[\s/>])|<\/w:pPr\s*>")
-        .find_from(&masked, at)
-        .next()
-    {
-        at = found.end();
-        if found.as_str().starts_with("</") {
+    while let Some((tag_start, tag_end, is_close)) = next_ppr_tag(&masked, at) {
+        at = tag_end;
+        if is_close {
             depth -= 1;
             if depth == 0 {
-                return Some(&xml[start..found.end()]);
+                return Some(&xml[start..tag_end]);
             }
         } else {
             // self-closing <w:pPr/> never opens
-            let tag = find_start_tag(&masked, TagName::Exact("w:pPr"), found.start());
+            let tag = find_start_tag(&masked, TagName::Exact("w:pPr"), tag_start);
             if let Some(tag) = tag.filter(|tag| tag.self_closing) {
                 if depth == 0 {
                     return Some(&xml[start..tag.end]);
@@ -311,7 +362,7 @@ pub fn strip_textboxes(xml: &str) -> Cow<'_, str> {
 
 /// Page-type w:br carried by the anchor paragraph itself (not inside box content).
 pub fn host_page_break(xml: &str) -> bool {
-    js_regex!(r#"<w:br\s[^>]*w:type="page""#).test(&strip_textboxes(xml))
+    xml.contains("<w:br") && js_regex!(r#"<w:br\s[^>]*w:type="page""#).test(&strip_textboxes(xml))
 }
 
 /// w:tbl or w:sdt among the txbxContent children: the box must stay read-only.
@@ -358,6 +409,9 @@ pub fn part_xml_space_preserve(
 
 /// Exact `<w:ruby>` fragments in document order.
 pub fn ruby_fragments_of(xml: &str) -> Vec<&str> {
+    if !xml.contains("<w:ruby>") {
+        return Vec::new();
+    }
     js_regex!(r"<w:ruby>[\s\S]*?<\/w:ruby>")
         .find_iter(xml)
         .map(|found| found.as_str())

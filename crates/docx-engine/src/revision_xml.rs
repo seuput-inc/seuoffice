@@ -1055,7 +1055,9 @@ pub fn resolve_prop_change_xml<'a>(xml: &'a str, change_name: &str, mode: &str) 
 /// side and w:id, and an end closes the nearest still-open start of its side.
 /// The order markers are dropped in does not matter: the edits are sorted.
 pub fn clean_move_range_markers(xml: &str) -> CleanedMoveRanges<'_> {
-    if !js_regex!(r"<w:move(?:From|To)Range(?:Start|End)[\s/>]").test(xml) {
+    if !xml.contains("<w:move")
+        || !js_regex!(r"<w:move(?:From|To)Range(?:Start|End)[\s/>]").test(xml)
+    {
         return CleanedMoveRanges {
             xml: Cow::Borrowed(xml),
             removed: 0,

@@ -212,8 +212,13 @@ fn box_para_texts(textbox: &crate::model::TextboxDisplay) -> Vec<String> {
 
 /// `RICH_DRAWING_RE`
 fn rich_drawing(detect: &str) -> bool {
-    js_regex!(r"<c:chart|<cx:chart|<dgm:|r:dm=|<lc:lockedCanvas|<wps:wsp|<w:txbxContent")
-        .test(detect)
+    detect.contains("<c:chart")
+        || detect.contains("<cx:chart")
+        || detect.contains("<dgm:")
+        || detect.contains("r:dm=")
+        || detect.contains("<lc:lockedCanvas")
+        || detect.contains("<wps:wsp")
+        || detect.contains("<w:txbxContent")
 }
 
 /// `buildBlock`: a block shown as a whole unit (a picture, a drawing) whose
@@ -464,8 +469,13 @@ fn build_block_of(
     } else {
         Cow::Borrowed(xml)
     };
-    let detect_owned = canonical_xml_syntax(&strip_ink_runs(&without_fallback)).into_owned();
-    let detect: &str = &detect_owned;
+    let without_ink = if without_fallback.contains(crate::ink::INK_NAME_PREFIX) {
+        Cow::Owned(strip_ink_runs(&without_fallback))
+    } else {
+        without_fallback
+    };
+    let detect_cow = canonical_xml_syntax(&without_ink);
+    let detect: &str = &detect_cow;
 
     // Only a content-less section-break paragraph is protected
     if detect.contains("<w:sectPr") && trim(&plain_text(detect)).is_empty() {
@@ -484,10 +494,10 @@ fn build_block_of(
         return obj.done();
     }
     // Field chars inside textbox content don't make the paragraph itself a field paragraph
-    let field_detect: String = if detect.contains("<w:txbxContent") {
-        strip_textboxes(detect).into_owned()
+    let field_detect: Cow<'_, str> = if detect.contains("<w:txbxContent") {
+        strip_textboxes(detect)
     } else {
-        detect.to_owned()
+        Cow::Borrowed(detect)
     };
     let has_fields = field_detect.contains("<w:fldChar")
         || field_detect.contains("<w:fldSimple")
@@ -584,7 +594,11 @@ fn build_block_of(
         return obj.set("styleId", toc_style_id).done();
     }
     // only run-level revision constructs the run model cannot round-trip stay protected
-    if js_regex!(r"<w:(delInstrText|cellIns|cellDel)[ />]").test(detect) {
+    if (detect.contains("<w:delInstrText")
+        || detect.contains("<w:cellIns")
+        || detect.contains("<w:cellDel"))
+        && js_regex!(r"<w:(delInstrText|cellIns|cellDel)[ />]").test(detect)
+    {
         return Obj::of(&base)
             .set("type", "passthrough")
             .set("label", "Revised paragraph")
@@ -645,7 +659,9 @@ fn build_block_of(
         }
         return obj.set("formulaDisplay", Value::Object(display)).done();
     }
-    if detect.contains("<w:object") || js_regex!(r"<w:pict[\s>]").test(detect) {
+    if detect.contains("<w:object")
+        || (detect.contains("<w:pict") && js_regex!(r"<w:pict[\s>]").test(detect))
+    {
         return pict_branch(&base, el, index, xml, detect, ctx);
     }
     if detect.contains("<w:drawing")

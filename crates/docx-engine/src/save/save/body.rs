@@ -3,7 +3,7 @@
 //! trailing sectPr and the edits made to the document root afterwards.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use jscompat::{js_regex, number_to_string, slice_utf16, try_js_regex};
 
@@ -146,19 +146,22 @@ fn key(n: f64) -> String {
     number_to_string(n)
 }
 
-fn push_to(map: &mut Vec<(String, Vec<String>)>, index: f64, xml: String) {
-    let k = key(index);
-    match map.iter_mut().find(|(have, _)| *have == k) {
-        Some((_, list)) => list.push(xml),
-        None => map.push((k, vec![xml])),
+/// Canonical bit key for an index (`-0.0` normalized to `0.0`).
+fn num_key(n: f64) -> u64 {
+    if n == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        n.to_bits()
     }
 }
 
-fn joined(map: &[(String, Vec<String>)], index: f64) -> String {
-    let k = key(index);
-    map.iter()
-        .find(|(have, _)| *have == k)
-        .map(|(_, list)| list.join(""))
+fn push_to(map: &mut HashMap<u64, Vec<String>>, index: f64, xml: String) {
+    map.entry(num_key(index)).or_default().push(xml);
+}
+
+fn joined(map: &HashMap<u64, Vec<String>>, index: f64) -> String {
+    map.get(&num_key(index))
+        .map(|list| list.concat())
         .unwrap_or_default()
 }
 
@@ -217,11 +220,11 @@ impl Saver<'_> {
         let body_content_start = parsed.internal.body_content_start.0;
         let body_content_end = parsed.internal.body_content_end.0;
 
-        let mut retained_indexes: HashSet<String> = HashSet::new();
+        let mut retained_indexes: HashSet<u64> = HashSet::with_capacity(blocks.len());
         for block in blocks {
             match &block.kind {
                 SaveBlockKind::Original { docx_index } => {
-                    retained_indexes.insert(key(docx_index.0));
+                    retained_indexes.insert(num_key(docx_index.0));
                 }
                 SaveBlockKind::Xml {
                     docx_index: Some(index),
@@ -231,7 +234,7 @@ impl Saver<'_> {
                     docx_index: Some(index),
                     ..
                 } => {
-                    retained_indexes.insert(key(index.0));
+                    retained_indexes.insert(num_key(index.0));
                 }
                 _ => {}
             }
@@ -240,29 +243,20 @@ impl Saver<'_> {
             if *block.hidden == Some(true)
                 && let Some(Some(index)) = *block.docx_index
             {
-                retained_indexes.insert(key(index.0));
+                retained_indexes.insert(num_key(index.0));
             }
         }
         // an sdt shell is re-emitted from its raw openXml/closeXml bytes, so opaque
         // markup inside the shell is already carried along
-        let mut sdt_shell_by_index: Vec<(f64, &crate::model::SdtShell)> = Vec::new();
+        let mut sdt_shell_by_index: HashMap<u64, &crate::model::SdtShell> = HashMap::new();
         for block in &parsed.blocks {
             if let (Some(shell), Some(Some(index))) = (block.sdt_shell.as_ref(), *block.docx_index)
             {
-                match sdt_shell_by_index
-                    .iter_mut()
-                    .find(|(have, _)| *have == index.0)
-                {
-                    Some(entry) => entry.1 = shell,
-                    None => sdt_shell_by_index.push((index.0, shell)),
-                }
+                sdt_shell_by_index.insert(num_key(index.0), shell);
             }
         }
         let inside_sdt_shell = |index: usize, start: f64, end: f64| -> bool {
-            let Some((_, shell)) = sdt_shell_by_index
-                .iter()
-                .find(|(have, _)| *have == index as f64)
-            else {
+            let Some(shell) = sdt_shell_by_index.get(&num_key(index as f64)) else {
                 return false;
             };
             let Some(element) = elements.get(index) else {
@@ -271,46 +265,75 @@ impl Saver<'_> {
             end <= element.start.0 + len16(&shell.open_xml) as f64
                 || start >= element.end.0 - len16(&shell.close_xml) as f64
         };
-        let mut opaque_before: Vec<(String, Vec<String>)> = Vec::new();
-        let mut opaque_after: Vec<(String, Vec<String>)> = Vec::new();
-        let mut nested_opaque: Vec<(String, Vec<String>)> = Vec::new();
+        let elements_sorted = elements
+            .windows(2)
+            .all(|w| w[0].start.0 <= w[1].start.0 && w[0].end.0 <= w[1].start.0);
+        let mut opaque_before: HashMap<u64, Vec<String>> = HashMap::new();
+        let mut opaque_after: HashMap<u64, Vec<String>> = HashMap::new();
+        let mut nested_opaque: HashMap<u64, Vec<String>> = HashMap::new();
         let mut detached_opaque: Vec<String> = Vec::new();
         for region in &parsed.extras.opaque_regions {
             let (start, end) = (region.start.0, region.end.0);
             if start < body_content_start || end > body_content_end {
                 continue;
             }
-            let containing = elements
-                .iter()
-                .position(|el| start >= el.start.0 && end <= el.end.0);
+            let (containing, after_index, before_index) = if elements_sorted {
+                // Binary search over monotonic non-overlapping body elements: O(log N) per region.
+                let first_after = elements.partition_point(|el| el.start.0 <= start);
+                let cand = first_after
+                    .checked_sub(1)
+                    .filter(|&i| start >= elements[i].start.0 && end <= elements[i].end.0);
+                if cand.is_some() {
+                    (cand, None, None)
+                } else {
+                    let after = elements
+                        .partition_point(|el| el.end.0 <= start)
+                        .checked_sub(1);
+                    let before = {
+                        let p = elements.partition_point(|el| el.start.0 < end);
+                        (p < elements.len()).then_some(p)
+                    };
+                    (None, after, before)
+                }
+            } else {
+                let cand = elements
+                    .iter()
+                    .position(|el| start >= el.start.0 && end <= el.end.0);
+                if cand.is_some() {
+                    (cand, None, None)
+                } else {
+                    let mut after = None;
+                    let mut before = None;
+                    for (index, element) in elements.iter().enumerate() {
+                        if element.end.0 <= start {
+                            after = Some(index);
+                        }
+                        if element.start.0 >= end {
+                            before = Some(index);
+                            break;
+                        }
+                    }
+                    (None, after, before)
+                }
+            };
             let xml = slice16(document_xml, &self.index, start, end).to_owned();
             if let Some(containing) = containing {
                 if inside_sdt_shell(containing, start, end) {
                     continue;
                 }
-                if retained_indexes.contains(&key(containing as f64)) {
+                if retained_indexes.contains(&num_key(containing as f64)) {
                     push_to(&mut nested_opaque, containing as f64, xml);
                 } else {
                     detached_opaque.push(xml);
                 }
                 continue;
             }
-            let mut after_index: Option<usize> = None;
-            let mut before_index: Option<usize> = None;
-            for (index, element) in elements.iter().enumerate() {
-                if element.end.0 <= start {
-                    after_index = Some(index);
-                }
-                if element.start.0 >= end {
-                    before_index = Some(index);
-                    break;
-                }
-            }
-            if let Some(after) = after_index.filter(|i| retained_indexes.contains(&key(*i as f64)))
+            if let Some(after) =
+                after_index.filter(|i| retained_indexes.contains(&num_key(*i as f64)))
             {
                 push_to(&mut opaque_after, after as f64, xml);
             } else if let Some(before) =
-                before_index.filter(|i| retained_indexes.contains(&key(*i as f64)))
+                before_index.filter(|i| retained_indexes.contains(&num_key(*i as f64)))
             {
                 push_to(&mut opaque_before, before as f64, xml);
             } else {
@@ -350,14 +373,18 @@ impl Saver<'_> {
                 );
             }
         }
-        let mut next_control_id = next_content_control_id(document_xml)?;
-        let mut control_wraps: Vec<ControlWrapPlan> = Vec::new();
-        for wrap in options
+        let wrap_specs = options
             .content_controls
             .as_ref()
             .and_then(|c| c.wrap.as_deref())
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        let mut next_control_id = if wrap_specs.is_empty() {
+            0.0
+        } else {
+            next_content_control_id(document_xml)?
+        };
+        let mut control_wraps: Vec<ControlWrapPlan> = Vec::new();
+        for wrap in wrap_specs {
             let id = match &wrap.spec.id {
                 Some(id) => id.clone(),
                 None => {
@@ -386,7 +413,14 @@ impl Saver<'_> {
             control_wraps.push(ControlWrapPlan { shell, first, last });
         }
 
+        let has_new_pictures = options.new_pictures.is_some();
+        let has_section_hf_unlink = options
+            .section_hf_unlink
+            .as_deref()
+            .is_some_and(|list| !list.is_empty());
+        let has_inks_by_block = !self.inks_by_block.is_empty();
         let mut parts: Vec<String> = detached_opaque;
+        parts.reserve(blocks.len() + 2);
         for (i, fb) in blocks.iter().enumerate() {
             let mut fb_docx_index: Option<f64> = None;
             let mut xml: String;
@@ -471,27 +505,34 @@ impl Saver<'_> {
                     xml = self.embed_image(image)?;
                 }
             }
-            xml = self.resolve_new_pictures(&xml)?;
+            if has_new_pictures {
+                xml = self.resolve_new_pictures(&xml)?;
+            }
             // newly created per-section header/footer references go first in the section's sectPr
             if let Some(index) = fb_docx_index {
-                let tags = self
-                    .out
-                    .section_ref_tags
-                    .iter()
-                    .find(|(have, _)| *have == index)
-                    .map(|(_, tags)| tags.join(""))
-                    .filter(|tags| !tags.is_empty());
-                if let Some(tags) = tags {
-                    xml = inject_into_sect_pr(&xml, &tags);
+                if !self.out.section_ref_tags.is_empty() {
+                    let tags = self
+                        .out
+                        .section_ref_tags
+                        .iter()
+                        .find(|(have, _)| *have == index)
+                        .map(|(_, tags)| tags.join(""))
+                        .filter(|tags| !tags.is_empty());
+                    if let Some(tags) = tags {
+                        xml = inject_into_sect_pr(&xml, &tags);
+                    }
                 }
-                xml = self.unlink_section_hf(&xml, index)?;
+                if has_section_hf_unlink {
+                    xml = self.unlink_section_hf(&xml, index)?;
+                }
             }
             // the ink list is authoritative: old ink runs go away, the desired set is re-injected
             if options.inks.is_some() {
                 xml = strip_ink_runs(&xml);
             }
             // check anchor viability BEFORE allocating media, so a non-paragraph anchor leaves no orphans
-            if let Some(block_inks) = self.inks_by_block.get(&key(i as f64)).cloned()
+            if has_inks_by_block
+                && let Some(block_inks) = self.inks_by_block.get(&key(i as f64)).cloned()
                 && js_regex!(r"^<w:p[\s/>]").test(&xml)
             {
                 let mut runs = String::new();
@@ -618,13 +659,15 @@ impl Saver<'_> {
             parts.push(xml);
         }
 
-        let finished = self.body_controls.finish(&parts.join("")).map_err(limit)?;
-        let mut new_document_xml = format!(
-            "{}{}{}",
-            slice16(document_xml, &self.index, 0.0, body_content_start),
-            balance_field_chars(&finished),
-            slice16(document_xml, &self.index, body_content_end, f64::INFINITY),
-        );
+        let body_joined = parts.concat();
+        let finished = self.body_controls.finish(&body_joined).map_err(limit)?;
+        let balanced = balance_field_chars(&finished);
+        let head = slice16(document_xml, &self.index, 0.0, body_content_start);
+        let tail = slice16(document_xml, &self.index, body_content_end, f64::INFINITY);
+        let mut new_document_xml = String::with_capacity(head.len() + balanced.len() + tail.len());
+        new_document_xml.push_str(head);
+        new_document_xml.push_str(&balanced);
+        new_document_xml.push_str(tail);
 
         // every ref-less body sectPr picks up the new header/footer references
         if options.hf_all_sections == Some(true) && !self.out.hf_ref_tags.is_empty() {
