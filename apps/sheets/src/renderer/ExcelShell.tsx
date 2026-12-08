@@ -2312,7 +2312,7 @@ function Ribbon({
   ): React.JSX.Element => (
     <MenuSelect
       className="select-like compact"
-      label={label}
+      label={tip}
       data-tip={tip}
       display={
         showLabel ? (
