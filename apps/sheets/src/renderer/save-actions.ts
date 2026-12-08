@@ -1086,7 +1086,7 @@ export async function handleSave(
       if (!(await reopenCarryingLateEdits(ctx, state, cellsAtSave, second.file))) {
         return { ok: false }
       }
-      const saved = t('appSavedTwoPhase')
+      const saved = t('appSaved')
       ctx.setMessage(saved)
       if (!quiet) showToast(saved)
       return { ok: true, ...(second.file.path !== undefined ? { path: second.file.path } : {}) }

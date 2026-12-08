@@ -376,14 +376,6 @@ function loadSnapshotIntoUniverInner(
 }
 
 /// Excel's data-field caption prefixes for the baked pivot header row.
-export const AGG_CAPTIONS: Record<'sum' | 'count' | 'average' | 'max' | 'min', string> = {
-  sum: 'Sum',
-  count: 'Count',
-  average: 'Average',
-  max: 'Max',
-  min: 'Min',
-}
-
 /// Default session pivot names, mirroring nextSessionTableName.
 export function nextSessionPivotName(journal: EditJournal): string {
   const taken = new Set(journal.pivotAdds.map((pivot) => pivot.name.toLowerCase()))
@@ -2101,6 +2093,44 @@ export async function readSheetRangeMapped(
   return mapped
 }
 
+async function readRangeBatched(
+  sessionId: string,
+  fileSheetId: string,
+  range: IRange,
+  fallbackIfEmpty: boolean,
+): Promise<{ combined: WorkbookRangeResult; raw: WorkbookRangeResult } | null> {
+  const width = range.endColumn - range.startColumn + 1
+  const batchRows = Math.max(1, Math.floor(SIDECAR_READ_BATCH_CELLS / width))
+  const cells: WorkbookRangeResult['cells'] = []
+  const rows: WorkbookRangeResult['rows'] = []
+  const merges: WorkbookRangeResult['merges'] = []
+  const hyperlinks: WorkbookRangeResult['hyperlinks'] = []
+  let raw: WorkbookRangeResult | null = null
+  for (let startRow = range.startRow; startRow <= range.endRow; startRow += batchRows) {
+    const endRow = Math.min(startRow + batchRows - 1, range.endRow)
+    const batch = await window.desktopApi.readWorkbookRange({
+      sessionId,
+      sheetId: fileSheetId,
+      range: { ...range, startRow, endRow },
+    })
+    cells.push(...batch.cells)
+    rows.push(...batch.rows)
+    merges.push(...batch.merges)
+    hyperlinks.push(...batch.hyperlinks)
+    raw = batch
+    // Later batches cannot have data before indexing reaches them; the
+    // regular retry poll picks the rest up.
+    if (batch.indexedThroughRow === null || batch.indexedThroughRow < endRow) break
+  }
+  if (!raw) {
+    if (!fallbackIfEmpty) return null
+    // Degenerate empty range (endRow < startRow): let the sidecar answer,
+    // preserving the pre-batching behavior for out-of-contract input.
+    raw = await window.desktopApi.readWorkbookRange({ sessionId, sheetId: fileSheetId, range })
+  }
+  return { combined: { ...raw, cells, rows, merges, hyperlinks }, raw }
+}
+
 async function readSheetRangeMappedOnce(
   state: LazyWorkbookState,
   sheetId: string,
@@ -2110,46 +2140,12 @@ async function readSheetRangeMappedOnce(
   const ops = state.editJournal.structuralOps.get(sheetId) ?? []
   const fileSheetId = lazyFileSheetId(state, sheetId)
   if (ops.length === 0) {
-    const width = screenRange.endColumn - screenRange.startColumn + 1
-    const batchRows = Math.max(1, Math.floor(SIDECAR_READ_BATCH_CELLS / width))
-    const cells: WorkbookRangeResult['cells'] = []
-    const rows: WorkbookRangeResult['rows'] = []
-    const merges: WorkbookRangeResult['merges'] = []
-    const hyperlinks: WorkbookRangeResult['hyperlinks'] = []
-    let raw: WorkbookRangeResult | null = null
-    for (
-      let startRow = screenRange.startRow;
-      startRow <= screenRange.endRow;
-      startRow += batchRows
-    ) {
-      const endRow = Math.min(startRow + batchRows - 1, screenRange.endRow)
-      const batch = await window.desktopApi.readWorkbookRange({
-        sessionId: state.file.sessionId,
-        sheetId: fileSheetId,
-        range: { ...screenRange, startRow, endRow },
-      })
-      cells.push(...batch.cells)
-      rows.push(...batch.rows)
-      merges.push(...batch.merges)
-      hyperlinks.push(...batch.hyperlinks)
-      raw = batch
-      // Later batches cannot have data before indexing reaches them; the
-      // regular retry poll picks the rest up.
-      if (batch.indexedThroughRow === null || batch.indexedThroughRow < endRow) break
-    }
-    if (!raw) {
-      // Degenerate empty range (endRow < startRow): let the sidecar answer,
-      // preserving the pre-batching behavior for out-of-contract input.
-      raw = await window.desktopApi.readWorkbookRange({
-        sessionId: state.file.sessionId,
-        sheetId: fileSheetId,
-        range: screenRange,
-      })
-    }
+    const result = await readRangeBatched(state.file.sessionId, fileSheetId, screenRange, true)
+    if (!result) return null
     return {
-      screen: { ...raw, cells, rows, merges, hyperlinks },
-      raw,
-      indexedThroughScreen: raw.indexedThroughRow,
+      screen: result.combined,
+      raw: result.raw,
+      indexedThroughScreen: result.raw.indexedThroughRow,
       fileEndRow: screenRange.endRow,
     }
   }
@@ -2167,34 +2163,12 @@ async function readSheetRangeMappedOnce(
     startColumn: mappedRange.startColumn,
     endColumn: Math.min(mappedRange.endColumn, sheet.columnCount - 1),
   }
-  const width = fileRange.endColumn - fileRange.startColumn + 1
-  const batchRows = Math.max(1, Math.floor(SIDECAR_READ_BATCH_CELLS / width))
-  const cells: WorkbookRangeResult['cells'] = []
-  const rows: WorkbookRangeResult['rows'] = []
-  const merges: WorkbookRangeResult['merges'] = []
-  const hyperlinks: WorkbookRangeResult['hyperlinks'] = []
-  let raw: WorkbookRangeResult | null = null
-  for (let startRow = fileRange.startRow; startRow <= fileRange.endRow; startRow += batchRows) {
-    const endRow = Math.min(startRow + batchRows - 1, fileRange.endRow)
-    const batch = await window.desktopApi.readWorkbookRange({
-      sessionId: state.file.sessionId,
-      sheetId: fileSheetId,
-      range: { ...fileRange, startRow, endRow },
-    })
-    cells.push(...batch.cells)
-    rows.push(...batch.rows)
-    merges.push(...batch.merges)
-    hyperlinks.push(...batch.hyperlinks)
-    raw = batch
-    // Later batches cannot have data before indexing reaches them; the
-    // regular retry poll picks the rest up.
-    if (batch.indexedThroughRow === null || batch.indexedThroughRow < endRow) break
-  }
-  if (!raw) return null
+  const result = await readRangeBatched(state.file.sessionId, fileSheetId, fileRange, false)
+  if (!result) return null
   return {
-    screen: mapRangeResultToScreen(ops, { ...raw, cells, rows, merges, hyperlinks }),
-    raw,
-    indexedThroughScreen: indexedThroughScreenRow(ops, raw.indexedThroughRow),
+    screen: mapRangeResultToScreen(ops, result.combined),
+    raw: result.raw,
+    indexedThroughScreen: indexedThroughScreenRow(ops, result.raw.indexedThroughRow),
     fileEndRow: fileRange.endRow,
   }
 }
@@ -2542,6 +2516,24 @@ export async function readChartGridValues(
   return (await readChartGrid(state, runtime, sheetId, rangeText)).values
 }
 
+async function readMappedChartCells(
+  state: LazyWorkbookState,
+  sheetId: string,
+  bounds: IRange,
+): Promise<WorkbookRangeResult['cells']> {
+  const sheetMeta = state.file.sheets.find((candidate) => candidate.id === sheetId)
+  if (!sheetMeta) return []
+  const mapped = await readSheetRangeMapped(state, sheetId, { ...bounds }, sheetMeta)
+  if (
+    mapped &&
+    !mapped.raw.indexingComplete &&
+    (mapped.indexedThroughScreen === null || mapped.indexedThroughScreen < bounds.endRow)
+  ) {
+    throw new Error(t('appSheetStillIndexing'))
+  }
+  return mapped?.screen.cells ?? []
+}
+
 /// Also reports formula cells with no value to read, so the chart sync can
 /// keep the series cache rather than bake them as 0.
 export async function readChartGrid(
@@ -2567,19 +2559,7 @@ export async function readChartGrid(
       pendingFormula: hasPendingFormulaCells(fRange.getCellDatas().flat()),
     }
   }
-  let screenCells: StreamedCellLike[] = []
-  const sheetMeta = state.file.sheets.find((candidate) => candidate.id === sheetId)
-  if (sheetMeta) {
-    const mapped = await readSheetRangeMapped(state, sheetId, { ...bounds }, sheetMeta)
-    if (
-      mapped &&
-      !mapped.raw.indexingComplete &&
-      (mapped.indexedThroughScreen === null || mapped.indexedThroughScreen < bounds.endRow)
-    ) {
-      throw new Error(t('appSheetStillIndexing'))
-    }
-    screenCells = mapped?.screen.cells ?? []
-  }
+  const screenCells: StreamedCellLike[] = await readMappedChartCells(state, sheetId, bounds)
   return buildStreamedChartGrid(
     bounds,
     screenCells,
@@ -2626,19 +2606,8 @@ export async function readChartRangeVector(
     return { vector, ref }
   }
   const cells = new Map<string, string | number | boolean | null | undefined>()
-  const sheetMeta = state.file.sheets.find((candidate) => candidate.id === sheetId)
-  if (sheetMeta) {
-    const mapped = await readSheetRangeMapped(state, sheetId, { ...bounds }, sheetMeta)
-    if (
-      mapped &&
-      !mapped.raw.indexingComplete &&
-      (mapped.indexedThroughScreen === null || mapped.indexedThroughScreen < bounds.endRow)
-    ) {
-      throw new Error(t('appSheetStillIndexing'))
-    }
-    for (const cell of mapped?.screen.cells ?? []) {
-      cells.set(`${cell.row}:${cell.column}`, cell.value)
-    }
+  for (const cell of await readMappedChartCells(state, sheetId, bounds)) {
+    cells.set(`${cell.row}:${cell.column}`, cell.value)
   }
   for (const entry of journalEntriesInRange(state.editJournal, sheetId, bounds)) {
     if (entry.hasValue) cells.set(`${entry.row}:${entry.column}`, entry.value)
@@ -3202,32 +3171,24 @@ async function runFormulaRecalc(
   }
 }
 
-/// After horizontal scrolling the viewport range no longer covers frozen
-/// columns; fetch that strip separately (patched without eviction).
-async function loadFrozenColumnStrip(
+async function loadFrozenStrip(
   lazyWorkbookRef: { current: LazyWorkbookState | null },
   worksheet: UniverWorksheet,
   sheet: WorkbookFile['sheets'][number],
-  viewportRange: IRange,
+  stripRange: IRange,
+  stripKey: string,
+  keyMap: Map<string, string>,
+  applyWrapHeight?: boolean,
 ): Promise<void> {
   const state = lazyWorkbookRef.current
-  const frozenColumns = sheet.freeze?.frozenColumns ?? 0
-  if (!state || frozenColumns === 0 || frozenColumns > 8) return
-  if (viewportRange.startColumn < frozenColumns) return
+  if (!state) return
   const sheetId = worksheet.getSheetId()
-  const stripRange: IRange = {
-    startRow: viewportRange.startRow,
-    endRow: viewportRange.endRow,
-    startColumn: 0,
-    endColumn: frozenColumns - 1,
-  }
-  const stripKey = `${sheetId}:${stripRange.startRow}:${stripRange.endRow}`
-  if (state.frozenStripKeys.get(sheetId) === stripKey) return
-  state.frozenStripKeys.set(sheetId, stripKey)
+  if (keyMap.get(sheetId) === stripKey) return
+  keyMap.set(sheetId, stripKey)
   try {
     const mapped = await readSheetRangeMapped(state, sheetId, stripRange, sheet)
     if (lazyWorkbookRef.current !== state || !mapped) {
-      state.frozenStripKeys.delete(sheetId)
+      keyMap.delete(sheetId)
       return
     }
     const availableEndRow =
@@ -3236,14 +3197,19 @@ async function loadFrozenColumnStrip(
         : Math.min(mapped.indexedThroughScreen, stripRange.endRow)
     if (availableEndRow === null || availableEndRow < stripRange.startRow) {
       // Not indexed that far yet: without the rollback this strip would be
-      // marked done and the frozen columns would stay blank forever.
-      state.frozenStripKeys.delete(sheetId)
+      // marked done and the frozen strip would stay blank forever.
+      keyMap.delete(sheetId)
       return
     }
     if (state.formulaMode) recordCachedFormulaValues(state, sheetId, mapped.screen.cells)
     const stripPatchRange = { ...stripRange, endRow: availableEndRow }
     recordRowStyleKeys(state, sheetId, mapped.screen.rows)
     recordHiddenFileRows(state, sheetId, mapped.screen.rows, stripPatchRange)
+    const inheritedWrap = inheritedWrapLookup(
+      state.file.styles,
+      mapped.screen.rows,
+      sheet.columnWidths,
+    )
     patchWorksheetRange(
       worksheet,
       undefined,
@@ -3262,8 +3228,9 @@ async function loadFrozenColumnStrip(
       state.recalc.overlay.get(sheetId),
       undefined,
       sheetRowColStyleKeys(state, sheetId),
-      inheritedWrapLookup(state.file.styles, mapped.screen.rows, sheet.columnWidths),
+      inheritedWrap,
       hiddenRowsInfo(state, sheetId),
+      applyWrapHeight,
     )
     const stripQualifying = wrapAutoFitRows(
       mapped.screen.cells,
@@ -3279,13 +3246,46 @@ async function loadFrozenColumnStrip(
       cells: mapped.screen.cells,
       styles: state.file.styles,
       merges: mapped.screen.merges,
-      inheritedWrap: inheritedWrapLookup(state.file.styles, mapped.screen.rows, sheet.columnWidths),
+      inheritedWrap,
       defaultRowHeightPx: defaultRowHeightPx(state, sheetId),
     })
     trackPreIndexMeasuredRows(`file-${state.file.sha256}:${sheetId}`, stripQualifying)
   } catch {
-    state.frozenStripKeys.delete(sheetId)
+    keyMap.delete(sheetId)
   }
+}
+
+/// After horizontal scrolling the viewport range no longer covers frozen
+/// columns; fetch that strip separately (patched without eviction).
+async function loadFrozenColumnStrip(
+  lazyWorkbookRef: { current: LazyWorkbookState | null },
+  worksheet: UniverWorksheet,
+  sheet: WorkbookFile['sheets'][number],
+  viewportRange: IRange,
+): Promise<void> {
+  const state = lazyWorkbookRef.current
+  const frozenColumns = sheet.freeze?.frozenColumns ?? 0
+  if (
+    !state ||
+    frozenColumns === 0 ||
+    frozenColumns > 8 ||
+    viewportRange.startColumn < frozenColumns
+  )
+    return
+  const stripRange: IRange = {
+    startRow: viewportRange.startRow,
+    endRow: viewportRange.endRow,
+    startColumn: 0,
+    endColumn: frozenColumns - 1,
+  }
+  await loadFrozenStrip(
+    lazyWorkbookRef,
+    worksheet,
+    sheet,
+    stripRange,
+    `${worksheet.getSheetId()}:${stripRange.startRow}:${stripRange.endRow}`,
+    state.frozenStripKeys,
+  )
 }
 
 /// Vertical twin of loadFrozenColumnStrip: once the viewport scrolls below
@@ -3302,81 +3302,22 @@ async function loadFrozenRowStrip(
 ): Promise<void> {
   const state = lazyWorkbookRef.current
   const frozenRows = sheet.freeze?.frozenRows ?? 0
-  if (!state || frozenRows === 0 || frozenRows > 8) return
-  if (viewportRange.startRow < frozenRows) return
-  const sheetId = worksheet.getSheetId()
+  if (!state || frozenRows === 0 || frozenRows > 8 || viewportRange.startRow < frozenRows) return
   const stripRange: IRange = {
     startRow: 0,
     endRow: frozenRows - 1,
     startColumn: viewportRange.startColumn,
     endColumn: viewportRange.endColumn,
   }
-  const stripKey = `${sheetId}:${stripRange.startColumn}:${stripRange.endColumn}`
-  if (state.frozenRowStripKeys.get(sheetId) === stripKey) return
-  state.frozenRowStripKeys.set(sheetId, stripKey)
-  try {
-    const mapped = await readSheetRangeMapped(state, sheetId, stripRange, sheet)
-    if (lazyWorkbookRef.current !== state || !mapped) {
-      state.frozenRowStripKeys.delete(sheetId)
-      return
-    }
-    const availableEndRow =
-      mapped.indexedThroughScreen === null
-        ? null
-        : Math.min(mapped.indexedThroughScreen, stripRange.endRow)
-    if (availableEndRow === null || availableEndRow < stripRange.startRow) {
-      // Not indexed that far yet: without the rollback this strip would be
-      // marked done and the frozen rows would stay blank forever.
-      state.frozenRowStripKeys.delete(sheetId)
-      return
-    }
-    if (state.formulaMode) recordCachedFormulaValues(state, sheetId, mapped.screen.cells)
-    const stripPatchRange = { ...stripRange, endRow: availableEndRow }
-    recordRowStyleKeys(state, sheetId, mapped.screen.rows)
-    recordHiddenFileRows(state, sheetId, mapped.screen.rows, stripPatchRange)
-    patchWorksheetRange(
-      worksheet,
-      undefined,
-      stripPatchRange,
-      state.formulaMode
-        ? degradeCostlyFormulas(state, sheet.name, mapped.screen.cells)
-        : mapped.screen.cells,
-      state.file.styles,
-      mapped.screen.hyperlinks,
-      sheet.tables,
-      sheet.pivotTables,
-      sheet.freeze,
-      state.formulaMode,
-      state.editJournal,
-      state.closure.pinned.get(sheetId),
-      state.recalc.overlay.get(sheetId),
-      undefined,
-      sheetRowColStyleKeys(state, sheetId),
-      inheritedWrapLookup(state.file.styles, mapped.screen.rows, sheet.columnWidths),
-      hiddenRowsInfo(state, sheetId),
-      false,
-    )
-    const stripQualifying = wrapAutoFitRows(
-      mapped.screen.cells,
-      state.file.styles,
-      mapped.screen.rows,
-      sheet.columnWidths,
-      sheet.defaultRowHeightFixed,
-      resolveDefaultRowHeightPt(state.file, sheet),
-      stripPatchRange,
-      mapped.screen.merges,
-    )
-    measureWrapRowsFromCells(worksheet, stripQualifying, {
-      cells: mapped.screen.cells,
-      styles: state.file.styles,
-      merges: mapped.screen.merges,
-      inheritedWrap: inheritedWrapLookup(state.file.styles, mapped.screen.rows, sheet.columnWidths),
-      defaultRowHeightPx: defaultRowHeightPx(state, sheetId),
-    })
-    trackPreIndexMeasuredRows(`file-${state.file.sha256}:${sheetId}`, stripQualifying)
-  } catch {
-    state.frozenRowStripKeys.delete(sheetId)
-  }
+  await loadFrozenStrip(
+    lazyWorkbookRef,
+    worksheet,
+    sheet,
+    stripRange,
+    `${worksheet.getSheetId()}:${stripRange.startColumn}:${stripRange.endColumn}`,
+    state.frozenRowStripKeys,
+    false,
+  )
 }
 
 /// Upper bound on the cells one across-sheet re-measure may request; past it
@@ -3522,16 +3463,14 @@ async function remeasureWrapRowsAcrossSheet(
       const clearStartRow = Math.max(range.startRow, frozenRows)
       const clearStartColumn = Math.max(range.startColumn, frozenColumns)
       if (clearStartRow <= range.endRow && clearStartColumn <= range.endColumn) {
-        const clearRows = range.endRow - clearStartRow + 1
-        const clearColumns = range.endColumn - clearStartColumn + 1
-        const wipe: ICellData[][] = Array.from({ length: clearRows }, (_unused, rowOffset) =>
-          Array.from({ length: clearColumns }, (_unusedColumn, columnOffset) =>
-            pinnedKeys?.has(`${clearStartRow + rowOffset}:${clearStartColumn + columnOffset}`)
-              ? {}
-              : { v: null, f: null, si: null, p: null, s: null, t: null, custom: null },
-          ),
+        wipeUnpinnedRange(
+          worksheet,
+          clearStartRow,
+          clearStartColumn,
+          range.endRow - clearStartRow + 1,
+          range.endColumn - clearStartColumn + 1,
+          pinnedKeys,
         )
-        worksheet.getRange(clearStartRow, clearStartColumn, clearRows, clearColumns).setValues(wipe)
       }
       if (range.startRow < frozenRows) {
         // Kept resident like any installed window: session edits win.
@@ -3543,6 +3482,24 @@ async function remeasureWrapRowsAcrossSheet(
     }
   })
   coverWrapRows(coverage, rows, 0, lastColumn)
+}
+
+function wipeUnpinnedRange(
+  worksheet: UniverWorksheet,
+  startRow: number,
+  startColumn: number,
+  rows: number,
+  columns: number,
+  pinnedKeys: ReadonlySet<string> | undefined,
+): void {
+  const wipe: ICellData[][] = Array.from({ length: rows }, (_unused, rowOffset) =>
+    Array.from({ length: columns }, (_unusedColumn, columnOffset) =>
+      pinnedKeys?.has(`${startRow + rowOffset}:${startColumn + columnOffset}`)
+        ? {}
+        : { v: null, f: null, si: null, p: null, s: null, t: null, custom: null },
+    ),
+  )
+  worksheet.getRange(startRow, startColumn, rows, columns).setValues(wipe)
 }
 
 /// Sorted rows -> inclusive runs, bridging gaps of at most `maxGap` rows so a
@@ -5490,16 +5447,14 @@ export function patchWorksheetRangeInner(
       // Engine-owned closure cells must survive the eviction ({} is a merge
       // no-op, so pinned cells stay untouched — clearing and re-installing a
       // formula re-dirties its whole dependency web).
-      const clearRows = previousRange.endRow - clearStartRow + 1
-      const clearColumns = previousRange.endColumn - clearStartColumn + 1
-      const wipe: ICellData[][] = Array.from({ length: clearRows }, (_unused, rowOffset) =>
-        Array.from({ length: clearColumns }, (_unusedColumn, columnOffset) =>
-          pinnedKeys?.has(`${clearStartRow + rowOffset}:${clearStartColumn + columnOffset}`)
-            ? {}
-            : { v: null, f: null, si: null, p: null, s: null, t: null, custom: null },
-        ),
+      wipeUnpinnedRange(
+        worksheet,
+        clearStartRow,
+        clearStartColumn,
+        previousRange.endRow - clearStartRow + 1,
+        previousRange.endColumn - clearStartColumn + 1,
+        pinnedKeys,
       )
-      worksheet.getRange(clearStartRow, clearStartColumn, clearRows, clearColumns).setValues(wipe)
     }
   }
   const rows = range.endRow - range.startRow + 1

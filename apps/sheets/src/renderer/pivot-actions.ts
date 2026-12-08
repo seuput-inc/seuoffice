@@ -824,17 +824,23 @@ function fieldsWithFilterPanel(ctx: PivotActionContext, pivotPath: string): Set<
   return taken
 }
 
-/// Insert slicer: when the cursor hits a pivot, open the field picker
-/// (row/column/report-filter dimension fields).
-export function handleOpenSlicerPicker(ctx: PivotActionContext): void {
-  const state = ctx.lazyWorkbookRef.current
-  if (!state) {
+function openPivotFilterPicker(
+  ctx: PivotActionContext,
+  emptyKey: 'appPivotNoSlicerFields' | 'appTimelineNoDateFields',
+  accept: (definition: WorkbookPivotDefinition, field: number) => boolean,
+  onReady: (picker: {
+    sheetId: string
+    pivotPath: string
+    fields: { field: number; name: string }[]
+  }) => void,
+): void {
+  if (!ctx.lazyWorkbookRef.current) {
     ctx.setMessage(t('appSlicerNeedsFile'))
     return
   }
   const found = filePivotAtSelection(ctx)
   if (!found) return
-  const definition = found.definition
+  const { definition } = found
   const taken = fieldsWithFilterPanel(ctx, found.pivot.path)
   const seen = new Set<number>()
   const fields: { field: number; name: string }[] = []
@@ -845,13 +851,14 @@ export function handleOpenSlicerPicker(ctx: PivotActionContext): void {
   ]) {
     if (field < 0 || seen.has(field)) continue
     seen.add(field)
+    if (!accept(definition, field)) continue
     fields.push({
       field,
-      name: definition.fields[field]?.name ?? t('appFieldN', { n: field + 1 }),
+      name: definition.fields[field]?.name || t('appFieldN', { n: field + 1 }),
     })
   }
   if (fields.length === 0) {
-    ctx.setMessage(t('appPivotNoSlicerFields'))
+    ctx.setMessage(t(emptyKey))
     return
   }
   const available = fields.filter((entry) => !taken.has(entry.field))
@@ -859,7 +866,13 @@ export function handleOpenSlicerPicker(ctx: PivotActionContext): void {
     ctx.setMessage(t('appFieldFilterTaken'))
     return
   }
-  ctx.setSlicerPicker({ sheetId: found.sheetId, pivotPath: found.pivot.path, fields: available })
+  onReady({ sheetId: found.sheetId, pivotPath: found.pivot.path, fields: available })
+}
+
+/// Insert slicer: when the cursor hits a pivot, open the field picker
+/// (row/column/report-filter dimension fields).
+export function handleOpenSlicerPicker(ctx: PivotActionContext): void {
+  openPivotFilterPicker(ctx, 'appPivotNoSlicerFields', () => true, ctx.setSlicerPicker)
 }
 
 /// Creates the slicer panel after field selection: members come from the pivot
@@ -1032,39 +1045,19 @@ export function handleRemoveSlicer(ctx: PivotActionContext, slicerId: string): v
 /// Insert timeline: like the slicer picker, but only ungrouped fields whose
 /// non-blank cache items all parse as dates qualify.
 export function handleOpenTimelinePicker(ctx: PivotActionContext): void {
-  const state = ctx.lazyWorkbookRef.current
-  if (!state) {
-    ctx.setMessage(t('appSlicerNeedsFile'))
-    return
-  }
-  const found = filePivotAtSelection(ctx)
-  if (!found) return
-  const definition = found.definition
-  const taken = fieldsWithFilterPanel(ctx, found.pivot.path)
-  const seen = new Set<number>()
-  const fields: { field: number; name: string }[] = []
-  for (const field of [
-    ...definition.rowFields,
-    ...definition.colFields,
-    ...definition.pageFields.map((page) => page.field),
-  ]) {
-    if (field < 0 || seen.has(field)) continue
-    seen.add(field)
-    const meta = definition.fields[field]
-    if (!meta || meta.grouping !== undefined) continue
-    if (timelineDomainOf(meta.sharedItems, definition.fieldItems[field] ?? []) === null) continue
-    fields.push({ field, name: meta.name || t('appFieldN', { n: field + 1 }) })
-  }
-  if (fields.length === 0) {
-    ctx.setMessage(t('appTimelineNoDateFields'))
-    return
-  }
-  const available = fields.filter((entry) => !taken.has(entry.field))
-  if (available.length === 0) {
-    ctx.setMessage(t('appFieldFilterTaken'))
-    return
-  }
-  ctx.setTimelinePicker({ sheetId: found.sheetId, pivotPath: found.pivot.path, fields: available })
+  openPivotFilterPicker(
+    ctx,
+    'appTimelineNoDateFields',
+    (definition, field) => {
+      const meta = definition.fields[field]
+      return (
+        meta !== undefined &&
+        meta.grouping === undefined &&
+        timelineDomainOf(meta.sharedItems, definition.fieldItems[field] ?? []) !== null
+      )
+    },
+    ctx.setTimelinePicker,
+  )
 }
 
 /// Creates the timeline panel after field selection. Returns an error message;

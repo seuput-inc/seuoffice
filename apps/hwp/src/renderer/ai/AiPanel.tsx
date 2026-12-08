@@ -3,57 +3,56 @@ import {
   AiBlockedNotice,
   AiComposer,
   AiConnectPrompt,
+  AiEmptyState,
   AiFirstConnectionNotice,
   AiInputTruncatedNotice,
-  AiMark,
   AiModelPicker,
   type AiModelPickerBridge,
-  AiPanelSideButton,
   AiQueueStrip,
+  AiReplyProgress,
+  AiReplyToolbar,
   AiScopeQuote,
   type AiScopeQuoteData,
   AiSubscriptionUsageLine,
+  AiToolStepList,
   AiToolsUnsupportedNotice,
-  AiReplyProgress,
-  Markdown,
-  aiPanelWidthAtPointer,
-  aiSubscriptionText,
-  useAiSendGate,
-  useChatRunQueue,
+  ComposerAttachments,
+  DocAttachButton,
   DriveAttachButton,
   type DriveAttachPicked,
-  DocAttachButton,
+  Markdown,
   McpPermissionCard,
   McpServerButton,
-  useMcpWindow,
   NO_SKILL_USE,
+  OfficeAiPanel,
+  SentAttachments,
   SentSkillChips,
-  skillChipRefsOf,
-  useComposerSkills,
-  panelUserSkills,
-  panelProjectSkill,
   SkillUsedNotes,
+  docMentionActions,
+  panelProjectSkill,
+  panelUserSkills,
+  placeRemoteEntries,
+  skillChipRefsOf,
+  useAiPanelResize,
+  useAiSendGate,
+  useChatRunQueue,
+  useComposerSkills,
+  useMcpWindow,
+  useProjectPanel,
   useSkillProposals,
   useSkillTemplates,
-  type TemplateDocument,
-  type SkillChipRef,
-  type SkillUse,
-  docMentionActions,
   type AiComposerDocs,
   type ProjectChatEntry,
   type ProjectChatOpened,
   type ProjectMemoryLine,
-  placeRemoteEntries,
-  useProjectPanel,
   type ProjectPanel,
+  type SkillChipRef,
+  type SkillUse,
+  type TemplateDocument,
 } from '@seuoffice/ui'
-import { IconPicture, IconTable } from '@seuoffice/ui/icons'
+import { IconClose, IconPicture, IconTable } from '@seuoffice/ui/icons'
 import { useEffect, useId, useRef, useState } from 'react'
-import type {
-  DragEvent as ReactDragEvent,
-  PointerEvent as ReactPointerEvent,
-  ReactElement,
-} from 'react'
+import type { DragEvent as ReactDragEvent, ReactElement } from 'react'
 import {
   AgentLoop,
   type AgentImage,
@@ -80,7 +79,7 @@ import type { AgentMemoRemovalRefusal, AgentPlace } from '../../../studio-plugin
 import type { AgentBridge } from './agent-bridge'
 import type { AiPrefill } from './easy-words'
 import { blockedRunOf, type AiBlockedRun } from './ai-connection'
-import { AttachmentList, MAX_IMAGES_PER_MESSAGE, PASTE_MIME_EXT } from './attachments'
+import { MAX_IMAGES_PER_MESSAGE, PASTE_MIME_EXT } from './attachments'
 import { createFilesSkill } from './files-skill'
 import {
   SELECTION_POLL_MS,
@@ -108,28 +107,10 @@ import {
 import { isRtlLang } from '@seuoffice/i18n'
 
 const PANEL_WIDTH_KEY = 'hwp-ai-panel-width'
-const PANEL_WIDTH_DEFAULT = 360
-const PANEL_WIDTH_MIN = 280
 const TOOL_OUTPUT_MAX_CHARS = 2000
 /** Told to the model with the next message after the user took a run back. */
 const REVERTED_NOTE =
   '(Note: the user undid the document changes of your previous reply; the document state below is current.)'
-
-function clampPanelWidth(w: number): number {
-  // The viewport can be transiently tiny (a WebContentsView is 0×0 until the
-  // shell lays it out), so never let the ceiling drop below the minimum
-  const max = Math.max(PANEL_WIDTH_MIN, Math.min(720, Math.round(window.innerWidth * 0.6)))
-  return Math.min(Math.max(w, PANEL_WIDTH_MIN), max)
-}
-
-function loadPanelWidth(): number {
-  const saved = Number(localStorage.getItem(PANEL_WIDTH_KEY))
-  // static bounds only — clamping against the window here would bake a
-  // transiently small viewport into the restored preference
-  return Number.isFinite(saved) && saved > 0
-    ? Math.min(Math.max(saved, PANEL_WIDTH_MIN), 720)
-    : PANEL_WIDTH_DEFAULT
-}
 
 interface ToolActivity {
   name: string
@@ -585,23 +566,18 @@ export function AiPanel({
   }, [scope])
   /** the selection of the run in progress, for a retry of it */
   const runScopeRef = useRef<SelectionScope | null>(null)
-  const [copiedIdx, setCopiedIdx] = useState<number | null>(null)
   const chatRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const stickToBottomRef = useRef(true)
-  // preferred = the user's chosen width (the only value persisted); panelWidth =
-  // what fits the current window. Deriving the display width from the preference
-  // means a transiently small window never permanently shrinks the panel.
-  const preferredWidthRef = useRef(loadPanelWidth())
-  const [panelWidth, setPanelWidth] = useState(() => clampPanelWidth(preferredWidthRef.current))
-  const [resizing, setResizing] = useState(false)
   const asideRef = useRef<HTMLElement>(null)
   const mountedRef = useRef(true)
-
-  useEffect(() => {
-    const dock = asideRef.current?.closest('.ai-dock') as HTMLElement | null
-    dock?.style.setProperty('--ai-panel-width', `${panelWidth}px`)
-  }, [panelWidth])
+  const { resizing, startResize } = useAiPanelResize({
+    storageKey: PANEL_WIDTH_KEY,
+    onWidthChange: (width) => {
+      const dock = asideRef.current?.closest('.ai-dock') as HTMLElement | null
+      dock?.style.setProperty('--ai-panel-width', `${width}px`)
+    },
+  })
 
   const settingsRef = useRef<AiSettings | null>(null)
   /** whether generate_image can run, as the main process answers (refreshed on mount and window focus) */
@@ -1217,12 +1193,6 @@ export function AiPanel({
   const continueWith = (provider: AiSubscriptionProviderId): void =>
     sendGate.continueWith(provider, retry)
 
-  const copyMessage = (text: string, idx: number): void => {
-    void navigator.clipboard.writeText(text)
-    setCopiedIdx(idx)
-    window.setTimeout(() => setCopiedIdx((cur) => (cur === idx ? null : cur)), 1200)
-  }
-
   // The editor's history is one stack: only the newest run still in the document can be
   // taken back, and a run that could not be taken back whole blocks the ones under it. A run
   // held as a proposal sits on the redo stack, so an undo under it would lose it.
@@ -1415,62 +1385,17 @@ export function AiPanel({
       })
   }, [filePath])
 
-  // Re-derive the display width on window resize (max is 60% of the window);
-  // growing the window back restores the preferred width
-  useEffect(() => {
-    const onResize = (): void => setPanelWidth(clampPanelWidth(preferredWidthRef.current))
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
-
-  const resizeCleanupRef = useRef<(() => void) | null>(null)
-  useEffect(() => () => resizeCleanupRef.current?.(), [])
-
-  /** Drag the inner panel edge to resize from the selected window side. */
-  const startResize = (e: ReactPointerEvent<HTMLDivElement>): void => {
-    e.preventDefault()
-    const resizer = e.currentTarget
-    setResizing(true)
-    document.body.style.cursor = 'col-resize'
-    document.body.style.userSelect = 'none'
-    const onMove = (ev: PointerEvent): void => {
-      const w = clampPanelWidth(aiPanelWidthAtPointer(ev.clientX))
-      preferredWidthRef.current = w
-      setPanelWidth(w)
-    }
-    let done = false
-    const cleanup = (): void => {
-      if (done) return
-      done = true
-      resizeCleanupRef.current = null
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', cleanup)
-      window.removeEventListener('pointercancel', cleanup)
-      resizer.removeEventListener('lostpointercapture', cleanup)
-      document.body.style.cursor = ''
-      document.body.style.userSelect = ''
-      setResizing(false)
-      localStorage.setItem(PANEL_WIDTH_KEY, String(Math.round(preferredWidthRef.current)))
-    }
-    resizeCleanupRef.current = cleanup
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', cleanup)
-    window.addEventListener('pointercancel', cleanup)
-    resizer.addEventListener('lostpointercapture', cleanup)
-    resizer.setPointerCapture(e.pointerId)
-  }
-
   const starter = (text: string): void => {
     setPrompt(text)
     inputRef.current?.focus()
   }
 
   return (
-    <aside
-      ref={asideRef}
-      className={`copilot${resizing ? ' ai-panel-resizing' : ''}${dragOver ? ' ai-panel-dragover' : ''}`}
+    <OfficeAiPanel
+      lang={lang}
+      asideRef={asideRef}
       style={{ width: '100%' }}
-      dir={isRtlLang(lang) ? 'rtl' : undefined}
+      dragOver={dragOver}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes('Files')) {
           e.preventDefault()
@@ -1482,373 +1407,322 @@ export function AiPanel({
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false)
       }}
       onDrop={(e) => void onDrop(e)}
-    >
-      <div
-        className="ai-panel-resizer"
-        onPointerDown={startResize}
-        role="separator"
-        aria-orientation="vertical"
-        aria-label={aiSubscriptionText(lang, 'aiAssistant')}
-      />
-      <header className="ai-panel-header">
-        <span className="ai-panel-title">
-          <AiMark size={22} />
-          {aiSubscriptionText(lang, 'aiAssistant')}
-        </span>
-        {project.chatMenu}
-        <div className="ai-panel-header-actions">
-          <AiPanelSideButton
-            lang={lang}
-            onMove={(side) => window.hwpApi.setAiPanelPrefs({ side })}
+      resizing={resizing}
+      onStartResize={startResize}
+      chatMenu={project.chatMenu}
+      onMoveSide={(side) => window.hwpApi.setAiPanelPrefs({ side })}
+      showNewChat={chat.length > 0}
+      newChatLabel={t('aiNewChat')}
+      onNewChat={startNewChat}
+      collapseLabel={t('aiCollapsePanel')}
+      onCollapse={onCollapse}
+      logRef={chatRef}
+      onLogScroll={onChatScroll}
+      composer={
+        <>
+          <ComposerAttachments
+            atts={attachments}
+            previews={attachmentPreviews}
+            onRemove={removeAttachment}
+            removeLabel={t('aiRemoveAttachmentTitle')}
           />
-          {chat.length > 0 && (
-            <button
-              className="ai-header-btn"
-              onClick={startNewChat}
-              data-tip={t('aiNewChat')}
-              aria-label={t('aiNewChat')}
+          {attachNotice && <div className="ai-attach-notice">{attachNotice}</div>}
+          {/* Above the input card, not inside its footer: the reset time is long and
+              would otherwise squeeze the attach/send buttons in a narrow panel. */}
+          <AiSubscriptionUsageLine usage={subscriptionUsage} lang={lang} />
+          <AiComposer
+            queueStrip={
+              <AiQueueStrip
+                items={msgQueue.queued}
+                labels={AI_QUEUE_LABELS[lang]}
+                onUpdate={msgQueue.update}
+                onRemove={msgQueue.remove}
+                onClear={msgQueue.clear}
+                paused={msgQueue.paused}
+                onTogglePause={msgQueue.togglePaused}
+                onMove={msgQueue.move}
+              />
+            }
+            onQueue={enqueueDraft}
+            queuePlaceholder={AI_QUEUE_LABELS[lang].queuePlaceholder}
+            value={prompt}
+            busy={busy}
+            header={
+              scope && (
+                <div className="ai-scope-row">
+                  <span className="ai-scope-hint">
+                    <button
+                      className="ai-scope-label"
+                      onClick={() => setScopePreviewOpen((open) => !open)}
+                      aria-expanded={scopePreviewOpen}
+                      data-tip={t('aiScopeSelectionTip')}
+                    >
+                      {t('aiScopeSelection', { words: countWords(scopeText(scope)) })}
+                    </button>
+                    <button
+                      className="ai-scope-clear"
+                      onClick={() => setScopeCleared(scope.key)}
+                      data-tip={t('aiScopeClearTitle')}
+                      aria-label={t('aiScopeClearTitle')}
+                    >
+                      <IconClose size={10} />
+                    </button>
+                  </span>
+                  {scopePreviewOpen && (
+                    <div className="ai-scope-preview">
+                      {scopeText(scope).length > 400
+                        ? `${scopeText(scope).slice(0, 400)}…`
+                        : scopeText(scope)}
+                    </div>
+                  )}
+                </div>
+              )
+            }
+            placeholder={t('aiComposerPlaceholder')}
+            hintIdle={t('aiHintIdle')}
+            hintBusy={t('aiHintBusy')}
+            sendLabel={t('aiSend')}
+            stopLabel={t('aiStop')}
+            iconOnly
+            footerStart={
+              <>
+                <AiModelPicker
+                  bridge={MODEL_BRIDGE}
+                  lang={lang}
+                  subscriptionStatuses={statuses ?? {}}
+                  onRefreshSubscriptions={subscription.refresh}
+                />
+                <button
+                  type="button"
+                  className="ai-attach-btn"
+                  onClick={() => void pickAttachments()}
+                  data-tip={t('aiAttachTitle')}
+                  aria-label={t('aiAttachTitle')}
+                >
+                  <img src={attachIcon} alt="" aria-hidden />
+                </button>
+                <DriveAttachButton lang={lang} onPicked={attachFromDrive} />
+                <DocAttachButton lang={lang} onPicked={attachFromDrive} />
+                <McpServerButton lang={lang} />
+              </>
+            }
+            footerBelow={project.picker}
+            onPasteFiles={(files) => void onPasteFiles(files)}
+            sendIconEnabled={<img src={sendEnterOn} alt="" aria-hidden />}
+            sendIconDisabled={<img src={sendEnterOff} alt="" aria-hidden />}
+            stopIcon={<img src={sendStop} alt="" aria-hidden />}
+            textareaRef={inputRef}
+            onChange={setPrompt}
+            onSend={sendPrompt}
+            skills={skills.composer}
+            docs={docMention}
+            onStop={stop}
+          />
+        </>
+      }
+      overlay={
+        memoApproval && (
+          <div className="memo-modal-backdrop ai-memo-approval-backdrop">
+            <div
+              className="memo-modal ai-memo-approval"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby={memoApprovalTitleId}
+              dir={isRtlLang(lang) ? 'rtl' : undefined}
             >
-              <IconNewChat />
-            </button>
-          )}
-          <button
-            className="ai-header-btn ai-panel-collapse"
-            onClick={onCollapse}
-            data-tip={t('aiCollapsePanel')}
-            aria-label={t('aiCollapsePanel')}
-          >
-            <IconCollapse />
-          </button>
-        </div>
-      </header>
-
-      <div className="ai-chat" ref={chatRef} onScroll={onChatScroll}>
-        {chat.length === 0 && (
-          <div className="ai-chat-empty">
-            <div className="ai-chat-empty-title">{t('aiEmptyTitle')}</div>
-            <div className="ai-chat-empty-body">{t('aiEmptyBody')}</div>
-            <div className="ai-starter-list">
-              <button className="ai-starter" onClick={() => starter(t('aiStarterSummarizePrompt'))}>
-                {t('aiStarterSummarize')}
-              </button>
-              <button className="ai-starter" onClick={() => starter(t('aiStarterProofreadPrompt'))}>
-                {t('aiStarterProofread')}
-              </button>
+              <div className="memo-modal-head">
+                <span id={memoApprovalTitleId} className="memo-modal-title">
+                  {t('aiMemoApprovalTitle', { count: memoApproval.count })}
+                </span>
+              </div>
+              <div className="memo-modal-body">
+                <ul className="ai-memo-approval-list">
+                  {memoApproval.memos.map((memo) => (
+                    <li key={memo.id} className="ai-memo-approval-item">
+                      <div className="ai-memo-approval-meta">
+                        <span className="ai-memo-approval-author">
+                          {memo.author.trim() || t('memoUnknownAuthor')}
+                        </span>
+                        {memo.page > 0 && (
+                          <span className="ai-memo-approval-page">
+                            {t('memoPage', { page: memo.page })}
+                          </span>
+                        )}
+                      </div>
+                      {memoApprovalPreview(memo) && (
+                        <div className="ai-memo-approval-preview" dir="auto">
+                          {memoApprovalPreview(memo)}
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div className="memo-modal-foot">
+                <div className="memo-modal-actions">
+                  <button
+                    type="button"
+                    className="memo-button"
+                    autoFocus
+                    onClick={() => memoGateRef.current?.answer(false)}
+                  >
+                    {t('aiMemoApprovalKeep')}
+                  </button>
+                  <button
+                    type="button"
+                    className="memo-button memo-button-primary"
+                    onClick={() => memoGateRef.current?.answer(true)}
+                  >
+                    {t('aiMemoApprovalRemove')}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
-        )}
-        {chat.map((entry, i) => {
-          if (entry.role === 'user') {
-            return (
-              <div key={i} className="ai-msg ai-msg-user">
-                {entry.scope && <AiScopeQuote scope={entry.scope} />}
-                <SentSkillChips lang={lang} chips={entry.skills} isAvailable={skills.isAvailable} />
-                {entry.attachments && entry.attachments.length > 0 && (
-                  <div className="ai-msg-attachments">
-                    <AttachmentList atts={entry.attachments} previews={attachmentPreviews} />
-                  </div>
-                )}
-                <span dir="auto">{entry.text}</span>
-                {entry.undelivered && (
-                  <div className="ai-msg-undelivered">
-                    {t('aiUndelivered')}
-                    {!busy && (
-                      <button
-                        className="ai-retry-btn"
-                        onClick={() =>
-                          send(
-                            entry.text,
-                            entry.attachments ?? [],
-                            null,
-                            // the newest message is the run that failed: its skills go again
-                            i === lastUserIdx ? runSkillUseRef.current : NO_SKILL_USE,
-                          )
-                        }
-                      >
-                        {t('aiRetry')}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )
-          }
-          const hasTools = (entry.tools?.length ?? 0) > 0
-          if (!entry.text && !entry.streaming && !hasTools && !entry.changes) return null
-          const isLast = i === chat.length - 1
-          // Action row appears once per completed reply: on the turn's final segment only
-          // (mid-turn segments have a following assistant entry; the live turn ends when !busy)
-          const nextEntry = chat[i + 1]
-          const turnEnded = nextEntry ? nextEntry.role === 'user' : !busy
-          const showToolbar = !entry.streaming && turnEnded && !!entry.text && !entry.isError
-          const blocked = entry.blocked
+        )
+      }
+    >
+      {chat.length === 0 && (
+        <AiEmptyState
+          title={t('aiEmptyTitle')}
+          body={t('aiEmptyBody')}
+          starters={[
+            { label: t('aiStarterSummarize'), prompt: t('aiStarterSummarizePrompt') },
+            { label: t('aiStarterProofread'), prompt: t('aiStarterProofreadPrompt') },
+          ]}
+          onSelectStarter={starter}
+        />
+      )}
+      {chat.map((entry, i) => {
+        if (entry.role === 'user') {
           return (
-            <div
-              key={i}
-              className={`ai-msg ai-msg-assistant${entry.isError && !blocked ? ' ai-msg-error' : ''}${entry.streaming ? ' ai-msg-streaming' : ''}`}
-            >
-              {blocked ? (
-                <AiBlockedNotice
-                  kind={blocked.kind}
-                  provider={blocked.provider}
-                  resetsAt={blocked.resetsAt}
-                  message={entry.text}
-                  settings={aiSettings ?? {}}
-                  // the continue button belongs to the run that just stopped, not to older replies
-                  statuses={isLast && !busy ? (statuses ?? {}) : {}}
-                  lang={lang}
-                  onContinueWith={continueWith}
-                />
-              ) : (
-                entry.text && (
-                  <div dir="auto">
-                    <Markdown text={entry.text} />
-                  </div>
-                )
+            <div key={i} className="ai-msg ai-msg-user">
+              {entry.scope && <AiScopeQuote scope={entry.scope} />}
+              <SentSkillChips lang={lang} chips={entry.skills} isAvailable={skills.isAvailable} />
+              {entry.attachments && entry.attachments.length > 0 && (
+                <SentAttachments atts={entry.attachments} previews={attachmentPreviews} />
               )}
-              {entry.unfinished && <UnfinishedSteps steps={entry.unfinished} />}
-              {hasTools && <ToolChipList tools={entry.tools!} />}
-              <SkillUsedNotes tools={entry.tools} />
-              {project.messageParts(entry)}
-              {entry.skillProposals?.map((key) => skillCards.render(key))}
-              {entry.changes && (
-                <RunChangesCard
-                  changes={entry.changes}
-                  canRevert={i === revertableIdx && !busy && !reverting}
-                  onRevert={() => revert(i)}
-                  canAnswer={!busy && !reverting}
-                  onAccept={() => acceptRun(i)}
-                  onReject={() => rejectRun(i)}
-                  onClearMarks={i === revertableIdx && marksShown ? clearMarks : null}
-                  onShow={(place) => void bridgeRef.current.reveal(place).catch(() => {})}
-                />
-              )}
-              <AiReplyProgress reply={entry} thinking={t('aiThinking')} working={t('aiWorking')} />
-              {showToolbar && (
-                <div className="ai-msg-toolbar">
-                  <button
-                    className="ai-msg-tool-btn"
-                    onClick={() => copyMessage(entry.text, i)}
-                    aria-label={t('aiCopyReplyTitle')}
-                    data-tip={t('aiCopyReplyTitle')}
-                  >
-                    {copiedIdx === i ? <IconCheck /> : <IconCopy />}
-                  </button>
+              <span dir="auto">{entry.text}</span>
+              {entry.undelivered && (
+                <div className="ai-msg-undelivered">
+                  {t('aiUndelivered')}
+                  {!busy && (
+                    <button
+                      className="ai-retry-btn"
+                      onClick={() =>
+                        send(
+                          entry.text,
+                          entry.attachments ?? [],
+                          null,
+                          // the newest message is the run that failed: its skills go again
+                          i === lastUserIdx ? runSkillUseRef.current : NO_SKILL_USE,
+                        )
+                      }
+                    >
+                      {t('aiRetry')}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
           )
-        })}
-        {skillTemplates.notes}
-        {/* an MCP tool waiting for the person's yes (user MCP spec 7.4) */}
-        <McpPermissionCard lang={lang} />
-        {sendGate.connectChoice && (
-          <AiConnectPrompt
-            choice={sendGate.connectChoice}
-            statuses={statuses ?? {}}
-            lang={lang}
-            disabled={subscription.busy}
-            attention={sendGate.connectAttention}
-            onOpenSettings={() => void window.hwpApi.openAiModelSettings().catch(() => {})}
-            onInstall={subscription.install}
-            onUpdate={subscription.update}
-            onCancelLogin={subscription.cancelLogin}
-            onLogin={subscription.login}
-            onRecheck={subscription.recheck}
-            onAcceptMetered={subscription.acceptMetered}
-            onOpenInstallHelp={subscription.openInstallHelp}
-          />
-        )}
-        {sendGate.noticeDue && (
-          <AiFirstConnectionNotice
-            lang={lang}
-            codexKeepsHistory
-            onAcknowledge={sendGate.acknowledgeNotice}
-          />
-        )}
-        {inputTruncated && (
-          <AiInputTruncatedNotice lang={lang} onDismiss={() => setInputTruncated(false)} />
-        )}
-        {aiSettings !== null && localModelCapabilities(aiSettings).tools === false && (
-          <AiToolsUnsupportedNotice lang={lang} />
-        )}
-        {project.hint}
-        {project.notices}
-      </div>
-
-      <div className="ai-composer">
-        {attachments.length > 0 && (
-          <div className="ai-attachments">
-            <AttachmentList
-              atts={attachments}
-              previews={attachmentPreviews}
-              onRemove={removeAttachment}
-              removeLabel={t('aiRemoveAttachmentTitle')}
-            />
-          </div>
-        )}
-        {attachNotice && <div className="ai-attach-notice">{attachNotice}</div>}
-        {/* Above the input card, not inside its footer: the reset time is long and
-            would otherwise squeeze the attach/send buttons in a narrow panel. */}
-        <AiSubscriptionUsageLine usage={subscriptionUsage} lang={lang} />
-        <AiComposer
-          queueStrip={
-            <AiQueueStrip
-              items={msgQueue.queued}
-              labels={AI_QUEUE_LABELS[lang]}
-              onUpdate={msgQueue.update}
-              onRemove={msgQueue.remove}
-              onClear={msgQueue.clear}
-              paused={msgQueue.paused}
-              onTogglePause={msgQueue.togglePaused}
-              onMove={msgQueue.move}
-            />
-          }
-          onQueue={enqueueDraft}
-          queuePlaceholder={AI_QUEUE_LABELS[lang].queuePlaceholder}
-          value={prompt}
-          busy={busy}
-          header={
-            scope && (
-              <div className="ai-scope-row">
-                <span className="ai-scope-hint">
-                  <button
-                    className="ai-scope-label"
-                    onClick={() => setScopePreviewOpen((open) => !open)}
-                    aria-expanded={scopePreviewOpen}
-                    data-tip={t('aiScopeSelectionTip')}
-                  >
-                    {t('aiScopeSelection', { words: countWords(scopeText(scope)) })}
-                  </button>
-                  <button
-                    className="ai-scope-clear"
-                    onClick={() => setScopeCleared(scope.key)}
-                    data-tip={t('aiScopeClearTitle')}
-                    aria-label={t('aiScopeClearTitle')}
-                  >
-                    <svg width="10" height="10" viewBox="0 0 16 16" aria-hidden>
-                      <path
-                        d="M4 4l8 8M12 4l-8 8"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.8"
-                        strokeLinecap="round"
-                      />
-                    </svg>
-                  </button>
-                </span>
-                {scopePreviewOpen && (
-                  <div className="ai-scope-preview">
-                    {scopeText(scope).length > 400
-                      ? `${scopeText(scope).slice(0, 400)}…`
-                      : scopeText(scope)}
-                  </div>
-                )}
-              </div>
-            )
-          }
-          placeholder={t('aiComposerPlaceholder')}
-          hintIdle={t('aiHintIdle')}
-          hintBusy={t('aiHintBusy')}
-          sendLabel={t('aiSend')}
-          stopLabel={t('aiStop')}
-          iconOnly
-          footerStart={
-            <>
-              <AiModelPicker
-                bridge={MODEL_BRIDGE}
-                lang={lang}
-                subscriptionStatuses={statuses ?? {}}
-                onRefreshSubscriptions={subscription.refresh}
-              />
-              <button
-                type="button"
-                className="ai-attach-btn"
-                onClick={() => void pickAttachments()}
-                data-tip={t('aiAttachTitle')}
-                aria-label={t('aiAttachTitle')}
-              >
-                <img src={attachIcon} alt="" aria-hidden />
-              </button>
-              <DriveAttachButton lang={lang} onPicked={attachFromDrive} />
-              <DocAttachButton lang={lang} onPicked={attachFromDrive} />
-              <McpServerButton lang={lang} />
-            </>
-          }
-          footerBelow={project.picker}
-          onPasteFiles={(files) => void onPasteFiles(files)}
-          sendIconEnabled={<img src={sendEnterOn} alt="" aria-hidden />}
-          sendIconDisabled={<img src={sendEnterOff} alt="" aria-hidden />}
-          stopIcon={<img src={sendStop} alt="" aria-hidden />}
-          textareaRef={inputRef}
-          onChange={setPrompt}
-          onSend={sendPrompt}
-          skills={skills.composer}
-          docs={docMention}
-          onStop={stop}
-        />
-      </div>
-
-      {memoApproval && (
-        <div className="memo-modal-backdrop ai-memo-approval-backdrop">
+        }
+        const hasTools = (entry.tools?.length ?? 0) > 0
+        if (!entry.text && !entry.streaming && !hasTools && !entry.changes) return null
+        const isLast = i === chat.length - 1
+        // Action row appears once per completed reply: on the turn's final segment only
+        // (mid-turn segments have a following assistant entry; the live turn ends when !busy)
+        const nextEntry = chat[i + 1]
+        const turnEnded = nextEntry ? nextEntry.role === 'user' : !busy
+        const showToolbar = !entry.streaming && turnEnded && !!entry.text && !entry.isError
+        const blocked = entry.blocked
+        return (
           <div
-            className="memo-modal ai-memo-approval"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby={memoApprovalTitleId}
-            dir={isRtlLang(lang) ? 'rtl' : undefined}
+            key={i}
+            className={`ai-msg ai-msg-assistant${entry.isError && !blocked ? ' ai-msg-error' : ''}${entry.streaming ? ' ai-msg-streaming' : ''}`}
           >
-            <div className="memo-modal-head">
-              <span id={memoApprovalTitleId} className="memo-modal-title">
-                {t('aiMemoApprovalTitle', { count: memoApproval.count })}
-              </span>
-            </div>
-            <div className="memo-modal-body">
-              <ul className="ai-memo-approval-list">
-                {memoApproval.memos.map((memo) => (
-                  <li key={memo.id} className="ai-memo-approval-item">
-                    <div className="ai-memo-approval-meta">
-                      <span className="ai-memo-approval-author">
-                        {memo.author.trim() || t('memoUnknownAuthor')}
-                      </span>
-                      {memo.page > 0 && (
-                        <span className="ai-memo-approval-page">
-                          {t('memoPage', { page: memo.page })}
-                        </span>
-                      )}
-                    </div>
-                    {memoApprovalPreview(memo) && (
-                      <div className="ai-memo-approval-preview" dir="auto">
-                        {memoApprovalPreview(memo)}
-                      </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </div>
-            <div className="memo-modal-foot">
-              <div className="memo-modal-actions">
-                <button
-                  type="button"
-                  className="memo-button"
-                  autoFocus
-                  onClick={() => memoGateRef.current?.answer(false)}
-                >
-                  {t('aiMemoApprovalKeep')}
-                </button>
-                <button
-                  type="button"
-                  className="memo-button memo-button-primary"
-                  onClick={() => memoGateRef.current?.answer(true)}
-                >
-                  {t('aiMemoApprovalRemove')}
-                </button>
-              </div>
-            </div>
+            {blocked ? (
+              <AiBlockedNotice
+                kind={blocked.kind}
+                provider={blocked.provider}
+                resetsAt={blocked.resetsAt}
+                message={entry.text}
+                settings={aiSettings ?? {}}
+                // the continue button belongs to the run that just stopped, not to older replies
+                statuses={isLast && !busy ? (statuses ?? {}) : {}}
+                lang={lang}
+                onContinueWith={continueWith}
+              />
+            ) : (
+              entry.text && (
+                <div dir="auto">
+                  <Markdown text={entry.text} />
+                </div>
+              )
+            )}
+            {entry.unfinished && <UnfinishedSteps steps={entry.unfinished} />}
+            {hasTools && <AiToolStepList tools={entry.tools!} lang={lang} />}
+            <SkillUsedNotes tools={entry.tools} />
+            {project.messageParts(entry)}
+            {entry.skillProposals?.map((key) => skillCards.render(key))}
+            {entry.changes && (
+              <RunChangesCard
+                changes={entry.changes}
+                canRevert={i === revertableIdx && !busy && !reverting}
+                onRevert={() => revert(i)}
+                canAnswer={!busy && !reverting}
+                onAccept={() => acceptRun(i)}
+                onReject={() => rejectRun(i)}
+                onClearMarks={i === revertableIdx && marksShown ? clearMarks : null}
+                onShow={(place) => void bridgeRef.current.reveal(place).catch(() => {})}
+              />
+            )}
+            <AiReplyProgress reply={entry} thinking={t('aiThinking')} working={t('aiWorking')} />
+            {showToolbar && (
+              <AiReplyToolbar
+                copyLabel={t('aiCopyReplyTitle')}
+                onCopy={() => void navigator.clipboard.writeText(entry.text)}
+              />
+            )}
           </div>
-        </div>
+        )
+      })}
+      {skillTemplates.notes}
+      {/* an MCP tool waiting for the person's yes (user MCP spec 7.4) */}
+      <McpPermissionCard lang={lang} />
+      {sendGate.connectChoice && (
+        <AiConnectPrompt
+          choice={sendGate.connectChoice}
+          statuses={statuses ?? {}}
+          lang={lang}
+          disabled={subscription.busy}
+          attention={sendGate.connectAttention}
+          onOpenSettings={() => void window.hwpApi.openAiModelSettings().catch(() => {})}
+          onInstall={subscription.install}
+          onUpdate={subscription.update}
+          onCancelLogin={subscription.cancelLogin}
+          onLogin={subscription.login}
+          onRecheck={subscription.recheck}
+          onAcceptMetered={subscription.acceptMetered}
+          onOpenInstallHelp={subscription.openInstallHelp}
+        />
       )}
-    </aside>
+      {sendGate.noticeDue && (
+        <AiFirstConnectionNotice
+          lang={lang}
+          codexKeepsHistory
+          onAcknowledge={sendGate.acknowledgeNotice}
+        />
+      )}
+      {inputTruncated && (
+        <AiInputTruncatedNotice lang={lang} onDismiss={() => setInputTruncated(false)} />
+      )}
+      {aiSettings !== null && localModelCapabilities(aiSettings).tools === false && (
+        <AiToolsUnsupportedNotice lang={lang} />
+      )}
+      {project.hint}
+      {project.notices}
+    </OfficeAiPanel>
   )
 }
 
@@ -2005,61 +1879,6 @@ function ChangeLine({ item }: { item: HwpChange }): ReactElement {
   )
 }
 
-/** Step-row status icons (timeline glyphs, unified with the other apps) */
-function StepIcon({ status }: { status: 'running' | 'done' | 'error' }) {
-  if (status === 'running') {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <path d="M6.5 3.5h11M6.5 20.5h11M8 3.5v3.2c0 2.6 4 4.2 4 5.3 0 1.1 4 2.7 4 5.3v3.2M16 3.5v3.2c0 2.6-4 4.2-4 5.3 0 1.1-4 2.7-4 5.3v3.2" />
-      </svg>
-    )
-  }
-  if (status === 'error') {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <circle cx="12" cy="12" r="9" />
-        <path d="m9.2 9.2 5.6 5.6M14.8 9.2l-5.6 5.6" />
-      </svg>
-    )
-  }
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="14"
-      height="14"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      <circle cx="12" cy="12" r="9" />
-      <path d="m8.5 12.4 2.4 2.4 4.6-5" />
-    </svg>
-  )
-}
-
 /** The edits a run left undone, under its reply: the count, and their labels when opened. */
 function UnfinishedSteps({ steps }: { steps: string[] }): ReactElement {
   const { t: tr } = useI18n()
@@ -2075,152 +1894,5 @@ function UnfinishedSteps({ steps }: { steps: string[] }): ReactElement {
         ))}
       </ul>
     </details>
-  )
-}
-
-/** Tool activity group (docs parity): auto-opens while tools run, auto-collapses into
- *  "Worked · N steps" when they finish; a manual toggle always wins */
-function ToolChipList({ tools }: { tools: ToolActivity[] }) {
-  const { t: tr } = useI18n()
-  const [expanded, setExpanded] = useState<Set<number>>(new Set())
-  const [userOpen, setUserOpen] = useState<boolean | null>(null)
-
-  const toggle = (j: number) => {
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (next.has(j)) next.delete(j)
-      else next.add(j)
-      return next
-    })
-  }
-
-  const anyRunning = tools.some((tool) => tool.running)
-  const open = userOpen ?? anyRunning
-  const label = anyRunning ? tr('aiGroupWorking') : tr('aiWorkedSteps', { n: tools.length })
-
-  return (
-    <div className="ai-work-group">
-      <button
-        type="button"
-        className={`ai-work-group-summary${anyRunning ? ' running' : ''}`}
-        aria-expanded={open}
-        onClick={() => setUserOpen(!open)}
-      >
-        {anyRunning && !open && <span className="ai-tool-chip-spinner" aria-hidden />}
-        <span className="ai-work-group-label">{label}</span>
-        <span className={`ai-tool-chip-caret${open ? ' open' : ''}`} aria-hidden>
-          ›
-        </span>
-      </button>
-      <div className={`ai-work-group-body${open ? ' open' : ''}`}>
-        <div className="ai-work-group-body-inner">
-          {tools.map((tool, j) => {
-            const hasOutput = !tool.running && !!tool.output
-            const isOpen = expanded.has(j)
-            const stepStatus = tool.running ? 'running' : tool.isError ? 'error' : 'done'
-            return (
-              <div key={j} className="ai-step-row">
-                <span className={`ai-step-icon ${stepStatus}`} aria-hidden>
-                  <StepIcon status={stepStatus} />
-                </span>
-                <div className="ai-step-content">
-                  {hasOutput ? (
-                    <button
-                      type="button"
-                      className="ai-step-title clickable"
-                      data-tip={tool.name}
-                      aria-expanded={isOpen}
-                      onClick={() => toggle(j)}
-                    >
-                      {tool.summary}
-                    </button>
-                  ) : (
-                    <span className="ai-step-title" data-tip={tool.name}>
-                      {tool.summary}
-                    </span>
-                  )}
-                  {hasOutput && isOpen && (
-                    <div className="ai-step-detail">
-                      <div className="ai-tool-output">
-                        <div className="ai-tool-output-pre">{tool.output}</div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function IconNewChat(): ReactElement {
-  return (
-    <svg
-      width="15"
-      height="15"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.2"
-      strokeLinecap="round"
-      aria-hidden
-    >
-      <path
-        d="M13.5 7.2v-3A1.7 1.7 0 0 0 11.8 2.5H4.2a1.7 1.7 0 0 0-1.7 1.7v6.1a1.7 1.7 0 0 0 1.7 1.7h1.1v2l2.6-2h1.3"
-        strokeLinejoin="round"
-      />
-      <path d="M12.2 9.4v4M10.2 11.4h4" />
-    </svg>
-  )
-}
-
-function IconCollapse(): ReactElement {
-  return (
-    <svg
-      width={15}
-      height={15}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.2"
-      strokeLinecap="round"
-      aria-hidden
-    >
-      <rect x="1.5" y="2.5" width="13" height="11" rx="1" />
-      <path d="M5.5 2.5v11" />
-      <path d="M12.5 8H8.1M9.8 5.9 7.7 8l2.1 2.1" strokeWidth="1.3" strokeLinejoin="round" />
-    </svg>
-  )
-}
-
-function IconCheck(): ReactElement {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      <polyline points="20 6 9 17 4 12" />
-    </svg>
-  )
-}
-
-function IconCopy(): ReactElement {
-  return (
-    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden>
-      <path
-        d="M14.6113 5.34253C16.0608 5.3428 17.2363 6.518 17.2363 7.96753V15.5066C17.2361 16.956 16.0607 18.1313 14.6113 18.1316H7.07227C5.62267 18.1316 4.44751 16.9561 4.44727 15.5066V7.96753C4.44732 6.51783 5.62255 5.34253 7.07227 5.34253H14.6113ZM7.07227 6.59253C6.31291 6.59253 5.69732 7.20819 5.69727 7.96753V15.5066C5.69751 16.2658 6.31302 16.8816 7.07227 16.8816H14.6113C15.3703 16.8813 15.9861 16.2656 15.9863 15.5066V7.96753C15.9863 7.20835 15.3705 6.5928 14.6113 6.59253H7.07227ZM10.0176 2.8689C10.3626 2.86905 10.6426 3.14882 10.6426 3.4939C10.6425 3.83888 10.3626 4.11874 10.0176 4.1189H4.59961C3.84022 4.1189 3.22461 4.73451 3.22461 5.4939V11.324C3.22433 11.6689 2.94461 11.949 2.59961 11.949C2.25461 11.949 1.97489 11.6689 1.97461 11.324V5.4939C1.97461 4.04415 3.14987 2.8689 4.59961 2.8689H10.0176Z"
-        fill="currentColor"
-      />
-    </svg>
   )
 }

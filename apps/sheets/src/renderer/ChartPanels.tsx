@@ -15,7 +15,7 @@ import {
   type ChartElementRef,
   type ChartVectorRead,
 } from './WorkbookVisuals'
-import { useModalDialog } from './modal-dialog'
+import { DialogFrame } from './DialogFrame'
 
 const LEGEND_OPTIONS: readonly (readonly [string, StringKey])[] = [
   ['right', 'appLegendRight'],
@@ -163,7 +163,7 @@ export function ChartFormatPane({
     <div className="chart-format-pane">
       <header>
         <span>{t('appFormatHeader', { target: elementLabel(t, element, chart) })}</span>
-        <button data-tip={t('appClose')} aria-label={t('appClose')} onClick={onClose}>
+        <button data-tip={t('close')} aria-label={t('close')} onClick={onClose}>
           ✕
         </button>
       </header>
@@ -493,168 +493,142 @@ export function SelectDataDialog({
     onClose()
   }
 
-  const modal = useModalDialog(onClose)
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className={
-          isCombo
-            ? 'format-cells-dialog select-data-dialog combo'
-            : 'format-cells-dialog select-data-dialog'
-        }
-        role="dialog"
-        {...modal}
-        aria-label={t('appSelectDataSource')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('appSelectDataSource')}</header>
-        <div className="dialog-body">
-          {!supported && <p>{t('appSelectDataUnsupported')}</p>}
-          {supported && (
-            <>
-              <div
-                className={
-                  isCombo
-                    ? 'select-data-row select-data-head combo'
-                    : 'select-data-row select-data-head'
-                }
-              >
-                <span>{t('appSeriesName')}</span>
-                <span>{t('appValuesRange')}</span>
-                <span>{t('appCategoriesRange')}</span>
-                {isCombo && <span>{t('appSeriesType')}</span>}
-                {isCombo && <span>{t('appSecondaryAxis')}</span>}
-                <span />
-              </div>
-              <div className="select-data-rows">
-                {rows.map((row, index) => (
-                  <div
-                    className={isCombo ? 'select-data-row combo' : 'select-data-row'}
-                    key={index}
-                  >
-                    <input
-                      value={row.name}
-                      placeholder={t('appSeriesN', { n: index + 1 })}
-                      onChange={(event) => patchRow(index, { name: event.target.value })}
-                    />
-                    <input
-                      value={row.valuesRange}
-                      placeholder={
-                        row.source !== null
-                          ? (chart.series[row.source]?.valuesRef ?? t('appKeepUnchanged'))
-                          : t('appValuesRangeExample')
-                      }
-                      onChange={(event) => patchRow(index, { valuesRange: event.target.value })}
-                    />
-                    <input
-                      value={row.categoriesRange}
-                      placeholder={
-                        row.source !== null
-                          ? (chart.series[row.source]?.categoriesRef ?? t('appKeepUnchanged'))
-                          : t('appCategoriesRangeExample')
-                      }
-                      onChange={(event) => patchRow(index, { categoriesRange: event.target.value })}
-                    />
-                    {isCombo && (
-                      <select
-                        aria-label={t('appSeriesType')}
-                        value={row.plot}
-                        onChange={(event) =>
-                          patchRow(index, { plot: event.target.value as SeriesRow['plot'] })
-                        }
-                      >
-                        <option value="column">{t('appChartColumn')}</option>
-                        <option value="line">{t('appChartLine')}</option>
-                      </select>
-                    )}
-                    {isCombo && (
-                      <input
-                        type="checkbox"
-                        aria-label={t('appSecondaryAxis')}
-                        checked={row.secondary}
-                        onChange={(event) => patchRow(index, { secondary: event.target.checked })}
-                      />
-                    )}
-                    <span>
-                      <button
-                        data-tip={t('appMoveUp')}
-                        aria-label={t('appMoveUp')}
-                        disabled={index === 0}
-                        onClick={() => moveRow(index, -1)}
-                      >
-                        ↑
-                      </button>
-                      <button
-                        data-tip={t('appMoveDown')}
-                        aria-label={t('appMoveDown')}
-                        disabled={index === rows.length - 1}
-                        onClick={() => moveRow(index, 1)}
-                      >
-                        ↓
-                      </button>
-                      <button
-                        data-tip={t('appRemoveSeries')}
-                        aria-label={t('appRemoveSeries')}
-                        onClick={() =>
-                          setRows((previous) => previous.filter((_, at) => at !== index))
-                        }
-                      >
-                        ✕
-                      </button>
-                    </span>
-                  </div>
-                ))}
-              </div>
-              <div className="select-data-actions">
-                <button
-                  disabled={rows.length >= 24}
-                  onClick={() =>
-                    setRows((previous) => [
-                      ...previous,
-                      {
-                        name: '',
-                        valuesRange: '',
-                        categoriesRange: '',
-                        source: null,
-                        plot: 'column',
-                        secondary: false,
-                      },
-                    ])
+    <DialogFrame
+      title={t('appSelectDataSource')}
+      className={
+        isCombo
+          ? 'format-cells-dialog select-data-dialog combo'
+          : 'format-cells-dialog select-data-dialog'
+      }
+      onClose={onClose}
+      confirmLabel={isBusy ? t('appReading') : t('ok')}
+      confirmDisabled={!supported || isBusy || rows.length === 0}
+      onConfirm={() => {
+        setIsBusy(true)
+        setError(null)
+        buildSeriesSet()
+          .then((seriesSet) => {
+            onApply({ seriesSet })
+            onClose()
+          })
+          .catch((reason: unknown) => {
+            setError(reason instanceof Error ? reason.message : t('appCannotReadDataRange'))
+          })
+          .finally(() => setIsBusy(false))
+      }}
+    >
+      {!supported && <p>{t('appSelectDataUnsupported')}</p>}
+      {supported && (
+        <>
+          <div className={`select-data-row select-data-head${isCombo ? ' combo' : ''}`}>
+            <span>{t('appSeriesName')}</span>
+            <span>{t('appValuesRange')}</span>
+            <span>{t('appCategoriesRange')}</span>
+            {isCombo && <span>{t('appSeriesType')}</span>}
+            {isCombo && <span>{t('appSecondaryAxis')}</span>}
+            <span />
+          </div>
+          <div className="select-data-rows">
+            {rows.map((row, index) => (
+              <div className={`select-data-row${isCombo ? ' combo' : ''}`} key={index}>
+                <input
+                  value={row.name}
+                  placeholder={t('appSeriesN', { n: index + 1 })}
+                  onChange={(event) => patchRow(index, { name: event.target.value })}
+                />
+                <input
+                  value={row.valuesRange}
+                  placeholder={
+                    row.source !== null
+                      ? (chart.series[row.source]?.valuesRef ?? t('appKeepUnchanged'))
+                      : t('appValuesRangeExample')
                   }
-                >
-                  {t('appAddSeries')}
-                </button>
-                <button disabled={chart.series.length === 0} onClick={switchRowColumn}>
-                  {t('appSwitchRowColumn')}
-                </button>
+                  onChange={(event) => patchRow(index, { valuesRange: event.target.value })}
+                />
+                <input
+                  value={row.categoriesRange}
+                  placeholder={
+                    row.source !== null
+                      ? (chart.series[row.source]?.categoriesRef ?? t('appKeepUnchanged'))
+                      : t('appCategoriesRangeExample')
+                  }
+                  onChange={(event) => patchRow(index, { categoriesRange: event.target.value })}
+                />
+                {isCombo && (
+                  <select
+                    aria-label={t('appSeriesType')}
+                    value={row.plot}
+                    onChange={(event) =>
+                      patchRow(index, { plot: event.target.value as SeriesRow['plot'] })
+                    }
+                  >
+                    <option value="column">{t('appChartColumn')}</option>
+                    <option value="line">{t('appChartLine')}</option>
+                  </select>
+                )}
+                {isCombo && (
+                  <input
+                    type="checkbox"
+                    aria-label={t('appSecondaryAxis')}
+                    checked={row.secondary}
+                    onChange={(event) => patchRow(index, { secondary: event.target.checked })}
+                  />
+                )}
+                <span>
+                  <button
+                    data-tip={t('appMoveUp')}
+                    aria-label={t('appMoveUp')}
+                    disabled={index === 0}
+                    onClick={() => moveRow(index, -1)}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    data-tip={t('appMoveDown')}
+                    aria-label={t('appMoveDown')}
+                    disabled={index === rows.length - 1}
+                    onClick={() => moveRow(index, 1)}
+                  >
+                    ↓
+                  </button>
+                  <button
+                    data-tip={t('appRemoveSeries')}
+                    aria-label={t('appRemoveSeries')}
+                    onClick={() => setRows((previous) => previous.filter((_, at) => at !== index))}
+                  >
+                    ✕
+                  </button>
+                </span>
               </div>
-            </>
-          )}
-          {error && <div className="chart-editor-error">{error}</div>}
-        </div>
-        <footer className="dialog-actions">
-          <button onClick={onClose}>{t('appCancel')}</button>
-          <button
-            className="primary"
-            disabled={!supported || isBusy || rows.length === 0}
-            onClick={() => {
-              setIsBusy(true)
-              setError(null)
-              buildSeriesSet()
-                .then((seriesSet) => {
-                  onApply({ seriesSet })
-                  onClose()
-                })
-                .catch((reason: unknown) => {
-                  setError(reason instanceof Error ? reason.message : t('appCannotReadDataRange'))
-                })
-                .finally(() => setIsBusy(false))
-            }}
-          >
-            {isBusy ? t('appReading') : t('appOk')}
-          </button>
-        </footer>
-      </div>
-    </div>
+            ))}
+          </div>
+          <div className="select-data-actions">
+            <button
+              disabled={rows.length >= 24}
+              onClick={() =>
+                setRows((previous) => [
+                  ...previous,
+                  {
+                    name: '',
+                    valuesRange: '',
+                    categoriesRange: '',
+                    source: null,
+                    plot: 'column',
+                    secondary: false,
+                  },
+                ])
+              }
+            >
+              {t('appAddSeries')}
+            </button>
+            <button disabled={chart.series.length === 0} onClick={switchRowColumn}>
+              {t('appSwitchRowColumn')}
+            </button>
+          </div>
+        </>
+      )}
+      {error && <div className="chart-editor-error">{error}</div>}
+    </DialogFrame>
   )
 }

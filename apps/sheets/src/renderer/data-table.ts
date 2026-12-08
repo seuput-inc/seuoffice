@@ -22,7 +22,7 @@ import {
   type RangeBounds,
 } from '@seuoffice/xlsx-gateway/domain/cell-address'
 
-import { calculateNow, isManualCalculation } from './calc-options'
+import { mutateAndAwaitRecalc } from './goal-seek'
 import { t } from './i18n/locale'
 import { beginUndoBatch } from './op-executor'
 import { holdsHiddenCells } from './redact-move-guard'
@@ -157,27 +157,6 @@ export function planDataTable(
   }
   if (plan.resultRows * plan.resultColumns > MAX_DATA_TABLE_CELLS) return 'tooManyCells'
   return plan
-}
-
-/// Runs `mutate` and resolves after the recalc it triggers (Goal Seek's
-/// helper, kept local so the two what-if tools cannot drift).
-function mutateAndAwaitRecalc(runtime: UniverRuntime, mutate: () => void): Promise<void> {
-  const formula = runtime.univerAPI.getFormula()
-  return new Promise((resolve) => {
-    let settled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const finish = (): void => {
-      if (settled) return
-      settled = true
-      disposable.dispose()
-      if (timer) clearTimeout(timer)
-      resolve()
-    }
-    const disposable = formula.calculationEnd(finish)
-    timer = setTimeout(finish, 2_000)
-    mutate()
-    if (isManualCalculation(runtime)) calculateNow(runtime)
-  })
 }
 
 export interface DataTableInput {

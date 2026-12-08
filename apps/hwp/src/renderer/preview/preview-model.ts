@@ -125,8 +125,3 @@ export function paperSizeLabel(width: number, height: number): string {
 }
 
 /** The zoom list's label for the current mode; a fitted view keeps its name. */
-export function zoomLabel(mode: ZoomMode, scale: number): string {
-  if (mode === 'fit-page') return 'fit-page'
-  if (mode === 'fit-width') return 'fit-width'
-  return `${Math.round(scale * 100)}%`
-}

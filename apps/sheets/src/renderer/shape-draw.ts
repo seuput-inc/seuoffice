@@ -10,14 +10,13 @@ import { BooleanNumber } from '@univerjs/core'
 import { IRenderManagerService, SHEET_VIEWPORT_KEY } from '@univerjs/engine-render'
 import { shapeClipCss } from '@seuoffice/ui'
 import type { UniverRuntime } from './univer-state'
-import { EMU_PER_PIXEL, walkMarker, type AnchorMarker } from './WorkbookVisuals'
+import { walkMarker, type AnchorMarker } from './WorkbookVisuals'
+import { anchorFromMarkers, sheetMetrics } from './visual-geometry'
 import type { WorkbookVisualObject } from '../shared/desktop-api'
 
 /** Excel's predefined single-click insert size: 1x1 inch (96 CSS px). */
 const DEFAULT_SHAPE_PX = 96
 const CLICK_THRESHOLD_PX = 3
-const XLSX_MAX_COLUMN = 16383
-const XLSX_MAX_ROW = 1048575
 
 export interface DrawRectPx {
   x: number
@@ -46,25 +45,6 @@ export function resolveDrawRect(
     y: Math.min(y1, y1 + dy),
     w: Math.abs(dx),
     h: Math.abs(dy),
-  }
-}
-
-/** Marker pair → xlsx twoCellAnchor fields. */
-function anchorFromMarkers(
-  fromX: AnchorMarker,
-  fromY: AnchorMarker,
-  toX: AnchorMarker,
-  toY: AnchorMarker,
-): WorkbookVisualObject['anchor'] {
-  return {
-    fromRow: fromY.index,
-    fromColumn: fromX.index,
-    fromRowOffset: Math.round(fromY.offset * EMU_PER_PIXEL),
-    fromColumnOffset: Math.round(fromX.offset * EMU_PER_PIXEL),
-    toRow: toY.index,
-    toColumn: toX.index,
-    toRowOffset: Math.round(toY.offset * EMU_PER_PIXEL),
-    toColumnOffset: Math.round(toX.offset * EMU_PER_PIXEL),
   }
 }
 
@@ -139,18 +119,8 @@ export function rectToAnchor(
   } catch {
     return null
   }
-  const config = worksheet.getSheet().getConfig()
-  const gridColumns = worksheet.getMaxColumns()
-  const gridRows = worksheet.getMaxRows()
-  const columnWidth = (index: number): number =>
-    index < gridColumns
-      ? Math.max(worksheet.getColumnWidth(index), 1)
-      : Math.max(config.defaultColumnWidth, 1)
-  const rowHeight = (index: number): number =>
-    index < gridRows
-      ? Math.max(worksheet.getRowHeight(index), 1)
-      : Math.max(config.defaultRowHeight, 1)
-  const rtl = config.rightToLeft === BooleanNumber.TRUE
+  const { columnWidth, rowHeight, maxColumn, maxRow } = sheetMetrics(worksheet)
+  const rtl = worksheet.getSheet().getConfig().rightToLeft === BooleanNumber.TRUE
   const originX: AnchorMarker = { index: visible.startColumn, offset: 0 }
   const originY: AnchorMarker = { index: visible.startRow, offset: 0 }
   const x = anchorAxisMarkers(
@@ -161,9 +131,9 @@ export function rectToAnchor(
     zoom,
     rtl,
     columnWidth,
-    XLSX_MAX_COLUMN,
+    maxColumn,
   )
-  const y = anchorAxisMarkers(originY, cellY, rect.y, rect.h, zoom, false, rowHeight, XLSX_MAX_ROW)
+  const y = anchorAxisMarkers(originY, cellY, rect.y, rect.h, zoom, false, rowHeight, maxRow)
   return anchorFromMarkers(x.from, y.from, x.to, y.to)
 }
 

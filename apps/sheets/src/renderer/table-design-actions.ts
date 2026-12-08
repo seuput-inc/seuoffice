@@ -584,7 +584,7 @@ function toggleTotalsRow(
         : []
     const fn = totalsFunctionFor(values)
     if (width > 1) {
-      worksheet.getRange(row, area.startColumn, 1, 1).setValue(t('appTableTotalLabel'))
+      worksheet.getRange(row, area.startColumn, 1, 1).setValue(t('appStyleTotal'))
     }
     if (dataRows > 0) {
       const columnRef = areaToA1({

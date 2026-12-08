@@ -74,7 +74,7 @@ export async function handleExportOds(
       )
       return false
     }
-    const exported = t('appOdsExported', { path: result.path })
+    const exported = t('appPdfExported', { path: result.path })
     ctx.setMessage(exported)
     showToast(exported)
     return true

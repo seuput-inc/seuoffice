@@ -336,6 +336,26 @@ export function parseStyleCommand(command: string): {
   return { name, argument: rest.slice(0, argumentEnd), extra: rest.slice(argumentEnd + 1) }
 }
 
+const DIRECT_UNIVER_COMMANDS: Record<string, string> = {
+  find: 'ui.operation.open-find-dialog',
+  copy: 'univer.command.copy',
+  cut: 'univer.command.cut',
+  paste: 'univer.command.paste',
+  'paste-special:value': 'sheet.command.paste-value',
+  'paste-special:formula': 'sheet.command.paste-formula',
+  'paste-special:format': 'sheet.command.paste-format',
+  'paste-special:col-width': 'sheet.command.paste-col-width',
+  'paste-special:besides-border': 'sheet.command.paste-besides-border',
+  'clear-contents': 'sheet.command.clear-selection-content',
+  'clear-formats': 'sheet.command.clear-selection-format',
+  'clear-all': 'sheet.command.clear-selection-all',
+  'fill-down': 'sheet.command.copy-down',
+  'fill-right': 'sheet.command.copy-right',
+  'filter-reapply': 'sheet.command.re-calc-filter',
+  'filter-clear': 'sheet.command.clear-filter-criteria',
+  'note-show-toggle': 'sheet.command.toggle-note-popup',
+}
+
 export function handleRibbonCommand(ctx: RibbonCommandContext, command: string): void {
   if (command.startsWith('table-') && handleTableDesignCommand(ctx.tableDesignContext(), command)) {
     return
@@ -402,32 +422,22 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
     } else if (command.startsWith('chart-colors:')) {
       const palette = CHART_PALETTES[command.slice('chart-colors:'.length)]
       if (!palette) return
-      if (ctx.selectedChart?.isPie) {
-        // Pie recolor varies by point, not by series.
-        const count = Math.min(ctx.selectedChart.categoryCount, 64)
-        if (count === 0) return
-        ctx.chartEditRef.current(editKey, {
-          pointColors: {
-            '0': Object.fromEntries(
-              Array.from({ length: count }, (_, index) => [
-                String(index),
-                palette[index % palette.length] ?? '#4472c4',
-              ]),
-            ),
-          },
-        })
-        return
-      }
-      const count = Math.min(ctx.selectedChart?.seriesCount ?? 0, 24)
+      const isPie = Boolean(ctx.selectedChart?.isPie)
+      const count = Math.min(
+        (isPie ? ctx.selectedChart?.categoryCount : ctx.selectedChart?.seriesCount) ?? 0,
+        isPie ? 64 : 24,
+      )
       if (count === 0) return
-      ctx.chartEditRef.current(editKey, {
-        seriesColors: Object.fromEntries(
-          Array.from({ length: count }, (_, index) => [
-            String(index),
-            palette[index % palette.length] ?? '#4472c4',
-          ]),
-        ),
-      })
+      const colorMap = Object.fromEntries(
+        Array.from({ length: count }, (_, index) => [
+          String(index),
+          palette[index % palette.length] ?? '#4472c4',
+        ]),
+      )
+      ctx.chartEditRef.current(
+        editKey,
+        isPie ? { pointColors: { '0': colorMap } } : { seriesColors: colorMap },
+      )
     } else if (command.startsWith('chart-layout:')) {
       // Quick Layout presets: legend placement + data labels together,
       // labels picked per chart family (pie vs. axis charts).
@@ -491,11 +501,32 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
     return
   }
   // Read-only-safe commands work on imported workbooks too.
+  const directCommand = DIRECT_UNIVER_COMMANDS[command]
+  if (directCommand) {
+    void runtime.univerAPI.executeCommand(directCommand)
+    return
+  }
   const worksheet = runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()
-  switch (command) {
-    case 'find':
-      void runtime.univerAPI.executeCommand('ui.operation.open-find-dialog')
+  const applyFreeze = (rows: number, columns: number, message: string | null): void => {
+    if (!worksheet) return
+    if (ctx.lazyWorkbookRef.current) {
+      void ctx.runOps(
+        [{ op: 'set_freeze', sheetId: worksheet.getSheetId(), rows, columns }],
+        message,
+      )
       return
+    }
+    if (rows === 0 && columns === 0) worksheet.cancelFreeze()
+    else
+      worksheet.setFreeze({
+        startRow: rows > 0 ? rows : -1,
+        startColumn: columns > 0 ? columns : -1,
+        xSplit: columns,
+        ySplit: rows,
+      })
+    if (message) ctx.setMessage(message)
+  }
+  switch (command) {
     case 'dv-dropdown-open':
       openActiveDataValidationDropdown(runtime)
       return
@@ -504,31 +535,6 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
       if (worksheet && active) worksheet.scrollToCell(active.getRow(), active.getColumn())
       return
     }
-    case 'copy':
-    case 'cut':
-    case 'paste':
-      // The sheet clipboard implementation registers on the shared UI
-      // command ids; paste falls back to the internal copy cache when the
-      // Clipboard API is unavailable.
-      void runtime.univerAPI.executeCommand(`univer.command.${command}`)
-      return
-    case 'paste-special:value':
-      // Excel's Paste Special: Univer ships each variant as its own sheet
-      // command, so they undo exactly like a plain paste.
-      void runtime.univerAPI.executeCommand('sheet.command.paste-value')
-      return
-    case 'paste-special:formula':
-      void runtime.univerAPI.executeCommand('sheet.command.paste-formula')
-      return
-    case 'paste-special:format':
-      void runtime.univerAPI.executeCommand('sheet.command.paste-format')
-      return
-    case 'paste-special:col-width':
-      void runtime.univerAPI.executeCommand('sheet.command.paste-col-width')
-      return
-    case 'paste-special:besides-border':
-      void runtime.univerAPI.executeCommand('sheet.command.paste-besides-border')
-      return
     case 'insert-sheet': {
       const workbook = runtime.univerAPI.getActiveWorkbook()
       if (!workbook) return
@@ -643,12 +649,6 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
       )
       return
     }
-    case 'fill-down':
-    case 'fill-right':
-      void runtime.univerAPI.executeCommand(
-        command === 'fill-down' ? 'sheet.command.copy-down' : 'sheet.command.copy-right',
-      )
-      return
     case 'fill-up':
     case 'fill-left': {
       // Univer ships copy-down/right only; up/left mirror them through the
@@ -743,15 +743,6 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
       void ctx.runOps(ops, t('appLinkRemoved')).then(() => ctx.refreshSelectionFormatRef.current())
       return
     }
-    case 'clear-contents':
-      void runtime.univerAPI.executeCommand('sheet.command.clear-selection-content')
-      return
-    case 'clear-formats':
-      void runtime.univerAPI.executeCommand('sheet.command.clear-selection-format')
-      return
-    case 'clear-all':
-      void runtime.univerAPI.executeCommand('sheet.command.clear-selection-all')
-      return
     case 'decimal-inc':
     case 'decimal-dec':
       // Not Univer's add/subtract-decimal commands: those read an explicit
@@ -859,12 +850,6 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
       )
       return
     }
-    case 'filter-reapply':
-      void runtime.univerAPI.executeCommand('sheet.command.re-calc-filter')
-      return
-    case 'filter-clear':
-      void runtime.univerAPI.executeCommand('sheet.command.clear-filter-criteria')
-      return
     case 'filter-advanced':
       if (!worksheet) return
       if (!worksheet.getFilter()) {
@@ -989,10 +974,6 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
       void runtime.univerAPI.executeCommand('sheet.operation.add-note-popup')
       return
     }
-    case 'note-show-toggle':
-      // Pins/unpins the popup of the note at the selection (no-op elsewhere).
-      void runtime.univerAPI.executeCommand('sheet.command.toggle-note-popup')
-      return
     case 'zoom-in':
     case 'zoom-out':
     case 'zoom-reset': {
@@ -1103,30 +1084,10 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
       return
     }
     case 'freeze-top-row':
-      if (!worksheet) return
-      if (ctx.lazyWorkbookRef.current) {
-        void ctx.runOps(
-          [{ op: 'set_freeze', sheetId: worksheet.getSheetId(), rows: 1, columns: 0 }],
-          t('appTopRowFrozen'),
-        )
-        return
-      }
-      // Freeze/gridline changes journal from their mutations (App listener),
-      // so Univer's undo/redo keeps the journal in step.
-      worksheet.setFreeze({ startRow: 1, startColumn: -1, xSplit: 0, ySplit: 1 })
-      ctx.setMessage(t('appTopRowFrozen'))
+      applyFreeze(1, 0, t('appTopRowFrozen'))
       return
     case 'freeze-first-col':
-      if (!worksheet) return
-      if (ctx.lazyWorkbookRef.current) {
-        void ctx.runOps(
-          [{ op: 'set_freeze', sheetId: worksheet.getSheetId(), rows: 0, columns: 1 }],
-          t('appFirstColFrozen'),
-        )
-        return
-      }
-      worksheet.setFreeze({ startRow: -1, startColumn: 1, xSplit: 1, ySplit: 0 })
-      ctx.setMessage(t('appFirstColFrozen'))
+      applyFreeze(0, 1, t('appFirstColFrozen'))
       return
     case 'replace':
       // Replacing over a partially streamed workbook would silently skip
@@ -1301,43 +1262,11 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
     }
     case 'freeze-here': {
       const active = runtime.univerAPI.getActiveWorkbook()?.getActiveRange()
-      if (worksheet && active && ctx.lazyWorkbookRef.current) {
-        void ctx.runOps(
-          [
-            {
-              op: 'set_freeze',
-              sheetId: worksheet.getSheetId(),
-              rows: active.getRow(),
-              columns: active.getColumn(),
-            },
-          ],
-          t('appFrozenAtSelection'),
-        )
-        return
-      }
-      if (worksheet && active) {
-        const rows = active.getRow()
-        const columns = active.getColumn()
-        worksheet.setFreeze({
-          startRow: rows > 0 ? rows : -1,
-          startColumn: columns > 0 ? columns : -1,
-          xSplit: columns,
-          ySplit: rows,
-        })
-        ctx.setMessage(t('appFrozenAtSelection'))
-      }
+      if (active) applyFreeze(active.getRow(), active.getColumn(), t('appFrozenAtSelection'))
       return
     }
     case 'unfreeze':
-      if (!worksheet) return
-      if (ctx.lazyWorkbookRef.current) {
-        void ctx.runOps(
-          [{ op: 'set_freeze', sheetId: worksheet.getSheetId(), rows: 0, columns: 0 }],
-          null,
-        )
-        return
-      }
-      worksheet.cancelFreeze()
+      applyFreeze(0, 0, null)
       return
     case 'insert-cells':
     case 'delete-cells': {
@@ -1634,41 +1563,21 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
       return
     }
     const style = selectionStyle(range)
+    const toggleOn = (isOn: boolean): boolean => (argument ? argument === 'on' : !isOn)
     switch (name) {
       case 'bold':
-        // An explicit :on/:off argument sets absolutely (Format Cells
-        // dialog); no argument keeps ribbon toggle behavior. In the cell
-        // editor the toggle works on the selected characters only — the
-        // whole-cell write would overwrite that key on every rich-text run
-        // (the inline command derives the toggle from the selection itself).
         if (!argument && cellEditorHoldsText(runtime)) {
           void runtime.univerAPI.executeCommand(SetInlineFormatBoldCommand.id)
           break
         }
-        range.setFontWeight(
-          argument
-            ? argument === 'on'
-              ? 'bold'
-              : null
-            : style.bl === BooleanNumber.TRUE
-              ? null
-              : 'bold',
-        )
+        range.setFontWeight(toggleOn(style.bl === BooleanNumber.TRUE) ? 'bold' : null)
         break
       case 'italic':
         if (!argument && cellEditorHoldsText(runtime)) {
           void runtime.univerAPI.executeCommand(SetInlineFormatItalicCommand.id)
           break
         }
-        range.setFontStyle(
-          argument
-            ? argument === 'on'
-              ? 'italic'
-              : null
-            : style.it === BooleanNumber.TRUE
-              ? null
-              : 'italic',
-        )
+        range.setFontStyle(toggleOn(style.it === BooleanNumber.TRUE) ? 'italic' : null)
         break
       case 'underline': {
         if (!argument && cellEditorHoldsText(runtime)) {
@@ -1676,8 +1585,6 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
           break
         }
         if (argument === 'double') {
-          // Toggle: Excel's double-underline button removes an existing
-          // double underline. setValue merges the style patch range-wide.
           const current = style.ul as { s?: number; t?: number } | undefined
           const isDouble = current?.s === BooleanNumber.TRUE && current.t === 10
           range.setValue({
@@ -1685,22 +1592,11 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
           } as unknown as ICellData)
           break
         }
-        range.setFontLine(
-          argument
-            ? argument === 'on'
-              ? 'underline'
-              : null
-            : style.ul?.s === BooleanNumber.TRUE
-              ? null
-              : 'underline',
-        )
+        range.setFontLine(toggleOn(style.ul?.s === BooleanNumber.TRUE) ? 'underline' : null)
         break
       }
       case 'superscript':
       case 'subscript': {
-        // Inside the cell editor the buttons work on the selected characters
-        // ("1st" with a raised "st"); Univer's inline command toggles the run
-        // style and arms the typing style when the caret is collapsed.
         if (cellEditorHoldsText(runtime)) {
           void runtime.univerAPI.executeCommand(
             name === 'superscript'
@@ -1709,8 +1605,6 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
           )
           break
         }
-        // Whole-cell font vertAlign; the two are mutually exclusive, and
-        // pressing the active one returns the cell to the baseline.
         const offset =
           name === 'superscript' ? BaselineOffset.SUPERSCRIPT : BaselineOffset.SUBSCRIPT
         range.setValue({
@@ -1723,15 +1617,7 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
           void runtime.univerAPI.executeCommand(SetInlineFormatStrikethroughCommand.id)
           break
         }
-        range.setFontLine(
-          argument
-            ? argument === 'on'
-              ? 'line-through'
-              : null
-            : style.st?.s === BooleanNumber.TRUE
-              ? null
-              : 'line-through',
-        )
+        range.setFontLine(toggleOn(style.st?.s === BooleanNumber.TRUE) ? 'line-through' : null)
         break
       case 'align':
         // justify/distributed set the raw style key (same mutation shape,

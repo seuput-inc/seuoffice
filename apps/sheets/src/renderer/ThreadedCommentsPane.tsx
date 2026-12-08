@@ -92,7 +92,7 @@ function Composer({
       <div className="tc-actions">
         {onCancel && (
           <button type="button" className="tc-button" onClick={onCancel}>
-            {t('appThreadCancel')}
+            {t('cancel')}
           </button>
         )}
         <button
@@ -136,7 +136,7 @@ function Entry({
           placeholder=""
           initial={text}
           autoFocus
-          submitLabel={t('appThreadSave')}
+          submitLabel={t('save')}
           onSubmit={(next) => {
             onEdit(next)
             setEditing(false)
@@ -149,10 +149,10 @@ function Entry({
           {!readOnly && (
             <div className="tc-entry-tools">
               <button type="button" className="tc-link" onClick={() => setEditing(true)}>
-                {t('appThreadEdit')}
+                {t('edit')}
               </button>
               <button type="button" className="tc-link" onClick={onDelete}>
-                {t('appThreadDelete')}
+                {t('delete')}
               </button>
             </div>
           )}
@@ -255,13 +255,13 @@ export function ThreadedCommentsPane({
     void revealCellBelowFreeze(sheet, row, column)
   }
   return (
-    <aside className="threaded-comments-pane" aria-label={t('appCommentsPaneTitle')}>
+    <aside className="threaded-comments-pane" aria-label={t('appGroupComments')}>
       <header>
-        <span>{t('appCommentsPaneTitle')}</span>
+        <span>{t('appGroupComments')}</span>
         <button
           type="button"
           className="tc-close"
-          aria-label={t('appThreadCancel')}
+          aria-label={t('cancel')}
           onClick={() => threadPane.close()}
         >
           ×

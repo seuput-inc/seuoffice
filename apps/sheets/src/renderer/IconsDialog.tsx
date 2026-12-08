@@ -2,18 +2,12 @@ import { createElement, useState } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import type { FluentIcon } from '@fluentui/react-icons'
+import { DialogFrame } from './DialogFrame'
 import { ICON_CATALOG } from './icon-catalog'
 import { useI18n } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
-
-/// Excel's Insert → Icons: a categorized, searchable gallery. Icons are
-/// vector components on screen; picking one rasterizes it to a transparent
-/// PNG so it rides the same picture pipeline (journal + xl/media) as any
-/// inserted image.
 
 const COLORS = ['#333333', '#4472c4', '#ed7d31', '#70ad47', '#ffc000', '#c00000']
 const RASTER_SIZE = 256
-/// Anchor size the picture pipeline uses (~2 columns × 6 rows).
 const INSERT_SIZE = 128
 
 function rasterizeIcon(icon: FluentIcon, color: string): Promise<string> {
@@ -76,76 +70,68 @@ export function IconsDialog({
       .catch(() => setBusy(false))
   }
 
-  const modal = useModalDialog(onClose)
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog icons-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgIconsTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgIconsTitle')}</header>
-        <div className="icons-toolbar">
-          <input
-            type="search"
-            value={query}
-            placeholder={t('dlgIconsSearch')}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-          <div className="icons-colors" role="radiogroup" aria-label={t('dlgIconsColor')}>
-            {COLORS.map((candidate) => (
-              <button
-                key={candidate}
-                type="button"
-                role="radio"
-                aria-checked={candidate === color}
-                className={candidate === color ? 'active' : ''}
-                style={{ background: candidate }}
-                data-tip={candidate}
-                aria-label={candidate}
-                onClick={() => setColor(candidate)}
-              />
-            ))}
-          </div>
-        </div>
-        {trimmed === '' && (
-          <nav className="dialog-tabs">
-            {ICON_CATALOG.map((category, index) => (
-              <button
-                key={category.labelKey}
-                className={index === categoryIndex ? 'active' : ''}
-                onClick={() => setCategoryIndex(index)}
-              >
-                {t(category.labelKey)}
-              </button>
-            ))}
-          </nav>
-        )}
-        <section className="dialog-body">
-          <div className="icons-grid" style={{ color }}>
-            {shown.map((entry) => (
-              <button
-                key={entry.name}
-                type="button"
-                disabled={busy}
-                data-tip={entry.name}
-                aria-label={entry.name}
-                onClick={() => pick(entry.icon, entry.name)}
-              >
-                <entry.icon />
-              </button>
-            ))}
-          </div>
-          {shown.length === 0 && <p className="dialog-note">{t('dlgIconsNoResults')}</p>}
-        </section>
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgClose')}
-          </button>
+    <DialogFrame
+      title={t('appIcons')}
+      className="format-cells-dialog icons-dialog"
+      rawBody
+      actionVariant="primary-action"
+      onClose={onClose}
+      cancelLabel={t('close')}
+    >
+      <div className="icons-toolbar">
+        <input
+          type="search"
+          value={query}
+          placeholder={t('dlgIconsSearch')}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+        <div className="icons-colors" role="radiogroup" aria-label={t('dlgIconsColor')}>
+          {COLORS.map((candidate) => (
+            <button
+              key={candidate}
+              type="button"
+              role="radio"
+              aria-checked={candidate === color}
+              className={candidate === color ? 'active' : ''}
+              style={{ background: candidate }}
+              data-tip={candidate}
+              aria-label={candidate}
+              onClick={() => setColor(candidate)}
+            />
+          ))}
         </div>
       </div>
-    </div>
+      {trimmed === '' && (
+        <nav className="dialog-tabs">
+          {ICON_CATALOG.map((category, index) => (
+            <button
+              key={category.labelKey}
+              className={index === categoryIndex ? 'active' : ''}
+              onClick={() => setCategoryIndex(index)}
+            >
+              {t(category.labelKey)}
+            </button>
+          ))}
+        </nav>
+      )}
+      <section className="dialog-body">
+        <div className="icons-grid" style={{ color }}>
+          {shown.map((entry) => (
+            <button
+              key={entry.name}
+              type="button"
+              disabled={busy}
+              data-tip={entry.name}
+              aria-label={entry.name}
+              onClick={() => pick(entry.icon, entry.name)}
+            >
+              <entry.icon />
+            </button>
+          ))}
+        </div>
+        {shown.length === 0 && <p className="dialog-note">{t('dlgIconsNoResults')}</p>}
+      </section>
+    </DialogFrame>
   )
 }

@@ -2,8 +2,8 @@ import type {
   ChartRecommendations,
   RecommendedKind,
 } from '@seuoffice/xlsx-gateway/domain/chart-recommend'
+import { DialogFrame } from './DialogFrame'
 import { useI18n, type StringKey } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
 
 /// Excel's Insert → Recommended Charts: ranked suggestions with a mini
 /// preview sketched from the actual selection, one click to insert.
@@ -279,42 +279,31 @@ export function RecommendedChartsDialog({
   readonly onClose: () => void
 }): React.JSX.Element {
   const { t } = useI18n()
-  const modal = useModalDialog(onClose)
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog recommended-charts-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgRecoTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgRecoTitle')}</header>
-        <section className="dialog-body">
-          <p className="dialog-note">{t('dlgRecoNote')}</p>
-          <div className="recommended-charts-grid">
-            {recommendations.items.map((item) => (
-              <button
-                key={item.kind}
-                type="button"
-                onClick={() => {
-                  onPick(item.kind)
-                  onClose()
-                }}
-              >
-                <ChartPreview kind={item.kind} parsed={recommendations.parsed} />
-                <strong>{t(KIND_LABEL[item.kind])}</strong>
-                <span>{t(REASON_LABEL[item.reason])}</span>
-              </button>
-            ))}
-          </div>
-        </section>
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgClose')}
+    <DialogFrame
+      title={t('dlgRecoTitle')}
+      className="format-cells-dialog recommended-charts-dialog"
+      actionVariant="primary-action"
+      onClose={onClose}
+      cancelLabel={t('close')}
+    >
+      <p className="dialog-note">{t('dlgRecoNote')}</p>
+      <div className="recommended-charts-grid">
+        {recommendations.items.map((item) => (
+          <button
+            key={item.kind}
+            type="button"
+            onClick={() => {
+              onPick(item.kind)
+              onClose()
+            }}
+          >
+            <ChartPreview kind={item.kind} parsed={recommendations.parsed} />
+            <strong>{t(KIND_LABEL[item.kind])}</strong>
+            <span>{t(REASON_LABEL[item.reason])}</span>
           </button>
-        </div>
+        ))}
       </div>
-    </div>
+    </DialogFrame>
   )
 }

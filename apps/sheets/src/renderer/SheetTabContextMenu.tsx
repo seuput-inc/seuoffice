@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ColorPicker } from '@seuoffice/ui'
 
+import { DialogFrame as SharedDialogFrame } from './DialogFrame'
 import { useI18n } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
 import type { SheetTabActions, SheetTabInfo } from './sheet-tab-actions'
 import {
   insertIndex,
@@ -213,7 +213,7 @@ export function SheetTabContextMenu({
             { disabled: locked },
           )}
           {item(
-            t('dlgSheetTabDelete'),
+            t('delete'),
             () => {
               close()
               if (!guarded()) return
@@ -336,7 +336,7 @@ export function SheetTabContextMenu({
   )
 }
 
-function DialogFrame({
+function SheetDialog({
   title,
   children,
   onClose,
@@ -349,29 +349,17 @@ function DialogFrame({
   readonly onOk: () => void
   readonly okDisabled?: boolean
 }): React.JSX.Element {
-  const { t } = useI18n()
-  const modal = useModalDialog(onClose)
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog sheet-tab-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={title}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{title}</header>
-        <section className="dialog-body">{children}</section>
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgCancel')}
-          </button>
-          <button className="primary-action" disabled={okDisabled} onClick={onOk}>
-            {t('dlgOk')}
-          </button>
-        </div>
-      </div>
-    </div>
+    <SharedDialogFrame
+      title={title}
+      className="format-cells-dialog sheet-tab-dialog"
+      onClose={onClose}
+      onConfirm={onOk}
+      confirmDisabled={okDisabled}
+      actionVariant="primary-action"
+    >
+      {children}
+    </SharedDialogFrame>
   )
 }
 
@@ -388,8 +376,8 @@ function InsertSheetDialog({
     onClose()
   }
   return (
-    <DialogFrame title={t('dlgSheetInsertTitle')} onClose={onClose} onOk={ok}>
-      <div className="sheet-tab-list" role="listbox" aria-label={t('dlgSheetInsertTitle')}>
+    <SheetDialog title={t('appTabInsert')} onClose={onClose} onOk={ok}>
+      <div className="sheet-tab-list" role="listbox" aria-label={t('appTabInsert')}>
         <button
           type="button"
           role="option"
@@ -405,7 +393,7 @@ function InsertSheetDialog({
         </button>
       </div>
       <p className="dialog-note">{t('dlgSheetInsertNote')}</p>
-    </DialogFrame>
+    </SheetDialog>
   )
 }
 
@@ -431,7 +419,7 @@ function MoveCopySheetDialog({
     onClose()
   }
   return (
-    <DialogFrame title={t('dlgSheetMoveTitle')} onClose={onClose} onOk={ok}>
+    <SheetDialog title={t('dlgSheetMoveTitle')} onClose={onClose} onOk={ok}>
       <label className="dialog-span sheet-tab-label">
         {t('dlgSheetMoveBefore')}
         <select
@@ -455,7 +443,7 @@ function MoveCopySheetDialog({
         {t('dlgSheetMoveCreateCopy')}
       </label>
       <p className="dialog-note">{t('dlgSheetMoveNote')}</p>
-    </DialogFrame>
+    </SheetDialog>
   )
 }
 
@@ -476,7 +464,7 @@ function UnhideSheetDialog({
     onClose()
   }
   return (
-    <DialogFrame
+    <SheetDialog
       title={t('dlgSheetUnhideTitle')}
       onClose={onClose}
       onOk={ok}
@@ -502,6 +490,6 @@ function UnhideSheetDialog({
           ))}
         </select>
       </label>
-    </DialogFrame>
+    </SheetDialog>
   )
 }

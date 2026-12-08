@@ -4,7 +4,7 @@ import {
   type TimelineMember,
 } from '@seuoffice/xlsx-gateway/domain/pivot-timeline'
 import { useI18n } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
+import { DialogFrame } from './DialogFrame'
 
 /// Timeline: a month-granularity date-range filter bound to one pivot date
 /// field. Like slicers it drives the pivot's hidden entries (applyPivotSlicer),
@@ -38,44 +38,34 @@ export function TimelineFieldPicker({
   onClose,
 }: {
   readonly fields: readonly { readonly field: number; readonly name: string }[]
-  /// Returns an error message; null = created successfully (the caller closes
-  /// the dialog).
   readonly onPick: (field: number) => string | null
   readonly onClose: () => void
 }): React.JSX.Element {
   const { t } = useI18n()
-  const modal = useModalDialog(onClose)
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog slicer-picker"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgTimelineInsertTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgTimelineInsertTitle')}</header>
-        <p className="dialog-note">{t('dlgTimelinePickNote')}</p>
-        <div className="slicer-picker-fields">
-          {fields.map((entry) => (
-            <button
-              key={entry.field}
-              className="slicer-picker-field"
-              onClick={() => {
-                if (onPick(entry.field) === null) onClose()
-              }}
-            >
-              {entry.name}
-            </button>
-          ))}
-        </div>
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgCancel')}
+    <DialogFrame
+      title={t('dlgTimelineInsertTitle')}
+      className="format-cells-dialog slicer-picker"
+      rawBody
+      onClose={onClose}
+      actionVariant="primary-action"
+      cancelLabel={t('cancel')}
+    >
+      <p className="dialog-note">{t('dlgTimelinePickNote')}</p>
+      <div className="slicer-picker-fields">
+        {fields.map((entry) => (
+          <button
+            key={entry.field}
+            className="slicer-picker-field"
+            onClick={() => {
+              if (onPick(entry.field) === null) onClose()
+            }}
+          >
+            {entry.name}
           </button>
-        </div>
+        ))}
       </div>
-    </div>
+    </DialogFrame>
   )
 }
 

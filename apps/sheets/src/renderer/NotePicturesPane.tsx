@@ -119,13 +119,13 @@ export function NotePicturesPane({
   }
 
   return (
-    <aside className="note-pictures-pane" aria-label={t('appNotePicturesPaneTitle')}>
+    <aside className="note-pictures-pane" aria-label={t('appNotePicturesToggle')}>
       <header>
-        <span>{t('appNotePicturesPaneTitle')}</span>
+        <span>{t('appNotePicturesToggle')}</span>
         <button
           type="button"
           className="np-close"
-          aria-label={t('appNotePicturesClose')}
+          aria-label={t('close')}
           onClick={() => notePicturesPane.close()}
         >
           ×
