@@ -31,6 +31,8 @@ async function openHwp(app: ElectronApplication, page: Page): Promise<Page> {
   await page.locator('.quick-card', { hasText: 'AI HWP' }).click()
   const hwp = await waitForPageWithUrl(app, '://hwp/')
   await hwp.waitForSelector('.hwp-app[data-phase="ready"]', { timeout: 90_000 })
+  // Wait for the lazy-loaded AI dock to mount so canvas coordinates stay stable.
+  await hwp.waitForSelector('.ai-dock', { timeout: 30_000 })
   return hwp
 }
 

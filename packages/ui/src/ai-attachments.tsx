@@ -187,7 +187,7 @@ export function SentAttachments({
             )}
           </span>
         ) : (
-          <span key={a.path} className="ai-attachment-card" title={a.path}>
+          <span key={a.path} className="ai-attachment-card" title={a.name}>
             <span className="ai-attachment-card-icon">
               <AttachmentCardIcon ext={a.ext} />
             </span>
