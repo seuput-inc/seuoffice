@@ -1,16 +1,24 @@
 import {
-  aiPanelWidthAtPointer,
   AiPanelSideButton,
   AiModelPicker,
   type AiModelPickerBridge,
   AiBlockedNotice,
   AiConnectPrompt,
+  AiEmptyState,
   AiFirstConnectionNotice,
   AiInputTruncatedNotice,
   AiMark,
+  AiReplyToolbar,
+  AiToolStepList,
   AiToolsUnsupportedNotice,
   AiSubscriptionUsageLine,
   aiSubscriptionText,
+  ComposerAttachments,
+  IconClock,
+  IconNewChat,
+  IconSidebarCollapse,
+  SentAttachments,
+  useAiPanelResize,
   useAiSendGate,
   DriveAttachButton,
   type DriveAttachPicked,
@@ -57,15 +65,8 @@ import {
   type ProjectMemoryLine,
   type ProjectRunPrepared,
 } from '@seuoffice/ui'
-import {
-  AI_PANEL_WIDTH_DEFAULT,
-  clampAiPanelWidth,
-  formatAttachmentSize,
-  loadAiPanelWidth,
-  saveAiPanelWidth,
-} from '@seuoffice/ui'
 import { useEffect, useRef, useState } from 'react'
-import type { PointerEvent as ReactPointerEvent, ReactElement, ReactNode } from 'react'
+import type { ReactElement, ReactNode } from 'react'
 import {
   AgentLoop,
   composeWithDrive,
@@ -120,13 +121,6 @@ import sendEnterOn from '../assets/send-enter-on.png'
 import sendEnterOff from '../assets/send-enter-off.png'
 import sendStop from '../assets/send-stop.png'
 import attachIcon from '../assets/attach-icon.png'
-import fileDocumentIcon from '../assets/file-document.png'
-import fileExcelIcon from '../assets/file-excel.png'
-import fileGeneralIcon from '../assets/file-general.png'
-import fileImageIcon from '../assets/file-image.png'
-import filePdfIcon from '../assets/file-pdf.png'
-import filePptIcon from '../assets/file-ppt.png'
-import fileWordIcon from '../assets/file-word.png'
 import { createDocumentSkill } from './html-skill'
 import { createFilesSkill } from './files-skill'
 import { createIntentSkill, type PageIntent } from './intent'
@@ -196,82 +190,7 @@ const PASTE_MIME_EXT: Record<string, string> = {
   'image/gif': 'gif',
   'image/webp': 'webp',
 }
-const ATTACHMENT_CARD_ICONS: Record<string, string> = Object.fromEntries(
-  (
-    [
-      [fileWordIcon, ['doc', 'docx', 'odt']],
-      [fileExcelIcon, ['xls', 'xlsx', 'xlsm', 'csv', 'tsv']],
-      [filePptIcon, ['ppt', 'pptx']],
-      [filePdfIcon, ['pdf']],
-      [fileImageIcon, ['png', 'jpg', 'jpeg', 'gif', 'webp']],
-    ] as [string, string[]][]
-  ).flatMap(([icon, exts]) => exts.map((ext) => [ext, icon])),
-)
 const MAX_IMAGES_PER_MESSAGE = 20
-
-/** composer chips (removable) and the read-only echo on a sent message share one renderer */
-function AttachmentList({
-  atts,
-  previews,
-  onRemove,
-  removeLabel,
-}: {
-  atts: AttachmentMeta[]
-  previews: Record<string, string>
-  onRemove?: (path: string) => void
-  removeLabel?: string
-}) {
-  const remove = (path: string) =>
-    onRemove && (
-      <button
-        type="button"
-        className="ai-attachment-thumb-remove"
-        onClick={() => onRemove(path)}
-        data-tip={removeLabel}
-        aria-label={removeLabel}
-      >
-        <svg width="16" height="16" viewBox="0 0 32 32" aria-hidden>
-          <path
-            d="M24 9.4L22.6 8L16 14.6L9.4 8L8 9.4l6.6 6.6L8 22.6L9.4 24l6.6-6.6l6.6 6.6l1.4-1.4l-6.6-6.6L24 9.4z"
-            fill="currentColor"
-          />
-        </svg>
-      </button>
-    )
-  return (
-    <>
-      {atts.map((a) =>
-        ATTACHMENT_IMAGE_EXTS.has(a.ext) ? (
-          <span key={a.path} className="ai-attachment-thumb" title={a.name}>
-            {previews[a.path] ? (
-              <img src={previews[a.path]} alt={a.name} />
-            ) : (
-              <span className="ai-attachment-thumb-pending" aria-hidden>
-                <img src={fileImageIcon} alt="" />
-              </span>
-            )}
-            {remove(a.path)}
-          </span>
-        ) : (
-          <span key={a.path} className="ai-attachment-card" title={a.path}>
-            <span className="ai-attachment-card-icon">
-              <img
-                src={ATTACHMENT_CARD_ICONS[a.ext] ?? fileDocumentIcon ?? fileGeneralIcon}
-                alt=""
-                aria-hidden
-              />
-            </span>
-            <span className="ai-attachment-card-meta">
-              <span className="ai-attachment-card-name">{a.name}</span>
-              <span className="ai-attachment-card-size">{formatAttachmentSize(a.sizeBytes)}</span>
-            </span>
-            {remove(a.path)}
-          </span>
-        ),
-      )}
-    </>
-  )
-}
 
 /** The project folder bridge (decision 0088), or null outside the shell or with an older preload */
 function folderApi(): ProjectFolderApi | null {
@@ -611,7 +530,6 @@ export function AiPanel({
   /** a reply runs (set at once by `send`, before the state renders) */
   const busyRef = useRef(busy)
   busyRef.current = busy
-  const [copiedIdx, setCopiedIdx] = useState<number | null>(null)
   const [snapshots, setSnapshots] = useState<Snapshot[]>([])
   /** questionnaire / brief cards docked in the composer slot while a tool waits for the user */
   const [activeClarify, setActiveClarify] = useState<ClarifyQuestion[] | null>(null)
@@ -799,12 +717,13 @@ export function AiPanel({
     const rel = ext === 'webp' ? null : await window.htmlApi.saveImage({ base64: img.base64, ext })
     return { ok: true, src: rel ?? `data:${img.mime};base64,${img.base64}` }
   }
-  // preferred = the user's chosen width (the only value persisted); panelWidth =
-  // what fits the current window. Deriving the display width from the preference
-  // means a transiently small window never permanently shrinks the panel.
-  const preferredWidthRef = useRef(loadAiPanelWidth(PANEL_WIDTH_KEY) ?? AI_PANEL_WIDTH_DEFAULT)
-  const [panelWidth, setPanelWidth] = useState(() => clampAiPanelWidth(preferredWidthRef.current))
-  const [resizing, setResizing] = useState(false)
+  const {
+    width: panelWidth,
+    resizing,
+    startResize,
+  } = useAiPanelResize({
+    storageKey: PANEL_WIDTH_KEY,
+  })
   const asideRef = useRef<HTMLElement>(null)
   const mountedRef = useRef(true)
 
@@ -2048,61 +1967,10 @@ export function AiPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preset])
 
-  const copyMessage = (text: string, idx: number): void => {
-    void navigator.clipboard.writeText(text)
-    setCopiedIdx(idx)
-    window.setTimeout(() => setCopiedIdx((cur) => (cur === idx ? null : cur)), 1200)
-  }
-
   const rollback = (snapshot: Snapshot): void => {
     if (busy) return
     depsRef.current.restoreSnapshot(snapshot.doc)
     setSnapshots((prev) => prev.filter((s) => s !== snapshot))
-  }
-
-  // Re-derive the display width on window resize (max is 60% of the window);
-  // growing the window back restores the preferred width
-  useEffect(() => {
-    const onResize = (): void => setPanelWidth(clampAiPanelWidth(preferredWidthRef.current))
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
-
-  const resizeCleanupRef = useRef<(() => void) | null>(null)
-  useEffect(() => () => resizeCleanupRef.current?.(), [])
-
-  /** Drag the inner panel edge to resize from the selected window side. */
-  const startResize = (e: ReactPointerEvent<HTMLDivElement>): void => {
-    e.preventDefault()
-    const resizer = e.currentTarget
-    setResizing(true)
-    document.body.style.cursor = 'col-resize'
-    document.body.style.userSelect = 'none'
-    const onMove = (ev: PointerEvent): void => {
-      const w = clampAiPanelWidth(aiPanelWidthAtPointer(ev.clientX))
-      preferredWidthRef.current = w
-      setPanelWidth(w)
-    }
-    let done = false
-    const cleanup = (): void => {
-      if (done) return
-      done = true
-      resizeCleanupRef.current = null
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', cleanup)
-      window.removeEventListener('pointercancel', cleanup)
-      resizer.removeEventListener('lostpointercapture', cleanup)
-      document.body.style.cursor = ''
-      document.body.style.userSelect = ''
-      setResizing(false)
-      saveAiPanelWidth(PANEL_WIDTH_KEY, preferredWidthRef.current)
-    }
-    resizeCleanupRef.current = cleanup
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', cleanup)
-    window.addEventListener('pointercancel', cleanup)
-    resizer.addEventListener('lostpointercapture', cleanup)
-    resizer.setPointerCapture(e.pointerId)
   }
 
   const docEmpty = chat.length === 0 && isDocEmpty(deps.access.getText())
@@ -2152,7 +2020,7 @@ export function AiPanel({
               data-tip={t('aiNewChat')}
               aria-label={t('aiNewChat')}
             >
-              <IconNewChat />
+              <IconNewChat size={15} />
             </button>
           )}
           <button
@@ -2161,52 +2029,43 @@ export function AiPanel({
             data-tip={t('aiCollapsePanel')}
             aria-label={t('aiCollapsePanel')}
           >
-            <IconCollapse />
+            <IconSidebarCollapse size={15} />
           </button>
         </div>
       </header>
 
       <div className="ai-chat" ref={chatRef} onScroll={onChatScroll}>
         {chat.length === 0 && (
-          <div className="ai-chat-empty">
-            <div className="ai-chat-empty-title">
-              {t(
-                docEmpty
-                  ? intent === 'write'
-                    ? 'aiEmptyWriteTitle'
-                    : 'aiEmptyTitle'
-                  : 'aiEmptyDocTitle',
-              )}
-            </div>
-            <div className="ai-chat-empty-body">
-              {t(
-                docEmpty
-                  ? intent === 'write'
-                    ? 'aiEmptyWriteBody'
-                    : 'aiEmptyBody'
-                  : 'aiEmptyDocBody',
-              )}
-            </div>
-            <div className="ai-starter-list">
-              {(docEmpty
+          <AiEmptyState
+            title={t(
+              docEmpty
                 ? intent === 'write'
-                  ? WRITE_STARTERS
-                  : GENERATE_STARTERS
-                : EDIT_STARTERS
-              ).map(([label, promptKey]) => (
-                <button
-                  key={label}
-                  className="ai-starter"
-                  onClick={() => {
-                    setPrompt(t(promptKey))
-                    inputRef.current?.focus()
-                  }}
-                >
-                  {t(label)}
-                </button>
-              ))}
-            </div>
-          </div>
+                  ? 'aiEmptyWriteTitle'
+                  : 'aiEmptyTitle'
+                : 'aiEmptyDocTitle',
+            )}
+            body={t(
+              docEmpty
+                ? intent === 'write'
+                  ? 'aiEmptyWriteBody'
+                  : 'aiEmptyBody'
+                : 'aiEmptyDocBody',
+            )}
+            starters={(docEmpty
+              ? intent === 'write'
+                ? WRITE_STARTERS
+                : GENERATE_STARTERS
+              : EDIT_STARTERS
+            ).map(([label, promptKey]) => ({
+              id: label,
+              label: t(label),
+              prompt: t(promptKey),
+            }))}
+            onSelectStarter={(text) => {
+              setPrompt(text)
+              inputRef.current?.focus()
+            }}
+          />
         )}
         {chat.map((entry, i) => {
           if (entry.role === 'user') {
@@ -2216,9 +2075,7 @@ export function AiPanel({
                 {entry.scope && <AiScopeQuote scope={entry.scope} />}
                 <SentSkillChips lang={lang} chips={entry.skills} isAvailable={skills.isAvailable} />
                 {entry.attachments && entry.attachments.length > 0 && (
-                  <div className="ai-msg-attachments">
-                    <AttachmentList atts={entry.attachments} previews={attachmentPreviews} />
-                  </div>
+                  <SentAttachments atts={entry.attachments} previews={attachmentPreviews} />
                 )}
                 <span dir="auto">{entry.text}</span>
                 {own.map((r, k) =>
@@ -2296,7 +2153,16 @@ export function AiPanel({
                   </div>
                 )
               )}
-              {hasTools && <ToolChipList tools={entry.tools!} />}
+              {hasTools && (
+                <AiToolStepList
+                  tools={entry.tools!}
+                  lang={lang}
+                  summaryLabel={(() => {
+                    const wait = stepsWaitOf(entry.tools!)
+                    return wait ? t(WAIT_LABEL[wait]) : undefined
+                  })()}
+                />
+              )}
               {projectLinesOfReply}
               <SkillUsedNotes tools={entry.tools} />
               {entry.skillProposals?.map((key) => skillCards.render(key))}
@@ -2322,59 +2188,12 @@ export function AiPanel({
                 />
               )}
               {showToolbar && (
-                <div className="ai-msg-toolbar">
-                  <button
-                    className="ai-msg-tool-btn"
-                    onClick={() => copyMessage(entry.text, i)}
-                    aria-label={t('aiCopyReplyTitle')}
-                    data-tip={t('aiCopyReplyTitle')}
-                  >
-                    {copiedIdx === i ? (
-                      <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.8"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <polyline points="20 6 9 17 4 12" />
-                      </svg>
-                    ) : (
-                      <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-                        <path
-                          d="M14.6113 5.34253C16.0608 5.3428 17.2363 6.518 17.2363 7.96753V15.5066C17.2361 16.956 16.0607 18.1313 14.6113 18.1316H7.07227C5.62267 18.1316 4.44751 16.9561 4.44727 15.5066V7.96753C4.44732 6.51783 5.62255 5.34253 7.07227 5.34253H14.6113ZM7.07227 6.59253C6.31291 6.59253 5.69732 7.20819 5.69727 7.96753V15.5066C5.69751 16.2658 6.31302 16.8816 7.07227 16.8816H14.6113C15.3703 16.8813 15.9861 16.2656 15.9863 15.5066V7.96753C15.9863 7.20835 15.3705 6.5928 14.6113 6.59253H7.07227ZM10.0176 2.8689C10.3626 2.86905 10.6426 3.14882 10.6426 3.4939C10.6425 3.83888 10.3626 4.11874 10.0176 4.1189H4.59961C3.84022 4.1189 3.22461 4.73451 3.22461 5.4939V11.324C3.22433 11.6689 2.94461 11.949 2.59961 11.949C2.25461 11.949 1.97489 11.6689 1.97461 11.324V5.4939C1.97461 4.04415 3.14987 2.8689 4.59961 2.8689H10.0176Z"
-                          fill="currentColor"
-                        />
-                      </svg>
-                    )}
-                  </button>
-                  {isLast && !busy && runInstructionRef.current && (
-                    <button
-                      className="ai-msg-tool-btn"
-                      onClick={retry}
-                      aria-label={t('aiRegenerateTitle')}
-                      data-tip={t('aiRegenerateTitle')}
-                    >
-                      <svg
-                        width="20"
-                        height="20"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden
-                      >
-                        <path d="M 12.68 6.65 a 4.86 4.86 0 0 0 -9 -1.08 M 3.32 9.35 a 4.86 4.86 0 0 0 9 1.08" />
-                        <path d="M 12.95 3.05 v 2.7 h -2.7 M 3.05 12.95 v -2.7 h 2.7" />
-                      </svg>
-                    </button>
-                  )}
-                </div>
+                <AiReplyToolbar
+                  copyLabel={t('aiCopyReplyTitle')}
+                  onCopy={() => void navigator.clipboard.writeText(entry.text)}
+                  regenerateLabel={t('aiRegenerateTitle')}
+                  onRegenerate={isLast && !busy && runInstructionRef.current ? retry : undefined}
+                />
               )}
             </div>
           )
@@ -2387,7 +2206,7 @@ export function AiPanel({
       {snapshots.length > 0 && (
         <div className="ai-versions">
           <div className="ai-versions-title">
-            <IconClock />
+            <IconClock size={14} />
             {t('aiSnapshotsTitle')}
           </div>
           {snapshots.map((s, i) => (
@@ -2555,14 +2374,12 @@ export function AiPanel({
           />
         )}
         {attachments.length > 0 && (
-          <div className="ai-attachments">
-            <AttachmentList
-              atts={attachments}
-              previews={attachmentPreviews}
-              onRemove={removeAttachment}
-              removeLabel={t('aiRemoveAttachmentTitle')}
-            />
-          </div>
+          <ComposerAttachments
+            atts={attachments}
+            previews={attachmentPreviews}
+            onRemove={removeAttachment}
+            removeLabel={t('aiRemoveAttachmentTitle')}
+          />
         )}
         {attachNotice && <div className="ai-attach-notice">{attachNotice}</div>}
         {inputTruncated && (
@@ -2636,209 +2453,5 @@ export function AiPanel({
         />
       </div>
     </aside>
-  )
-}
-
-/** Step-row status icons (timeline glyphs, unified with the other apps) */
-function StepIcon({ status }: { status: 'running' | 'done' | 'error' }) {
-  if (status === 'running') {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <path d="M6.5 3.5h11M6.5 20.5h11M8 3.5v3.2c0 2.6 4 4.2 4 5.3 0 1.1 4 2.7 4 5.3v3.2M16 3.5v3.2c0 2.6-4 4.2-4 5.3 0 1.1-4 2.7-4 5.3v3.2" />
-      </svg>
-    )
-  }
-  if (status === 'error') {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <circle cx="12" cy="12" r="9" />
-        <path d="m9.2 9.2 5.6 5.6M14.8 9.2l-5.6 5.6" />
-      </svg>
-    )
-  }
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="14"
-      height="14"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      <circle cx="12" cy="12" r="9" />
-      <path d="m8.5 12.4 2.4 2.4 4.6-5" />
-    </svg>
-  )
-}
-
-/** Tool activity group (docs parity): auto-opens while tools run, auto-collapses into
- *  "Worked · N steps" when they finish; a manual toggle always wins */
-function ToolChipList({ tools }: { tools: ToolActivity[] }) {
-  const { t: tr } = useI18n()
-  const [expanded, setExpanded] = useState<Set<number>>(new Set())
-  const [userOpen, setUserOpen] = useState<boolean | null>(null)
-
-  const toggle = (j: number) => {
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (next.has(j)) next.delete(j)
-      else next.add(j)
-      return next
-    })
-  }
-
-  const anyRunning = tools.some((tool) => tool.running)
-  const wait = stepsWaitOf(tools)
-  const open = userOpen ?? anyRunning
-  const label = wait
-    ? tr(WAIT_LABEL[wait])
-    : anyRunning
-      ? tr('aiGroupWorking')
-      : tr('aiWorkedSteps', { n: tools.length })
-
-  return (
-    <div className="ai-work-group">
-      <button
-        type="button"
-        className={`ai-work-group-summary${anyRunning ? ' running' : ''}`}
-        aria-expanded={open}
-        onClick={() => setUserOpen(!open)}
-      >
-        {anyRunning && !open && <span className="ai-tool-chip-spinner" aria-hidden />}
-        <span className="ai-work-group-label">{label}</span>
-        <span className={`ai-tool-chip-caret${open ? ' open' : ''}`} aria-hidden>
-          ›
-        </span>
-      </button>
-      <div className={`ai-work-group-body${open ? ' open' : ''}`}>
-        <div className="ai-work-group-body-inner">
-          {tools.map((tool, j) => {
-            const hasOutput = !tool.running && !!tool.output
-            const isOpen = expanded.has(j)
-            const stepStatus = tool.running ? 'running' : tool.isError ? 'error' : 'done'
-            return (
-              <div key={j} className="ai-step-row">
-                <span className={`ai-step-icon ${stepStatus}`} aria-hidden>
-                  <StepIcon status={stepStatus} />
-                </span>
-                <div className="ai-step-content">
-                  {hasOutput ? (
-                    <button
-                      type="button"
-                      className="ai-step-title clickable"
-                      data-tip={tool.name}
-                      aria-expanded={isOpen}
-                      onClick={() => toggle(j)}
-                    >
-                      {tool.summary}
-                    </button>
-                  ) : (
-                    <span className="ai-step-title" data-tip={tool.name}>
-                      {tool.summary}
-                    </span>
-                  )}
-                  {hasOutput && isOpen && (
-                    <div className="ai-step-detail">
-                      <div className="ai-tool-output">
-                        <div className="ai-tool-output-pre">{tool.output}</div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function Svg({ children }: { children: ReactNode }): ReactElement {
-  return (
-    <svg
-      width="15"
-      height="15"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.2"
-      strokeLinecap="round"
-      aria-hidden
-    >
-      {children}
-    </svg>
-  )
-}
-
-function IconNewChat(): ReactElement {
-  return (
-    <Svg>
-      <path
-        d="M13.5 7.2v-3A1.7 1.7 0 0 0 11.8 2.5H4.2a1.7 1.7 0 0 0-1.7 1.7v6.1a1.7 1.7 0 0 0 1.7 1.7h1.1v2l2.6-2h1.3"
-        strokeLinejoin="round"
-      />
-      <path d="M12.2 9.4v4M10.2 11.4h4" />
-    </Svg>
-  )
-}
-
-function IconCollapse(): ReactElement {
-  return (
-    <svg
-      width={15}
-      height={15}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.2"
-      strokeLinecap="round"
-      aria-hidden
-    >
-      <rect x="1.5" y="2.5" width="13" height="11" rx="1" />
-      <path d="M5.5 2.5v11" />
-      <path d="M12.5 8H8.1M9.8 5.9 7.7 8l2.1 2.1" strokeWidth="1.3" strokeLinejoin="round" />
-    </svg>
-  )
-}
-
-function IconClock(): ReactElement {
-  return (
-    <svg
-      width="12"
-      height="12"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.3"
-      strokeLinecap="round"
-      aria-hidden
-    >
-      <circle cx="8" cy="8" r="6" />
-      <path d="M8 4.8V8l2.2 1.6" />
-    </svg>
   )
 }
