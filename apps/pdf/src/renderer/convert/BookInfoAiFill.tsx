@@ -12,15 +12,14 @@ import type { ReactElement } from 'react'
 import { streamText } from '@seuoffice/agent-core'
 import type { AiSettings } from '@seuoffice/ai-provider/browser'
 import type { Lang } from '@seuoffice/i18n'
-import {
-  AiConnectPrompt,
-  AiFirstConnectionNotice,
-  useAiSendGate,
-  type AiModelPickerBridge,
-} from '@seuoffice/ui'
+import { AiConnectPrompt, AiFirstConnectionNotice, useAiSendGate } from '@seuoffice/ui'
 import type { TFunc } from '../i18n/locale'
 import { createElectronTransport } from '../ai/transport'
-import { useSubscriptionConnection } from '../ai/useSubscriptionConnection'
+import {
+  useSubscriptionConnection,
+  PDF_AI_SETTINGS_BRIDGE,
+  pdfConnectPromptProps,
+} from '../ai/useSubscriptionConnection'
 import {
   AI_FILL_REPLY_MAX_CHARS,
   BOOK_INFO_SYSTEM,
@@ -28,13 +27,6 @@ import {
   parseBookInfoReply,
   type BookInfoSuggestion,
 } from './book-info-ai'
-
-const SETTINGS_BRIDGE: AiModelPickerBridge = {
-  getSettings: () => window.pdfApi.getAiSettings(),
-  setSettings: (settings) => window.pdfApi.setAiSettings(settings),
-  onSettingsChanged: (handler) => window.pdfApi.onAiSettingsChanged(handler),
-  openModelSettings: () => window.pdfApi.openAiModelSettings().catch(() => {}),
-}
 
 export type BookInfoFillState =
   { kind: 'idle' } | { kind: 'running' } | { kind: 'filled' } | { kind: 'error'; message: string }
@@ -144,7 +136,7 @@ export function BookInfoAiFill({
   const sendGate = useAiSendGate<number>({
     settings,
     statuses: connection.statuses,
-    store: SETTINGS_BRIDGE,
+    store: PDF_AI_SETTINGS_BRIDGE,
     start: () => void runRef.current(),
     onSettingsSaved: (next) => setSettings(next),
   })
@@ -160,19 +152,12 @@ export function BookInfoAiFill({
     <>
       {sendGate.connectChoice && (
         <AiConnectPrompt
-          choice={sendGate.connectChoice}
-          statuses={connection.statuses}
-          lang={lang}
-          disabled={connection.busy}
-          attention={sendGate.connectAttention}
-          onOpenSettings={() => void window.pdfApi.openAiModelSettings().catch(() => {})}
-          onInstall={connection.install}
-          onUpdate={connection.update}
-          onCancelLogin={connection.cancelLogin}
-          onLogin={connection.login}
-          onRecheck={connection.recheck}
-          onAcceptMetered={connection.acceptMetered}
-          onOpenInstallHelp={connection.openInstallHelp}
+          {...pdfConnectPromptProps(
+            sendGate.connectChoice,
+            connection,
+            lang,
+            sendGate.connectAttention,
+          )}
         />
       )}
       {sendGate.noticeDue && (

@@ -40,13 +40,17 @@ import {
   aiProviderDisplayName,
   useAiSendGate,
   type AiHeldReason,
-  type AiModelPickerBridge,
 } from '@seuoffice/ui'
 import type { InsightsEntry } from '../../../../../../packages/pdf-structure/src/store/reading'
 import type { TFunc } from '../../i18n/locale'
 import type { AiBlockedRun } from '../ai-connection'
 import { modelCallFailure } from '../model-call-failure'
-import { attemptSubscription, useSubscriptionConnection } from '../useSubscriptionConnection'
+import {
+  attemptSubscription,
+  useSubscriptionConnection,
+  PDF_AI_SETTINGS_BRIDGE,
+  pdfConnectPromptProps,
+} from '../useSubscriptionConnection'
 import { createModelCall } from '../../doc-jobs/model-call'
 import { documentJobRoute, jobRouteRefusal, routeLabel, sameRoute } from '../../doc-jobs/route'
 import type { DocumentJobSession, DocumentJobView } from '../../doc-jobs/job-session'
@@ -58,13 +62,6 @@ import {
   type InsightsAsk,
   type PreparedInsights,
 } from './insights-controller'
-
-const SETTINGS_BRIDGE: AiModelPickerBridge = {
-  getSettings: () => window.pdfApi.getAiSettings(),
-  setSettings: (settings) => window.pdfApi.setAiSettings(settings),
-  onSettingsChanged: (handler) => window.pdfApi.onAiSettingsChanged(handler),
-  openModelSettings: () => window.pdfApi.openAiModelSettings().catch(() => {}),
-}
 
 const OPEN_KEY = 'pdf-ai-overview-open'
 
@@ -311,7 +308,7 @@ export function InsightsCard(props: InsightsCardProps): ReactElement {
   const sendGate = useAiSendGate<GateRequest>({
     settings,
     statuses: connection.statuses,
-    store: SETTINGS_BRIDGE,
+    store: PDF_AI_SETTINGS_BRIDGE,
     start: (request) => {
       if (request.kind === 'single') startSingleRef.current(request.run)
       else void runJobRef.current()
@@ -493,7 +490,7 @@ export function InsightsCard(props: InsightsCardProps): ReactElement {
               </li>
               <li className="pdf-ai-read-ai" data-model-picker>
                 <AiModelPicker
-                  bridge={SETTINGS_BRIDGE}
+                  bridge={PDF_AI_SETTINGS_BRIDGE}
                   lang={lang}
                   subscriptionStatuses={connection.statuses}
                   showLabel
@@ -598,19 +595,7 @@ export function InsightsCard(props: InsightsCardProps): ReactElement {
           {body}
           {connectChoice && (
             <AiConnectPrompt
-              choice={connectChoice}
-              statuses={connection.statuses}
-              lang={lang}
-              disabled={connection.busy}
-              attention={sendGate.connectAttention}
-              onOpenSettings={() => void window.pdfApi.openAiModelSettings().catch(() => {})}
-              onInstall={connection.install}
-              onUpdate={connection.update}
-              onCancelLogin={connection.cancelLogin}
-              onLogin={connection.login}
-              onRecheck={connection.recheck}
-              onAcceptMetered={connection.acceptMetered}
-              onOpenInstallHelp={connection.openInstallHelp}
+              {...pdfConnectPromptProps(connectChoice, connection, lang, sendGate.connectAttention)}
             />
           )}
           {sendGate.noticeDue && (phase.kind === 'waiting' || phase.kind === 'confirm') && (
