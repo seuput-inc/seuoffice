@@ -7,20 +7,14 @@ mod stroke;
 mod style;
 pub(super) use colors::matched as match_char_colors;
 
-use super::{
-    PdfiumSession, TextObject, buffer, call, field, floats, handle, integer, matrix, number,
-    reference, text,
-};
+use super::super::super::pdfium_session::{PdfiumError, f32_le, fpdf, ptr};
+use super::{PdfiumSession, TextObject, field, flag, number, text};
 use font::{Face, OwnFace};
 use keep::Keep;
-use serde_json::json;
 use shell_contract::{IpcValue, runtime::CancelToken};
 use std::collections::{HashMap, HashSet};
 use style::RunStyle;
 
-fn flag(v: &IpcValue, key: &str) -> bool {
-    matches!(field(v, key), Some(IpcValue::Bool(true)))
-}
 fn present(v: &IpcValue, key: &str) -> bool {
     field(v, key).is_some_and(|v| !matches!(v, IpcValue::Undefined))
 }
@@ -78,41 +72,15 @@ fn style_edit(edit: &IpcValue, style: &RunStyle) -> IpcValue {
     result.push(("newItalic".into(), IpcValue::Bool(italic)));
     IpcValue::Object(result)
 }
-fn source_size(s: &mut PdfiumSession, obj: u64) -> Result<Option<f64>, String> {
-    buffer(s, 4, |s, b| {
-        if integer(call(
-            s,
-            "FPDFTextObj_GetFontSize",
-            &[reference(obj), reference(b)],
-        )?)? == 0
-        {
-            return Ok(None);
-        };
-        Ok(Some(floats(s, b, 1)?[0]))
-    })
-}
-fn set_matrix(s: &mut PdfiumSession, obj: u64, m: [f64; 6]) -> Result<(), String> {
-    buffer(s, 24, |s, b| {
-        let bytes = m
-            .into_iter()
-            .flat_map(|v| (v as f32).to_le_bytes())
-            .collect::<Vec<_>>();
-        s.write(b, 0, &bytes).map_err(|e| e.to_string())?;
-        call(s, "FPDFPageObj_SetMatrix", &[reference(obj), reference(b)])?;
-        Ok(())
-    })
-}
 fn fill(s: &mut PdfiumSession, obj: u64, c: [u8; 4]) -> Result<(), String> {
-    call(
+    fpdf!(
         s,
         "FPDFPageObj_SetFillColor",
-        &[
-            reference(obj),
-            json!(c[0]),
-            json!(c[1]),
-            json!(c[2]),
-            json!(c[3]),
-        ],
+        ptr(obj),
+        c[0],
+        c[1],
+        c[2],
+        c[3]
     )?;
     Ok(())
 }
@@ -165,17 +133,14 @@ impl Builder<'_> {
             self.face(style).handle
         };
         let size = self.size(style);
-        buffer(self.session, 4, |s, b| {
-            if integer(call(
-                s,
-                "FPDFFont_GetGlyphWidth",
-                &[reference(face), json!(ch as u32), json!(1), reference(b)],
-            )?)? == 0
-            {
-                return Ok(None);
-            }
-            Ok(Some(floats(s, b, 1)?[0] * size))
-        })
+        Ok(self
+            .session
+            .with_buffer(4, |s, b| -> Result<Option<f64>, PdfiumError> {
+                if !fpdf!(bool s, "FPDFFont_GetGlyphWidth", ptr(face), ch as u32, 1, ptr(b))? {
+                    return Ok(None);
+                }
+                Ok(Some(f32_le(&s.read(b, 0, 4)?, 0)? * size))
+            })?)
     }
     fn make_object(
         &mut self,
@@ -195,34 +160,23 @@ impl Builder<'_> {
             self.face(style).clone()
         };
         let size = self.size(style);
-        let obj = handle(call(
-            self.session,
+        let obj = fpdf!(
+            handle self.session,
             "FPDFPageObj_CreateTextObj",
-            &[reference(self.doc), reference(face.handle), json!(size)],
-        )?)?
+            ptr(self.doc),
+            ptr(face.handle),
+            size
+        )?
         .ok_or("PDFium could not create a text object")?;
         self.objects.push(obj);
         self.anchors.push(self.last);
-        let bytes = value
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>();
-        let ok = buffer(self.session, bytes.len(), |s, b| {
-            s.write(b, 0, &bytes).map_err(|e| e.to_string())?;
-            integer(call(
-                s,
-                "FPDFText_SetText",
-                &[reference(obj), reference(b)],
-            )?)
-        })?;
-        if ok == 0 {
+        if !self.session.set_text(obj, value)? {
             return Err("FPDFText_SetText failed on rebuilt object".into());
         }
         let mut m = self.matrix;
         m[4] = x;
         m[5] = y;
-        set_matrix(self.session, obj, m)?;
+        self.session.set_obj_matrix(obj, m)?;
         let color = style
             .and_then(|s| s.color)
             .map(|c| [c[0], c[1], c[2], 255])
@@ -418,7 +372,7 @@ impl Builder<'_> {
     }
     fn discard(&mut self) {
         for obj in self.objects.drain(..) {
-            let _ = call(self.session, "FPDFPageObj_Destroy", &[reference(obj)]);
+            let _ = fpdf!(self.session, "FPDFPageObj_Destroy", ptr(obj));
         }
         self.anchors.clear();
         self.moves.clear();
@@ -444,8 +398,9 @@ pub(super) fn rebuild(
         .iter()
         .min_by(|a, b| a.bounds[0].total_cmp(&b.bounds[0]))
         .ok_or("no matched text object")?;
-    let mut mat = matrix(session, anchor.handle)?;
-    let mut size = source_size(session, anchor.handle)?
+    let mut mat = session.obj_matrix(anchor.handle)?;
+    let mut size = session
+        .obj_font_size(anchor.handle)?
         .unwrap_or_else(|| number(field(edit, "fontSize")).unwrap_or(1.0));
     if let Some(n) = number(field(edit, "newFontSize")).filter(|n| *n > 0.0) {
         size = n
@@ -508,21 +463,20 @@ pub(super) fn rebuild(
     } else {
         new_text.to_owned()
     };
-    let mut cff = false;
-    let base = font::load(
-        session,
-        doc,
-        anchor.font,
-        edit,
-        &redraw_text,
-        cancel,
-        &mut cff,
-    )?;
-    let own = if override_face {
-        None
-    } else {
-        font::partial(session, doc, anchor.font, &redraw_text, &mut cff)?
+    let load_pair = |session: &mut PdfiumSession,
+                     text: &str,
+                     cff: &mut bool|
+     -> Result<(Face, Option<OwnFace>), String> {
+        let base = font::load(session, doc, anchor.font, edit, text, cancel, cff)?;
+        let own = if override_face {
+            None
+        } else {
+            font::partial(session, doc, anchor.font, text, cff)?
+        };
+        Ok((base, own))
     };
+    let mut cff = false;
+    let (base, own) = load_pair(session, &redraw_text, &mut cff)?;
     let inherited = stroke::read(session, anchor.handle)?;
     let base_key = font_key(edit, None);
     let mut grouped: Vec<(String, RunStyle, String)> = Vec::new();
@@ -574,20 +528,9 @@ pub(super) fn rebuild(
         if let Some(plan) = keeps.as_ref() {
             if !b.preserve(new_text, styles.as_deref(), plan, origin, leading, &offsets)? {
                 b.discard();
-                b.base = font::load(
-                    b.session,
-                    doc,
-                    anchor.font,
-                    edit,
-                    new_text,
-                    cancel,
-                    &mut cff,
-                )?;
-                b.own = if override_face {
-                    None
-                } else {
-                    font::partial(b.session, doc, anchor.font, new_text, &mut cff)?
-                };
+                let (base, own) = load_pair(b.session, new_text, &mut cff)?;
+                b.base = base;
+                b.own = own;
                 b.redraw(new_text, styles.as_deref(), origin, leading, &offsets)?
             }
         } else {
@@ -608,25 +551,23 @@ pub(super) fn rebuild(
     };
     let kept: HashSet<_> = b.moves.iter().map(|m| m.obj).collect();
     for mv in &b.moves {
-        let mut m = matrix(b.session, mv.obj)?;
+        let mut m = b.session.obj_matrix(mv.obj)?;
         m[4] += mv.dx;
         m[5] += mv.dy;
-        set_matrix(b.session, mv.obj, m)?;
+        b.session.set_obj_matrix(mv.obj, m)?;
         if let Some(c) = mv.color {
             let st = stroke::read(b.session, mv.obj)?;
             let color = [c[0], c[1], c[2], 255];
             fill(b.session, mv.obj, color)?;
             if st.is_some_and(|s| s.same_as_fill) {
-                call(
+                fpdf!(
                     b.session,
                     "FPDFPageObj_SetStrokeColor",
-                    &[
-                        reference(mv.obj),
-                        json!(c[0]),
-                        json!(c[1]),
-                        json!(c[2]),
-                        json!(255),
-                    ],
+                    ptr(mv.obj),
+                    c[0],
+                    c[1],
+                    c[2],
+                    255
                 )?;
             }
         }
@@ -636,26 +577,19 @@ pub(super) fn rebuild(
         .filter(|o| !kept.contains(&o.handle))
         .collect();
     for obj in &removed {
-        call(
+        fpdf!(
             b.session,
             "FPDFPage_RemoveObject",
-            &[reference(page), reference(obj.handle)],
+            ptr(page),
+            ptr(obj.handle)
         )?;
-        call(b.session, "FPDFPageObj_Destroy", &[reference(obj.handle)])?;
+        fpdf!(b.session, "FPDFPageObj_Destroy", ptr(obj.handle))?;
     }
     if indexed && !kept.is_empty() && !b.objects.is_empty() {
-        let count = integer(call(
-            b.session,
-            "FPDFPage_CountObjects",
-            &[reference(page)],
-        )?)?;
+        let count = fpdf!(i64 b.session, "FPDFPage_CountObjects", ptr(page))?;
         let mut indices = HashMap::new();
         for i in 0..count {
-            if let Some(id) = handle(call(
-                b.session,
-                "FPDFPage_GetObject",
-                &[reference(page), json!(i)],
-            )?)? {
+            if let Some(id) = fpdf!(handle b.session, "FPDFPage_GetObject", ptr(page), i)? {
                 indices.insert(id, i);
             }
         }
@@ -677,10 +611,12 @@ pub(super) fn rebuild(
         groups.sort_by_key(|b| std::cmp::Reverse(b.0));
         for (at, objects) in groups {
             for (i, obj) in objects.iter().enumerate() {
-                call(
+                fpdf!(
                     b.session,
                     "FPDFPage_InsertObjectAtIndex",
-                    &[reference(page), reference(*obj), json!(at + i as i64)],
+                    ptr(page),
+                    ptr(*obj),
+                    at + i as i64
                 )?;
             }
         }
@@ -688,17 +624,15 @@ pub(super) fn rebuild(
         let at = removed.iter().map(|o| o.index).min();
         for (i, obj) in b.objects.iter().enumerate() {
             if let Some(at) = at.filter(|_| indexed) {
-                call(
+                fpdf!(
                     b.session,
                     "FPDFPage_InsertObjectAtIndex",
-                    &[reference(page), reference(*obj), json!(at + i)],
+                    ptr(page),
+                    ptr(*obj),
+                    at + i
                 )?;
             } else {
-                call(
-                    b.session,
-                    "FPDFPage_InsertObject",
-                    &[reference(page), reference(*obj)],
-                )?;
+                fpdf!(b.session, "FPDFPage_InsertObject", ptr(page), ptr(*obj))?;
             }
         }
     }

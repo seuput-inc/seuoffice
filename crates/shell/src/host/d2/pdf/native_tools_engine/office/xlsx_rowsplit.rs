@@ -110,18 +110,12 @@ fn split(row: &[TableCell]) -> Option<Vec<Vec<TableCell>>> {
                 soft.bottom = true;
             }
             let mut sub = TableCell {
-                bounds: Rect {
-                    x0: cell.bounds.x0,
-                    x1: cell.bounds.x1,
-                    y0,
-                    y1,
-                },
+                bounds: Rect::new(cell.bounds.x0, y0, cell.bounds.x1, y1),
                 grid_span: cell.grid_span,
-                v_merge: None,
                 fill: cell.fill.clone(),
                 v_align: cell.v_align.clone(),
                 soft_edges: Some(soft),
-                blocks: Vec::new(),
+                ..Default::default()
             };
             let selected: Vec<_> = per[col]
                 .iter()
@@ -152,12 +146,12 @@ fn split(row: &[TableCell]) -> Option<Vec<Vec<TableCell>>> {
                 let last = owned
                     .last()
                     .is_some_and(|l| ls.iter().any(|x| std::ptr::eq(*l, *x)));
-                let mut box_ = Rect {
-                    x0: f64::INFINITY,
-                    y0: f64::INFINITY,
-                    x1: f64::NEG_INFINITY,
-                    y1: f64::NEG_INFINITY,
-                };
+                let mut box_ = Rect::new(
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                );
                 for l in &ls {
                     box_.x0 = box_.x0.min(l.bounds.x0);
                     box_.y0 = box_.y0.min(l.bounds.y0);
@@ -168,14 +162,10 @@ fn split(row: &[TableCell]) -> Option<Vec<Vec<TableCell>>> {
                     lines: ls.into_iter().cloned().collect(),
                     bounds: box_,
                     align: src.align,
-                    first_line_indent_pt: 0.0,
                     direction: src.direction,
                     list: if first { src.list.clone() } else { None },
-                    stitched_from_line: None,
                     toc_entry: if last { src.toc_entry.clone() } else { None },
-                    spacing_before_pt: None,
-                    border: None,
-                    card_id: None,
+                    ..Default::default()
                 });
             }
             cells.push(sub);

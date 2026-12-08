@@ -4,125 +4,23 @@ use main_core::shell::tab_manager::EditorSeed;
 use shell_contract::{
     IpcValue, ViewId,
     hosts::OwnedEffectsHost,
-    ipc::{
-        NativeBrowserOwner, NativeBrowserSuperseded, NativeBrowserTransition, NativeClosureReceipt,
-        NativeRequestOwner,
-    },
+    ipc::{NativeBrowserOwner, NativeBrowserTransition, NativeRequestOwner},
     runtime::CancelToken,
 };
 use shell_ipc_d1::sheets::{
     BlankSeedReceipt, PreparedBlankSeed, PreparedWorkbookQueue, WorkbookQueueReceipt,
 };
 use shell_ipc_w::tabs::host::{
-    EditorSeedRollback, EditorSeedRollbackStore, NativeBrowserRegistration, RetainedSpareBinding,
-    SpareSeedPlan,
+    EditorSeedRollbackStore, NativeBrowserRegistration, RetainedSpareBinding, SpareSeedPlan,
 };
 
 use super::Hooks;
 
 struct WorkbookReceipt(RefCell<Option<WorkbookQueueReceipt>>);
-impl EditorSeedRollback for WorkbookReceipt {
-    fn retire_closed(
-        &self,
-        proof: NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(
-            self.0
-                .borrow()
-                .as_ref()
-                .ok_or("The workbook queue was not committed".to_owned())
-                .and_then(|receipt| receipt.retire_closed(&proof)),
-        );
-    }
-    fn retire_adopted(
-        &self,
-        proof: NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(
-            self.0
-                .borrow()
-                .as_ref()
-                .ok_or("The workbook queue was not committed".to_owned())
-                .and_then(|receipt| receipt.retire_adopted(&proof)),
-        );
-    }
-    fn retire_superseded(
-        &self,
-        proof: NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(
-            self.0
-                .borrow()
-                .as_ref()
-                .ok_or("The workbook queue was not committed".to_owned())
-                .and_then(|receipt| receipt.retire_superseded(&proof)),
-        );
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(
-            self.0
-                .borrow()
-                .as_ref()
-                .ok_or("The workbook queue was not committed".to_owned())
-                .and_then(WorkbookQueueReceipt::rollback),
-        );
-    }
-}
+super::hooks::impl_editor_seed_rollback!(refcell_option WorkbookReceipt => "The workbook queue was not committed");
 
 struct BlankReceipt(RefCell<Option<BlankSeedReceipt>>);
-impl EditorSeedRollback for BlankReceipt {
-    fn retire_closed(
-        &self,
-        proof: NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(
-            self.0
-                .borrow()
-                .as_ref()
-                .ok_or("The blank workbook seed was not committed".to_owned())
-                .and_then(|receipt| receipt.retire_closed(&proof)),
-        );
-    }
-    fn retire_adopted(
-        &self,
-        proof: NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(
-            self.0
-                .borrow()
-                .as_ref()
-                .ok_or("The blank workbook seed was not committed".to_owned())
-                .and_then(|receipt| receipt.retire_adopted(&proof)),
-        );
-    }
-    fn retire_superseded(
-        &self,
-        proof: NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(
-            self.0
-                .borrow()
-                .as_ref()
-                .ok_or("The blank workbook seed was not committed".to_owned())
-                .and_then(|receipt| receipt.retire_superseded(&proof)),
-        );
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(
-            self.0
-                .borrow()
-                .as_ref()
-                .ok_or("The blank workbook seed was not committed".to_owned())
-                .and_then(BlankSeedReceipt::rollback),
-        );
-    }
-}
+super::hooks::impl_editor_seed_rollback!(refcell_option BlankReceipt => "The blank workbook seed was not committed");
 
 struct SeedPlan {
     workbook: Option<PreparedWorkbookQueue>,

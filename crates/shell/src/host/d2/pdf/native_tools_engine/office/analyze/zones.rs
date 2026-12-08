@@ -1,7 +1,7 @@
 //! Rule-separated, side-by-side text zones and exact stack cells.
 use super::super::chars::analyze_chars;
-use super::super::geometry::Rect;
-use super::super::ir::{Alignment, Direction, PageShapes, TableBlock, TableCell, TextBlock};
+use super::super::geometry::{Rect, max_f64, min_f64};
+use super::super::ir::{PageShapes, TableBlock, TableCell, TextBlock};
 use super::units::LineUnit;
 use std::collections::HashSet;
 
@@ -48,16 +48,16 @@ fn rule_bands(shapes: &PageShapes) -> Vec<RuleBand> {
         }
     }
     for band in &mut bands {
-        let min = band
-            .strokes
-            .iter()
-            .map(|&i| shapes.strokes[i].bounds.center_x())
-            .fold(f64::INFINITY, f64::min);
-        let max = band
-            .strokes
-            .iter()
-            .map(|&i| shapes.strokes[i].bounds.center_x())
-            .fold(f64::NEG_INFINITY, f64::max);
+        let min = min_f64(
+            band.strokes
+                .iter()
+                .map(|&i| shapes.strokes[i].bounds.center_x()),
+        );
+        let max = max_f64(
+            band.strokes
+                .iter()
+                .map(|&i| shapes.strokes[i].bounds.center_x()),
+        );
         band.double = max - min >= 1.5;
     }
     bands
@@ -106,25 +106,11 @@ pub(super) fn build_stack_cell(
         .map(|line| TextBlock {
             bounds: line.bounds,
             lines: vec![line],
-            align: Alignment::Left,
-            first_line_indent_pt: 0.0,
-            direction: Direction::Ltr,
-            list: None,
-            stitched_from_line: None,
-            toc_entry: None,
-            spacing_before_pt: None,
-            border: None,
-            card_id: None,
+            ..Default::default()
         })
         .collect();
-    let min_y = units
-        .iter()
-        .map(|u| u.bounds.y0)
-        .fold(f64::INFINITY, f64::min);
-    let max_y = units
-        .iter()
-        .map(|u| u.bounds.y1)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = min_f64(units.iter().map(|u| u.bounds.y0));
+    let max_y = max_f64(units.iter().map(|u| u.bounds.y1));
     let centered = !units.is_empty() && allow_v_align_center && max_y - min_y < 0.85 * zone_height;
     for index in 0..blocks.len() {
         let gap = if index == 0 {
@@ -147,11 +133,9 @@ pub(super) fn build_stack_cell(
     TableCell {
         bounds,
         grid_span: 1,
-        v_merge: None,
-        fill: None,
         v_align: centered.then(|| "center".to_owned()),
-        soft_edges: None,
         blocks,
+        ..Default::default()
     }
 }
 
@@ -214,12 +198,8 @@ pub(super) fn detect_rule_separated_zones(
         }
         let extent = |side: &[LineUnit]| {
             (
-                side.iter()
-                    .map(|u| u.bounds.y0)
-                    .fold(f64::INFINITY, f64::min),
-                side.iter()
-                    .map(|u| u.bounds.y1)
-                    .fold(f64::NEG_INFINITY, f64::max),
+                min_f64(side.iter().map(|u| u.bounds.y0)),
+                max_f64(side.iter().map(|u| u.bounds.y1)),
             )
         };
         let (llo, lhi) = extent(&left);
@@ -240,37 +220,22 @@ pub(super) fn detect_rule_separated_zones(
         if zone.height() > 0.75 * page_height || bounds.height() < 0.6 * zone.height() {
             continue;
         }
-        let inside = |r: Rect| {
-            r.x1 > zone.x0 - 2.0
-                && r.x0 < zone.x1 + 2.0
-                && r.y1 > zone.y0 - 2.0
-                && r.y0 < zone.y1 + 2.0
-        };
+        let padded = zone.pad(2.0);
         if shapes
             .fills
             .iter()
             .chain(&shapes.curved_fills)
-            .any(|fill| inside(fill.bounds))
+            .any(|fill| padded.overlaps(fill.bounds))
             || shapes
                 .strokes
                 .iter()
                 .enumerate()
-                .any(|(i, stroke)| !band.strokes.contains(&i) && inside(stroke.bounds))
+                .any(|(i, stroke)| !band.strokes.contains(&i) && padded.overlaps(stroke.bounds))
         {
             continue;
         }
-        let left_box = Rect {
-            x0: zone.x0,
-            x1: center,
-            y0: zone.y0,
-            y1: zone.y1,
-        };
-        let right_box = Rect {
-            x0: center,
-            x1: zone.x1,
-            y0: zone.y0,
-            y1: zone.y1,
-        };
+        let left_box = Rect::new(zone.x0, zone.y0, center, zone.y1);
+        let right_box = Rect::new(center, zone.y0, zone.x1, zone.y1);
         out.tables.push(TableBlock {
             bounds: zone,
             col_widths_pt: vec![center - zone.x0, zone.x1 - center],
@@ -279,10 +244,8 @@ pub(super) fn detect_rule_separated_zones(
                 build_stack_cell(&right, right_box, zone.height(), true),
             ]],
             confidence: Some(0.9),
-            border_color: None,
-            form: false,
             separator_rule: Some(if band.double { "double" } else { "single" }.to_owned()),
-            spacing_before_pt: None,
+            ..Default::default()
         });
         out.consumed_strokes.extend(band.strokes);
         out.remaining_units
@@ -298,12 +261,7 @@ mod tests {
     use super::*;
 
     fn unit(id: usize, x: f64, y: f64) -> LineUnit {
-        let bounds = Rect {
-            x0: x,
-            x1: x + 10.0,
-            y0: y,
-            y1: y + 10.0,
-        };
+        let bounds = Rect::new(x, y, x + 10.0, y + 10.0);
         let char_ = PdfChar {
             code: 65,
             text: "A".into(),
@@ -311,24 +269,12 @@ mod tests {
             loose_box: bounds,
             origin_x: x,
             origin_y: y,
-            angle: 0.0,
             font_size: 10.0,
             font_weight: 400.0,
             font_family: "Example".into(),
-            italic: false,
             color: "000000".into(),
-            hscale: None,
-            invisible: false,
-            is_generated: false,
-            pdf_char_index: None,
-            text_object_id: None,
-            is_hyphen: false,
             script: script_of(65),
-            highlight: None,
-            underline: false,
-            strike: false,
-            note_ref: None,
-            href: None,
+            ..Default::default()
         };
         LineUnit {
             id,
@@ -343,21 +289,12 @@ mod tests {
     #[test]
     fn separator_claims_only_its_two_text_stacks() {
         let shapes = PageShapes {
-            strokes: vec![Stroke {
-                bounds: Rect {
-                    x0: 299.5,
-                    x1: 300.5,
-                    y0: 600.0,
-                    y1: 700.0,
-                },
-                orientation: "v".into(),
-                width_pt: 1.0,
-                color: "000000".into(),
-                from_form: false,
-            }],
-            fills: Vec::new(),
-            curved_fills: Vec::new(),
-            ignored_paths: 0,
+            strokes: vec![Stroke::test(
+                Rect::new(299.5, 600.0, 300.5, 700.0),
+                "v",
+                1.0,
+            )],
+            ..Default::default()
         };
         let units = vec![
             unit(1, 100.0, 620.0),

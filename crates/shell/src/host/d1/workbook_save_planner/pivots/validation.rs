@@ -1,24 +1,9 @@
+use super::super::xml::JsonExt;
 use serde_json::Value;
 use std::collections::HashSet;
 
-fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-}
 fn number(value: &Value) -> f64 {
     value.as_f64().unwrap_or(f64::NAN)
-}
-fn optional_number(value: &Value, key: &str) -> Option<f64> {
-    value.get(key).and_then(Value::as_f64)
-}
-fn string<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
-}
-fn index_of(values: &[Value], needle: f64) -> Option<usize> {
-    values.iter().position(|value| number(value) == needle)
 }
 fn member_count(levels: &[Value], index: usize) -> usize {
     levels
@@ -30,54 +15,69 @@ fn matches_index(value: f64, size: usize) -> bool {
     value >= 0.0 && value < size as f64
 }
 
+fn fallback_arr<'a>(
+    v: &'a Value,
+    multi: &str,
+    single: &str,
+    always_one: bool,
+    buf: &'a mut Vec<Value>,
+) -> &'a [Value] {
+    if v.non_null(multi).is_some() {
+        return v.arr_or_empty(multi);
+    }
+    if let Some(item) = v.non_null(single) {
+        buf.push(item.clone());
+    } else if always_one {
+        buf.push(v.get(single).cloned().unwrap_or(Value::Array(Vec::new())));
+    }
+    buf
+}
+
 pub(super) fn validate(addition: &Value) -> Result<(), String> {
-    let name = string(addition, "name");
-    let fields = array(addition, "fieldNames");
-    let rows = array(addition, "rowFieldIndices");
-    let columns_owned;
-    let columns = if addition
-        .get("columnFieldIndices")
-        .is_some_and(|v| !v.is_null())
-    {
-        array(addition, "columnFieldIndices")
-    } else {
-        columns_owned = addition
-            .get("columnFieldIndex")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .into_iter()
-            .collect::<Vec<_>>();
-        &columns_owned
-    };
-    let pages = array(addition, "pageFieldIndices");
-    let values = array(addition, "values");
+    let name = addition.str_or("name");
+    macro_rules! bail_if {
+        ($cond:expr, $($arg:tt)+) => {
+            if $cond {
+                return Err(format!("Pivot \"{name}\" {}", format_args!($($arg)+)));
+            }
+        };
+    }
+    let fields = addition.arr_or_empty("fieldNames");
+    let rows = addition.arr_or_empty("rowFieldIndices");
+    let mut columns_buf = Vec::new();
+    let columns = fallback_arr(
+        addition,
+        "columnFieldIndices",
+        "columnFieldIndex",
+        false,
+        &mut columns_buf,
+    );
+    let pages = addition.arr_or_empty("pageFieldIndices");
+    let values = addition.arr_or_empty("values");
     let in_bounds = |v: &Value| matches_index(number(v), fields.len());
-    if rows.is_empty()
-        || rows.iter().any(|v| !in_bounds(v))
-        || columns.iter().any(|v| !in_bounds(v))
-        || pages.iter().any(|v| !in_bounds(v))
-        || values
-            .iter()
-            .any(|v| v.get("formula").is_none() && !v.get("fieldIndex").is_some_and(in_bounds))
-    {
-        return Err(format!(
-            "Pivot \"{name}\" references a field outside its source."
-        ));
-    }
-    let page_levels = array(addition, "pageLevelItems");
-    let page_items = array(addition, "pageItems");
-    if (addition.get("pageLevelItems").is_some_and(|v| !v.is_null())
-        && page_levels.len() != pages.len())
-        || (addition.get("pageItems").is_some_and(|v| !v.is_null())
-            && (page_items.len() != pages.len()
-                || page_items.iter().enumerate().any(|(i, v)| {
-                    !v.is_null() && !matches_index(number(v), member_count(page_levels, i))
-                })))
-    {
-        return Err(format!(
-            "Pivot \"{name}\" has an inconsistent report filter."
-        ));
-    }
+    bail_if!(
+        rows.is_empty()
+            || rows
+                .iter()
+                .chain(columns)
+                .chain(pages)
+                .any(|v| !in_bounds(v))
+            || values
+                .iter()
+                .any(|v| v.get("formula").is_none() && !v.get("fieldIndex").is_some_and(in_bounds)),
+        "references a field outside its source."
+    );
+    let page_levels = addition.arr_or_empty("pageLevelItems");
+    let page_items = addition.arr_or_empty("pageItems");
+    bail_if!(
+        (addition.non_null("pageLevelItems").is_some() && page_levels.len() != pages.len())
+            || (addition.non_null("pageItems").is_some()
+                && (page_items.len() != pages.len()
+                    || page_items.iter().enumerate().any(|(i, v)| {
+                        !v.is_null() && !matches_index(number(v), member_count(page_levels, i))
+                    }))),
+        "has an inconsistent report filter."
+    );
     let field_names: Vec<String> = fields
         .iter()
         .filter_map(Value::as_str)
@@ -85,91 +85,73 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
         .collect();
     let mut used_names: HashSet<String> = field_names
         .iter()
-        .map(|name| name.trim().to_lowercase())
+        .map(|n| n.trim().to_lowercase())
         .collect();
-    for value in values
-        .iter()
-        .filter(|value| value.get("formula").is_some_and(|v| !v.is_null()))
-    {
-        let calc_name = string(value, "calcName").trim();
-        if calc_name.is_empty()
-            || !used_names.insert(calc_name.to_lowercase())
-            || string(value, "agg") != "sum"
-        {
-            return Err(format!("Pivot \"{name}\" has an invalid calculated field."));
-        }
-        if let Err(error) = super::formula::normalize(string(value, "formula"), &field_names) {
+    for value in values.iter().filter(|v| v.non_null("formula").is_some()) {
+        let calc_name = value.str_or("calcName").trim();
+        bail_if!(
+            calc_name.is_empty()
+                || !used_names.insert(calc_name.to_lowercase())
+                || value.str_or("agg") != "sum",
+            "has an invalid calculated field."
+        );
+        if let Err(error) = super::formula::normalize(value.str_or("formula"), &field_names) {
             return Err(format!(
                 "Pivot \"{name}\" has a bad calculated-field formula: {error}"
             ));
         }
     }
-    if !columns.is_empty() && values.len() != 1 {
-        return Err(format!(
-            "Pivot \"{name}\" with a column field supports exactly one values entry."
-        ));
-    }
-    let row_levels_owned;
-    let row_levels = if addition.get("rowLevelItems").is_some_and(|v| !v.is_null()) {
-        array(addition, "rowLevelItems")
-    } else {
-        row_levels_owned = vec![
-            addition
-                .get("rowItems")
-                .cloned()
-                .unwrap_or(Value::Array(Vec::new())),
-        ];
-        &row_levels_owned
-    };
-    let col_levels_owned;
-    let col_levels = if addition.get("colLevelItems").is_some_and(|v| !v.is_null()) {
-        array(addition, "colLevelItems")
-    } else {
-        col_levels_owned = addition
-            .get("columnItems")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .into_iter()
-            .collect::<Vec<_>>();
-        &col_levels_owned
-    };
+    bail_if!(
+        !columns.is_empty() && values.len() != 1,
+        "with a column field supports exactly one values entry."
+    );
+    let (mut row_buf, mut col_buf) = (Vec::new(), Vec::new());
+    let row_levels = fallback_arr(addition, "rowLevelItems", "rowItems", true, &mut row_buf);
+    let col_levels = fallback_arr(
+        addition,
+        "colLevelItems",
+        "columnItems",
+        false,
+        &mut col_buf,
+    );
     for value in values {
-        let mode = string(value, "showDataAs");
-        if ![
-            "percentOf",
-            "percentOfParent",
-            "difference",
-            "percentDiff",
-            "runTotal",
-            "percentOfRunningTotal",
-            "rankAscending",
-            "rankDescending",
-        ]
-        .contains(&mode)
-        {
+        let mode = value.str_or("showDataAs");
+        if !matches!(
+            mode,
+            "percentOf"
+                | "percentOfParent"
+                | "difference"
+                | "percentDiff"
+                | "runTotal"
+                | "percentOfRunningTotal"
+                | "rankAscending"
+                | "rankDescending"
+        ) {
             continue;
         }
-        let Some(base) =
-            optional_number(value, "baseFieldIndex").filter(|v| matches_index(*v, fields.len()))
+        let Some(base) = value
+            .f64_f("baseFieldIndex")
+            .filter(|v| matches_index(*v, fields.len()))
         else {
             return Err(format!("Pivot \"{name}\" has a missing base field."));
         };
-        let row_level = index_of(rows, base);
-        let col_level = index_of(columns, base);
-        if row_level.is_none() && col_level.is_none() {
-            return Err(format!(
-                "Pivot \"{name}\" has a base field outside the row/column dimensions."
-            ));
-        }
-        if ["percentOf", "difference", "percentDiff"].contains(&mode) {
-            let size = if let Some(level) = row_level {
-                member_count(row_levels, level)
-            } else {
-                member_count(col_levels, col_level.unwrap_or(0))
+        let row_level = rows.iter().position(|v| number(v) == base);
+        let col_level = columns.iter().position(|v| number(v) == base);
+        bail_if!(
+            row_level.is_none() && col_level.is_none(),
+            "has a base field outside the row/column dimensions."
+        );
+        if matches!(mode, "percentOf" | "difference" | "percentDiff") {
+            let size = match row_level {
+                Some(level) => member_count(row_levels, level),
+                None => member_count(col_levels, col_level.unwrap_or(0)),
             };
-            if !optional_number(value, "baseItemIndex").is_some_and(|v| matches_index(v, size)) {
-                return Err(format!("Pivot \"{name}\" has a missing base item."));
-            }
+            bail_if!(
+                !value
+                    .f64_f("baseItemIndex")
+                    .is_some_and(|v| matches_index(v, size)),
+                "has a missing base item."
+            );
         }
     }
     for (axis, fields, levels_key, lines_key) in [
@@ -179,103 +161,105 @@ pub(super) fn validate(addition: &Value) -> Result<(), String> {
         if fields.len() < 2 {
             continue;
         }
-        let levels = addition.get(levels_key).and_then(Value::as_array);
-        let lines = addition.get(lines_key).and_then(Value::as_array);
-        let (Some(levels), Some(lines)) = (levels, lines) else {
+        let (Some(levels), Some(lines)) = (addition.arr_f(levels_key), addition.arr_f(lines_key))
+        else {
             return Err(format!(
                 "Pivot \"{name}\" has {} {axis} levels but no per-level items/lines.",
                 fields.len()
             ));
         };
-        if levels.len() != fields.len() {
-            return Err(format!(
-                "Pivot \"{name}\" has {} {axis} levels but no per-level items/lines.",
-                fields.len()
-            ));
-        }
+        bail_if!(
+            levels.len() != fields.len(),
+            "has {} {axis} levels but no per-level items/lines.",
+            fields.len()
+        );
         for line in lines {
-            let members = array(line, "members");
-            if members.is_empty()
-                || members.len() > fields.len()
-                || (string(line, "t") == "data" && members.len() != fields.len())
-                || members.iter().enumerate().any(|(level, value)| {
-                    !matches_index(number(value), member_count(levels, level))
-                })
-            {
-                return Err(format!("Pivot \"{name}\" has an inconsistent {axis} line."));
-            }
+            let members = line.arr_or_empty("members");
+            bail_if!(
+                members.is_empty()
+                    || members.len() > fields.len()
+                    || (line.str_or("t") == "data" && members.len() != fields.len())
+                    || members
+                        .iter()
+                        .enumerate()
+                        .any(|(lvl, v)| !matches_index(number(v), member_count(levels, lvl))),
+                "has an inconsistent {axis} line."
+            );
         }
     }
     let dimensions: Vec<f64> = rows.iter().chain(columns).map(number).collect();
-    for grouping in array(addition, "groupings") {
-        let field = optional_number(grouping, "fieldIndex").unwrap_or(f64::NAN);
-        let valid = match string(grouping, "kind") {
-            "date" => ["year", "quarter", "month"].contains(&string(grouping, "dateUnit")),
+    for grouping in addition.arr_or_empty("groupings") {
+        let field = grouping.f64_f("fieldIndex").unwrap_or(f64::NAN);
+        let valid = match grouping.str_or("kind") {
+            "date" => matches!(grouping.str_or("dateUnit"), "year" | "quarter" | "month"),
             "range" => {
-                optional_number(grouping, "rangeStep").is_some_and(|n| n.is_finite() && n > 0.0)
+                grouping
+                    .f64_f("rangeStep")
+                    .is_some_and(|n| n.is_finite() && n > 0.0)
                     && grouping
                         .get("rangeStart")
                         .is_none_or(|v| v.as_f64().is_some_and(f64::is_finite))
             }
             _ => false,
         };
-        if !dimensions.contains(&field) || !valid {
-            return Err(format!("Pivot \"{name}\" has an invalid field grouping."));
-        }
+        bail_if!(
+            !dimensions.contains(&field) || !valid,
+            "has an invalid field grouping."
+        );
     }
     let mut filtered = Vec::new();
-    for filter in array(addition, "filters") {
-        let field = optional_number(filter, "field").unwrap_or(f64::NAN);
-        let valid = match string(filter, "kind") {
+    for filter in addition.arr_or_empty("filters") {
+        let field = filter.f64_f("field").unwrap_or(f64::NAN);
+        let valid = match filter.str_or("kind") {
             "label" => {
-                ["equal", "contains", "beginsWith"].contains(&string(filter, "op"))
+                matches!(filter.str_or("op"), "equal" | "contains" | "beginsWith")
                     && filter.get("value").is_some_and(Value::is_string)
             }
             "value" => {
-                let data = optional_number(filter, "dataField");
-                let op_valid = match string(filter, "op") {
-                    "top" => optional_number(filter, "count").is_some_and(|n| n >= 1.0),
-                    "greaterThan" => optional_number(filter, "from").is_some(),
-                    "between" => {
-                        optional_number(filter, "from").is_some()
-                            && optional_number(filter, "to").is_some()
-                    }
+                let op_valid = match filter.str_or("op") {
+                    "top" => filter.f64_f("count").is_some_and(|n| n >= 1.0),
+                    "greaterThan" => filter.f64_f("from").is_some(),
+                    "between" => filter.f64_f("from").is_some() && filter.f64_f("to").is_some(),
                     _ => false,
                 };
-                data.is_some_and(|n| matches_index(n, values.len())) && op_valid
+                filter
+                    .f64_f("dataField")
+                    .is_some_and(|n| matches_index(n, values.len()))
+                    && op_valid
             }
             _ => false,
         };
-        if !valid || !dimensions.contains(&field) || filtered.contains(&field) {
-            return Err(format!("Pivot \"{name}\" has an invalid pivot filter."));
-        }
+        bail_if!(
+            !valid || !dimensions.contains(&field) || filtered.contains(&field),
+            "has an invalid pivot filter."
+        );
         filtered.push(field);
     }
     for (key, levels) in [
         ("rowHiddenItems", row_levels),
         ("colHiddenItems", col_levels),
     ] {
-        for (level, hidden) in array(addition, key).iter().enumerate() {
-            if hidden.as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| !matches_index(number(item), member_count(levels, level)))
-            }) {
-                return Err(format!("Pivot \"{name}\" has an out-of-range hidden item."));
-            }
+        for (level, hidden) in addition.arr_or_empty(key).iter().enumerate() {
+            bail_if!(
+                hidden.as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|i| !matches_index(number(i), member_count(levels, level)))
+                }),
+                "has an out-of-range hidden item."
+            );
         }
     }
     let source = &addition["sourceArea"];
-    let width = optional_number(source, "endColumn").unwrap_or(f64::NAN)
-        - optional_number(source, "startColumn").unwrap_or(f64::NAN)
+    let width = source.f64_f("endColumn").unwrap_or(f64::NAN)
+        - source.f64_f("startColumn").unwrap_or(f64::NAN)
         + 1.0;
-    if width != fields.len() as f64 {
-        return Err(format!(
-            "Pivot \"{name}\" has {} field names for a {}-column source.",
-            fields.len(),
-            jscompat::number_to_string(width)
-        ));
-    }
+    bail_if!(
+        width != fields.len() as f64,
+        "has {} field names for a {}-column source.",
+        fields.len(),
+        jscompat::number_to_string(width)
+    );
     Ok(())
 }
 

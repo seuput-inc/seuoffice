@@ -1,11 +1,6 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
-use crate::native::{DocumentContext, NativeEvent, NativeEventKind};
+use crate::native::NativeEvent;
 use main_core::shell::tab_manager::TabError;
 use shell_contract::{
     ViewId,
@@ -19,8 +14,11 @@ use shell_ipc_w::tabs::host::{
     ViewCreationCleanupState, ViewCreationFailure, ViewCreationReady, ViewCreationResult,
 };
 
-use super::{HostContext, accepted};
-use crate::ipc::native_owner::{self, NativeOwnerAuthority};
+use super::{
+    HostContext,
+    accepted::{self, FrameWatchSpec},
+};
+use crate::ipc::native_owner;
 
 pub(super) type Done = Box<dyn FnOnce(ViewCreationResult<NativeInvocationDocument>)>;
 pub(super) type FrameCallback = Arc<dyn Fn(ViewId, &NativeEvent) + Send + Sync>;
@@ -44,8 +42,7 @@ struct Pending {
     _losses: Vec<CancelSubscription>,
 }
 
-thread_local! { static PENDING: RefCell<HashMap<u64, Pending>> = RefCell::new(HashMap::new()); }
-static NEXT: AtomicU64 = AtomicU64::new(1);
+accepted::define_creation_lifecycle!("The native command failed");
 
 pub(super) struct Unstarted(pub Option<(HostContext, ViewId, RendererGeneration)>);
 impl Drop for Unstarted {
@@ -167,17 +164,9 @@ pub(super) fn start(
         };
         tokens.push(loss);
     }
-    let losses = tokens
-        .into_iter()
-        .map(|token| {
-            let core = core.clone();
-            token.on_cancel(move || {
-                core.post(Box::new(move || {
-                    fail(id, "The native command was cancelled".into())
-                }))
-            })
-        })
-        .collect();
+    let losses = accepted::subscribe_losses(&core, tokens, move || {
+        fail(id, "The native command was cancelled".into())
+    });
     PENDING.with(|entries| {
         entries.borrow_mut().insert(
             id,
@@ -200,78 +189,48 @@ pub(super) fn start(
     });
     let views = cx.views.clone();
     let frame_target = target.clone();
-    let frame_core = core.clone();
-    let first = Arc::new(OnceLock::<DocumentContext>::new());
-    let registered_owner = Arc::new(OnceLock::<NativeRequestOwner>::new());
     let frame_startup = startup.clone();
     let frame_command = command.clone();
     let frame_participants = participants.clone();
     let frame_cancel = cancel.clone();
     let frame_pending = pending.clone();
-    let frame: FrameCallback = Arc::new(move |view, event| {
-        if view != frame_target.view() {
-            return;
-        }
-        match &event.kind {
-            NativeEventKind::DocumentRegistered { context: origin }
-                if origin.browser().is_same_browser(&event.browser) =>
-            {
-                if let Some(old) = first.get() {
-                    if old != origin {
-                        frame_core.post(Box::new(move || {
-                            fail(id, "The native command document was replaced".into())
-                        }));
-                    }
-                    return;
-                }
-                let result = (|| {
-                    let owner = native_owner::capture_owner(&views, view, frame_target.created())?;
-                    if owner
-                        .context
-                        .authority_ref::<NativeOwnerAuthority>()
-                        .is_none_or(|proof| &proof.origin != origin)
-                    {
-                        return Err(
-                            "The native command registration does not match its browser".to_owned()
-                        );
-                    }
-                    if let Some((root, shell)) = &frame_startup {
-                        native_owner::register_startup_command_target(
-                            root,
-                            shell,
-                            &frame_target,
-                            &frame_command,
-                            owner,
-                            &frame_participants,
-                            &frame_cancel,
-                            &frame_pending,
-                        )?;
-                    } else {
-                        native_owner::register_native_invocation_target(&frame_target, owner)?;
-                    }
-                    frame_target.registered_document()
-                })();
-                if let Ok(document) = &result {
-                    let _ = registered_owner.set(document.owner().clone());
-                    let _ = first.set(origin.clone());
-                }
-                frame_core.post(Box::new(move || registered(id, result)));
+    let frame: FrameCallback = accepted::document_frame_watcher(
+        FrameWatchSpec {
+            view: frame_target.view(),
+            replaced: "The native command document was replaced",
+            revoked: "The native command document was revoked",
+            nav_failed: "The native command renderer failed",
+            process_failed: None,
+        },
+        core.clone(),
+        move |origin| {
+            let owner = accepted::capture_verified_owner(
+                &views,
+                frame_target.view(),
+                frame_target.created(),
+                origin,
+                "The native command registration does not match its browser",
+            )?;
+            if let Some((root, shell)) = &frame_startup {
+                native_owner::register_startup_command_target(
+                    root,
+                    shell,
+                    &frame_target,
+                    &frame_command,
+                    owner,
+                    &frame_participants,
+                    &frame_cancel,
+                    &frame_pending,
+                )?;
+            } else {
+                native_owner::register_native_invocation_target(&frame_target, owner)?;
             }
-            NativeEventKind::DocumentRevoked { document, .. }
-                if first
-                    .get()
-                    .is_some_and(|origin| origin.identity() == document) =>
-            {
-                frame_core.post(Box::new(move || {
-                    fail(id, "The native command document was revoked".into())
-                }))
-            }
-            NativeEventKind::NavigationFailed { .. } => frame_core.post(Box::new(move || {
-                fail(id, "The native command renderer failed".into())
-            })),
-            _ => {}
-        }
-    });
+            frame_target.registered_document()
+        },
+        move |result| registered(id, result),
+        None,
+        move |error| fail(id, error),
+    );
     let view = target.view();
     let created = target.created().clone();
     let proof = cx.views.closure_proof(view, &created);
@@ -332,38 +291,8 @@ fn registered(id: u64, result: Result<NativeInvocationDocument, String>) {
     advance(id);
 }
 
-fn created_result(id: u64, result: ViewCreationResult<ViewId>) {
-    match result {
-        Ok(ready) => PENDING.with(|entries| {
-            if let Some(state) = entries.borrow_mut().get_mut(&id) {
-                state.ready = Some(ready);
-            }
-        }),
-        Err(failure) => {
-            let state = PENDING.with(|entries| entries.borrow_mut().remove(&id));
-            if let Some(state) = state {
-                (state.done)(Err(failure));
-            }
-            return;
-        }
-    }
-    advance(id);
-}
-
-fn fail(id: u64, error: String) {
-    PENDING.with(|entries| {
-        if let Some(state) = entries.borrow_mut().get_mut(&id)
-            && state.failure.is_none()
-        {
-            state.failure = Some(error);
-        }
-    });
-    advance(id);
-}
-
 fn advance(id: u64) {
-    let state = PENDING.with(|entries| entries.borrow_mut().remove(&id));
-    let Some(mut state) = state else {
+    let Some(mut state) = PENDING.with(|entries| entries.borrow_mut().remove(&id)) else {
         return;
     };
     if state.cleaning {
@@ -413,43 +342,7 @@ fn advance(id: u64) {
         }
         state.failure = Some("The native command expired before delivery".into());
     }
-    if state.failure.is_none() || state.ready.is_none() {
-        PENDING.with(|entries| {
-            entries.borrow_mut().insert(id, state);
-        });
-        return;
-    }
-    let cleanup = state.ready.as_ref().unwrap().cleanup.clone();
-    let core = state.core.clone();
-    state.cleaning = true;
-    PENDING.with(|entries| {
-        entries.borrow_mut().insert(id, state);
-    });
-    cleanup(Box::new(move |result| {
-        core.post(Box::new(move || cleanup_finished(id, result)))
-    }));
-}
-
-fn cleanup_finished(id: u64, result: Result<shell_contract::ipc::NativeBrowserRetirement, String>) {
-    let state = PENDING.with(|entries| entries.borrow_mut().remove(&id));
-    let Some(mut state) = state else {
-        return;
-    };
-    let mut error = state
-        .failure
-        .take()
-        .unwrap_or_else(|| "The native command failed".into());
-    let cleanup = match result {
-        Ok(receipt) => ViewCreationCleanupState::Acknowledged(receipt),
-        Err(reason) => {
-            error.push_str(&format!("; native cleanup failed: {reason}"));
-            ViewCreationCleanupState::Pending(state.ready.take().unwrap().cleanup)
-        }
-    };
-    (state.done)(Err(ViewCreationFailure {
-        error: TabError(error),
-        cleanup,
-    }));
+    settle_or_cleanup(id, state);
 }
 
 #[cfg(test)]

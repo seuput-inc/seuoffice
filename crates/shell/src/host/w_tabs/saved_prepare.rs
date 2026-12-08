@@ -10,10 +10,10 @@ use shell_contract::ipc::{
 use shell_contract::runtime::CancelToken;
 use shell_ipc_w::tabs::ShellWindow;
 use shell_ipc_w::tabs::host::{
-    CapturedSavedShell, EditorSeedRollbackStore, NativeBrowserBinding, NativeBrowserRegistration,
-    PreparedSavedView, RetainedSpareBinding, SavedManagerAdoption, SavedManagerRegistration,
-    SavedViewLoaded, ViewCreationCleanup, ViewCreationCleanupState, ViewCreationFailure,
-    ViewCreationReady, ViewCreationResult,
+    CapturedSavedShell, EditorSeedRollbackStore, NativeBrowserRegistration, PreparedSavedView,
+    RetainedSpareBinding, SavedManagerAdoption, SavedManagerRegistration, SavedViewLoaded,
+    ViewCreationCleanup, ViewCreationCleanupState, ViewCreationFailure, ViewCreationReady,
+    ViewCreationResult,
 };
 
 use super::Hooks;
@@ -23,41 +23,35 @@ use crate::ipc::native_owner::{self, NativeOwnerAuthority};
 pub(super) struct SavedActorReceipt(
     pub(super) Rc<dyn shell_contract::editors::SavedActorRegistration>,
 );
+fn map_ipc(
+    done: Box<dyn FnOnce(Result<(), String>)>,
+) -> Box<dyn FnOnce(Result<(), shell_contract::IpcError>)> {
+    Box::new(move |result| done(result.map_err(|error| error.message)))
+}
 impl shell_ipc_w::tabs::host::EditorSeedRollback for SavedActorReceipt {
     fn retire_closed(
         &self,
         proof: shell_contract::ipc::NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        self.0.retire_closed(
-            proof,
-            Box::new(move |result| done(result.map_err(|error| error.message))),
-        );
+        self.0.retire_closed(proof, map_ipc(done));
     }
     fn retire_adopted(
         &self,
         proof: shell_contract::ipc::NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        self.0.retire_closed(
-            proof,
-            Box::new(move |result| done(result.map_err(|error| error.message))),
-        );
+        self.0.retire_closed(proof, map_ipc(done));
     }
     fn retire_superseded(
         &self,
         proof: shell_contract::ipc::NativeBrowserSuperseded,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        self.0.retire_superseded(
-            proof,
-            Box::new(move |result| done(result.map_err(|error| error.message))),
-        );
+        self.0.retire_superseded(proof, map_ipc(done));
     }
     fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        self.0.rollback(Box::new(move |result| {
-            done(result.map_err(|error| error.message))
-        }));
+        self.0.rollback(map_ipc(done));
     }
 }
 
@@ -204,24 +198,7 @@ impl CapturedSavedShell for Captured {
             .views
             .prepare_browser_owner(view, &generation, target.browser())
             .map_err(TabError)?;
-        let proof = prepared.proof.clone();
-        let watched = proof.clone();
-        let closure: main_core::shell::tab_manager::ViewClosureWatch<
-            shell_contract::ipc::NativeBrowserRetirement,
-        > = Arc::new(move |done| {
-            watched.watch(Box::new(move |receipt| {
-                done(shell_contract::ipc::NativeBrowserRetirement::Closed(
-                    receipt,
-                ))
-            }))
-        });
-        let binding = NativeBrowserBinding {
-            reservation: proof.reservation().clone(),
-            owner: proof.owner().clone(),
-            producer: Arc::new(proof),
-            closure,
-            registration: NativeBrowserRegistration::Unregistered,
-        };
+        let binding = super::hooks::make_browser_binding(prepared.proof.clone());
         let start_target = target.clone();
         let start = Box::new(
             move |adopt: shell_ipc_w::tabs::host::SavedManagerAdoption,

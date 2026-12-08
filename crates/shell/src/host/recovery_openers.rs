@@ -89,6 +89,30 @@ struct HeldFailure {
     on_cleanup_error: Option<Rc<dyn Fn(String)>>,
 }
 
+impl HeldFailure {
+    fn new(
+        error: String,
+        cleanup: Option<RecoveryCleanup>,
+        retirement: Option<shell_contract::ipc::NativeBrowserRetirement>,
+        core: std::sync::Arc<dyn shell_contract::runtime::Thread>,
+        on_cleanup_error: Rc<dyn Fn(String)>,
+        done: FailedAttemptDone,
+    ) -> Self {
+        Self {
+            error,
+            done,
+            cleanup,
+            retirement,
+            delivery: None,
+            rollback_progress: None,
+            indeterminate: None,
+            core: Some(core),
+            in_flight: false,
+            on_cleanup_error: Some(on_cleanup_error),
+        }
+    }
+}
+
 fn rollback_receipts(
     attempt: NativeAttempt,
     proof: shell_contract::ipc::NativeBrowserRetirement,
@@ -724,24 +748,17 @@ impl shell_ipc_w::tabs::RecoveryAttempt for NativeAttemptBridge {
             on_cleanup_error("The exact recovery attempt cannot retain this failure".into());
             return;
         }
-        {
-            let mut entry = self.attempt.entry.borrow_mut();
-            entry.held_failure = Some(HeldFailure {
-                error,
-                cleanup,
-                retirement: None,
-                delivery: None,
-                rollback_progress: None,
-                indeterminate: None,
-                core: Some(self.core.clone()),
-                in_flight: false,
-                on_cleanup_error: Some(on_cleanup_error),
-                done: Box::new(move |result| match result {
-                    Err(error) => done(Err(error)),
-                    Ok(_) => done(Err("unexpected recovery cleanup result".into())),
-                }),
-            });
-        }
+        self.attempt.entry.borrow_mut().held_failure = Some(HeldFailure::new(
+            error,
+            cleanup,
+            None,
+            self.core.clone(),
+            on_cleanup_error,
+            Box::new(move |result| match result {
+                Err(error) => done(Err(error)),
+                Ok(_) => done(Err("unexpected recovery cleanup result".into())),
+            }),
+        ));
         self.attempt.retry_failure();
     }
 
@@ -777,21 +794,14 @@ impl shell_ipc_w::tabs::RecoveryAttempt for NativeAttemptBridge {
             on_cleanup_error("The retirement does not match the original recovery attempt".into());
             return;
         }
-        {
-            let mut entry = self.attempt.entry.borrow_mut();
-            entry.held_failure = Some(HeldFailure {
-                error,
-                cleanup: None,
-                retirement: Some(proof),
-                delivery: None,
-                rollback_progress: None,
-                indeterminate: None,
-                core: Some(self.core.clone()),
-                in_flight: false,
-                on_cleanup_error: Some(on_cleanup_error),
-                done: Box::new(move |_| done()),
-            });
-        }
+        self.attempt.entry.borrow_mut().held_failure = Some(HeldFailure::new(
+            error,
+            None,
+            Some(proof),
+            self.core.clone(),
+            on_cleanup_error,
+            Box::new(move |_| done()),
+        ));
         self.attempt.retry_failure();
     }
     fn retry_cleanup(&self) {
@@ -900,6 +910,106 @@ struct Registry {
     >,
 }
 
+impl Registry {
+    fn alloc_id(&mut self, owner: WindowId, exhausted: &str) -> Result<u64, String> {
+        if self.shutting_down || self.closing.contains(&owner) {
+            return Err("The recovery owner is closing".into());
+        }
+        let id = self.next.checked_add(1).ok_or(exhausted)?;
+        self.next = id;
+        Ok(id)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn take_owner_drains(&mut self, owner: WindowId) -> Vec<Box<dyn FnOnce(Result<(), String>)>> {
+        let mut ready = Vec::new();
+        let mut waiting = Vec::new();
+        for (current, done) in self.drains.drain(..) {
+            if current == owner {
+                ready.push(done);
+            } else {
+                waiting.push((current, done));
+            }
+        }
+        self.drains = waiting;
+        ready
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn retire_matching(
+        &mut self,
+        matches: impl Fn(&Entry) -> bool,
+    ) -> (
+        Vec<Rc<super::recovery_launch::issuer::RecoveryPlan>>,
+        Vec<shell_contract::ipc::NativeInvocationOperation>,
+        Vec<Rc<RefCell<Entry>>>,
+    ) {
+        let mut plans = Vec::new();
+        let mut operations = Vec::new();
+        let mut remove_ids = Vec::new();
+        for (id, entry) in &self.entries {
+            let mut entry = entry.borrow_mut();
+            if !matches(&entry) {
+                continue;
+            }
+            entry.retired = true;
+            plans.push(entry.plan.clone());
+            if let Attempt::Active(operation) = &entry.attempt {
+                operations.push(operation.clone());
+            }
+            if !entry.opening() {
+                remove_ids.push(*id);
+            }
+        }
+        let removed = remove_ids
+            .into_iter()
+            .filter_map(|id| self.entries.remove(&id))
+            .collect();
+        (plans, operations, removed)
+    }
+}
+
+fn finish_retired(
+    plans: Vec<Rc<super::recovery_launch::issuer::RecoveryPlan>>,
+    operations: Vec<shell_contract::ipc::NativeInvocationOperation>,
+    removed: Vec<Rc<RefCell<Entry>>>,
+) {
+    for plan in plans {
+        plan.cancel();
+    }
+    for operation in operations {
+        operation.finish();
+    }
+    drop(removed);
+}
+
+fn drain_barrier(
+    count: usize,
+    done: Box<dyn FnOnce(Result<(), String>)>,
+) -> impl Fn() -> Box<dyn FnOnce(Result<(), String>)> {
+    let remaining = Rc::new(Cell::new(count));
+    let completion = Rc::new(RefCell::new(Some(done)));
+    move || {
+        let remaining = remaining.clone();
+        let completion = completion.clone();
+        Box::new(move |result: Result<(), String>| {
+            if let Err(error) = result {
+                if let Some(done) = completion.borrow_mut().take() {
+                    done(Err(error));
+                }
+                return;
+            }
+            let left = remaining.get() - 1;
+            remaining.set(left);
+            if left == 0
+                && let Some(done) = completion.borrow_mut().take()
+            {
+                done(Ok(()));
+            }
+        })
+    }
+}
+
 thread_local! {
     static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
 }
@@ -912,19 +1022,10 @@ pub(crate) fn register(
     open: Rc<Open>,
     needs_user: Rc<NeedsUser>,
 ) -> Result<Opener, String> {
-    let id = REGISTRY.with(|registry| {
-        let mut registry = registry.borrow_mut();
-        if registry.shutting_down || registry.closing.contains(&owner) {
-            return Err("The recovery owner is closing".into());
-        }
-        let id = registry
-            .next
-            .checked_add(1)
-            .ok_or("recovery opener ids exhausted")?;
-        registry.next = id;
-        Ok::<_, String>(id)
-    });
-    let id = id?;
+    let id = REGISTRY.with(|r| {
+        r.borrow_mut()
+            .alloc_id(owner, "recovery opener ids exhausted")
+    })?;
     REGISTRY.with(|registry| {
         registry.borrow_mut().entries.insert(
             id,
@@ -1245,19 +1346,10 @@ pub(crate) fn query_needs_user(
     let Some(source_loss) = source.loss_token() else {
         return done(Err("The recovery query source has no lifetime".into()));
     };
-    let id = REGISTRY.with(|registry| {
-        let mut registry = registry.borrow_mut();
-        if registry.shutting_down || registry.closing.contains(&owner) {
-            return Err("The recovery owner is closing".to_owned());
-        }
-        let id = registry
-            .next
-            .checked_add(1)
-            .ok_or("recovery query ids exhausted")?;
-        registry.next = id;
-        Ok::<_, String>(id)
-    });
-    let id = match id {
+    let id = match REGISTRY.with(|r| {
+        r.borrow_mut()
+            .alloc_id(owner, "recovery query ids exhausted")
+    }) {
         Ok(id) => id,
         Err(error) => return done(Err(error)),
     };
@@ -1350,37 +1442,14 @@ fn finish_drains(owner: WindowId) {
         {
             return Vec::new();
         }
-        let mut ready = Vec::new();
-        let mut waiting = Vec::new();
-        for (current, done) in registry.drains.drain(..) {
-            if current == owner {
-                ready.push(done);
-            } else {
-                waiting.push((current, done));
-            }
-        }
-        registry.drains = waiting;
-        ready
+        registry.take_owner_drains(owner)
     });
     for done in waiters {
         done(Ok(()));
     }
 }
 fn fail_drains(owner: WindowId, error: String) {
-    let waiters = REGISTRY.with(|registry| {
-        let mut registry = registry.borrow_mut();
-        let mut ready = Vec::new();
-        let mut waiting = Vec::new();
-        for (current, done) in registry.drains.drain(..) {
-            if current == owner {
-                ready.push(done)
-            } else {
-                waiting.push((current, done))
-            }
-        }
-        registry.drains = waiting;
-        ready
-    });
+    let waiters = REGISTRY.with(|registry| registry.borrow_mut().take_owner_drains(owner));
     for done in waiters {
         done(Err(error.clone()));
     }
@@ -1391,19 +1460,8 @@ pub(crate) fn cancel_and_drain(owner: WindowId, done: Box<dyn FnOnce(Result<(), 
         let mut registry = registry.borrow_mut();
         registry.closing.insert(owner);
         registry.drains.push((owner, done));
-        let mut plans = Vec::new();
-        let mut operations = Vec::new();
-        for entry in registry.entries.values() {
-            let mut entry = entry.borrow_mut();
-            if entry.owner != owner {
-                continue;
-            }
-            entry.retired = true;
-            plans.push(entry.plan.clone());
-            if let Attempt::Active(operation) = &entry.attempt {
-                operations.push(operation.clone());
-            }
-        }
+        let (plans, mut operations, removed) =
+            registry.retire_matching(|entry| entry.owner == owner);
         operations.extend(
             registry
                 .direct
@@ -1411,27 +1469,9 @@ pub(crate) fn cancel_and_drain(owner: WindowId, done: Box<dyn FnOnce(Result<(), 
                 .filter(|entry| entry.owner == owner)
                 .map(|entry| entry.operation.clone()),
         );
-        let ids: Vec<_> = registry
-            .entries
-            .iter()
-            .filter_map(|(id, entry)| {
-                let entry = entry.borrow();
-                (entry.owner == owner && !entry.opening()).then_some(*id)
-            })
-            .collect();
-        let removed = ids
-            .into_iter()
-            .filter_map(|id| registry.entries.remove(&id))
-            .collect::<Vec<_>>();
         (plans, operations, removed)
     });
-    for plan in plans {
-        plan.cancel();
-    }
-    for operation in operations {
-        operation.finish();
-    }
-    drop(removed);
+    finish_retired(plans, operations, removed);
     let (direct, attempts) = REGISTRY.with(|registry| {
         let registry = registry.borrow();
         let direct = registry
@@ -1490,14 +1530,7 @@ pub(crate) fn register_direct(
 ) -> Result<u64, String> {
     REGISTRY.with(|registry| {
         let mut registry = registry.borrow_mut();
-        if registry.shutting_down || registry.closing.contains(&owner) {
-            return Err("The recovery owner is closing".into());
-        }
-        let id = registry
-            .next
-            .checked_add(1)
-            .ok_or("recovery opener ids exhausted")?;
-        registry.next = id;
+        let id = registry.alloc_id(owner, "recovery opener ids exhausted")?;
         registry.direct.insert(
             id,
             DirectEntry {
@@ -1767,81 +1800,25 @@ pub(crate) fn retry_direct(id: u64) {
 
 pub(crate) fn retain_bound(owner: WindowId, live_tab_ids: &[String]) {
     let (plans, operations, removed) = REGISTRY.with(|registry| {
-        let mut registry = registry.borrow_mut();
-        let is_removed = |entry: &Entry| {
+        registry.borrow_mut().retire_matching(|entry| {
             entry.owner == owner
                 && entry
                     .tab_id
                     .as_ref()
                     .is_some_and(|id| !live_tab_ids.contains(id))
-        };
-        let mut plans = Vec::new();
-        let mut operations = Vec::new();
-        for entry in registry.entries.values() {
-            let mut entry = entry.borrow_mut();
-            if !is_removed(&entry) {
-                continue;
-            }
-            entry.retired = true;
-            plans.push(entry.plan.clone());
-            if let Attempt::Active(operation) = &entry.attempt {
-                operations.push(operation.clone());
-            }
-        }
-        let ids: Vec<_> = registry
-            .entries
-            .iter()
-            .filter_map(|(id, entry)| {
-                let entry = entry.borrow();
-                (is_removed(&entry) && !entry.opening()).then_some(*id)
-            })
-            .collect();
-        let removed = ids
-            .into_iter()
-            .filter_map(|id| registry.entries.remove(&id))
-            .collect::<Vec<_>>();
-        (plans, operations, removed)
+        })
     });
-    for plan in plans {
-        plan.cancel();
-    }
-    for operation in operations {
-        operation.finish();
-    }
-    drop(removed);
+    finish_retired(plans, operations, removed);
     finish_drains(owner);
 }
 
 /// Runs on core before worker and CEF shutdown. All callbacks have settled when done runs.
 pub(crate) fn cancel_all_and_drain(done: Box<dyn FnOnce(Result<(), String>)>) {
-    let remaining = Rc::new(Cell::new(3));
-    let completion = Rc::new(RefCell::new(Some(done)));
-    let signal = || {
-        let remaining = remaining.clone();
-        let completion = completion.clone();
-        Box::new(move |result: Result<(), String>| {
-            if let Err(error) = result {
-                let done = completion.borrow_mut().take();
-                if let Some(done) = done {
-                    done(Err(error));
-                }
-                return;
-            }
-            let count = remaining.get() - 1;
-            remaining.set(count);
-            if count == 0 {
-                let done = completion.borrow_mut().take();
-                if let Some(done) = done {
-                    done(Ok(()));
-                }
-            }
-        }) as Box<dyn FnOnce(Result<(), String>)>
-    };
+    let signal = drain_barrier(3, done);
     REGISTRY.with(|registry| registry.borrow_mut().shutting_down = true);
     let runtime_done = signal();
     super::recovery_launch::cancel_live_and_drain(Box::new(move || runtime_done(Ok(()))));
-    let registered_done = signal();
-    cancel_registered_and_drain(registered_done);
+    cancel_registered_and_drain(signal());
     let mut tabs = None;
     super::w::on_core_local(|provided| {
         tabs = provided
@@ -1877,31 +1854,9 @@ fn cancel_registered_and_drain(done: Box<dyn FnOnce(Result<(), String>)>) {
     if owners.is_empty() {
         return done(Ok(()));
     }
-    let remaining = Rc::new(std::cell::Cell::new(owners.len()));
-    let completion = Rc::new(RefCell::new(Some(done)));
+    let signal = drain_barrier(owners.len(), done);
     for owner in owners {
-        let remaining = remaining.clone();
-        let completion = completion.clone();
-        cancel_and_drain(
-            owner,
-            Box::new(move |result| {
-                if let Err(error) = result {
-                    let done = completion.borrow_mut().take();
-                    if let Some(done) = done {
-                        done(Err(error));
-                    }
-                    return;
-                }
-                let count = remaining.get() - 1;
-                remaining.set(count);
-                if count == 0 {
-                    let done = completion.borrow_mut().take();
-                    if let Some(done) = done {
-                        done(Ok(()));
-                    }
-                }
-            }),
-        );
+        cancel_and_drain(owner, signal());
     }
 }
 

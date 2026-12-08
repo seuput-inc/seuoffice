@@ -37,38 +37,85 @@ pub enum BrowserCreationOutcome {
     Failed,
 }
 
-type CreationCallback = Box<dyn FnOnce(BrowserCreationOutcome) + Send>;
+type OnceCallback<T> = Box<dyn FnOnce(T) + Send>;
 
-struct CreationListener {
+struct Listener<T: Send + 'static> {
     active: AtomicBool,
-    callback: Mutex<Option<CreationCallback>>,
+    callback: Mutex<Option<OnceCallback<T>>>,
 }
 
-pub struct BrowserCreationSubscription {
-    listener: Arc<CreationListener>,
+pub struct Subscription<T: Send + 'static> {
+    listener: Arc<Listener<T>>,
 }
 
-impl Drop for BrowserCreationSubscription {
+impl<T: Send + 'static> Drop for Subscription<T> {
     fn drop(&mut self) {
         self.listener.active.store(false, Ordering::Release);
     }
 }
 
-type CloseCallback = Box<dyn FnOnce(BrowserCloseOutcome) + Send>;
-
-struct Listener {
-    active: AtomicBool,
-    callback: Mutex<Option<CloseCallback>>,
+fn new_listener<T: Send + 'static>(callback: impl FnOnce(T) + Send + 'static) -> Arc<Listener<T>> {
+    Arc::new(Listener {
+        active: AtomicBool::new(true),
+        callback: Mutex::new(Some(Box::new(callback))),
+    })
 }
+
+fn deliver_one<T: Send + 'static>(listener: Arc<Listener<T>>, outcome: T) {
+    defer(move || {
+        if !listener.active.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let callback = listener
+            .callback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(callback) = callback {
+            callback(outcome);
+        }
+    });
+}
+
+fn deliver_all<T: Copy + Send + 'static>(listeners: Vec<Arc<Listener<T>>>, outcome: T) {
+    for listener in listeners {
+        deliver_one(listener, outcome);
+    }
+}
+
+fn subscribe_once<S, T: Copy + Send + 'static>(
+    state: &Mutex<S>,
+    poison_err: &str,
+    callback: impl FnOnce(T) + Send + 'static,
+    slot: impl FnOnce(&mut S) -> (Option<T>, &mut Vec<Arc<Listener<T>>>),
+) -> Result<Subscription<T>, String> {
+    let listener = new_listener(callback);
+    let ready = {
+        let mut guard = state.lock().map_err(|_| poison_err.to_owned())?;
+        let (outcome, list) = slot(&mut guard);
+        if outcome.is_none() {
+            list.retain(|l| l.active.load(Ordering::Acquire));
+            list.push(listener.clone());
+        }
+        outcome
+    };
+    if let Some(outcome) = ready {
+        deliver_one(listener.clone(), outcome);
+    }
+    Ok(Subscription { listener })
+}
+
+pub type BrowserCreationSubscription = Subscription<BrowserCreationOutcome>;
+pub type BrowserCloseSubscription = Subscription<BrowserCloseOutcome>;
 
 type RequestClose = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 #[derive(Default)]
 struct BrowserState {
     terminal: Option<BrowserCloseOutcome>,
-    listeners: Vec<Arc<Listener>>,
+    listeners: Vec<Arc<Listener<BrowserCloseOutcome>>>,
     creation: Option<BrowserCreationOutcome>,
-    creation_listeners: Vec<Arc<CreationListener>>,
+    creation_listeners: Vec<Arc<Listener<BrowserCreationOutcome>>>,
     request: Option<RequestClose>,
     claimed: bool,
     submissions: usize,
@@ -85,48 +132,6 @@ impl std::fmt::Debug for BrowserClose {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserClose").finish_non_exhaustive()
     }
-}
-
-pub struct BrowserCloseSubscription {
-    listener: Arc<Listener>,
-}
-
-impl Drop for BrowserCloseSubscription {
-    fn drop(&mut self) {
-        self.listener.active.store(false, Ordering::Release);
-    }
-}
-
-fn deliver(listener: Arc<Listener>, outcome: BrowserCloseOutcome) {
-    defer(move || {
-        if !listener.active.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let callback = listener
-            .callback
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(callback) = callback {
-            callback(outcome);
-        }
-    });
-}
-
-fn deliver_creation(listener: Arc<CreationListener>, outcome: BrowserCreationOutcome) {
-    defer(move || {
-        if !listener.active.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let callback = listener
-            .callback
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(callback) = callback {
-            callback(outcome);
-        }
-    });
 }
 
 /// One live reference to a reservation. The webview builder's hooks hold clones; when the
@@ -221,9 +226,7 @@ impl BrowserClose {
             std::mem::take(&mut state.listeners)
         };
         self.complete_creation(BrowserCreationOutcome::Failed);
-        for listener in listeners {
-            deliver(listener, BrowserCloseOutcome::NotCreated);
-        }
+        deliver_all(listeners, BrowserCloseOutcome::NotCreated);
     }
 
     /// The browser now exists; abandonment no longer means "not created".
@@ -265,27 +268,12 @@ impl BrowserClose {
         &self,
         callback: impl FnOnce(BrowserCreationOutcome) + Send + 'static,
     ) -> Result<BrowserCreationSubscription, String> {
-        let listener = Arc::new(CreationListener {
-            active: AtomicBool::new(true),
-            callback: Mutex::new(Some(Box::new(callback))),
-        });
-        let result = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| "Native browser creation state was poisoned.")?;
-            if state.creation.is_none() {
-                state
-                    .creation_listeners
-                    .retain(|l| l.active.load(Ordering::Acquire));
-                state.creation_listeners.push(listener.clone());
-            }
-            state.creation
-        };
-        if let Some(result) = result {
-            deliver_creation(listener.clone(), result);
-        }
-        Ok(BrowserCreationSubscription { listener })
+        subscribe_once(
+            &self.state,
+            "Native browser creation state was poisoned.",
+            callback,
+            |s| (s.creation, &mut s.creation_listeners),
+        )
     }
 
     pub(crate) fn complete_creation(&self, outcome: BrowserCreationOutcome) {
@@ -297,34 +285,19 @@ impl BrowserClose {
             state.creation = Some(outcome);
             std::mem::take(&mut state.creation_listeners)
         };
-        for listener in listeners {
-            deliver_creation(listener, outcome);
-        }
+        deliver_all(listeners, outcome);
     }
 
     pub fn when_closed(
         &self,
         callback: impl FnOnce(BrowserCloseOutcome) + Send + 'static,
     ) -> Result<BrowserCloseSubscription, String> {
-        let listener = Arc::new(Listener {
-            active: AtomicBool::new(true),
-            callback: Mutex::new(Some(Box::new(callback))),
-        });
-        let terminal = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| "Native browser close state was poisoned.")?;
-            if state.terminal.is_none() {
-                state.listeners.retain(|l| l.active.load(Ordering::Acquire));
-                state.listeners.push(listener.clone());
-            }
-            state.terminal
-        };
-        if let Some(outcome) = terminal {
-            deliver(listener.clone(), outcome);
-        }
-        Ok(BrowserCloseSubscription { listener })
+        subscribe_once(
+            &self.state,
+            "Native browser close state was poisoned.",
+            callback,
+            |s| (s.terminal, &mut s.listeners),
+        )
     }
 
     /// The first terminal outcome wins; later ones are ignored.
@@ -339,9 +312,7 @@ impl BrowserClose {
             state.request = None;
             std::mem::take(&mut state.listeners)
         };
-        for listener in listeners {
-            deliver(listener, outcome);
-        }
+        deliver_all(listeners, outcome);
     }
 
     #[cfg(test)]
@@ -362,37 +333,8 @@ pub enum WindowCloseOutcome {
     Destroyed,
 }
 
-type WindowCallback = Box<dyn FnOnce(WindowCloseOutcome) + Send>;
-
-struct WindowListener {
-    active: AtomicBool,
-    callback: Mutex<Option<WindowCallback>>,
-}
-
-pub struct WindowCloseSubscription {
-    listener: Arc<WindowListener>,
-}
-
-impl Drop for WindowCloseSubscription {
-    fn drop(&mut self) {
-        self.listener.active.store(false, Ordering::Release);
-    }
-}
-
-struct ClosingListener {
-    active: AtomicBool,
-    callback: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-pub struct WindowClosingSubscription {
-    listener: Arc<ClosingListener>,
-}
-
-impl Drop for WindowClosingSubscription {
-    fn drop(&mut self) {
-        self.listener.active.store(false, Ordering::Release);
-    }
-}
+pub type WindowCloseSubscription = Subscription<WindowCloseOutcome>;
+pub type WindowClosingSubscription = Subscription<()>;
 
 #[derive(Default)]
 struct WindowState {
@@ -402,8 +344,8 @@ struct WindowState {
     destroyed: bool,
     active: usize,
     outcome: Option<WindowCloseOutcome>,
-    listeners: Vec<Arc<WindowListener>>,
-    closing_listeners: Vec<Arc<ClosingListener>>,
+    listeners: Vec<Arc<Listener<WindowCloseOutcome>>>,
+    closing_listeners: Vec<Arc<Listener<()>>>,
 }
 
 #[derive(Clone, Default)]
@@ -437,47 +379,10 @@ pub struct WindowEffect {
     close: WindowClose,
 }
 
-fn deliver_window(listener: Arc<WindowListener>, outcome: WindowCloseOutcome) {
-    defer(move || {
-        if !listener.active.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let callback = listener
-            .callback
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(callback) = callback {
-            callback(outcome);
-        }
-    });
-}
-
-fn deliver_window_all(listeners: Vec<Arc<WindowListener>>, outcome: WindowCloseOutcome) {
-    for listener in listeners {
-        deliver_window(listener, outcome);
-    }
-}
-
-fn deliver_closing(listeners: Vec<Arc<ClosingListener>>) {
-    for listener in listeners {
-        defer(move || {
-            if !listener.active.swap(false, Ordering::AcqRel) {
-                return;
-            }
-            let callback = listener
-                .callback
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take();
-            if let Some(callback) = callback {
-                callback();
-            }
-        });
-    }
-}
-
-fn finish(state: &mut WindowState, outcome: WindowCloseOutcome) -> Vec<Arc<WindowListener>> {
+fn finish(
+    state: &mut WindowState,
+    outcome: WindowCloseOutcome,
+) -> Vec<Arc<Listener<WindowCloseOutcome>>> {
     if state.outcome.is_some() {
         return Vec::new();
     }
@@ -527,52 +432,21 @@ impl WindowClose {
         &self,
         callback: impl FnOnce() + Send + 'static,
     ) -> Result<WindowClosingSubscription, String> {
-        let listener = Arc::new(ClosingListener {
-            active: AtomicBool::new(true),
-            callback: Mutex::new(Some(Box::new(callback))),
-        });
-        let closing = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| "native window state poisoned")?;
-            if !state.closing {
-                state
-                    .closing_listeners
-                    .retain(|l| l.active.load(Ordering::Acquire));
-                state.closing_listeners.push(listener.clone());
-            }
-            state.closing
-        };
-        if closing {
-            deliver_closing(vec![listener.clone()]);
-        }
-        Ok(WindowClosingSubscription { listener })
+        subscribe_once(
+            &self.state,
+            "native window state poisoned",
+            move |()| callback(),
+            |s| (s.closing.then_some(()), &mut s.closing_listeners),
+        )
     }
 
     pub fn when_closed(
         &self,
         callback: impl FnOnce(WindowCloseOutcome) + Send + 'static,
     ) -> Result<WindowCloseSubscription, String> {
-        let listener = Arc::new(WindowListener {
-            active: AtomicBool::new(true),
-            callback: Mutex::new(Some(Box::new(callback))),
-        });
-        let outcome = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| "native window state poisoned")?;
-            if state.outcome.is_none() {
-                state.listeners.retain(|l| l.active.load(Ordering::Acquire));
-                state.listeners.push(listener.clone());
-            }
-            state.outcome
-        };
-        if let Some(outcome) = outcome {
-            deliver_window(listener.clone(), outcome);
-        }
-        Ok(WindowCloseSubscription { listener })
+        subscribe_once(&self.state, "native window state poisoned", callback, |s| {
+            (s.outcome, &mut s.listeners)
+        })
     }
 
     pub fn is_open(&self) -> bool {
@@ -604,12 +478,12 @@ impl WindowClose {
         true
     }
 
-    fn abandon(&self) {
+    fn finish_not_created(&self, require_unclaimed: bool) {
         let (closing, listeners) = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            if state.claimed || state.allocated {
+            if state.allocated || (require_unclaimed && state.claimed) {
                 return;
             }
             state.closing = true;
@@ -621,30 +495,17 @@ impl WindowClose {
             };
             (closing, listeners)
         };
-        deliver_closing(closing);
-        deliver_window_all(listeners, WindowCloseOutcome::NotCreated);
+        deliver_all(closing, ());
+        deliver_all(listeners, WindowCloseOutcome::NotCreated);
+    }
+
+    fn abandon(&self) {
+        self.finish_not_created(true);
     }
 
     /// The window build failed before a native window existed.
     pub(crate) fn not_created(&self) {
-        let (closing, listeners) = {
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
-            if state.allocated {
-                return;
-            }
-            state.closing = true;
-            let closing = std::mem::take(&mut state.closing_listeners);
-            let listeners = if state.active == 0 {
-                finish(&mut state, WindowCloseOutcome::NotCreated)
-            } else {
-                Vec::new()
-            };
-            (closing, listeners)
-        };
-        deliver_closing(closing);
-        deliver_window_all(listeners, WindowCloseOutcome::NotCreated);
+        self.finish_not_created(false);
     }
 
     /// The shell accepted a close: no new effect is admitted from here on.
@@ -655,7 +516,7 @@ impl WindowClose {
         } else {
             Vec::new()
         };
-        deliver_closing(closing);
+        deliver_all(closing, ());
     }
 
     /// Admit one effect on this reservation. Admission may precede allocation; the operation
@@ -689,7 +550,7 @@ impl WindowClose {
             }
             finish(&mut state, WindowCloseOutcome::Destroyed)
         };
-        deliver_window_all(listeners, WindowCloseOutcome::Destroyed);
+        deliver_all(listeners, WindowCloseOutcome::Destroyed);
     }
 
     #[cfg(test)]
@@ -717,7 +578,7 @@ impl Drop for WindowEffect {
             };
             (finish(&mut state, outcome), outcome)
         };
-        deliver_window_all(listeners, outcome);
+        deliver_all(listeners, outcome);
     }
 }
 

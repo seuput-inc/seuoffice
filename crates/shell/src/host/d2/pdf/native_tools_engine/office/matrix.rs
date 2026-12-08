@@ -28,12 +28,12 @@ impl Matrix {
             self.point(r.x0, r.y1),
             self.point(r.x1, r.y1),
         ];
-        let mut result = Rect {
-            x0: f64::INFINITY,
-            y0: f64::INFINITY,
-            x1: f64::NEG_INFINITY,
-            y1: f64::NEG_INFINITY,
-        };
+        let mut result = Rect::new(
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
         for (x, y) in points {
             result.x0 = result.x0.min(x);
             result.y0 = result.y0.min(y);
@@ -57,12 +57,12 @@ impl Matrix {
     }
 }
 pub(super) fn intersection(a: Rect, b: Rect) -> Option<Rect> {
-    let result = Rect {
-        x0: a.x0.max(b.x0),
-        y0: a.y0.max(b.y0),
-        x1: a.x1.min(b.x1),
-        y1: a.y1.min(b.y1),
-    };
+    let result = Rect::new(
+        a.x0.max(b.x0),
+        a.y0.max(b.y0),
+        a.x1.min(b.x1),
+        a.y1.min(b.y1),
+    );
     (result.x1 > result.x0 && result.y1 > result.y0).then_some(result)
 }
 
@@ -75,35 +75,12 @@ mod tests {
         let image = Matrix([10.0, 0.0, 0.0, 20.0, 3.0, 4.0]);
         let composed = form.compose(image);
         assert_eq!(
-            composed.rect(Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 1.0,
-                y1: 1.0
-            }),
-            Rect {
-                x0: 87.0,
-                y0: 9.0,
-                x1: 97.0,
-                y1: 29.0
-            }
+            composed.rect(Rect::new(0.0, 0.0, 1.0, 1.0)),
+            Rect::new(87.0, 9.0, 97.0, 29.0)
         );
         assert_eq!(image.mirror_between(composed), (true, false));
         assert_eq!(
-            intersection(
-                Rect {
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: 1.0,
-                    y1: 1.0
-                },
-                Rect {
-                    x0: 1.0,
-                    y0: 0.0,
-                    x1: 2.0,
-                    y1: 1.0
-                }
-            ),
+            intersection(Rect::new(0.0, 0.0, 1.0, 1.0), Rect::new(1.0, 0.0, 2.0, 1.0)),
             None
         );
     }

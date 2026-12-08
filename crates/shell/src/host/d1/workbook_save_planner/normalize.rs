@@ -1,21 +1,15 @@
 //! XML spelling and namespace normalization used by the XLSX save planner.
+use super::xml::{REL_NS as OFFICE_RELS, escape_text, is_match, regex};
 use jscompat::TryJsRegex;
 
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const PACKAGE_RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const CONTENT_TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
-const OFFICE_RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const TOKEN: &str = r#"<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE[^>]*>|<(\/?)([^\s/>!?]+)((?:"[^"]*"|'[^']*'|[^>"'])*)>"#;
 const ATTR: &str = r#"([^\s=<>/"']+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#;
 static ATTR_RE: std::sync::LazyLock<Result<TryJsRegex, String>> =
     std::sync::LazyLock::new(|| regex(ATTR));
 const ROOT: &str = r#"<(?![?!])([^\s/>]+)((?:[^>"']|"[^"]*"|'[^']*')*?)\/?>"#;
-fn regex(pattern: &str) -> Result<TryJsRegex, String> {
-    TryJsRegex::new(pattern, "").map_err(|e| e.to_string())
-}
-fn test(pattern: &str, text: &str) -> Result<bool, String> {
-    regex(pattern)?.try_test(text).map_err(|e| e.to_string())
-}
 fn canonical_start(token: &str, name: &str, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim_end_matches(jscompat::is_js_space);
     let closed = trimmed.ends_with('/');
@@ -72,9 +66,9 @@ pub(super) fn canonical_xml_spelling(xml: &str) -> Result<String, String> {
         return Ok(xml.into());
     }
     if xml.encode_utf16().count() > 2 * 1024 * 1024
-        && !test(
-            r#"<!--|<!\[CDATA\[|<\/[^>\s]+\s+>|<[^<>]*(?:='|\s=|=\s)|="[^"<]*>"#,
+        && !is_match(
             xml,
+            r#"<!--|<!\[CDATA\[|<\/[^>\s]+\s+>|<[^<>]*(?:='|\s=|=\s)|="[^"<]*>"#,
         )?
     {
         return Ok(xml.into());
@@ -94,12 +88,7 @@ pub(super) fn canonical_xml_spelling(xml: &str) -> Result<String, String> {
             .strip_prefix("<![CDATA[")
             .and_then(|s| s.strip_suffix("]]>"))
         {
-            out.push_str(
-                &text
-                    .replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;"),
-            );
+            out.push_str(&escape_text(text));
         } else if let Some(name) = found.get(2) {
             if found.get(1) == Some("/") {
                 out.push_str("</");
@@ -127,9 +116,9 @@ fn first_utf16_prefix(input: &str, count: usize) -> &str {
 }
 /// The TS normalization may reject a regex search exceeding its bounded memory.
 pub(in crate::host::d1) fn normalize_ooxml_part_prefix(raw: &str) -> Result<String, String> {
-    let xml = if test(
-        r"<(?![?!])(?:[\w.-]+:)?(?:workbook|Relationships|Types)[\s>]",
+    let xml = if is_match(
         first_utf16_prefix(raw, 4096),
+        r"<(?![?!])(?:[\w.-]+:)?(?:workbook|Relationships|Types)[\s>]",
     )? {
         canonical_xml_spelling(raw)?
     } else {
@@ -142,7 +131,7 @@ pub(in crate::host::d1) fn normalize_ooxml_part_prefix(raw: &str) -> Result<Stri
     let Some((prefix, _)) = root.get(1).unwrap_or("").split_once(':') else {
         return Ok(xml);
     };
-    if !test(r"^[A-Za-z_][A-Za-z0-9_]*$", prefix)? {
+    if !is_match(prefix, r"^[A-Za-z_][A-Za-z0-9_]*$")? {
         return Ok(xml);
     }
     let declaration = regex(&format!(r#"xmlns:{prefix}\s*=\s*"([^"]*)""#))?;
@@ -153,14 +142,14 @@ pub(in crate::host::d1) fn normalize_ooxml_part_prefix(raw: &str) -> Result<Stri
         return Ok(xml);
     };
     let uri = binding.get(1).unwrap_or("");
-    if ![MAIN, PACKAGE_RELS, CONTENT_TYPES].contains(&uri) {
+    if ![MAIN, PACKAGE_RELS, CONTENT_TYPES].contains(&uri)
+        || xml.contains("<![CDATA[")
+        || xml.contains("<!--")
+        || is_match(&xml, r#"\sxmlns\s*=\s*["']"#)?
+    {
         return Ok(xml);
     }
-    if xml.contains("<![CDATA[") || xml.contains("<!--") || test(r#"\sxmlns\s*=\s*["']"#, &xml)? {
-        return Ok(xml);
-    }
-    let rebinding = regex(&format!(r#"\sxmlns:{prefix}\s*=\s*"([^"]*)""#))?;
-    for found in rebinding.try_find_iter(&xml) {
+    for found in regex(&format!(r#"\sxmlns:{prefix}\s*=\s*"([^"]*)""#))?.try_find_iter(&xml) {
         if found.map_err(|e| e.to_string())?.get(1) != Some(uri) {
             return Ok(xml);
         }
@@ -169,7 +158,7 @@ pub(in crate::host::d1) fn normalize_ooxml_part_prefix(raw: &str) -> Result<Stri
         .replace(&format!("<{prefix}:"), "<")
         .replace(&format!("</{prefix}:"), "</");
     let original = binding.as_str();
-    let new_binding = if test(&format!(r"\s{prefix}:"), &stripped)? {
+    let new_binding = if is_match(&stripped, &format!(r"\s{prefix}:"))? {
         format!("xmlns=\"{uri}\" {original}")
     } else {
         format!("xmlns=\"{uri}\"")
@@ -177,13 +166,12 @@ pub(in crate::host::d1) fn normalize_ooxml_part_prefix(raw: &str) -> Result<Stri
     let mut result = stripped.replacen(original, &new_binding, 1);
     if uri == MAIN {
         let root = root_re.try_exec(&result).map_err(|e| e.to_string())?;
-        let root_has_r = test(
-            r#"xmlns:r\s*=\s*""#,
+        let root_has_r = is_match(
             root.as_ref().map_or("", |m| m.as_str()),
+            r#"xmlns:r\s*=\s*""#,
         )?;
-        let r = regex(r#"\sxmlns:r\s*=\s*"([^"]*)""#)?;
         let mut compatible = true;
-        for found in r.try_find_iter(&result) {
+        for found in regex(r#"\sxmlns:r\s*=\s*"([^"]*)""#)?.try_find_iter(&result) {
             if found.map_err(|e| e.to_string())?.get(1) != Some(OFFICE_RELS) {
                 compatible = false;
                 break;

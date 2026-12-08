@@ -15,12 +15,13 @@
 //! (`window_open::policy_of`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use shell_contract::{Surface, ViewId, WindowId};
 use shell_ipc_a::agent::AgentWindowFrame;
 
+use crate::host::net::lock_mutex;
 use crate::host::window::{Bridge, ViewSpec, WindowOptions, WindowSpec, windows};
 use crate::native::{NativeEvent, NativeEventKind};
 
@@ -33,10 +34,6 @@ type Open = Option<(WindowId, ViewId)>;
 #[derive(Default)]
 pub(super) struct Frame {
     open: Arc<Mutex<Open>>,
-}
-
-fn lock(open: &Mutex<Open>) -> std::sync::MutexGuard<'_, Open> {
-    open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn number(options: &Value, key: &str) -> Option<f64> {
@@ -55,14 +52,14 @@ fn title_in(lang: &str) -> &'static str {
 impl Frame {
     /// The window of the open page
     fn window(&self) -> Option<tauri::Window> {
-        let (_, view) = (*lock(&self.open))?;
+        let (_, view) = (*lock_mutex(&self.open))?;
         windows()?.webview(view).map(|webview| webview.window())
     }
 }
 
 impl AgentWindowFrame for Frame {
     fn view(&self) -> Option<ViewId> {
-        lock(&self.open).map(|(_, view)| view)
+        lock_mutex(&self.open).map(|(_, view)| view)
     }
 
     fn is_minimized(&self) -> bool {
@@ -74,15 +71,16 @@ impl AgentWindowFrame for Frame {
         let Some(window) = self.window() else {
             return;
         };
-        if restore && let Err(error) = window.unminimize() {
-            eprintln!("shell: restoring the agent window: {error}");
+        let log = |what, res: tauri::Result<()>| {
+            if let Err(error) = res {
+                eprintln!("shell: {what} the agent window: {error}");
+            }
+        };
+        if restore {
+            log("restoring", window.unminimize());
         }
-        if let Err(error) = window.show() {
-            eprintln!("shell: showing the agent window: {error}");
-        }
-        if let Err(error) = window.set_focus() {
-            eprintln!("shell: focusing the agent window: {error}");
-        }
+        log("showing", window.show());
+        log("focusing", window.set_focus());
     }
 
     fn window_title(&self, lang: &str) -> String {
@@ -168,19 +166,14 @@ impl AgentWindowFrame for Frame {
                 }
             }
         });
+        let opt_bool = |k| options.get(k).and_then(Value::as_bool).unwrap_or(true);
         let open = self.open.clone();
         let extras = WindowOptions {
-            center: options
-                .get("center")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            fullscreenable: options
-                .get("fullscreenable")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
+            center: opt_bool("center"),
+            fullscreenable: opt_bool("fullscreenable"),
             on_frame: Some(on_frame),
             on_closed: Some(Box::new(move |window| {
-                let mut open = lock(&open);
+                let mut open = lock_mutex(&open);
                 if open.is_some_and(|(current, _)| current == window) {
                     *open = None;
                 }
@@ -188,7 +181,7 @@ impl AgentWindowFrame for Frame {
             ..WindowOptions::default()
         };
         let (window, view) = windows.open_window_with_options(spec, extras)?;
-        *lock(&self.open) = Some((window, view));
+        *lock_mutex(&self.open) = Some((window, view));
         Ok(view)
     }
 }

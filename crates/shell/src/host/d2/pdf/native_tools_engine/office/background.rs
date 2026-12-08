@@ -1,47 +1,11 @@
 //! Detect and rasterize page-covering background stacks.
 use super::geometry::Rect;
 use super::ir::{PageRender, PdfChar};
-use super::paths::{number, object, ptr};
+use super::paths::{draw_visibility, rect_in};
 use super::{image_payload, render};
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
-use serde_json::json;
+use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, fpdf, ptr};
 use std::collections::HashSet;
-fn u32at(b: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(b[i..i + 4].try_into().expect("PDFium scratch"))
-}
-fn draw(s: &mut PdfiumSession, obj: u64, b: u64) -> Result<(bool, bool, bool), PdfiumError> {
-    if number(
-        s,
-        "FPDFPath_GetDrawMode",
-        &[ptr(obj, 0), ptr(b, 0), ptr(b, 4)],
-    )? == 0.0
-    {
-        return Ok((false, false, false));
-    }
-    let data = s.read(b, 0, 8)?;
-    let (fill, stroke) = (u32at(&data, 0) != 0, u32at(&data, 4) != 0);
-    let (mut visible, mut opaque, mut colored) = (false, false, false);
-    for (on, name) in [
-        (fill, "FPDFPageObj_GetFillColor"),
-        (stroke, "FPDFPageObj_GetStrokeColor"),
-    ] {
-        if on
-            && number(
-                s,
-                name,
-                &[ptr(obj, 0), ptr(b, 0), ptr(b, 4), ptr(b, 8), ptr(b, 12)],
-            )? != 0.0
-        {
-            let d = s.read(b, 0, 16)?;
-            visible |= u32at(&d, 12) > 0;
-            if name == "FPDFPageObj_GetFillColor" {
-                opaque = u32at(&d, 12) >= 128;
-                colored = opaque && (0..3).any(|i| u32at(&d, i * 4) < 0xf2);
-            }
-        }
-    }
-    Ok((visible, opaque, colored))
-}
+
 fn form(
     s: &mut PdfiumSession,
     obj: u64,
@@ -51,17 +15,17 @@ fn form(
     if depth > 3 || !forms {
         return Ok(None);
     }
-    let n = number(s, "FPDFFormObj_CountObjects", &[ptr(obj, 0)])? as i32;
+    let n = fpdf!(f64 s, "FPDFFormObj_CountObjects", ptr(obj))? as i32;
     if n == 0 || n > 64 {
         return Ok(None);
     }
     let mut texts = Vec::new();
     let mut paint = false;
     for i in 0..n {
-        let Some(c) = object(s, "FPDFFormObj_GetObject", &[ptr(obj, 0), json!(i)])? else {
+        let Some(c) = fpdf!(handle s, "FPDFFormObj_GetObject", ptr(obj), i)? else {
             return Ok(None);
         };
-        match number(s, "FPDFPageObj_GetType", &[ptr(c, 0)])? as i32 {
+        match fpdf!(f64 s, "FPDFPageObj_GetType", ptr(c))? as i32 {
             1 => texts.push(c),
             5 => {
                 let Some(sub) = form(s, c, depth + 1, forms)? else {
@@ -92,27 +56,20 @@ pub(super) fn detect(
     height: f64,
     content: Option<Rect>,
 ) -> Result<Stack, PdfiumError> {
-    let b = s.alloc(16)?;
-    let result = (|| {
-        let forms =
-            s.supports("FPDFFormObj_CountObjects")? && s.supports("FPDFFormObj_GetObject")?;
-        let total = number(s, "FPDFPage_CountObjects", &[ptr(page, 0)])? as usize;
+    s.with_buffer(16, |s, b| {
+        let forms = s.supports_all(&["FPDFFormObj_CountObjects", "FPDFFormObj_GetObject"])?;
+        let total = fpdf!(f64 s, "FPDFPage_CountObjects", ptr(page))? as usize;
         let (mut count, mut raster, mut sure, mut prefix) = (0, false, false, true);
         let mut texts = HashSet::new();
-        let page_rect = Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: width,
-            y1: height,
-        };
+        let page_rect = Rect::new(0.0, 0.0, width, height);
         for i in 0..total {
-            let Some(obj) = object(s, "FPDFPage_GetObject", &[ptr(page, 0), json!(i)])? else {
+            let Some(obj) = fpdf!(handle s, "FPDFPage_GetObject", ptr(page), i)? else {
                 prefix = false;
                 continue;
             };
-            let kind = number(s, "FPDFPageObj_GetType", &[ptr(obj, 0)])? as i32;
+            let kind = fpdf!(f64 s, "FPDFPageObj_GetType", ptr(obj))? as i32;
             let (visible, opaque, colored) = if kind == 2 {
-                draw(s, obj, b)?
+                draw_visibility(s, obj, b)?
             } else {
                 (true, false, false)
             };
@@ -128,24 +85,9 @@ pub(super) fn detect(
                 prefix = false;
                 continue;
             }
-            if number(
-                s,
-                "FPDFPageObj_GetBounds",
-                &[ptr(obj, 0), ptr(b, 0), ptr(b, 4), ptr(b, 8), ptr(b, 12)],
-            )? == 0.0
-            {
+            let Some(bounds) = rect_in(s, obj, b)? else {
                 prefix = false;
                 continue;
-            }
-            let data = s.read(b, 0, 16)?;
-            let f = |i: usize| {
-                f32::from_le_bytes(data[i..i + 4].try_into().expect("object bounds")) as f64
-            };
-            let bounds = Rect {
-                x0: f(0),
-                y0: f(4),
-                x1: f(8),
-                y1: f(12),
             };
             let ratio = if prefix { 0.9 } else { 0.96 };
             if !bounds.covers(page_rect, ratio) && !content.is_some_and(|r| bounds.covers(r, ratio))
@@ -189,12 +131,7 @@ pub(super) fn detect(
             suspect_only: !sure,
             texts,
         })
-    })();
-    let free = s.free(b);
-    match (result, free) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    })
 }
 fn near_white(pixels: &[u8]) -> bool {
     pixels
@@ -207,34 +144,18 @@ pub(super) fn bake(
     index: usize,
     count: usize,
 ) -> Result<Option<PageRender>, PdfiumError> {
-    let Some(page) = object(s, "FPDF_LoadPage", &[ptr(doc, 0), json!(index)])? else {
-        return Ok(None);
-    };
-    let result = (|| {
-        let total = number(s, "FPDFPage_CountObjects", &[ptr(page, 0)])? as usize;
-        for i in (count..total).rev() {
-            if let Some(obj) = object(s, "FPDFPage_GetObject", &[ptr(page, 0), json!(i)])?
-                && number(s, "FPDFPage_RemoveObject", &[ptr(page, 0), ptr(obj, 0)])? != 0.0
-            {
-                s.call("FPDFPageObj_Destroy", &[ptr(obj, 0)])?;
-            }
-        }
+    Ok(s.with_page(doc, index, |s, page| {
+        let total = fpdf!(f64 s, "FPDFPage_CountObjects", ptr(page))? as usize;
+        render::strip_page_objects(s, page, count..total, |_| false)?;
         let Some(rendered) = render::page(s, page, None, 1.5)? else {
             return Ok(None);
         };
         let image = image::load_from_memory(&rendered.data)
             .map_err(|e| PdfiumError::from(e.to_string()))?
             .to_rgba8();
-        if near_white(image.as_raw()) {
-            return Ok(None);
-        }
-        Ok(Some(rendered))
-    })();
-    let close = s.call("FPDF_ClosePage", &[ptr(page, 0)]);
-    match (result, close) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(_)) => Ok(v),
-    }
+        Ok((!near_white(image.as_raw())).then_some(rendered))
+    })?
+    .flatten())
 }
 
 pub(super) fn remove_buried(
@@ -245,8 +166,8 @@ pub(super) fn remove_buried(
 ) -> Result<(), PdfiumError> {
     let mut buried = stack.texts.clone();
     for i in 0..stack.count {
-        if let Some(obj) = object(s, "FPDFPage_GetObject", &[ptr(page, 0), json!(i)])?
-            && number(s, "FPDFPageObj_GetType", &[ptr(obj, 0)])? == 1.0
+        if let Some(obj) = fpdf!(handle s, "FPDFPage_GetObject", ptr(page), i)?
+            && fpdf!(f64 s, "FPDFPageObj_GetType", ptr(obj))? == 1.0
         {
             buried.insert(obj);
         }
@@ -254,14 +175,14 @@ pub(super) fn remove_buried(
     if buried.is_empty() {
         return Ok(());
     }
-    let Some(tp) = object(s, "FPDFText_LoadPage", &[ptr(page, 0)])? else {
+    let Some(tp) = fpdf!(handle s, "FPDFText_LoadPage", ptr(page))? else {
         return Ok(());
     };
     let result = (|| {
         let mut keep = Vec::with_capacity(chars.len());
         for c in chars.drain(..) {
             let remove = if let Some(i) = c.pdf_char_index {
-                object(s, "FPDFText_GetTextObject", &[ptr(tp, 0), json!(i)])?
+                fpdf!(handle s, "FPDFText_GetTextObject", ptr(tp), i)?
                     .is_some_and(|id| buried.contains(&id))
             } else {
                 false
@@ -273,11 +194,7 @@ pub(super) fn remove_buried(
         *chars = keep;
         Ok(())
     })();
-    let close = s.call("FPDFText_ClosePage", &[ptr(tp, 0)]);
-    match (result, close) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(_)) => Ok(v),
-    }
+    s.finish_close(result, "FPDFText_ClosePage", tp)
 }
 #[cfg(test)]
 mod tests {

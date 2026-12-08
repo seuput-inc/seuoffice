@@ -3,20 +3,28 @@ use main_core::shell::{
     generate::generate_window::GenerateWindowOptions, title_bar_overlay::TitleBarOverlay,
 };
 
-pub(super) fn configure(
-    window: &tauri::Window,
+fn with_live_window(
     handle: &crate::native::WindowHandle,
     permit: &crate::native::WindowEffect,
-    options: &GenerateWindowOptions,
+    work: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     handle
         .with_window(|_| {
             if !permit.is_current() {
                 return Err("The original Generate window is no longer available.".into());
             }
-            configure_live(window, options)
+            work()
         })
         .map_err(|error| error.to_string())?
+}
+
+pub(super) fn configure(
+    window: &tauri::Window,
+    handle: &crate::native::WindowHandle,
+    permit: &crate::native::WindowEffect,
+    options: &GenerateWindowOptions,
+) -> Result<(), String> {
+    with_live_window(handle, permit, || configure_live(window, options))
 }
 
 fn configure_live(window: &tauri::Window, options: &GenerateWindowOptions) -> Result<(), String> {
@@ -53,14 +61,7 @@ pub(super) fn update(
     permit: &crate::native::WindowEffect,
     overlay: &TitleBarOverlay,
 ) -> Result<(), String> {
-    handle
-        .with_window(|_| {
-            if !permit.is_current() {
-                return Err("The original Generate window is no longer available.".into());
-            }
-            update_live(window, overlay)
-        })
-        .map_err(|error| error.to_string())?
+    with_live_window(handle, permit, || update_live(window, overlay))
 }
 
 fn update_live(window: &tauri::Window, overlay: &TitleBarOverlay) -> Result<(), String> {
@@ -92,23 +93,14 @@ fn style(
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn color(value: &str) -> Result<[u8; 3], String> {
-    let bytes = value.as_bytes();
-    if bytes.len() != 7 || bytes[0] != b'#' {
-        return Err("invalid Generate caption color".into());
-    }
-    fn digit(byte: u8) -> Result<u8, String> {
-        match byte {
-            b'0'..=b'9' => Ok(byte - b'0'),
-            b'a'..=b'f' => Ok(byte - b'a' + 10),
-            b'A'..=b'F' => Ok(byte - b'A' + 10),
-            _ => Err("invalid Generate caption color".into()),
-        }
-    }
-    Ok([
-        digit(bytes[1])? * 16 + digit(bytes[2])?,
-        digit(bytes[3])? * 16 + digit(bytes[4])?,
-        digit(bytes[5])? * 16 + digit(bytes[6])?,
-    ])
+    let hex = value
+        .strip_prefix('#')
+        .filter(|h| h.len() == 6 && h.is_ascii())
+        .ok_or("invalid Generate caption color")?;
+    let part = |range| {
+        u8::from_str_radix(&hex[range], 16).map_err(|_| "invalid Generate caption color".to_owned())
+    };
+    Ok([part(0..2)?, part(2..4)?, part(4..6)?])
 }
 
 #[cfg(windows)]

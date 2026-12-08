@@ -3,11 +3,15 @@ use pptx_engine::animation::{
     self, AnimClass, AnimDirection, AnimEffectKind as Effect, AnimTrigger, MediaKind,
     SlideAnimation,
 };
-use pptx_engine::types::{ElementType, MediaKind as PictureMediaKind, SlideElement};
+use pptx_engine::types::{MediaKind as PictureMediaKind, SlideElement};
 use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
 
-use super::registry::{OpContext, field, op_name, record, resolve_element, resolve_slide, string};
+use super::registry::{
+    OpContext, element_type_name, ensure_op, field, ipc_obj, is_nonneg_int, map_str, nonneg_int,
+    nonnull_field, num, num_v, obj, op_name, opt_field, present, push_opt, record, resolve_element,
+    resolve_slide, string, text,
+};
 
 const EFFECTS: &[(&str, Effect)] = &[
     ("appear", Effect::Appear),
@@ -38,7 +42,7 @@ const EFFECTS: &[(&str, Effect)] = &[
 fn names() -> String {
     EFFECTS
         .iter()
-        .map(|(name, _)| *name)
+        .map(|(n, _)| *n)
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -46,8 +50,8 @@ fn effect_name(effect: Effect) -> &'static str {
     EFFECTS
         .iter()
         .find(|(_, e)| *e == effect)
-        .map(|(name, _)| *name)
-        .expect("all animation effects have names")
+        .expect("named effect")
+        .0
 }
 fn folded(s: &str) -> String {
     s.to_lowercase()
@@ -55,88 +59,74 @@ fn folded(s: &str) -> String {
         .filter(char::is_ascii_lowercase)
         .collect()
 }
-fn number(value: Option<&IpcValue>) -> Option<f64> {
-    match value {
-        Some(IpcValue::Number(n)) => Some(*n),
-        _ => None,
+fn anim_class_name(class: AnimClass) -> &'static str {
+    match class {
+        AnimClass::Entrance => "entrance",
+        AnimClass::Emphasis => "emphasis",
+        AnimClass::Exit => "exit",
+        AnimClass::Path => "path",
+        AnimClass::Media => "media",
     }
-}
-fn missing(value: Option<&IpcValue>) -> bool {
-    matches!(value, None | Some(IpcValue::Undefined))
 }
 
 fn sequence(op: &IpcValue, key: &str, required: bool) -> Result<Option<usize>, String> {
     let value = field(op, key);
-    if missing(value) {
-        return if required {
-            Err(format!(
-                "op \"{}\" needs \"{key}\": a 0-based timeline position.",
-                op_name(op)
-            ))
-        } else {
-            Ok(None)
-        };
+    if !present(value) {
+        ensure_op!(
+            !required,
+            "op \"{}\" needs \"{key}\": a 0-based timeline position.",
+            op_name(op)
+        );
+        return Ok(None);
     }
-    match number(value) {
-        Some(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => Ok(Some(n as usize)),
-        _ => Err(format!(
+    nonneg_int(value).map(Some).ok_or_else(|| {
+        format!(
             "op \"{}\": \"{key}\" must be a 0-based integer timeline position.",
             op_name(op)
-        )),
-    }
+        )
+    })
 }
 
 fn milliseconds(op: &IpcValue, key: &str, fallback: f64) -> Result<JsNum, String> {
-    let named = format!("{key}Ms");
-    let value = field(op, &named)
-        .filter(|v| !matches!(v, IpcValue::Null | IpcValue::Undefined))
-        .or_else(|| field(op, key));
-    if missing(value) {
+    let value = nonnull_field(op, &format!("{key}Ms")).or_else(|| field(op, key));
+    if !present(value) {
         return Ok(JsNum(fallback));
     }
-    match number(value) {
-        Some(n) if n.is_finite() && n >= 0.0 => Ok(JsNum(jscompat::math_round(n))),
-        _ => Err(format!(
-            "op \"{}\": \"{key}\" must be >= 0 milliseconds.",
-            op_name(op)
-        )),
-    }
+    num(value)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| JsNum(jscompat::math_round(n)))
+        .ok_or_else(|| {
+            format!(
+                "op \"{}\": \"{key}\" must be >= 0 milliseconds.",
+                op_name(op)
+            )
+        })
 }
 
 fn parse_effect(op: &IpcValue) -> Result<Option<Effect>, String> {
-    let value = field(op, "effect");
-    if missing(value) {
+    let Some(value) = opt_field(op, "effect") else {
         return Ok(None);
-    }
-    let Some(s) = value.and_then(string) else {
-        return Err(format!(
+    };
+    let s = string(value).ok_or_else(|| {
+        format!(
             "op \"{}\": \"effect\" must be one of [{}].",
             op_name(op),
             names()
-        ));
-    };
+        )
+    })?;
     let lower = folded(s);
     let direct = EFFECTS
         .iter()
         .find(|(name, _)| *name == s || name.to_lowercase() == lower)
         .map(|(_, e)| *e);
-    let alias = match lower.as_str() {
-        "fly" | "flyin" | "float" | "floatin" => Some(Effect::FlyIn),
-        "fadein" => Some(Effect::Fade),
-        "wipein" => Some(Effect::Wipe),
-        "split" => Some(Effect::SplitIn),
-        "flip" => Some(Effect::FlipIn),
-        "zoomin" => Some(Effect::Zoom),
-        "fadeout" => Some(Effect::FadeOut),
-        "flyout" => Some(Effect::FlyOut),
-        "wipeout" => Some(Effect::WipeOut),
-        "zoomout" => Some(Effect::ZoomOut),
-        "path" | "motion" => Some(Effect::MotionPath),
-        "play" => Some(Effect::MediaPlay),
-        "pause" => Some(Effect::MediaPause),
-        "stop" => Some(Effect::MediaStop),
-        _ => None,
-    };
+    let alias = map_str!(lower.as_str(),
+        "fly" | "flyin" | "float" | "floatin" => Effect::FlyIn, "fadein" => Effect::Fade,
+        "wipein" => Effect::Wipe, "split" => Effect::SplitIn, "flip" => Effect::FlipIn,
+        "zoomin" => Effect::Zoom, "fadeout" => Effect::FadeOut, "flyout" => Effect::FlyOut,
+        "wipeout" => Effect::WipeOut, "zoomout" => Effect::ZoomOut,
+        "path" | "motion" => Effect::MotionPath, "play" => Effect::MediaPlay,
+        "pause" => Effect::MediaPause, "stop" => Effect::MediaStop,
+    );
     direct.or(alias).map(Some).ok_or_else(|| {
         format!(
             "op \"{}\": unknown effect {}. Use one of [{}].",
@@ -148,46 +138,40 @@ fn parse_effect(op: &IpcValue) -> Result<Option<Effect>, String> {
 }
 
 fn preset(op: &IpcValue, spid: f64) -> Result<Option<(String, String)>, String> {
-    let value = field(op, "presetXml");
-    if missing(value) {
+    let Some(value) = opt_field(op, "presetXml") else {
         return Ok(None);
-    }
-    let xml = value.and_then(string).unwrap_or("").trim();
+    };
+    let xml = string(value).unwrap_or("").trim();
     let name = op_name(op);
-    if !js_regex!(r"^<p:par\b[\s\S]*</p:par>$").test(xml) {
-        return Err(format!(
-            "op \"{name}\": \"presetXml\" must be one effect <p:par>…</p:par> block as PowerPoint writes it inside the main sequence."
-        ));
-    }
+    ensure_op!(
+        js_regex!(r"^<p:par\b[\s\S]*</p:par>$").test(xml),
+        "op \"{name}\": \"presetXml\" must be one effect <p:par>…</p:par> block as PowerPoint writes it inside the main sequence."
+    );
     let class = js_regex!(r#"<p:cTn\b[^>]*\bpresetClass="([^"]*)""#)
         .exec(xml)
         .and_then(|m| m.get(1).map(str::to_owned));
-    if class.as_deref().is_none_or(str::is_empty)
-        || !js_regex!(r#"<p:cTn\b[^>]*\bpresetID="\d+""#).test(xml)
-    {
-        return Err(format!(
-            "op \"{name}\": \"presetXml\" needs a <p:cTn> with presetID and presetClass attributes."
-        ));
-    }
+    ensure_op!(
+        class.as_deref().is_some_and(|c| !c.is_empty())
+            && js_regex!(r#"<p:cTn\b[^>]*\bpresetID="\d+""#).test(xml),
+        "op \"{name}\": \"presetXml\" needs a <p:cTn> with presetID and presetClass attributes."
+    );
     let ids: Vec<f64> = js_regex!(r#"<p:spTgt\s[^>]*\bspid="(\d+)""#, "g")
         .find_iter(xml)
         .filter_map(|m| m.get(1).and_then(|s| s.parse().ok()))
         .collect();
-    if ids.is_empty() || ids.iter().any(|id| *id != spid) {
-        let found = ids
-            .iter()
-            .map(|n| n.to_string())
+    ensure_op!(
+        !ids.is_empty() && ids.iter().all(|id| *id == spid),
+        "op \"{name}\": every <p:spTgt spid> in \"presetXml\" must be {spid} (the target element's shape id); found [{}].",
+        ids.iter()
+            .map(f64::to_string)
             .collect::<Vec<_>>()
-            .join(", ");
-        return Err(format!(
-            "op \"{name}\": every <p:spTgt spid> in \"presetXml\" must be {spid} (the target element's shape id); found [{found}]."
-        ));
-    }
-    let opens = js_regex!(r"<p:par\b", "g").find_iter(xml).count();
-    let closes = js_regex!(r"</p:par>", "g").find_iter(xml).count();
-    if opens != closes {
-        return Err(format!("op \"{name}\": \"presetXml\" is not balanced."));
-    }
+            .join(", ")
+    );
+    ensure_op!(
+        js_regex!(r"<p:par\b", "g").find_iter(xml).count()
+            == js_regex!(r"</p:par>", "g").find_iter(xml).count(),
+        "op \"{name}\": \"presetXml\" is not balanced."
+    );
     Ok(Some((xml.to_owned(), class.unwrap_or_default())))
 }
 
@@ -213,26 +197,13 @@ fn build(op: &IpcValue, el: &SlideElement) -> Result<SlideAnimation, String> {
             }
         },
     };
-    if let Some(value) = field(op, "kind").filter(|v| !matches!(v, IpcValue::Undefined)) {
+    if let Some(value) = opt_field(op, "kind") {
         let want = string(value).unwrap_or("");
-        let class = animation::anim_class_of(effect);
-        let have = match class {
-            AnimClass::Entrance => "entrance",
-            AnimClass::Emphasis => "emphasis",
-            AnimClass::Exit => "exit",
-            AnimClass::Path => "path",
-            AnimClass::Media => "media",
-        };
+        let have = anim_class_name(animation::anim_class_of(effect));
         if want != have && !(want == "motion" && have == "path") {
             let matching = EFFECTS
                 .iter()
-                .filter(|(_, e)| match animation::anim_class_of(*e) {
-                    AnimClass::Entrance => want == "entrance",
-                    AnimClass::Emphasis => want == "emphasis",
-                    AnimClass::Exit => want == "exit",
-                    AnimClass::Path => want == "path",
-                    AnimClass::Media => want == "media",
-                })
+                .filter(|(_, e)| anim_class_name(animation::anim_class_of(*e)) == want)
                 .map(|(n, _)| *n)
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -247,23 +218,15 @@ fn build(op: &IpcValue, el: &SlideElement) -> Result<SlideAnimation, String> {
             ));
         }
     }
-    let trigger = match field(op, "trigger") {
-        None | Some(IpcValue::Undefined) => AnimTrigger::OnClick,
-        Some(IpcValue::String(s)) => match folded(s).as_str() {
-            "onclick" | "click" => AnimTrigger::OnClick,
-            "withprev" | "withprevious" | "with" => AnimTrigger::WithPrev,
-            "afterprev" | "afterprevious" | "after" => AnimTrigger::AfterPrev,
-            _ => {
-                return Err(format!(
-                    "op \"{name}\": \"trigger\" must be one of [onClick, withPrev, afterPrev] (default onClick)."
-                ));
-            }
-        },
-        _ => {
-            return Err(format!(
-                "op \"{name}\": \"trigger\" must be one of [onClick, withPrev, afterPrev] (default onClick)."
-            ));
-        }
+    let trigger = match opt_field(op, "trigger") {
+        None => AnimTrigger::OnClick,
+        Some(v) => string(v)
+            .and_then(|s| map_str!(folded(s).as_str(),
+                "onclick" | "click" => AnimTrigger::OnClick,
+                "withprev" | "withprevious" | "with" => AnimTrigger::WithPrev,
+                "afterprev" | "afterprevious" | "after" => AnimTrigger::AfterPrev,
+            ))
+            .ok_or_else(|| format!("op \"{name}\": \"trigger\" must be one of [onClick, withPrev, afterPrev] (default onClick)."))?,
     };
     let default = match effect {
         Effect::Appear
@@ -286,70 +249,48 @@ fn build(op: &IpcValue, el: &SlideElement) -> Result<SlideAnimation, String> {
                 })
             }
             _ => {
-                let kind = pptx_engine::with_element!(el, e => match e.r#type.as_ref() {
-                    Some(ElementType::Text) => "text", Some(ElementType::Shape) => "shape",
-                    Some(ElementType::Picture) => "picture", Some(ElementType::Group) => "group",
-                    Some(ElementType::Table) => "table", Some(ElementType::Chart) => "chart",
-                    Some(ElementType::Passthrough) => "passthrough", None => "undefined",
-                });
                 return Err(format!(
-                    "op \"{name}\": \"{}\" only applies to a video or audio element; \"{id}\" is a {kind}.",
-                    effect_name(effect)
+                    "op \"{name}\": \"{}\" only applies to a video or audio element; \"{id}\" is a {}.",
+                    effect_name(effect),
+                    element_type_name(el.element_type())
                 ));
             }
         }
     } else {
         None
     };
-    let direction = match field(op, "direction") {
-        None | Some(IpcValue::Undefined) => None,
-        value => {
-            let d = match value.and_then(string) {
-                Some("top") => AnimDirection::Top,
-                Some("bottom") => AnimDirection::Bottom,
-                Some("left") => AnimDirection::Left,
-                Some("right") => AnimDirection::Right,
-                _ => {
-                    return Err(format!(
-                        "op \"{name}\": \"direction\" must be one of [top, bottom, left, right]."
-                    ));
-                }
-            };
-            if !matches!(
-                effect,
-                Effect::FlyIn | Effect::FlyOut | Effect::Wipe | Effect::WipeOut
-            ) {
-                return Err(format!(
-                    "op \"{name}\": \"direction\" only applies to flyIn/flyOut/wipe/wipeOut, not {}.",
-                    effect_name(effect)
-                ));
-            }
-            Some(d)
-        }
-    };
-    let paragraph = match field(op, "paragraph") {
-        None | Some(IpcValue::Undefined) => None,
-        v => match number(v) {
-            Some(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => Some(JsNum(n)),
-            _ => {
-                return Err(format!(
-                    "op \"{name}\": \"paragraph\" must be a 0-based paragraph index."
-                ));
-            }
-        },
-    };
-    let motion_path = match field(op, "motionPath") {
-        None | Some(IpcValue::Undefined) => None,
-        value => {
-            let path = value.and_then(string).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| format!("op \"{name}\": \"motionPath\" must be an SVG-like path (M/L/C/Z, coordinates 0..1 of the slide)."))?;
-            if effect != Effect::MotionPath {
-                return Err(format!(
-                    "op \"{name}\": \"motionPath\" only applies to effect \"motionPath\"."
-                ));
-            }
-            Some(path.to_owned())
-        }
-    };
+    let direction = opt_field(op, "direction")
+        .map(|value| {
+            let d = string(value)
+                .and_then(|s| map_str!(s, "top" => AnimDirection::Top, "bottom" => AnimDirection::Bottom, "left" => AnimDirection::Left, "right" => AnimDirection::Right))
+                .ok_or_else(|| format!("op \"{name}\": \"direction\" must be one of [top, bottom, left, right]."))?;
+            ensure_op!(
+                matches!(effect, Effect::FlyIn | Effect::FlyOut | Effect::Wipe | Effect::WipeOut),
+                "op \"{name}\": \"direction\" only applies to flyIn/flyOut/wipe/wipeOut, not {}.",
+                effect_name(effect)
+            );
+            Ok::<_, String>(d)
+        })
+        .transpose()?;
+    let paragraph = opt_field(op, "paragraph")
+        .map(|v| {
+            num(Some(v))
+                .filter(|n| is_nonneg_int(*n))
+                .map(JsNum)
+                .ok_or_else(|| {
+                    format!("op \"{name}\": \"paragraph\" must be a 0-based paragraph index.")
+                })
+        })
+        .transpose()?;
+    let motion_path = opt_field(op, "motionPath")
+        .map(|value| {
+            let path = string(value).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                format!("op \"{name}\": \"motionPath\" must be an SVG-like path (M/L/C/Z, coordinates 0..1 of the slide).")
+            })?;
+            ensure_op!(effect == Effect::MotionPath, "op \"{name}\": \"motionPath\" only applies to effect \"motionPath\".");
+            Ok::<_, String>(path.to_owned())
+        })
+        .transpose()?;
     Ok(SlideAnimation {
         spid,
         effect,
@@ -372,95 +313,40 @@ fn range(anims: &[SlideAnimation]) -> String {
         format!("0-{}", anims.len() - 1)
     }
 }
-fn result_fields(seq: usize, count: usize) -> IpcValue {
-    IpcValue::Object(vec![
-        ("seq".into(), IpcValue::Number(seq as f64)),
-        ("count".into(), IpcValue::Number(count as f64)),
-    ])
-}
-fn removed_fields(removed: usize, count: usize) -> IpcValue {
-    IpcValue::Object(vec![
-        ("removed".into(), IpcValue::Number(removed as f64)),
-        ("count".into(), IpcValue::Number(count as f64)),
-    ])
+fn count_fields(key: &str, value: usize, count: usize) -> IpcValue {
+    ipc_obj! { key => num_v(value as f64), "count" => num_v(count as f64) }
 }
 fn animation_value(a: &SlideAnimation) -> IpcValue {
     let mut v = vec![
-        ("spid".into(), IpcValue::Number(a.spid.0)),
+        ("spid", num_v(a.spid.0)),
+        ("effect", text(effect_name(a.effect))),
         (
-            "effect".into(),
-            IpcValue::String(effect_name(a.effect).into()),
+            "trigger",
+            text(match a.trigger {
+                AnimTrigger::OnClick => "onClick",
+                AnimTrigger::WithPrev => "withPrev",
+                AnimTrigger::AfterPrev => "afterPrev",
+            }),
         ),
-        (
-            "trigger".into(),
-            IpcValue::String(
-                match a.trigger {
-                    AnimTrigger::OnClick => "onClick",
-                    AnimTrigger::WithPrev => "withPrev",
-                    AnimTrigger::AfterPrev => "afterPrev",
-                }
-                .into(),
-            ),
-        ),
-        ("durationMs".into(), IpcValue::Number(a.duration_ms.0)),
-        ("delayMs".into(), IpcValue::Number(a.delay_ms.0)),
+        ("durationMs", num_v(a.duration_ms.0)),
+        ("delayMs", num_v(a.delay_ms.0)),
     ];
-    if let Some(d) = a.direction {
-        v.push((
-            "direction".into(),
-            IpcValue::String(
-                match d {
-                    AnimDirection::Top => "top",
-                    AnimDirection::Bottom => "bottom",
-                    AnimDirection::Left => "left",
-                    AnimDirection::Right => "right",
-                }
-                .into(),
-            ),
-        ));
-    }
-    if let Some(xml) = &a.preset_xml {
-        v.push(("presetXml".into(), IpcValue::String(xml.clone())));
-    }
-    if let Some(p) = &a.preset {
-        v.push((
-            "preset".into(),
-            IpcValue::Object(vec![
-                ("id".into(), IpcValue::Number(p.id.0)),
-                ("cls".into(), IpcValue::String(p.cls.clone())),
-                ("sub".into(), IpcValue::Number(p.sub.0)),
-            ]),
-        ));
-    }
-    if let Some(p) = a.paragraph {
-        v.push(("paragraph".into(), IpcValue::Number(p.0)));
-    }
-    if let Some(p) = &a.motion_path {
-        v.push(("motionPath".into(), IpcValue::String(p.clone())));
-    }
-    if let Some(k) = a.media_kind {
-        v.push((
-            "mediaKind".into(),
-            IpcValue::String(
-                match k {
-                    MediaKind::Video => "video",
-                    MediaKind::Audio => "audio",
-                }
-                .into(),
-            ),
-        ));
-    }
-    IpcValue::Object(v)
+    push_opt!(v,
+        "direction" => a.direction.map(|d| text(match d { AnimDirection::Top => "top", AnimDirection::Bottom => "bottom", AnimDirection::Left => "left", AnimDirection::Right => "right" })),
+        "presetXml" => a.preset_xml.as_deref().map(text),
+        "preset" => a.preset.as_ref().map(|p| ipc_obj! { "id" => num_v(p.id.0), "cls" => text(&p.cls), "sub" => num_v(p.sub.0) }),
+        "paragraph" => a.paragraph.map(|p| num_v(p.0)),
+        "motionPath" => a.motion_path.as_deref().map(text),
+        "mediaKind" => a.media_kind.map(|k| text(match k { MediaKind::Video => "video", MediaKind::Audio => "audio" })),
+    );
+    obj(v)
 }
 
 pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<(), String>> {
     Some(match op_name(op) {
         "addAnimation" => (|| {
             let (target, index) = resolve_element(ctx, op, false)?;
-            build(
-                op,
-                &ctx.slide(&target).elements.as_deref().unwrap_or(&[])[index],
-            )?;
+            build(op, ctx.element(&target, index))?;
             sequence(op, "after", false)?;
             Ok(())
         })(),
@@ -483,61 +369,86 @@ pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<
 }
 
 pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<TxnRecord, String>> {
-    Some((|| {
+    matches!(op_name(op), "addAnimation" | "removeAnimation" | "reorderAnimation").then(|| {
         let mut result = record(op);
         match op_name(op) {
             "addAnimation" => {
                 let (target, index) = resolve_element(ctx, op, false)?;
-                let anim = build(op, &ctx.slide(&target).elements.as_deref().unwrap_or(&[])[index])?;
+                let anim = build(op, ctx.element(&target, index))?;
                 let mut anims = animation::get_slide_animations(ctx.slide(&target));
                 let after = sequence(op, "after", false)?;
-                if after.is_some_and(|n| n >= anims.len()) { return Err(format!("op \"addAnimation\": \"after\" {} is past the timeline ({}); omit it to append.", after.unwrap_or_default(), range(&anims))); }
+                if let Some(n) = after {
+                    ensure_op!(
+                        n < anims.len(),
+                        "op \"addAnimation\": \"after\" {n} is past the timeline ({}); omit it to append.",
+                        range(&anims)
+                    );
+                }
                 let seq = after.map_or(anims.len(), |n| n + 1);
                 anims.insert(seq, anim);
                 animation::set_slide_animations(ctx.slide_mut(&target), &anims)?;
-                result.after = result_fields(seq, anims.len());
+                result.after = count_fields("seq", seq, anims.len());
             }
             "removeAnimation" => {
                 let seq = sequence(op, "seq", false)?;
-                let (target, spid) = if seq.is_some() { (resolve_slide(ctx, op, false)?, None) } else { let (target, index) = resolve_element(ctx, op, false)?; let spid = animation::element_spid(&ctx.slide(&target).elements.as_deref().unwrap_or(&[])[index]); (target, spid) };
+                let (target, spid) = if seq.is_some() {
+                    (resolve_slide(ctx, op, false)?, None)
+                } else {
+                    let (target, index) = resolve_element(ctx, op, false)?;
+                    let spid = animation::element_spid(ctx.element(&target, index));
+                    (target, spid)
+                };
                 let mut anims = animation::get_slide_animations(ctx.slide(&target));
                 if let Some(seq) = seq {
-                    if seq >= anims.len() { return Err(format!("op \"removeAnimation\": no animation at seq {seq}; the timeline is {}.", range(&anims))); }
+                    ensure_op!(
+                        seq < anims.len(),
+                        "op \"removeAnimation\": no animation at seq {seq}; the timeline is {}.",
+                        range(&anims)
+                    );
                     result.before = animation_value(&anims.remove(seq));
                     animation::set_slide_animations(ctx.slide_mut(&target), &anims)?;
-                    result.after = removed_fields(1, anims.len());
+                    result.after = count_fields("removed", 1, anims.len());
                 } else {
                     let old = anims.len();
                     anims.retain(|a| Some(a.spid) != spid);
-                    if old != anims.len() { animation::set_slide_animations(ctx.slide_mut(&target), &anims)?; }
-                    result.after = removed_fields(old - anims.len(), anims.len());
+                    if old != anims.len() {
+                        animation::set_slide_animations(ctx.slide_mut(&target), &anims)?;
+                    }
+                    result.after = count_fields("removed", old - anims.len(), anims.len());
                 }
             }
             "reorderAnimation" => {
                 let target = resolve_slide(ctx, op, false)?;
-                let seq = sequence(op, "seq", true)?.unwrap_or_default();
-                let to = sequence(op, "to", true)?.unwrap_or_default();
+                let (seq, to) = (sequence(op, "seq", true)?.unwrap_or_default(), sequence(op, "to", true)?.unwrap_or_default());
                 let mut anims = animation::get_slide_animations(ctx.slide(&target));
-                if seq >= anims.len() || to >= anims.len() { return Err(format!("op \"reorderAnimation\": seq/to must be inside the timeline ({}).", range(&anims))); }
-                if seq != to { let item = anims.remove(seq); anims.insert(to, item); animation::set_slide_animations(ctx.slide_mut(&target), &anims)?; }
-                result.after = result_fields(to, anims.len());
+                ensure_op!(
+                    seq < anims.len() && to < anims.len(),
+                    "op \"reorderAnimation\": seq/to must be inside the timeline ({}).",
+                    range(&anims)
+                );
+                if seq != to {
+                    let item = anims.remove(seq);
+                    anims.insert(to, item);
+                    animation::set_slide_animations(ctx.slide_mut(&target), &anims)?;
+                }
+                result.after = count_fields("seq", to, anims.len());
             }
-            _ => return Ok(None),
+            _ => unreachable!(),
         }
-        Ok(Some(result))
-    })().and_then(|r| r.ok_or_else(|| "unknown animation operation".to_owned())))
-        .filter(|_| matches!(op_name(op), "addAnimation" | "removeAnimation" | "reorderAnimation"))
+        Ok(result)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::registry::test_util::{deck, target};
     use super::*;
     use pptx_engine::types::Slide;
 
     fn op(fields: Vec<(&str, IpcValue)>) -> IpcValue {
-        let mut entries = vec![("op".to_owned(), IpcValue::String("addAnimation".into()))];
-        entries.extend(fields.into_iter().map(|(k, v)| (k.to_owned(), v)));
-        IpcValue::Object(entries)
+        let mut entries = vec![("op", text("addAnimation"))];
+        entries.extend(fields);
+        obj(entries)
     }
 
     fn element(kind: &str, media: &str) -> SlideElement {
@@ -551,9 +462,9 @@ mod tests {
     fn animation_roundtrips_through_slide_timing() {
         let shape = element("shape", "");
         let input = op(vec![
-            ("effect", IpcValue::String("fly-in".into())),
-            ("durationMs", IpcValue::Number(499.5)),
-            ("direction", IpcValue::String("left".into())),
+            ("effect", text("fly-in")),
+            ("durationMs", num_v(499.5)),
+            ("direction", text("left")),
         ]);
         let anim = build(&input, &shape).unwrap();
         assert_eq!(anim.effect, Effect::FlyIn);
@@ -570,7 +481,7 @@ mod tests {
     #[test]
     fn media_and_preset_targets_are_checked() {
         let shape = element("shape", "");
-        let play = op(vec![("effect", IpcValue::String("play".into()))]);
+        let play = op(vec![("effect", text("play"))]);
         assert!(build(&play, &shape).unwrap_err().contains("video or audio"));
         let video = element("picture", r#","media":{"kind":"video"}"#);
         assert_eq!(
@@ -578,72 +489,53 @@ mod tests {
             Some(MediaKind::Video)
         );
         let xml = r#"<p:par><p:cTn presetID="1" presetClass="entr"/><p:spTgt spid="8"/></p:par>"#;
-        let invalid = op(vec![("presetXml", IpcValue::String(xml.into()))]);
-        assert!(build(&invalid, &shape).unwrap_err().contains("must be 7"));
+        assert!(
+            build(&op(vec![("presetXml", text(xml))]), &shape)
+                .unwrap_err()
+                .contains("must be 7")
+        );
     }
 
     #[test]
     fn invalid_time_and_timeline_indices_are_rejected() {
         let shape = element("shape", "");
-        let input = op(vec![
-            ("effect", IpcValue::String("fade".into())),
-            ("delay", IpcValue::Number(f64::NAN)),
-        ]);
+        let input = op(vec![("effect", text("fade")), ("delay", num_v(f64::NAN))]);
         assert!(build(&input, &shape).unwrap_err().contains("delay"));
-        let input = op(vec![("after", IpcValue::Number(1.5))]);
-        assert!(sequence(&input, "after", false).is_err());
+        assert!(sequence(&op(vec![("after", num_v(1.5))]), "after", false).is_err());
     }
 
     #[test]
     fn operations_update_timeline_and_return_removed_animation() {
-        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let mut opened = pptx_engine::deck::open_pptx(&bytes).unwrap();
+        let mut opened = deck();
         opened.deck.slides[0]
             .elements
             .as_mut()
             .unwrap()
             .push(element("shape", ""));
-        let mut ctx = OpContext {
-            opened: &mut opened,
-            parts: Default::default(),
-            touched_parts: Default::default(),
-            withhold: false,
-        };
-        let target = IpcValue::Object(vec![
-            ("slide".into(), IpcValue::Number(0.0)),
-            ("el".into(), IpcValue::String("shape".into())),
-        ]);
-        let add = op(vec![
-            ("target", target.clone()),
-            ("effect", IpcValue::String("fade".into())),
-        ]);
+        let mut ctx = OpContext::new(&mut opened);
+        let tgt = target("shape");
+        let add = op(vec![("target", tgt.clone()), ("effect", text("fade"))]);
         validate(&add, &mut ctx).unwrap().unwrap();
-        let added = apply(&add, &mut ctx).unwrap().unwrap();
-        assert_eq!(added.after, result_fields(0, 1));
-        let add_second = op(vec![
-            ("target", target.clone()),
-            ("effect", IpcValue::String("spin".into())),
-            ("after", IpcValue::Number(0.0)),
+        assert_eq!(
+            apply(&add, &mut ctx).unwrap().unwrap().after,
+            count_fields("seq", 0, 1)
+        );
+        let add2 = op(vec![
+            ("target", tgt.clone()),
+            ("effect", text("spin")),
+            ("after", num_v(0.0)),
         ]);
-        apply(&add_second, &mut ctx).unwrap().unwrap();
-        let reorder = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("reorderAnimation".into())),
-            ("target".into(), target.clone()),
-            ("seq".into(), IpcValue::Number(1.0)),
-            ("to".into(), IpcValue::Number(0.0)),
-        ]);
+        apply(&add2, &mut ctx).unwrap().unwrap();
+        let reorder = ipc_obj! { "op" => text("reorderAnimation"), "target" => tgt.clone(), "seq" => num_v(1.0), "to" => num_v(0.0) };
         apply(&reorder, &mut ctx).unwrap().unwrap();
-        let remove = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("removeAnimation".into())),
-            ("target".into(), target),
-            ("seq".into(), IpcValue::Number(0.0)),
-        ]);
+        let remove =
+            ipc_obj! { "op" => text("removeAnimation"), "target" => tgt, "seq" => num_v(0.0) };
         let removed = apply(&remove, &mut ctx).unwrap().unwrap();
         assert_eq!(
             field(&removed.before, "effect").and_then(string),
             Some("spin")
         );
-        assert_eq!(removed.after, removed_fields(1, 1));
+        assert_eq!(removed.after, count_fields("removed", 1, 1));
         let remaining = animation::get_slide_animations(&ctx.opened.deck.slides[0]);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].effect, Effect::Fade);

@@ -1,5 +1,6 @@
 //! Production PDF structure result store adapter.
 
+use super::job_source::value_to_ipc;
 use jscompat::{JsObject, JsonValue, json_value_from_serde, json_value_to_serde};
 use main_core::packages::pdf_structure::files::SystemEnv;
 use main_core::packages::pdf_structure::keys::TranslationBlockKey;
@@ -37,6 +38,29 @@ fn number(value: Option<&Value>) -> R<f64> {
 fn string(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(str::to_owned)
 }
+fn opt_str(v: &Value, k: &str) -> Option<String> {
+    string(v.get(k))
+}
+fn req_str(v: &Value, k: &str) -> R<String> {
+    text(v.get(k)).map(str::to_owned)
+}
+fn req_num(v: &Value, k: &str) -> R<f64> {
+    number(v.get(k))
+}
+fn opt_bool(v: &Value, k: &str) -> Option<bool> {
+    v.get(k).and_then(Value::as_bool)
+}
+fn opt_json(v: &Value, k: &str) -> Option<JsonValue> {
+    v.get(k).map(json_value_from_serde)
+}
+macro_rules! parse_enum {
+    ($v:expr, $k:expr, $what:expr => $($lit:literal => $val:expr),+ $(,)?) => {
+        match text($v.get($k))? {
+            $($lit => $val,)+
+            _ => return Err(bad($what)),
+        }
+    };
+}
 fn array(value: Option<&Value>) -> R<&Vec<Value>> {
     value
         .and_then(Value::as_array)
@@ -61,134 +85,116 @@ fn kind(value: Option<&Value>) -> R<JobKind> {
     JobKind::parse(text(value)?).ok_or_else(|| bad("a job kind"))
 }
 fn key(value: Option<&Value>) -> R<TranslationBlockKey> {
-    let value = value.ok_or_else(|| bad("a block key"))?;
+    let v = value.ok_or_else(|| bad("a block key"))?;
     Ok(TranslationBlockKey {
-        page_fingerprint: text(value.get("pageFingerprint"))?.to_owned(),
-        text_hash: text(value.get("textHash"))?.to_owned(),
-        occurrence: number(value.get("occurrence"))?,
+        page_fingerprint: req_str(v, "pageFingerprint")?,
+        text_hash: req_str(v, "textHash")?,
+        occurrence: req_num(v, "occurrence")?,
     })
 }
-fn block(value: &Value) -> R<TranslationBlockInput> {
-    let status = match text(value.get("status"))? {
-        "translated" => TranslationBlockStatus::Translated,
-        "failed" => TranslationBlockStatus::Failed,
-        _ => return Err(bad("a block status")),
-    };
+fn block(v: &Value) -> R<TranslationBlockInput> {
+    let status = parse_enum!(v, "status", "a block status" => "translated" => TranslationBlockStatus::Translated, "failed" => TranslationBlockStatus::Failed);
     Ok(TranslationBlockInput {
-        key: key(value.get("key"))?,
+        key: key(v.get("key"))?,
         status,
-        text: string(value.get("text")),
-        runs: value.get("runs").map(json_value_from_serde),
-        reason: string(value.get("reason")),
-        edited: value.get("edited").and_then(Value::as_bool),
-        source_sentence_ends: value.get("sourceSentenceEnds").map(json_value_from_serde),
-        sentence_ends: value.get("sentenceEnds").map(json_value_from_serde),
+        text: opt_str(v, "text"),
+        runs: opt_json(v, "runs"),
+        reason: opt_str(v, "reason"),
+        edited: opt_bool(v, "edited"),
+        source_sentence_ends: opt_json(v, "sourceSentenceEnds"),
+        sentence_ends: opt_json(v, "sentenceEnds"),
     })
 }
-fn job(value: &Value) -> R<JobRecordInput> {
-    let state = match text(value.get("state"))? {
-        "idle" => JobState::Idle,
-        "running" => JobState::Running,
-        "stopped" => JobState::Stopped,
-        "complete" => JobState::Complete,
-        _ => return Err(bad("a job state")),
-    };
-    let mode = value
+fn job(v: &Value) -> R<JobRecordInput> {
+    let state = parse_enum!(v, "state", "a job state" => "idle" => JobState::Idle, "running" => JobState::Running, "stopped" => JobState::Stopped, "complete" => JobState::Complete);
+    let mode = v
         .get("mode")
-        .map(|v| TranslationMode::parse(text(Some(v))?).ok_or_else(|| bad("a mode")))
+        .map(|m| TranslationMode::parse(text(Some(m))?).ok_or_else(|| bad("a mode")))
         .transpose()?;
-    let progress = value
+    let progress = v
         .get("progress")
-        .map(|v| -> R<JobProgress> {
+        .map(|p| -> R<JobProgress> {
             Ok(JobProgress {
-                done: number(v.get("done"))?,
-                total: number(v.get("total"))?,
+                done: req_num(p, "done")?,
+                total: req_num(p, "total")?,
             })
         })
         .transpose()?;
     Ok(JobRecordInput {
-        kind: kind(value.get("kind"))?,
-        lang: string(value.get("lang")),
-        run_id: string(value.get("runId")),
+        kind: kind(v.get("kind"))?,
+        lang: opt_str(v, "lang"),
+        run_id: opt_str(v, "runId"),
         mode,
         state,
-        last_error: string(value.get("last_error")),
-        resets_at: value.get("resetsAt").and_then(Value::as_f64),
-        outputs: value.get("outputs").map(|v| strings(Some(v))).transpose()?,
+        last_error: opt_str(v, "last_error"),
+        resets_at: v.get("resetsAt").and_then(Value::as_f64),
+        outputs: v.get("outputs").map(|o| strings(Some(o))).transpose()?,
         progress,
     })
 }
-fn passage(value: &Value) -> R<PassageCardInput> {
-    let kind = match text(value.get("kind"))? {
-        "explain" => PassageKind::Explain,
-        "translate" => PassageKind::Translate,
-        _ => return Err(bad("a passage kind")),
-    };
-    let quads = array(value.get("quads"))?
+fn passage(v: &Value) -> R<PassageCardInput> {
+    let kind = parse_enum!(v, "kind", "a passage kind" => "explain" => PassageKind::Explain, "translate" => PassageKind::Translate);
+    let quads = array(v.get("quads"))?
         .iter()
         .map(|q| numbers(Some(q)))
         .collect::<R<Vec<_>>>()?;
     Ok(PassageCardInput {
-        id: text(value.get("id"))?.to_owned(),
+        id: req_str(v, "id")?,
         kind,
-        page: number(value.get("page"))?,
-        page_fingerprint: text(value.get("pageFingerprint"))?.to_owned(),
+        page: req_num(v, "page")?,
+        page_fingerprint: req_str(v, "pageFingerprint")?,
         quads,
-        excerpt: text(value.get("excerpt"))?.to_owned(),
-        passage_hash: text(value.get("passageHash"))?.to_owned(),
-        lang: string(value.get("lang")),
-        text: text(value.get("text"))?.to_owned(),
-        provider: text(value.get("provider"))?.to_owned(),
-        model: text(value.get("model"))?.to_owned(),
-        created_at: number(value.get("createdAt"))?,
-        saved_as_note: value.get("savedAsNote").and_then(Value::as_bool),
+        excerpt: req_str(v, "excerpt")?,
+        passage_hash: req_str(v, "passageHash")?,
+        lang: opt_str(v, "lang"),
+        text: req_str(v, "text")?,
+        provider: req_str(v, "provider")?,
+        model: req_str(v, "model")?,
+        created_at: req_num(v, "createdAt")?,
+        saved_as_note: opt_bool(v, "savedAsNote"),
     })
 }
-fn run(value: &Value) -> R<HighlightRun> {
-    let labels = array(value.get("labels"))?
+fn run(v: &Value) -> R<HighlightRun> {
+    let labels = array(v.get("labels"))?
         .iter()
-        .map(|label| {
+        .map(|l| {
             Ok(HighlightLabel {
-                id: text(label.get("id"))?.to_owned(),
-                name: text(label.get("name"))?.to_owned(),
-                color: numbers(label.get("color"))?
+                id: req_str(l, "id")?,
+                name: req_str(l, "name")?,
+                color: numbers(l.get("color"))?
                     .try_into()
                     .map_err(|_| bad("a color"))?,
             })
         })
         .collect::<R<Vec<_>>>()?;
     Ok(HighlightRun {
-        run_id: text(value.get("runId"))?.to_owned(),
-        preset_id: text(value.get("presetId"))?.to_owned(),
+        run_id: req_str(v, "runId")?,
+        preset_id: req_str(v, "presetId")?,
         labels,
-        pages: numbers(value.get("pages"))?,
-        provider: text(value.get("provider"))?.to_owned(),
-        model: text(value.get("model"))?.to_owned(),
-        created_at: number(value.get("createdAt"))?,
+        pages: numbers(v.get("pages"))?,
+        provider: req_str(v, "provider")?,
+        model: req_str(v, "model")?,
+        created_at: req_num(v, "createdAt")?,
     })
 }
 fn suggestion_state(value: Option<&Value>) -> R<HighlightSuggestionState> {
     HighlightSuggestionState::parse(text(value)?).ok_or_else(|| bad("a suggestion state"))
 }
-fn highlight_block(value: &Value) -> R<HighlightBlockInput> {
-    let status = match text(value.get("status"))? {
-        "done" => HighlightBlockStatus::Done,
-        "failed" => HighlightBlockStatus::Failed,
-        _ => return Err(bad("a highlight status")),
-    };
-    let suggestions = array(value.get("suggestions"))?
+fn highlight_block(v: &Value) -> R<HighlightBlockInput> {
+    let status = parse_enum!(v, "status", "a highlight status" => "done" => HighlightBlockStatus::Done, "failed" => HighlightBlockStatus::Failed);
+    let suggestions = array(v.get("suggestions"))?
         .iter()
         .map(|s| {
             Ok(HighlightSuggestion {
-                id: text(s.get("id"))?.to_owned(),
-                label_id: text(s.get("labelId"))?.to_owned(),
-                quote: text(s.get("quote"))?.to_owned(),
+                id: req_str(s, "id")?,
+                label_id: req_str(s, "labelId")?,
+                quote: req_str(s, "quote")?,
                 state: suggestion_state(s.get("state"))?,
             })
         })
         .collect::<R<Vec<_>>>()?;
     Ok(HighlightBlockInput {
-        key: key(value.get("key"))?,
+        key: key(v.get("key"))?,
         status,
         suggestions,
     })
@@ -219,23 +225,18 @@ fn to_json(value: &IpcValue) -> R<Value> {
         ),
     })
 }
-fn from_json(value: Value) -> IpcValue {
-    match value {
-        Value::Null => IpcValue::Null,
-        Value::Bool(v) => IpcValue::Bool(v),
-        Value::Number(v) => IpcValue::Number(v.as_f64().unwrap_or(f64::NAN)),
-        Value::String(v) => IpcValue::String(v),
-        Value::Array(v) => IpcValue::Array(v.into_iter().map(from_json).collect()),
-        Value::Object(v) => {
-            IpcValue::Object(v.into_iter().map(|(k, v)| (k, from_json(v))).collect())
-        }
-    }
-}
 fn native(value: JsonValue) -> Value {
     json_value_to_serde(&value)
 }
 fn values<V>(map: &jscompat::JsMap<V>, f: impl Fn(&V) -> JsonValue) -> Value {
     Value::Array(map.iter().map(|(_, v)| native(f(v))).collect())
+}
+fn slice_values<V>(items: &[V], f: impl Fn(&V) -> JsonValue) -> Value {
+    Value::Array(items.iter().map(|v| native(f(v))).collect())
+}
+fn void(res: Result<(), CoreError>) -> R<Value> {
+    res.map_err(fail)?;
+    Ok(Value::Null)
 }
 
 pub(super) fn store(user_data: PathBuf, method: StoreMethod, args: Vec<IpcValue>) -> R<IpcValue> {
@@ -250,113 +251,68 @@ pub(super) fn store(user_data: PathBuf, method: StoreMethod, args: Vec<IpcValue>
         ResultStore::new(dir, ResultStoreOptions::default(), Box::new(SystemEnv)).map_err(fail)?;
     let arg = |i| args.get(i);
     let doc = || text(arg(0));
+    let a1 = || text(arg(1));
+    let req = |i, what| arg(i).ok_or_else(|| bad(what));
+    let opt = |i| arg(i).and_then(Value::as_str);
+    let m = |i| mode(&args, i);
     use StoreMethod::*;
     let result = match method {
         ListTranslations => Value::Array(
             store
-                .list_translations(doc()?, mode(&args, 1)?)
+                .list_translations(doc()?, m(1)?)
                 .into_iter()
                 .map(Value::String)
                 .collect(),
         ),
-        ReadTranslation => match store
-            .read_translation(doc()?, text(arg(1))?, mode(&args, 2)?)
-            .map_err(fail)?
-        {
+        ReadTranslation => match store.read_translation(doc()?, a1()?, m(2)?).map_err(fail)? {
             None => Value::Null,
-            Some(t) => {
-                serde_json::json!({"lang": t.lang, "provider": t.provider, "model": t.model, "blocks": values(&t.blocks, |b| b.to_value())})
-            }
+            Some(t) => serde_json::json!({
+                "lang": t.lang, "provider": t.provider, "model": t.model,
+                "blocks": values(&t.blocks, |b| b.to_value())
+            }),
         },
-        UnfinishedJobs => Value::Array(
-            store
-                .unfinished_jobs(doc()?)
-                .iter()
-                .map(|v| native(v.to_value()))
-                .collect(),
-        ),
+        UnfinishedJobs => slice_values(&store.unfinished_jobs(doc()?), |v| v.to_value()),
         ReadAiReadPages => values(&store.read_ai_read_pages(doc()?), |v| v.to_value()),
         WriteAiReadPage => {
-            let meta = arg(3);
             let meta = AiReadMeta {
-                provider: meta.and_then(|m| string(m.get("provider"))),
-                model: meta.and_then(|m| string(m.get("model"))),
+                provider: arg(3).and_then(|v| opt_str(v, "provider")),
+                model: arg(3).and_then(|v| opt_str(v, "model")),
             };
-            store
-                .write_ai_read_page(
-                    doc()?,
-                    text(arg(1))?,
-                    &json_value_from_serde(arg(2).unwrap_or(&Value::Null)),
-                    &meta,
-                )
-                .map_err(fail)?;
-            Value::Null
+            void(store.write_ai_read_page(
+                doc()?,
+                a1()?,
+                &json_value_from_serde(arg(2).unwrap_or(&Value::Null)),
+                &meta,
+            ))?
         }
         WriteTranslationMeta => {
-            let v = arg(2).ok_or_else(|| bad("meta"))?;
+            let v = req(2, "meta")?;
             let meta = TranslationMetaInput {
-                provider: text(v.get("provider"))?.to_owned(),
-                model: text(v.get("model"))?.to_owned(),
+                provider: req_str(v, "provider")?,
+                model: req_str(v, "model")?,
             };
-            store
-                .write_translation_meta(doc()?, text(arg(1))?, &meta, mode(&args, 3)?)
-                .map_err(fail)?;
-            Value::Null
+            void(store.write_translation_meta(doc()?, a1()?, &meta, m(3)?))?
         }
         WriteTranslationBlocks => {
             let blocks = array(arg(2))?.iter().map(block).collect::<R<Vec<_>>>()?;
-            store
-                .write_translation_blocks(doc()?, text(arg(1))?, &blocks, mode(&args, 3)?)
-                .map_err(fail)?;
-            Value::Null
+            void(store.write_translation_blocks(doc()?, a1()?, &blocks, m(3)?))?
         }
-        DeleteTranslation => {
-            store
-                .delete_translation(doc()?, text(arg(1))?, mode(&args, 2)?)
-                .map_err(fail)?;
-            Value::Null
-        }
-        WriteJob => {
-            store
-                .write_job(doc()?, &job(arg(1).ok_or_else(|| bad("a job"))?)?)
-                .map_err(fail)?;
-            Value::Null
-        }
+        DeleteTranslation => void(store.delete_translation(doc()?, a1()?, m(2)?))?,
+        WriteJob => void(store.write_job(doc()?, &job(req(1, "a job")?)?))?,
         HeartbeatJob => Value::Bool(
             store
-                .heartbeat_job(
-                    doc()?,
-                    kind(arg(1))?,
-                    arg(2).and_then(Value::as_str),
-                    mode(&args, 3)?,
-                )
+                .heartbeat_job(doc()?, kind(arg(1))?, opt(2), m(3)?)
                 .map_err(fail)?,
         ),
-        WritePassage => {
-            store
-                .write_passage(doc()?, &passage(arg(1).ok_or_else(|| bad("a card"))?)?)
-                .map_err(fail)?;
-            Value::Null
-        }
-        DeletePassage => {
-            store.delete_passage(doc()?, text(arg(1))?).map_err(fail)?;
-            Value::Null
-        }
-        WriteHighlightRun => {
-            store
-                .write_highlight_run(doc()?, &run(arg(1).ok_or_else(|| bad("a run"))?)?)
-                .map_err(fail)?;
-            Value::Null
-        }
+        WritePassage => void(store.write_passage(doc()?, &passage(req(1, "a card")?)?))?,
+        DeletePassage => void(store.delete_passage(doc()?, a1()?))?,
+        WriteHighlightRun => void(store.write_highlight_run(doc()?, &run(req(1, "a run")?)?))?,
         WriteHighlightBlocks => {
             let blocks = array(arg(2))?
                 .iter()
                 .map(highlight_block)
                 .collect::<R<Vec<_>>>()?;
-            store
-                .write_highlight_blocks(doc()?, text(arg(1))?, &blocks)
-                .map_err(fail)?;
-            Value::Null
+            void(store.write_highlight_blocks(doc()?, a1()?, &blocks))?
         }
         SetHighlightSuggestionStates => {
             let mut states = JsObject::new();
@@ -367,70 +323,42 @@ pub(super) fn store(user_data: PathBuf, method: StoreMethod, args: Vec<IpcValue>
             }
             Value::Bool(
                 store
-                    .set_highlight_suggestion_states(doc()?, text(arg(1))?, &key(arg(2))?, &states)
+                    .set_highlight_suggestion_states(doc()?, a1()?, &key(arg(2))?, &states)
                     .map_err(fail)?,
             )
         }
-        DeleteHighlightRun => {
-            store
-                .delete_highlight_run(doc()?, text(arg(1))?)
-                .map_err(fail)?;
-            Value::Null
-        }
+        DeleteHighlightRun => void(store.delete_highlight_run(doc()?, a1()?))?,
         WriteInsights => {
-            let entry = json_value_from_serde(arg(1).ok_or_else(|| bad("an entry"))?);
-            store.write_insights(doc()?, &entry).map_err(fail)?;
-            Value::Null
+            void(store.write_insights(doc()?, &json_value_from_serde(req(1, "an entry")?)))?
         }
-        WriteEditedTranslationBlock => {
-            store
-                .write_edited_translation_block(
-                    doc()?,
-                    text(arg(1))?,
-                    &key(arg(2))?,
-                    text(arg(3))?,
-                    mode(&args, 4)?,
-                )
-                .map_err(fail)?;
-            Value::Null
-        }
+        WriteEditedTranslationBlock => void(store.write_edited_translation_block(
+            doc()?,
+            a1()?,
+            &key(arg(2))?,
+            text(arg(3))?,
+            m(4)?,
+        ))?,
         DeleteTranslationExceptEdited => Value::from(
             store
-                .delete_translation_except_edited(doc()?, text(arg(1))?, mode(&args, 2)?)
+                .delete_translation_except_edited(doc()?, a1()?, m(2)?)
                 .map_err(fail)?,
         ),
-        ReadPassages => Value::Array(
-            store
-                .read_passages(doc()?)
-                .iter()
-                .map(|v| native(v.to_value()))
-                .collect(),
-        ),
-        ListHighlightRuns => Value::Array(
-            store
-                .list_highlight_runs(doc()?)
-                .iter()
-                .map(|v| native(v.to_value()))
-                .collect(),
-        ),
-        ReadHighlightBlocks => values(&store.read_highlight_blocks(doc()?, text(arg(1))?), |v| {
+        ReadPassages => slice_values(&store.read_passages(doc()?), |v| v.to_value()),
+        ListHighlightRuns => slice_values(&store.list_highlight_runs(doc()?), |v| v.to_value()),
+        ReadHighlightBlocks => values(&store.read_highlight_blocks(doc()?, a1()?), |v| {
             v.to_value()
         }),
         ReadInsights => store
-            .read_insights(doc()?, text(arg(1))?)
+            .read_insights(doc()?, a1()?)
             .map_or(Value::Null, |v| native(v.to_value())),
         CountEditedTranslationBlocks => Value::from(
             store
-                .count_edited_translation_blocks(
-                    doc()?,
-                    arg(1).and_then(Value::as_str),
-                    mode(&args, 2)?,
-                )
+                .count_edited_translation_blocks(doc()?, opt(1), m(2)?)
                 .map_err(fail)?,
         ),
         CountPassages => Value::from(store.count_passages(doc()?)),
         MigrateDocument => {
-            let input = arg(0).ok_or_else(|| bad("input"))?;
+            let input = req(0, "input")?;
             let keep = input
                 .get("keepBlockKeys")
                 .map(|v| {
@@ -441,36 +369,22 @@ pub(super) fn store(user_data: PathBuf, method: StoreMethod, args: Vec<IpcValue>
                 })
                 .transpose()?;
             let input = MigrateInput {
-                old_doc_hash: text(input.get("oldDocHash"))?.to_owned(),
-                new_doc_hash: text(input.get("newDocHash"))?.to_owned(),
+                old_doc_hash: req_str(input, "oldDocHash")?,
+                new_doc_hash: req_str(input, "newDocHash")?,
                 page_fingerprints: strings(input.get("pageFingerprints"))?,
                 keep_block_keys: keep,
             };
             native(store.migrate_document(&input).map_err(fail)?.to_value())
         }
-        DeleteDocument => {
-            store.delete_document(doc()?).map_err(fail)?;
-            Value::Null
-        }
-        ListJobs => Value::Array(
-            store
-                .list_jobs(doc()?)
-                .iter()
-                .map(|v| native(v.to_value()))
-                .collect(),
-        ),
+        DeleteDocument => void(store.delete_document(doc()?))?,
+        ListJobs => slice_values(&store.list_jobs(doc()?), |v| v.to_value()),
         ReadJob => native(
             store
-                .read_job(
-                    doc()?,
-                    kind(arg(1))?,
-                    arg(2).and_then(Value::as_str),
-                    mode(&args, 3)?,
-                )
+                .read_job(doc()?, kind(arg(1))?, opt(2), m(3)?)
                 .to_value(),
         ),
     };
-    Ok(from_json(result))
+    Ok(value_to_ipc(result))
 }
 
 #[cfg(test)]

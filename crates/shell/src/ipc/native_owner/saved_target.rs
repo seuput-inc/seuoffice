@@ -198,23 +198,9 @@ fn with_prepared_saved_target_generations_media(
     ) -> Result<(), String>,
 ) -> Result<(), String> {
     let publication = target.output();
-    let (drive, moved) = match target.path() {
-        NativeSavedPath::Selected(_) => (None, false),
-        NativeSavedPath::DriveMoved(receipt) => (
-            Some(shell_ipc_a::drive::preflight_committed_reopen(receipt)?),
-            true,
-        ),
-        NativeSavedPath::DriveFallback(receipt) => (
-            Some(shell_ipc_a::drive::preflight_committed_reopen(receipt)?),
-            false,
-        ),
-    };
-    let drive_participants = drive
-        .as_ref()
-        .map_or(&[][..], |snapshot| snapshot.participants());
-    let drive_controls = drive
-        .as_ref()
-        .map_or(&[][..], |snapshot| snapshot.controls());
+    let (drive, moved) = super::effects::preflight_saved_path(target.path())?;
+    let drive_participants = drive.as_ref().map_or(&[][..], |s| s.participants());
+    let drive_controls = drive.as_ref().map_or(&[][..], |s| s.controls());
     let mut owners = Vec::with_capacity(
         target.participants().len() + participants.len() + drive_participants.len(),
     );
@@ -229,26 +215,13 @@ fn with_prepared_saved_target_generations_media(
     controls.extend(drive_controls.iter());
     let mut generations = Vec::with_capacity(extra_generations.len() + 2);
     generations.push(target.created());
-    match publication {
-        SavedPublication::Native(value) => {
-            let operation = value.selection().binding().operation();
-            owners.extend_from_slice(value.participants());
-            controls.extend([
-                operation.cancel(),
-                operation.shutdown(),
-                value.cancel(),
-                value.pending(),
-            ]);
-            controls.extend(value.additional().iter());
-            generations.push(operation.authority_generation());
-        }
-        SavedPublication::Renderer(value) => {
-            owners.push(value.destination().clone());
-            owners.extend_from_slice(value.participants());
-            controls.extend([value.cancel(), value.pending()]);
-            controls.extend(value.additional().iter());
-        }
-    }
+    super::effects::collect_publication_fences(
+        publication,
+        Clone::clone,
+        &mut owners,
+        &mut generations,
+        &mut controls,
+    );
     generations.extend_from_slice(extra_generations);
     let mut plan = prepare_many_owner_generations_transition(
         publication.source_owner(),

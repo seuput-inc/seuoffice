@@ -1,5 +1,6 @@
 //! Validated stored AI pages merged into the original tree.
-use super::{V, a, arr, field, num, obj, s, set, string};
+use super::{V, a, arr, field, num, s, set, string};
+use crate::host::d2::pdf::job_source::ipc_obj;
 use shell_contract::BytesKind;
 use shell_ipc_d2::pdf::tools::JobFailure;
 use std::collections::{HashMap, HashSet};
@@ -71,70 +72,61 @@ fn valid_payload(p: &V) -> bool {
                 && a(n, "paragraphs").iter().all(valid_runs)
         })
 }
-fn map_runs(
-    runs: &V,
-    ids: &HashMap<String, String>,
+fn copy_fields(dst: &mut V, src: &V, keys: &[&str]) {
+    for &k in keys {
+        if !matches!(field(src, k), V::Undefined) {
+            set(dst, k, field(src, k).clone());
+        }
+    }
+}
+struct Mapper<'a> {
+    ids: &'a HashMap<String, String>,
     page: i64,
-    referenced: &mut HashSet<String>,
-    count_refs: bool,
-    unlinked: &mut bool,
-) -> V {
-    V::Array(
-        arr(runs)
-            .iter()
-            .map(|r| {
-                let mut out = match s(r, "kind") {
+    referenced: HashSet<String>,
+    failed: bool,
+}
+impl Mapper<'_> {
+    fn runs(&mut self, runs: &V, count_refs: bool) -> V {
+        V::Array(
+            arr(runs)
+                .iter()
+                .map(|r| match s(r, "kind") {
                     "text" => {
-                        let mut v = obj(vec![
-                            ("kind", string("text")),
-                            ("text", field(r, "text").clone()),
-                        ]);
-                        for k in ["bold", "italic", "href"] {
-                            if !matches!(field(r, k), V::Undefined) {
-                                set(&mut v, k, field(r, k).clone());
-                            }
-                        }
+                        let mut v = ipc_obj!("kind" => string("text"), "text" => field(r, "text").clone());
+                        copy_fields(&mut v, r, &["bold", "italic", "href"]);
                         v
                     }
                     "footnoteRef" => {
                         let label = s(r, "id");
-                        let id = if let Some(id) = ids.get(label) {
+                        let id = if let Some(id) = self.ids.get(label) {
                             if count_refs {
-                                referenced.insert(label.into());
+                                self.referenced.insert(label.into());
                             }
                             id.clone()
                         } else {
                             if count_refs {
-                                *unlinked = true;
+                                self.failed = true;
                             }
-                            format!("p{page}.fn-missing-{label}")
+                            format!("p{}.fn-missing-{label}", self.page)
                         };
-                        obj(vec![
-                            ("kind", string("footnoteRef")),
-                            ("id", string(id)),
-                            ("marker", string(label)),
-                        ])
+                        ipc_obj!("kind" => string("footnoteRef"), "id" => string(id), "marker" => string(label))
                     }
-                    "math" => obj(vec![
-                        ("kind", string("math")),
-                        ("latex", field(r, "latex").clone()),
-                    ]),
-                    _ => obj(vec![("kind", string("lineBreak"))]),
-                };
-                let _ = &mut out;
-                out
-            })
-            .collect(),
+                    "math" => ipc_obj!("kind" => string("math"), "latex" => field(r, "latex").clone()),
+                    _ => ipc_obj!("kind" => string("lineBreak")),
+                })
+                .collect(),
+        )
+    }
+}
+fn ai_block(id: String, page: i64, fp: &str, kind: &str) -> V {
+    ipc_obj!(
+        "id" => string(id), "page" => V::Number(page as f64),
+        "pageFingerprint" => string(fp), "source" => string("ai"), "kind" => string(kind),
     )
 }
-fn head(page: i64, fp: &str, n: &mut usize) -> V {
+fn next_block(page: i64, fp: &str, n: &mut usize, kind: &str) -> V {
     *n += 1;
-    obj(vec![
-        ("id", string(format!("p{page}.ai{n}"))),
-        ("page", V::Number(page as f64)),
-        ("pageFingerprint", string(fp)),
-        ("source", string("ai")),
-    ])
+    ai_block(format!("p{page}.ai{n}"), page, fp, kind)
 }
 struct Reading {
     page: i64,
@@ -158,85 +150,40 @@ fn materialize(p: &V, page: i64, fp: &str) -> Reading {
             .or_default()
             .extend(a(n, "paragraphs").iter().cloned());
     }
-    let mut referenced = HashSet::new();
-    let mut failed = false;
+    let mut mapper = Mapper {
+        ids: &ids,
+        page,
+        referenced: HashSet::new(),
+        failed: false,
+    };
     let mut next = 0;
     let mut blocks = Vec::new();
     for b in a(p, "blocks") {
         let kind = s(b, "kind");
-        let mut out = head(page, fp, &mut next);
-        set(
-            &mut out,
-            "kind",
-            string(if kind == "figure" { "image" } else { kind }),
+        let mut out = next_block(
+            page,
+            fp,
+            &mut next,
+            if kind == "figure" { "image" } else { kind },
         );
         match kind {
             "heading" => {
                 set(&mut out, "level", field(b, "level").clone());
                 set(&mut out, "levelSource", string("ai"));
-                set(
-                    &mut out,
-                    "runs",
-                    map_runs(
-                        field(b, "runs"),
-                        &ids,
-                        page,
-                        &mut referenced,
-                        true,
-                        &mut failed,
-                    ),
-                );
+                set(&mut out, "runs", mapper.runs(field(b, "runs"), true));
             }
-            "paragraph" => set(
-                &mut out,
-                "runs",
-                map_runs(
-                    field(b, "runs"),
-                    &ids,
-                    page,
-                    &mut referenced,
-                    true,
-                    &mut failed,
-                ),
-            ),
+            "paragraph" => set(&mut out, "runs", mapper.runs(field(b, "runs"), true)),
             "listItem" => {
-                for k in ["ordered", "level", "marker"] {
-                    if !matches!(field(b, k), V::Undefined) {
-                        set(&mut out, k, field(b, k).clone());
-                    }
-                }
-                set(
-                    &mut out,
-                    "runs",
-                    map_runs(
-                        field(b, "runs"),
-                        &ids,
-                        page,
-                        &mut referenced,
-                        true,
-                        &mut failed,
-                    ),
-                );
+                copy_fields(&mut out, b, &["ordered", "level", "marker"]);
+                set(&mut out, "runs", mapper.runs(field(b, "runs"), true));
             }
             "math" => set(&mut out, "latex", field(b, "latex").clone()),
             "table" | "figure" => {
                 let c = field(b, "caption");
                 if !matches!(c, V::Undefined) {
-                    let mut cap = head(page, fp, &mut next);
-                    set(&mut cap, "kind", string("caption"));
+                    let mut cap = next_block(page, fp, &mut next, "caption");
                     set(&mut cap, "position", field(c, "position").clone());
-                    set(
-                        &mut cap,
-                        "runs",
-                        map_runs(
-                            field(c, "runs"),
-                            &ids,
-                            page,
-                            &mut referenced,
-                            true,
-                            &mut failed,
-                        ),
-                    );
+                    set(&mut cap, "runs", mapper.runs(field(c, "runs"), true));
                     set(&mut out, "caption", cap);
                 }
                 if kind == "figure" {
@@ -250,34 +197,27 @@ fn materialize(p: &V, page: i64, fp: &str) -> Reading {
                     let table = field(b, "table");
                     let mut cells = Vec::new();
                     for c in a(table, "cells") {
-                        let mut cell = obj(vec![]);
-                        for k in ["row", "col", "rowSpan", "colSpan", "header"] {
-                            if !matches!(field(c, k), V::Undefined) {
-                                set(&mut cell, k, field(c, k).clone());
-                            }
-                        }
-                        set(
+                        let mut cell = ipc_obj!();
+                        copy_fields(
                             &mut cell,
-                            "paragraphs",
-                            V::Array(
-                                a(c, "paragraphs")
-                                    .iter()
-                                    .map(|p| {
-                                        map_runs(p, &ids, page, &mut referenced, true, &mut failed)
-                                    })
-                                    .collect(),
-                            ),
+                            c,
+                            &["row", "col", "rowSpan", "colSpan", "header"],
                         );
+                        let paras = a(c, "paragraphs")
+                            .iter()
+                            .map(|p| mapper.runs(p, true))
+                            .collect();
+                        set(&mut cell, "paragraphs", V::Array(paras));
                         cells.push(cell);
                     }
                     set(
                         &mut out,
                         "table",
-                        obj(vec![
-                            ("rowCount", field(table, "rowCount").clone()),
-                            ("colCount", field(table, "colCount").clone()),
-                            ("cells", V::Array(cells)),
-                        ]),
+                        ipc_obj!(
+                            "rowCount" => field(table, "rowCount").clone(),
+                            "colCount" => field(table, "colCount").clone(),
+                            "cells" => V::Array(cells),
+                        ),
                     );
                 }
             }
@@ -290,37 +230,25 @@ fn materialize(p: &V, page: i64, fp: &str) -> Reading {
         let id = &ids[&label];
         let mut bs = Vec::new();
         for (i, p) in paragraphs[&label].iter().enumerate() {
-            let mut block = obj(vec![
-                ("id", string(format!("{id}.{}", i + 1))),
-                ("page", V::Number(page as f64)),
-                ("pageFingerprint", string(fp)),
-                ("source", string("ai")),
-                ("kind", string("paragraph")),
-            ]);
-            set(
-                &mut block,
-                "runs",
-                map_runs(p, &ids, page, &mut referenced, false, &mut failed),
-            );
+            let mut block = ai_block(format!("{id}.{}", i + 1), page, fp, "paragraph");
+            set(&mut block, "runs", mapper.runs(p, false));
             bs.push(block);
         }
-        if !referenced.contains(&label) {
-            failed = true;
+        if !mapper.referenced.contains(&label) {
+            mapper.failed = true;
         }
-        notes.push(obj(vec![
-            ("id", string(id)),
-            ("marker", string(&label)),
-            ("page", V::Number(page as f64)),
-            ("pageFingerprint", string(fp)),
-            ("blocks", V::Array(bs)),
-        ]));
+        notes.push(ipc_obj!(
+            "id" => string(id), "marker" => string(&label),
+            "page" => V::Number(page as f64), "pageFingerprint" => string(fp),
+            "blocks" => V::Array(bs),
+        ));
     }
     Reading {
         page,
         fp: fp.into(),
         blocks,
         notes,
-        failed,
+        failed: mapper.failed,
     }
 }
 fn refs(runs: &[V], out: &mut HashSet<String>) {
@@ -419,13 +347,7 @@ pub(super) fn merge(mut tree: V, entries: &V) -> Result<V, JobFailure> {
                     && order.get(&num(field(b, "page"))).is_some_and(|i| *i > rank)
             })
             .unwrap_or(blocks.len());
-        let boundary = obj(vec![
-            ("id", string(format!("p{}.ai0", r.page))),
-            ("page", V::Number(r.page as f64)),
-            ("pageFingerprint", string(&r.fp)),
-            ("source", string("ai")),
-            ("kind", string("pageBreak")),
-        ]);
+        let boundary = ai_block(format!("p{}.ai0", r.page), r.page, &r.fp, "pageBreak");
         let mut inserted = vec![boundary];
         inserted.extend(r.blocks.clone());
         blocks.splice(at..at, inserted);
@@ -489,47 +411,19 @@ mod tests {
 
     #[test]
     fn replaces_matching_page_and_marks_missing_footnotes() {
-        let run = obj(vec![("kind", string("footnoteRef")), ("id", string("*"))]);
-        let payload = obj(vec![
-            ("version", V::Number(1.0)),
-            (
-                "blocks",
-                V::Array(vec![obj(vec![
-                    ("kind", string("paragraph")),
-                    ("runs", V::Array(vec![run])),
-                ])]),
-            ),
-            ("footnotes", V::Array(vec![])),
-            ("droppedRepetitions", V::Number(0.0)),
-            ("reasked", V::Bool(false)),
-        ]);
-        let entry = obj(vec![
-            ("pageFingerprint", string("fp")),
-            ("payload", payload),
-        ]);
-        let tree = obj(vec![
-            ("variant", string("original")),
-            (
-                "pages",
-                V::Array(vec![obj(vec![
-                    ("page", V::Number(1.0)),
-                    ("fingerprint", string("fp")),
-                    ("status", string("text")),
-                ])]),
-            ),
-            (
-                "blocks",
-                V::Array(vec![obj(vec![
-                    ("id", string("old")),
-                    ("page", V::Number(1.0)),
-                    ("kind", string("paragraph")),
-                    ("source", string("pdf")),
-                ])]),
-            ),
-            ("footnotes", V::Array(vec![])),
-            ("footnoteLinkFailedPages", V::Array(vec![])),
-            ("warnings", V::Array(vec![])),
-        ]);
+        let run = ipc_obj!("kind" => string("footnoteRef"), "id" => string("*"));
+        let payload = ipc_obj!(
+            "version" => V::Number(1.0),
+            "blocks" => V::Array(vec![ipc_obj!("kind" => string("paragraph"), "runs" => V::Array(vec![run]))]),
+            "footnotes" => V::Array(vec![]), "droppedRepetitions" => V::Number(0.0), "reasked" => V::Bool(false),
+        );
+        let entry = ipc_obj!("pageFingerprint" => string("fp"), "payload" => payload);
+        let tree = ipc_obj!(
+            "variant" => string("original"),
+            "pages" => V::Array(vec![ipc_obj!("page" => V::Number(1.0), "fingerprint" => string("fp"), "status" => string("text"))]),
+            "blocks" => V::Array(vec![ipc_obj!("id" => string("old"), "page" => V::Number(1.0), "kind" => string("paragraph"), "source" => string("pdf"))]),
+            "footnotes" => V::Array(vec![]), "footnoteLinkFailedPages" => V::Array(vec![]), "warnings" => V::Array(vec![]),
+        );
         let result = merge(tree, &V::Array(vec![entry])).unwrap();
         assert_eq!(s(&a(&result, "pages")[0], "status"), "ai");
         assert_eq!(s(&a(&result, "blocks")[1], "id"), "p1.ai1");

@@ -2,10 +2,7 @@ pub(crate) mod network;
 mod product;
 
 use crate::native::NativeEventKind;
-use shell_contract::ipc::{
-    NativeInvocationOperation, NativeInvocationSelection, NativeInvocationTarget,
-    NativeRequestOwner,
-};
+use shell_contract::ipc::{NativeInvocationOperation, NativeInvocationTarget, NativeRequestOwner};
 use shell_contract::runtime::{CancelSubscription, RendererGeneration, Views};
 use shell_contract::{Surface, ViewId};
 use std::sync::{Arc, Mutex};
@@ -43,23 +40,15 @@ pub(crate) fn export_headless(
     operation: &NativeInvocationOperation,
     done: Done,
 ) -> Result<(), String> {
-    match operation.selection() {
-        NativeInvocationSelection::HeadlessExport {
-            surface,
-            input: selected_input,
-            output,
-            format: selected_format,
-            page,
-            ops,
-            batch,
-        } if *surface == Surface::Diagram
-            && selected_input == std::path::Path::new(input)
-            && output == std::path::Path::new(out)
-            && selected_format == format
-            && *page == request.page
-            && ops == &request.ops
-            && batch.as_deref() == request.batch => {}
-        _ => return Err("The native export selection does not match the diagram job".into()),
+    if !crate::headless::matches_export_selection(
+        operation,
+        Surface::Diagram,
+        input,
+        out,
+        format,
+        request,
+    ) {
+        return Err("The native export selection does not match the diagram job".into());
     }
     let operation = operation.clone();
     let mut captured = None;

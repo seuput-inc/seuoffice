@@ -63,12 +63,7 @@ pub(super) fn mark(
             .map(|&i| chars[i].bounds)
             .reduce(Rect::union)
             .expect("nonempty glyph cluster");
-        let region = Rect {
-            x0: b.x0 - 1.0,
-            y0: b.y0 - 1.0,
-            x1: b.x1 + 1.0,
-            y1: b.y1 + 1.0,
-        };
+        let region = Rect::new(b.x0 - 1.0, b.y0 - 1.0, b.x1 + 1.0, b.y1 + 1.0);
         let Some(png) = render::page(s, page, Some(region), 3.0)? else {
             continue;
         };

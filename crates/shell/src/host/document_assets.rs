@@ -184,6 +184,21 @@ static VAULT_REVISION: AtomicU64 = AtomicU64::new(VAULT_REVISION_UNIT);
 fn registry() -> &'static RegistryLock {
     REGISTRY.get_or_init(RegistryLock::default)
 }
+fn lock_registry() -> Result<RegistryGuard<'static>, String> {
+    registry()
+        .lock()
+        .map_err(|_| "document asset registry is poisoned".to_owned())
+}
+fn lock_vault() -> Result<MutexGuard<'static, ()>, String> {
+    VAULT_ADMISSION
+        .lock()
+        .map_err(|_| "Markdown vault admission is poisoned".to_owned())
+}
+fn lock_targets() -> Result<MutexGuard<'static, HashMap<String, Target>>, String> {
+    targets()
+        .lock()
+        .map_err(|_| "document target registry is poisoned".to_owned())
+}
 
 pub(crate) fn set_vault_resolver(resolver: VaultResolver) -> Result<(), String> {
     VAULT_RESOLVER
@@ -210,9 +225,7 @@ fn update_vault(
     update: impl Fn(u64) -> Option<u64>,
     error: &str,
 ) -> Result<(), String> {
-    let _admission = VAULT_ADMISSION
-        .lock()
-        .map_err(|_| "Markdown vault admission is poisoned")?;
+    let _admission = lock_vault()?;
     let previous = state
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
             Some(if value == VAULT_POISON {
@@ -297,23 +310,15 @@ fn end_vault_change_state(state: &AtomicU64) -> Result<(), String> {
 }
 
 /// Replace the complete grant for one live view after open/save/path changes.
-pub(crate) fn set_paths(
-    view: ViewId,
-    kind: AssetKind,
-    open: Option<&str>,
-    save: Option<&str>,
-) -> Result<(), String> {
-    if kind == AssetKind::Docs {
-        return Err("Docs assets require an exact session".into());
+fn asset_surface(kind: AssetKind) -> Result<shell_contract::Surface, String> {
+    match kind {
+        AssetKind::Html => Ok(shell_contract::Surface::Html),
+        AssetKind::Markdown => Ok(shell_contract::Surface::Markdown),
+        AssetKind::Docs => Err("Docs assets require an exact session".into()),
     }
-    let mut state = registry()
-        .lock()
-        .map_err(|_| "document asset registry is poisoned")?;
-    state.next = state
-        .next
-        .checked_add(1)
-        .ok_or("document asset generation exhausted")?;
-    let generation = state.next;
+}
+
+fn collect_asset_paths(open: Option<&str>, save: Option<&str>) -> Vec<String> {
     let mut paths = Vec::new();
     for path in [open, save]
         .into_iter()
@@ -325,14 +330,51 @@ pub(crate) fn set_paths(
             paths.push(path);
         }
     }
-    state.grants.insert(
-        (view, kind),
-        Grant {
-            paths,
-            vault: None,
-            generation,
-        },
-    );
+    paths
+}
+
+fn apply_asset_grant(
+    state: &mut Registry,
+    view: ViewId,
+    kind: AssetKind,
+    tracked: bool,
+    paths: Vec<String>,
+) -> Result<Option<u64>, String> {
+    if tracked {
+        state.next = state
+            .next
+            .checked_add(1)
+            .ok_or("document asset generation exhausted")?;
+        let generation = state.next;
+        state.grants.insert(
+            (view, kind),
+            Grant {
+                paths,
+                vault: None,
+                generation,
+            },
+        );
+        Ok(Some(generation))
+    } else {
+        state.grants.remove(&(view, kind));
+        Ok(None)
+    }
+}
+
+pub(crate) fn set_paths(
+    view: ViewId,
+    kind: AssetKind,
+    open: Option<&str>,
+    save: Option<&str>,
+) -> Result<(), String> {
+    asset_surface(kind)?;
+    apply_asset_grant(
+        &mut *lock_registry()?,
+        view,
+        kind,
+        true,
+        collect_asset_paths(open, save),
+    )?;
     Ok(())
 }
 
@@ -346,53 +388,19 @@ pub(crate) fn prepare_recovery_paths(
     open: Option<&str>,
     save: Option<&str>,
 ) -> Result<Box<dyn FnMut() -> Result<(), String> + Send>, String> {
-    let surface = match kind {
-        AssetKind::Html => shell_contract::Surface::Html,
-        AssetKind::Markdown => shell_contract::Surface::Markdown,
-        AssetKind::Docs => return Err("Docs assets require an exact session".into()),
-    };
+    let surface = asset_surface(kind)?;
     if let shell_contract::ipc::RecoveryOpenContext::NativeStartup(operation) = target.context()
         && operation.selection().surface() != surface
     {
         return Err("The recovery target has a different asset surface".into());
     }
-    let mut paths = Vec::new();
-    for path in [open, save]
-        .into_iter()
-        .flatten()
-        .filter(|path| !path.is_empty())
-    {
-        let path = resolve(&[path]);
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
     let target = target.clone();
-    let mut staged = Some(paths);
+    let mut staged = Some(collect_asset_paths(open, save));
     Ok(Box::new(move || {
         let paths = staged
             .take()
             .ok_or("recovery asset paths were already published")?;
-        let mut state = registry()
-            .lock()
-            .map_err(|_| "document asset registry is poisoned")?;
-        if tracked {
-            state.next = state
-                .next
-                .checked_add(1)
-                .ok_or("document asset generation exhausted")?;
-            let generation = state.next;
-            state.grants.insert(
-                (target.view(), kind),
-                Grant {
-                    paths,
-                    vault: None,
-                    generation,
-                },
-            );
-        } else {
-            state.grants.remove(&(target.view(), kind));
-        }
+        apply_asset_grant(&mut *lock_registry()?, target.view(), kind, tracked, paths)?;
         Ok(())
     }))
 }
@@ -462,35 +470,18 @@ fn prepare_existing_asset_paths(
     save: Option<&str>,
     published: Option<Arc<AtomicU64>>,
 ) -> Result<shell_ipc_d2::html::RecoveryAssetStage, String> {
-    let surface = match kind {
-        AssetKind::Html => shell_contract::Surface::Html,
-        AssetKind::Markdown => shell_contract::Surface::Markdown,
-        AssetKind::Docs => return Err("Docs assets require an exact session".into()),
-    };
+    let surface = asset_surface(kind)?;
     destination
         .context
         .downcast_ref::<crate::views::NativeAssetAuthorization>()
         .filter(|asset| asset.view == destination.view && asset.surface == surface)
         .ok_or("the recovery asset destination is not authenticated")?;
-    let mut paths = Vec::new();
-    for path in [open, save]
-        .into_iter()
-        .flatten()
-        .filter(|path| !path.is_empty())
-    {
-        let path = resolve(&[path]);
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
     let view = destination.view;
-    let expected = registry()
-        .lock()
-        .map_err(|_| "document asset registry is poisoned")?
+    let expected = lock_registry()?
         .grants
         .get(&(view, kind))
         .map(|grant| grant.generation);
-    let mut staged = Some(paths);
+    let mut staged = Some(collect_asset_paths(open, save));
     let commit = Box::new(move || {
         let mut state = match registry().try_lock() {
             Ok(state) => state,
@@ -510,25 +501,10 @@ fn prepare_existing_asset_paths(
         let paths = staged
             .take()
             .ok_or("recovery rename asset paths were already published")?;
-        if tracked {
-            state.next = state
-                .next
-                .checked_add(1)
-                .ok_or("document asset generation exhausted")?;
-            let generation = state.next;
-            state.grants.insert(
-                (view, kind),
-                Grant {
-                    paths,
-                    vault: None,
-                    generation,
-                },
-            );
-            if let Some(published) = &published {
-                published.store(generation, Ordering::SeqCst);
-            }
-        } else {
-            state.grants.remove(&(view, kind));
+        if let Some(generation) = apply_asset_grant(&mut state, view, kind, tracked, paths)?
+            && let Some(published) = &published
+        {
+            published.store(generation, Ordering::SeqCst);
         }
         Ok(true)
     });
@@ -556,52 +532,23 @@ pub(crate) fn set_paths_many_owned(
     let destination = captured
         .first()
         .ok_or("the asset destination was not captured")?;
-    let surface = match kind {
-        AssetKind::Html => shell_contract::Surface::Html,
-        AssetKind::Markdown => shell_contract::Surface::Markdown,
-        AssetKind::Docs => return Err("Docs assets require an exact session".into()),
-    };
-    let asset = destination
+    let surface = asset_surface(kind)?;
+    destination
         .context
         .downcast_ref::<crate::views::NativeAssetAuthorization>()
         .filter(|asset| asset.view == destination.view && asset.surface == surface)
         .ok_or("the asset destination is not authenticated")?;
-    let _ = asset;
-    let mut paths = Vec::new();
-    for path in [open, save]
-        .into_iter()
-        .flatten()
-        .filter(|path| !path.is_empty())
-    {
-        let path = resolve(&[path]);
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
-    let mut staged = Some(paths);
+    let mut staged = Some(collect_asset_paths(open, save));
     let extra = additional.iter().collect::<Vec<_>>();
     effects.with_owned_effect_many_extra(origin, captured, cancel, pending, &extra, &mut || {
         let paths = staged.take().ok_or("asset paths were already published")?;
-        let mut state = registry()
-            .lock()
-            .map_err(|_| "document asset registry is poisoned")?;
-        if tracked {
-            state.next = state
-                .next
-                .checked_add(1)
-                .ok_or("document asset generation exhausted")?;
-            let generation = state.next;
-            state.grants.insert(
-                (destination.view, kind),
-                Grant {
-                    paths,
-                    vault: None,
-                    generation,
-                },
-            );
-        } else {
-            state.grants.remove(&(destination.view, kind));
-        }
+        apply_asset_grant(
+            &mut *lock_registry()?,
+            destination.view,
+            kind,
+            tracked,
+            paths,
+        )?;
         Ok(())
     })
 }
@@ -626,22 +573,8 @@ pub(crate) fn register_session(view: ViewId, kind: AssetKind) -> Result<AssetSes
     if kind != AssetKind::Docs {
         return Err("pathless sessions are reserved for Docs".into());
     }
-    let mut state = registry()
-        .lock()
-        .map_err(|_| "document asset registry is poisoned")?;
-    state.next = state
-        .next
-        .checked_add(1)
-        .ok_or("document asset generation exhausted")?;
-    let generation = state.next;
-    state.grants.insert(
-        (view, kind),
-        Grant {
-            paths: Vec::new(),
-            vault: None,
-            generation,
-        },
-    );
+    let generation = apply_asset_grant(&mut *lock_registry()?, view, kind, true, Vec::new())?
+        .expect("tracked asset grant allocates a generation");
     Ok(AssetSession {
         view,
         kind,
@@ -650,9 +583,7 @@ pub(crate) fn register_session(view: ViewId, kind: AssetKind) -> Result<AssetSes
 }
 
 pub(crate) fn revoke_session(session: AssetSession) -> Result<(), String> {
-    let mut state = registry()
-        .lock()
-        .map_err(|_| "document asset registry is poisoned")?;
+    let mut state = lock_registry()?;
     if state
         .grants
         .get(&(session.view, session.kind))
@@ -667,18 +598,13 @@ pub(crate) fn revoke_kind(view: ViewId, kind: AssetKind) -> Result<(), String> {
     if kind == AssetKind::Docs {
         return Err("Docs assets require exact-session revocation".into());
     }
-    let mut state = registry()
-        .lock()
-        .map_err(|_| "document asset registry is poisoned")?;
-    state.grants.remove(&(view, kind));
+    lock_registry()?.grants.remove(&(view, kind));
     Ok(())
 }
 
 /// Delegate an HTML presentation view to its owning editor, or revoke it.
 pub(crate) fn set_present_owner(view: ViewId, owner: Option<ViewId>) -> Result<(), String> {
-    let mut state = registry()
-        .lock()
-        .map_err(|_| "document asset registry is poisoned")?;
+    let mut state = lock_registry()?;
     match owner {
         Some(owner) if owner != view => {
             state.next = state
@@ -699,9 +625,7 @@ pub(crate) fn set_present_owner(view: ViewId, owner: Option<ViewId>) -> Result<(
 /// Destroying a view revokes its HTML and Markdown grants and every presentation alias
 /// to or from it, including outstanding reads. Docs sessions are revoked by exact session.
 pub(crate) fn revoke(view: ViewId) -> Result<(), String> {
-    let mut state = registry()
-        .lock()
-        .map_err(|_| "document asset registry is poisoned")?;
+    let mut state = lock_registry()?;
     state
         .grants
         .retain(|(owner, kind), _| *owner != view || *kind == AssetKind::Docs);
@@ -835,16 +759,23 @@ impl AssetPermit {
         &self,
         effect: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
-        let _vault = VAULT_ADMISSION
-            .lock()
-            .map_err(|_| "Markdown vault admission is poisoned")?;
-        let state = registry()
-            .lock()
-            .map_err(|_| "document asset registry is poisoned")?;
+        let _vault = lock_vault()?;
+        let state = lock_registry()?;
         if !self.current_in(&state) {
             return Err("document asset authority is revoked".into());
         }
         effect()
+    }
+
+    fn grant_current_in(&self, state: &Registry) -> bool {
+        let alias = (self.kind == AssetKind::Html)
+            .then(|| state.present.get(&self.view).copied())
+            .flatten();
+        alias == self.alias
+            && state
+                .grants
+                .get(&(self.owner, self.kind))
+                .is_some_and(|grant| grant.generation == self.grant.generation)
     }
 
     fn current_in(&self, state: &Registry) -> bool {
@@ -854,32 +785,18 @@ impl AssetPermit {
         {
             return false;
         }
-        let alias = if self.kind == AssetKind::Html {
-            state.present.get(&self.view).copied()
-        } else {
-            None
-        };
-        alias == self.alias
-            && state
-                .grants
-                .get(&(self.owner, self.kind))
-                .is_some_and(|grant| grant.generation == self.grant.generation)
+        self.grant_current_in(state)
     }
 
     /// Revalidate the exact view generation immediately before response delivery.
     pub(crate) fn is_current(&self) -> Result<bool, String> {
-        let state = registry()
-            .lock()
-            .map_err(|_| "document asset registry is poisoned")?;
-        Ok(self.current_in(&state))
+        Ok(self.current_in(&*lock_registry()?))
     }
 }
 
 pub(crate) fn authorize(view: ViewId, kind: AssetKind) -> Result<Option<AssetPermit>, String> {
     let vault_revision = VAULT_REVISION.load(Ordering::SeqCst);
-    let state = registry()
-        .lock()
-        .map_err(|_| "document asset registry is poisoned")?;
+    let state = lock_registry()?;
     let alias = if kind == AssetKind::Html {
         state.present.get(&view).copied()
     } else {
@@ -920,23 +837,18 @@ fn handle_permit_inner(
     if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
         return Err("asset request cancelled".into());
     }
-    let AssetPermit {
-        view,
-        kind,
-        owner,
-        alias,
-        mut grant,
-        vault_revision,
-    } = permit;
+    let mut permit = permit;
+    let (kind, vault_revision) = (permit.kind, permit.vault_revision);
     if kind == AssetKind::Markdown {
         if vault_revision == VAULT_POISON || VAULT_REVISION.load(Ordering::SeqCst) != vault_revision
         {
             return Ok(status(403));
         }
         if vault_enabled(vault_revision) {
-            grant.vault = current_vault()?;
+            permit.grant.vault = current_vault()?;
         }
     }
+    let grant = &permit.grant;
     let target = match original_asset_path(kind, uri) {
         Ok(path) => path,
         Err(_) => return Ok(status(400)),
@@ -1030,26 +942,10 @@ fn handle_permit_inner(
     if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
         return Err("asset request cancelled".into());
     }
-    let live = {
-        let state = registry()
-            .lock()
-            .map_err(|_| "document asset registry is poisoned")?;
-        let current_alias = if kind == AssetKind::Html {
-            state.present.get(&view).copied()
-        } else {
-            None
-        };
-        current_alias == alias
-            && state
-                .grants
-                .get(&(owner, kind))
-                .is_some_and(|current| current.generation == grant.generation)
-    };
-    if !live
+    if !permit.current_in(&*lock_registry()?)
         || (kind == AssetKind::Markdown
-            && (vault_revision == VAULT_POISON
-                || VAULT_REVISION.load(Ordering::SeqCst) != vault_revision
-                || (vault_enabled(vault_revision) && current_vault()? != grant.vault)))
+            && vault_enabled(vault_revision)
+            && current_vault()? != permit.grant.vault)
     {
         return Ok(status(403));
     }
@@ -1154,7 +1050,85 @@ pub(crate) struct TargetGuard {
     root_path: String,
 }
 
+impl TargetAuthority {
+    #[allow(clippy::too_many_arguments)]
+    fn with_many_extra<R>(
+        invocation: Option<&shell_contract::ipc::NativeInvocationTarget>,
+        origin: &shell_contract::ipc::NativeRequestOwner,
+        participants: &[shell_contract::ipc::NativeRequestOwner],
+        cancel: &shell_contract::runtime::CancelToken,
+        pending: &shell_contract::runtime::CancelToken,
+        stop: &shell_contract::runtime::CancelToken,
+        generation: &shell_contract::runtime::RendererGeneration,
+        additional: &[shell_contract::runtime::CancelToken],
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let controls: Vec<_> = additional.iter().collect();
+        match invocation {
+            Some(inv) => crate::ipc::native_owner::with_native_invocation_print_many_extra_effect(
+                inv,
+                origin,
+                participants,
+                cancel,
+                pending,
+                stop,
+                generation,
+                &controls,
+                f,
+            ),
+            None => crate::ipc::native_owner::with_owned_print_many_extra_effect(
+                origin,
+                participants,
+                cancel,
+                pending,
+                stop,
+                generation,
+                &controls,
+                f,
+            ),
+        }
+    }
+}
+
+impl Target {
+    fn is_live(
+        &self,
+        navigation: &crate::native::NavigationIdentity,
+        document: Option<&crate::native::DocumentIdentity>,
+    ) -> bool {
+        !self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+            && self.browser.navigation().as_ref() == Some(navigation)
+            && document.is_none_or(|d| self.browser.document().as_ref() == Some(d))
+    }
+}
+
 impl TargetGuard {
+    fn mutate_target<R>(
+        &self,
+        f: impl FnOnce(&mut Target) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mut targets = lock_targets()?;
+        let target = targets
+            .get_mut(&self.token)
+            .ok_or("document target is revoked")?;
+        f(target)
+    }
+
+    fn install_authority(
+        &self,
+        matches_view: impl FnOnce(ViewId) -> bool,
+        mismatch: &str,
+        authority: TargetAuthority,
+    ) -> Result<(), String> {
+        self.mutate_target(|target| {
+            if target.claimed || target.authority.is_some() || !matches_view(target.permit.view) {
+                return Err(mismatch.into());
+            }
+            target.authority = Some(authority);
+            Ok(())
+        })
+    }
+
     /// The logical prefix of this target's URLs: the grant, tokens and the scheme handler
     /// speak it. The webview is given [`Self::document_url`], the platform shape of it.
     pub(crate) fn url_prefix(&self) -> String {
@@ -1168,10 +1142,7 @@ impl TargetGuard {
 
     /// Whether an authenticated root response was prepared.
     pub(crate) fn root_served(&self) -> Result<bool, String> {
-        let targets = targets()
-            .lock()
-            .map_err(|_| "document target registry is poisoned")?;
-        Ok(targets
+        Ok(lock_targets()?
             .get(&self.token)
             .ok_or("document target is revoked")?
             .root_served)
@@ -1179,17 +1150,13 @@ impl TargetGuard {
 
     /// Replace a native-generated page before the first root request.
     pub(crate) fn set_root_document(&self, bytes: Vec<u8>) -> Result<String, String> {
-        let mut targets = targets()
-            .lock()
-            .map_err(|_| "document target registry is poisoned")?;
-        let target = targets
-            .get_mut(&self.token)
-            .ok_or("document target is revoked")?;
-        if target.claimed || !target.generated {
-            return Err("document target is already in use".into());
-        }
-        target.document = TargetDocument::Generated(bytes);
-        Ok(self.document_url())
+        self.mutate_target(|target| {
+            if target.claimed || !target.generated {
+                return Err("document target is already in use".into());
+            }
+            target.document = TargetDocument::Generated(bytes);
+            Ok(self.document_url())
+        })
     }
 
     /// Bind cancellation before navigation so requests fail before window cleanup.
@@ -1197,17 +1164,13 @@ impl TargetGuard {
         &self,
         cancel: shell_contract::runtime::CancelToken,
     ) -> Result<(), String> {
-        let mut targets = targets()
-            .lock()
-            .map_err(|_| "document target registry is poisoned")?;
-        let target = targets
-            .get_mut(&self.token)
-            .ok_or("document target is revoked")?;
-        if target.claimed {
-            return Err("document target is already in use".into());
-        }
-        target.cancel = Some(cancel);
-        Ok(())
+        self.mutate_target(|target| {
+            if target.claimed {
+                return Err("document target is already in use".into());
+            }
+            target.cancel = Some(cancel);
+            Ok(())
+        })
     }
 
     pub(crate) fn set_owned_authority(
@@ -1218,25 +1181,16 @@ impl TargetGuard {
         pending: &shell_contract::runtime::CancelToken,
     ) -> Result<(), String> {
         crate::ipc::native_owner::with_paired_effect(origin, destination, cancel, pending, || {
-            let mut targets = targets()
-                .lock()
-                .map_err(|_| "document target registry is poisoned")?;
-            let target = targets
-                .get_mut(&self.token)
-                .ok_or("document target is revoked")?;
-            if target.claimed
-                || target.authority.is_some()
-                || target.permit.view != destination.view
-            {
-                return Err("document target authority does not match its origin".into());
-            }
-            target.authority = Some(TargetAuthority::Interactive {
-                origin: origin.clone(),
-                destination: destination.clone(),
-                cancel: cancel.clone(),
-                pending: pending.clone(),
-            });
-            Ok(())
+            self.install_authority(
+                |view| view == destination.view,
+                "document target authority does not match its origin",
+                TargetAuthority::Interactive {
+                    origin: origin.clone(),
+                    destination: destination.clone(),
+                    cancel: cancel.clone(),
+                    pending: pending.clone(),
+                },
+            )
         })
         .ok_or_else(|| "document target authority is revoked".to_owned())?
     }
@@ -1260,27 +1214,18 @@ impl TargetGuard {
             actor,
             invocation.created(),
             || {
-                let mut targets = targets()
-                    .lock()
-                    .map_err(|_| "document target registry is poisoned")?;
-                let target = targets
-                    .get_mut(&self.token)
-                    .ok_or("document target is revoked")?;
-                if target.claimed || target.authority.is_some() || target.permit.view != owner.view
-                {
-                    return Err(
-                        "document target authority does not match its native invocation".into(),
-                    );
-                }
-                target.authority = Some(TargetAuthority::NativeInvocation {
-                    target: invocation.clone(),
-                    owner: owner.clone(),
-                    participants: participants.to_vec(),
-                    actor: actor.clone(),
-                    cancel: cancel.clone(),
-                    pending: pending.clone(),
-                });
-                Ok(())
+                self.install_authority(
+                    |view| view == owner.view,
+                    "document target authority does not match its native invocation",
+                    TargetAuthority::NativeInvocation {
+                        target: invocation.clone(),
+                        owner: owner.clone(),
+                        participants: participants.to_vec(),
+                        actor: actor.clone(),
+                        cancel: cancel.clone(),
+                        pending: pending.clone(),
+                    },
+                )
             },
         )
         .ok_or_else(|| "document native invocation is revoked".to_owned())?
@@ -1304,29 +1249,18 @@ impl TargetGuard {
             binding.operation().authority_generation(),
             &additional.iter().collect::<Vec<_>>(),
             || {
-                let mut targets = targets()
-                    .lock()
-                    .map_err(|_| "document target registry is poisoned")?;
-                let target = targets
-                    .get_mut(&self.token)
-                    .ok_or("document target is revoked")?;
-                if target.claimed
-                    || target.authority.is_some()
-                    || target.permit.view != binding.owner().view
-                {
-                    return Err(
-                        "document target authority does not match its existing document".into(),
-                    );
-                }
-                target.authority = Some(TargetAuthority::ExistingDocument {
-                    binding: binding.clone(),
-                    participants: participants.to_vec(),
-                    cancel: cancel.clone(),
-                    pending: pending.clone(),
-                    stop: stop.clone(),
-                    additional: additional.to_vec(),
-                });
-                Ok(())
+                self.install_authority(
+                    |view| view == binding.owner().view,
+                    "document target authority does not match its existing document",
+                    TargetAuthority::ExistingDocument {
+                        binding: binding.clone(),
+                        participants: participants.to_vec(),
+                        cancel: cancel.clone(),
+                        pending: pending.clone(),
+                        stop: stop.clone(),
+                        additional: additional.to_vec(),
+                    },
+                )
             },
         )
         .ok_or_else(|| "document save authority is revoked".to_owned())?
@@ -1347,59 +1281,36 @@ impl TargetGuard {
             .context
             .renderer()
             .ok_or("document origin renderer unavailable")?;
-        let bind = || {
-            let mut targets = targets()
-                .lock()
-                .map_err(|_| "document target registry is poisoned")?;
-            let target = targets
-                .get_mut(&self.token)
-                .ok_or("document target is revoked")?;
-            if target.claimed
-                || target.authority.is_some()
-                || !std::iter::once(origin)
-                    .chain(participants.iter())
-                    .any(|owner| owner.view == target.permit.view)
-            {
-                return Err("document target authority does not match its origin".into());
-            }
-            target.authority = Some(TargetAuthority::OwnedMany {
-                origin: origin.clone(),
-                participants: participants.to_vec(),
-                cancel: cancel.clone(),
-                pending: pending.clone(),
-                stop: stop.clone(),
-                additional: additional.to_vec(),
-                invocation: invocation.cloned(),
-            });
-            Ok(())
-        };
-        let controls = additional.iter().collect::<Vec<_>>();
-        let admitted = match invocation {
-            Some(invocation) => {
-                crate::ipc::native_owner::with_native_invocation_print_many_extra_effect(
-                    invocation,
-                    origin,
-                    participants,
-                    cancel,
-                    pending,
-                    stop,
-                    generation,
-                    &controls,
-                    bind,
+        TargetAuthority::with_many_extra(
+            invocation,
+            origin,
+            participants,
+            cancel,
+            pending,
+            stop,
+            generation,
+            additional,
+            || {
+                self.install_authority(
+                    |view| {
+                        std::iter::once(origin)
+                            .chain(participants.iter())
+                            .any(|owner| owner.view == view)
+                    },
+                    "document target authority does not match its origin",
+                    TargetAuthority::OwnedMany {
+                        origin: origin.clone(),
+                        participants: participants.to_vec(),
+                        cancel: cancel.clone(),
+                        pending: pending.clone(),
+                        stop: stop.clone(),
+                        additional: additional.to_vec(),
+                        invocation: invocation.cloned(),
+                    },
                 )
-            }
-            None => crate::ipc::native_owner::with_owned_print_many_extra_effect(
-                origin,
-                participants,
-                cancel,
-                pending,
-                stop,
-                generation,
-                &controls,
-                bind,
-            ),
-        };
-        admitted.ok_or_else(|| "document print authority is revoked".to_owned())?
+            },
+        )
+        .ok_or_else(|| "document print authority is revoked".to_owned())?
     }
 }
 
@@ -1458,9 +1369,7 @@ pub(crate) fn grant_target(
     getrandom::fill(&mut random).map_err(|error| error.to_string())?;
     let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let root_path = format!("{root_dir}__seuoffice-{token}.html");
-    let mut targets = targets()
-        .lock()
-        .map_err(|_| "document target registry is poisoned")?;
+    let mut targets = lock_targets()?;
     if targets
         .values()
         .any(|target| target.label == label || target.browser.is_same_browser(&native))
@@ -1510,15 +1419,9 @@ impl TargetPermit {
         effect: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
         let deliver = || {
-            let _vault = VAULT_ADMISSION
-                .lock()
-                .map_err(|_| "Markdown vault admission is poisoned")?;
-            let state = registry()
-                .lock()
-                .map_err(|_| "document asset registry is poisoned")?;
-            let targets = targets()
-                .lock()
-                .map_err(|_| "document target registry is poisoned")?;
+            let _vault = lock_vault()?;
+            let state = lock_registry()?;
+            let targets = lock_targets()?;
             if !self.current_in(&state, &targets) {
                 return Err("document target is revoked".into());
             }
@@ -1585,35 +1488,18 @@ impl TargetPermit {
                 stop,
                 additional,
                 invocation,
-            }) => {
-                let controls = additional.iter().collect::<Vec<_>>();
-                let result = match invocation {
-                    Some(invocation) => {
-                        crate::ipc::native_owner::with_native_invocation_print_many_extra_effect(
-                            invocation,
-                            origin,
-                            participants,
-                            cancel,
-                            pending,
-                            stop,
-                            &self.delivery,
-                            &controls,
-                            deliver,
-                        )
-                    }
-                    None => crate::ipc::native_owner::with_owned_print_many_extra_effect(
-                        origin,
-                        participants,
-                        cancel,
-                        pending,
-                        stop,
-                        &self.delivery,
-                        &controls,
-                        deliver,
-                    ),
-                };
-                result.ok_or_else(|| "document print authority is revoked".to_owned())?
-            }
+            }) => TargetAuthority::with_many_extra(
+                invocation.as_ref(),
+                origin,
+                participants,
+                cancel,
+                pending,
+                stop,
+                &self.delivery,
+                additional,
+                deliver,
+            )
+            .ok_or_else(|| "document print authority is revoked".to_owned())?,
             None => self
                 .delivery
                 .with_active(|| {
@@ -1647,13 +1533,7 @@ impl TargetPermit {
         {
             return Ok(false);
         }
-        let state = registry()
-            .lock()
-            .map_err(|_| "document asset registry is poisoned")?;
-        let targets = targets()
-            .lock()
-            .map_err(|_| "document target registry is poisoned")?;
-        Ok(self.current_in(&state, &targets))
+        Ok(self.current_in(&*lock_registry()?, &*lock_targets()?))
     }
 }
 
@@ -1665,10 +1545,7 @@ pub(crate) fn is_target_browser(
     let browser = context
         .browser_state()
         .ok_or("document request has no native browser lifetime")?;
-    let targets = targets()
-        .lock()
-        .map_err(|_| "document target registry is poisoned")?;
-    Ok(targets
+    Ok(lock_targets()?
         .values()
         .any(|target| target.browser.is_same_browser(browser)))
 }
@@ -1715,9 +1592,7 @@ pub(crate) fn authorize_target(
     let (Some(browser), Some(navigation)) = (context.browser_state(), context.navigation()) else {
         return Ok(None);
     };
-    let mut targets = targets()
-        .lock()
-        .map_err(|_| "document target registry is poisoned")?;
+    let mut targets = lock_targets()?;
     let mut matches = targets
         .iter()
         .filter(|(_, target)| target.browser.is_same_browser(browser))
@@ -1806,28 +1681,15 @@ pub(crate) fn handle_target(
     }
     let root = request.root;
     let document = {
-        let mut targets = targets()
-            .lock()
-            .map_err(|_| "document target registry is poisoned")?;
+        let mut targets = lock_targets()?;
         let Some(target) = targets.get_mut(&request.token) else {
             return Ok(status(403));
         };
-        if target
-            .cancel
-            .as_ref()
-            .is_some_and(|cancel| cancel.is_cancelled())
-            || target.browser.navigation().as_ref() != Some(&request.navigation)
-            || request
-                .document
-                .as_ref()
-                .is_some_and(|document| target.browser.document().as_ref() != Some(document))
-        {
+        if !target.is_live(&request.navigation, request.document.as_ref()) {
             return Ok(status(403));
         }
         if root {
             target.claimed = true;
-        }
-        if root {
             Some((target.document.clone(), target.generated))
         } else {
             None
@@ -1874,36 +1736,13 @@ pub(crate) fn handle_target(
     };
     {
         // Synchronize origin revocation and target revocation at the final check.
-        let state = registry()
-            .lock()
-            .map_err(|_| "document asset registry is poisoned")?;
-        let mut targets = targets()
-            .lock()
-            .map_err(|_| "document target registry is poisoned")?;
-        let permit = &request.permit;
-        let alias = if permit.kind == AssetKind::Html {
-            state.present.get(&permit.view).copied()
-        } else {
-            None
-        };
-        let origin_live = alias == permit.alias
-            && state
-                .grants
-                .get(&(permit.owner, permit.kind))
-                .is_some_and(|grant| grant.generation == permit.grant.generation);
+        let state = lock_registry()?;
+        let mut targets = lock_targets()?;
         let Some(target) = targets.get_mut(&request.token) else {
             return Ok(status(403));
         };
-        if !origin_live
-            || target
-                .cancel
-                .as_ref()
-                .is_some_and(|cancel| cancel.is_cancelled())
-            || target.browser.navigation().as_ref() != Some(&request.navigation)
-            || request
-                .document
-                .as_ref()
-                .is_some_and(|document| target.browser.document().as_ref() != Some(document))
+        if !request.permit.grant_current_in(&state)
+            || !target.is_live(&request.navigation, request.document.as_ref())
         {
             return Ok(status(403));
         }

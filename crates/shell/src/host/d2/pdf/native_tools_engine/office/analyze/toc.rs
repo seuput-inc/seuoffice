@@ -1,6 +1,6 @@
 //! Identify dot-leader and aligned leaderless table-of-contents entries.
-use super::super::geometry::Rect;
-use super::super::ir::{Alignment, Line, PdfChar, TextBlock, TocEntry};
+use super::super::geometry::{Rect, max_f64, min_f64};
+use super::super::ir::{Line, PdfChar, TextBlock, TocEntry};
 use super::super::{chars, rtl};
 use super::units::{LineUnit, cluster_unit_rows};
 use std::collections::HashSet;
@@ -65,31 +65,24 @@ fn leader_match(s: &str) -> Option<(String, String)> {
     Some((title.into(), number.into()))
 }
 pub(super) fn has_dot_leader_run(chars: &[PdfChar]) -> bool {
+    let is_alnum = |c: &PdfChar| {
+        c.text
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+    };
     let (mut count, mut armed, mut i) = (0, false, 0);
     while i < chars.len() {
         let c = &chars[i];
         if [".", "·", "_", "-", "–", "—"].contains(&c.text.as_str()) {
             count += 1;
-            if count >= 4 {
-                armed = true;
-            }
+            armed |= count >= 4;
             i += 1;
         } else if c.text == " " || c.code == 0x20 {
             i += 1;
-        } else if armed
-            && c.text
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-        {
+        } else if armed && is_alnum(c) {
             let mut j = i;
-            while j < chars.len()
-                && chars[j]
-                    .text
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-            {
+            while j < chars.len() && is_alnum(&chars[j]) {
                 j += 1;
             }
             let token: String = chars[i..j].iter().map(|c| c.text.as_str()).collect();
@@ -135,18 +128,12 @@ fn make_block(lines: Vec<Line>, bounds: Rect, level: usize, num: String) -> Text
     TextBlock {
         lines,
         bounds,
-        align: Alignment::Left,
-        first_line_indent_pt: 0.0,
         direction,
-        list: None,
-        stitched_from_line: None,
         toc_entry: Some(TocEntry {
             level,
             page_number: num,
         }),
-        spacing_before_pt: None,
-        border: None,
-        card_id: None,
+        ..Default::default()
     }
 }
 pub(super) fn detect_toc_blocks(blocks: Vec<TextBlock>) -> Vec<TextBlock> {
@@ -154,38 +141,30 @@ pub(super) fn detect_toc_blocks(blocks: Vec<TextBlock>) -> Vec<TextBlock> {
         .iter()
         .filter(|b| b.list.is_none())
         .flat_map(|b| &b.lines)
-        .filter(|l| {
-            leader_match(&l.spans.iter().map(|s| s.text.as_str()).collect::<String>()).is_some()
-        })
+        .filter(|l| leader_match(&l.text()).is_some())
         .map(|l| l.bounds.x0)
         .reduce(f64::min);
     let Some(min_x) = min_x else {
         return blocks;
     };
     let mut out = Vec::new();
+    let flush_plain = |plain: &mut Vec<Line>, b: &TextBlock, out: &mut Vec<TextBlock>| {
+        if !plain.is_empty() {
+            let mut p = b.clone();
+            p.bounds = plain.iter().map(|l| l.bounds).reduce(Rect::union).unwrap();
+            p.lines = std::mem::take(plain);
+            out.push(p);
+        }
+    };
     for b in blocks {
-        if b.list.is_some()
-            || !b.lines.iter().any(|l| {
-                leader_match(&l.spans.iter().map(|s| s.text.as_str()).collect::<String>()).is_some()
-            })
-        {
+        if b.list.is_some() || !b.lines.iter().any(|l| leader_match(&l.text()).is_some()) {
             out.push(b);
             continue;
         }
         let mut plain = Vec::new();
         for line in &b.lines {
-            let all: String = line.spans.iter().map(|s| s.text.as_str()).collect();
-            if let Some((title, num)) = leader_match(&all) {
-                if !plain.is_empty() {
-                    let mut p = b.clone();
-                    p.bounds = plain
-                        .iter()
-                        .map(|l: &Line| l.bounds)
-                        .reduce(Rect::union)
-                        .unwrap();
-                    p.lines = std::mem::take(&mut plain);
-                    out.push(p);
-                }
+            if let Some((title, num)) = leader_match(&line.text()) {
+                flush_plain(&mut plain, &b, &mut out);
                 let mut titled = line.clone();
                 let spans = spans_before(line, title.len());
                 if !spans.is_empty() {
@@ -198,12 +177,7 @@ pub(super) fn detect_toc_blocks(blocks: Vec<TextBlock>) -> Vec<TextBlock> {
                 plain.push(line.clone());
             }
         }
-        if !plain.is_empty() {
-            let mut p = b.clone();
-            p.bounds = plain.iter().map(|l| l.bounds).reduce(Rect::union).unwrap();
-            p.lines = plain;
-            out.push(p);
-        }
+        flush_plain(&mut plain, &b, &mut out);
     }
     out
 }
@@ -285,14 +259,8 @@ pub(super) fn detect_toc_rows(units: &[LineUnit]) -> (Vec<TextBlock>, Vec<LineUn
         } else {
             run[0].num.font_size
         };
-        let left = run
-            .iter()
-            .map(|c| c.num.bounds.x1)
-            .fold(f64::INFINITY, f64::min);
-        let right = run
-            .iter()
-            .map(|c| c.num.bounds.x1)
-            .fold(f64::NEG_INFINITY, f64::max);
+        let left = min_f64(run.iter().map(|c| c.num.bounds.x1));
+        let right = max_f64(run.iter().map(|c| c.num.bounds.x1));
         if right - left > 1.5 * em {
             run.clear();
             return;
@@ -317,10 +285,7 @@ pub(super) fn detect_toc_rows(units: &[LineUnit]) -> (Vec<TextBlock>, Vec<LineUn
             run.clear();
             return;
         }
-        let min_x = run
-            .iter()
-            .map(|c| c.bounds.x0)
-            .fold(f64::INFINITY, f64::min);
+        let min_x = min_f64(run.iter().map(|c| c.bounds.x0));
         for c in run.iter() {
             let glyphs: Vec<_> = c.units[..c.units.len() - 1]
                 .iter()

@@ -15,10 +15,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use jscompat::{JsObject, JsonValue, json_value_from_serde};
+use jscompat::{JsonValue, json_value_from_serde};
 use main_core::packages::ai_provider::user_skills_import::{
     ChangedCheck, GitHubSkillUpdateCheck, InstallImportedSkillsResult, InstalledSkill, SkillImport,
-    SkillImportSource, Thrown, remove_quietly,
+    SkillImportError, SkillImportSource, Thrown, remove_quietly,
+};
+use main_core::packages::ai_provider::{
+    user_skills_archive as archive, user_skills_github as github, user_skills_import as import,
+    user_skills_preview as preview,
 };
 use main_core::packages::cli_agent_skills as skills;
 use main_core::packages::cli_install::{
@@ -40,26 +44,23 @@ use shell_ipc_a::user_skills::{
     TemplateCopyTabsHost,
 };
 
-use super::now_ms;
 use crate::host::HostContext;
+use crate::host::net::{
+    header_str, json_obj, now_ms, on_core_local_cb, on_core_provided, provided_first,
+};
 
 pub(super) fn install(hosts: &mut Hosts, cx: &HostContext) {
     let layout = Layout {
         resources: crate::paths::resources_path(&cx.app),
         repo: repo_root(),
     };
-    let agent_skills: AgentSkillsHost = Arc::new(ShellAgentSkills {
+    hosts.insert(Arc::new(ShellAgentSkills {
         layout: layout.clone(),
-    });
-    hosts.insert(agent_skills);
+    }) as AgentSkillsHost);
     hosts.insert(shell_ipc_a::integrations::factory());
-
-    let importer: SkillImporterHost = Arc::new(ShellSkillImporter);
-    hosts.insert(importer);
-    let skills_shell: SkillsShellHost = Arc::new(ShellSkills { layout });
-    hosts.insert(skills_shell);
-    let tabs: TemplateCopyTabsHost = Arc::new(ShellTemplateCopyTabs);
-    hosts.insert(tabs);
+    hosts.insert(Arc::new(ShellSkillImporter) as SkillImporterHost);
+    hosts.insert(Arc::new(ShellSkills { layout }) as SkillsShellHost);
+    hosts.insert(Arc::new(ShellTemplateCopyTabs) as TemplateCopyTabsHost);
     hosts.insert(shell_ipc_a::user_skills::factory());
     hosts.insert(shell_ipc_a::user_skills::template_tabs_factory());
 }
@@ -96,6 +97,19 @@ impl Layout {
     fn text(path: PathBuf) -> String {
         path.to_string_lossy().into_owned()
     }
+
+    fn resources_str(&self) -> String {
+        self.resources
+            .as_ref()
+            .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned())
+    }
+
+    fn cli_path(&self, packaged_sub: Option<&str>, repo_sub: &str) -> String {
+        Self::text(match self.packaged("cli") {
+            Some(cli) => packaged_sub.map_or(cli.clone(), |sub| cli.join(sub)),
+            None => self.repo.join(repo_sub),
+        })
+    }
 }
 
 // ---- Settings > Integrations ----
@@ -124,6 +138,21 @@ fn target_of(target: skills::AgentTarget) -> AgentTarget {
     }
 }
 
+fn targets_of(targets: Vec<skills::AgentTarget>) -> Vec<AgentTarget> {
+    targets.into_iter().map(target_of).collect()
+}
+
+fn commit_install_opts(
+    discard: Discard<'_>,
+) -> main_core::packages::ai_provider::user_skills_import::CommitSkillInstallOptions<'_> {
+    main_core::packages::ai_provider::user_skills_import::CommitSkillInstallOptions {
+        now_ms: now_ms(),
+        discard_replaced: Some(discard),
+        limits: None,
+        random: None,
+    }
+}
+
 fn bundled_of(bundled: &BundledSkill) -> skills::BundledSkill {
     skills::BundledSkill {
         bytes: bundled.bytes.clone(),
@@ -135,24 +164,19 @@ fn bundled_of(bundled: &BundledSkill) -> skills::BundledSkill {
 
 impl AgentSkills for ShellAgentSkills {
     fn cli_dir(&self) -> String {
-        Layout::text(match self.layout.packaged("cli") {
-            Some(cli) => cli,
-            None => self.layout.repo.join("packages/cli/bin"),
-        })
+        self.layout.cli_path(None, "packages/cli/bin")
     }
 
     fn skill_path(&self) -> String {
-        Layout::text(match self.layout.packaged("cli") {
-            Some(cli) => cli.join("skills/seuoffice/SKILL.md"),
-            None => self.layout.repo.join("skills/seuoffice/SKILL.md"),
-        })
+        self.layout.cli_path(
+            Some("skills/seuoffice/SKILL.md"),
+            "skills/seuoffice/SKILL.md",
+        )
     }
 
     fn cli_package_json(&self) -> String {
-        Layout::text(match self.layout.packaged("cli") {
-            Some(cli) => cli.join("package.json"),
-            None => self.layout.repo.join("packages/cli/package.json"),
-        })
+        self.layout
+            .cli_path(Some("package.json"), "packages/cli/package.json")
     }
 
     fn is_packaged(&self) -> bool {
@@ -160,10 +184,7 @@ impl AgentSkills for ShellAgentSkills {
     }
 
     fn resources_path(&self) -> String {
-        self.layout
-            .resources
-            .as_ref()
-            .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned())
+        self.layout.resources_str()
     }
 
     fn env(&self, name: &str) -> Option<String> {
@@ -185,10 +206,7 @@ impl AgentSkills for ShellAgentSkills {
     }
 
     fn detect_agents(&self) -> Vec<AgentTarget> {
-        skills::detect_agents(&env_of, &home())
-            .into_iter()
-            .map(target_of)
-            .collect()
+        targets_of(skills::detect_agents(&env_of, &home()))
     }
 
     fn agent_target(&self, id: &str) -> Option<AgentTarget> {
@@ -196,17 +214,16 @@ impl AgentSkills for ShellAgentSkills {
     }
 
     fn skill_rows(&self, ledger: &Ledger) -> Vec<AgentTarget> {
-        skills::skill_rows(ledger, &env_of, &home())
-            .into_iter()
-            .map(target_of)
-            .collect()
+        targets_of(skills::skill_rows(ledger, &env_of, &home()))
     }
 
     fn legacy_skill_copies(&self, ledger: &Ledger, only: &str) -> Vec<AgentTarget> {
-        skills::legacy_skill_copies(ledger, &env_of, &home(), Some(only))
-            .into_iter()
-            .map(target_of)
-            .collect()
+        targets_of(skills::legacy_skill_copies(
+            ledger,
+            &env_of,
+            &home(),
+            Some(only),
+        ))
     }
 
     fn skill_files_written(&self, skills_dir: &str, ledger: &Ledger) -> Vec<String> {
@@ -269,11 +286,7 @@ impl AgentSkills for ShellAgentSkills {
         match outcome.map(|outcome: InstallOutcome| serde_json::to_value(&outcome)) {
             Ok(Ok(value)) => json_value_from_serde(&value),
             // the link could not be read: what a person is told is that it is not usable
-            _ => {
-                let mut object = JsObject::new();
-                object.set("status", JsonValue::String("unwritable".into()));
-                JsonValue::Object(object)
-            }
+            _ => json_obj! { "status" => JsonValue::String("unwritable".into()) },
         }
     }
 }
@@ -287,11 +300,7 @@ struct ShellSkills {
 impl SkillsShell for ShellSkills {
     fn builtin_skills_dir(&self) -> String {
         let packaged = self.layout.packaged("builtin-skills").is_some();
-        let resources = self
-            .layout
-            .resources
-            .as_ref()
-            .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
+        let resources = self.layout.resources_str();
         // `app.getAppPath()` of an unpackaged run is the shell package folder
         let app_path = Layout::text(apps_dir().join("shell"));
         builtin_skills_dir_for(&BuiltinSkillsDirOptions {
@@ -310,8 +319,7 @@ fn github_get(
     accept: &str,
     limit: usize,
     aborted: Option<Aborted<'_>>,
-) -> Result<Vec<u8>, main_core::packages::ai_provider::user_skills_import::SkillImportError> {
-    use main_core::packages::ai_provider::user_skills_import::SkillImportError;
+) -> Result<Vec<u8>, SkillImportError> {
     use std::io::Read;
     let error = |kind, message: String| SkillImportError::new(kind, message);
     let validate = |url: reqwest::Url| -> Result<reqwest::Url, SkillImportError> {
@@ -360,17 +368,14 @@ fn github_get(
             })?;
         let status = response.status();
         if status.is_redirection() {
-            let target = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
+            let target = header_str(response.headers(), "location")
                 .ok_or_else(|| error("network", "A redirect without a target".into()))?;
             if hop == 5 {
                 return Err(error("network", "Too many redirects".into()));
             }
             current = validate(
                 current
-                    .join(target)
+                    .join(&target)
                     .map_err(|_| error("unsafe", "A redirect to a malformed address".into()))?,
             )?;
             continue;
@@ -438,10 +443,6 @@ impl SkillImporter for ShellSkillImporter {
         env: &PrepareEnv,
         aborted: Option<Aborted<'_>>,
     ) -> Result<SkillImport, Thrown> {
-        use main_core::packages::ai_provider::{
-            user_skills_archive as archive, user_skills_github as github,
-            user_skills_import as import, user_skills_preview as preview,
-        };
         let describe = |root: &str, rels: &[String], app: &str| {
             preview::describe_candidates(root, rels, app, None)
         };
@@ -472,10 +473,7 @@ impl SkillImporter for ShellSkillImporter {
             ),
             SkillImportSource::Github { address } => {
                 let parsed = github::parse_github_skill_address(address).ok_or_else(|| {
-                    import::SkillImportError::new(
-                        "bad-address",
-                        "Not a GitHub address the app accepts",
-                    )
+                    SkillImportError::new("bad-address", "Not a GitHub address the app accepts")
                 })?;
                 let mut get =
                     |url: &str, accept: &str, limit: usize| github_get(url, accept, limit, aborted);
@@ -513,17 +511,12 @@ impl SkillImporter for ShellSkillImporter {
         options: &ImportOptions,
         discard: Discard<'_>,
     ) -> Result<InstallImportedSkillsResult, Thrown> {
-        main_core::packages::ai_provider::user_skills_import::install_imported_skills(
+        import::install_imported_skills(
             imported,
             &options.app_skills_dir,
             &options.selected,
             &options.on_collision,
-            &mut main_core::packages::ai_provider::user_skills_import::CommitSkillInstallOptions {
-                now_ms: now_ms(),
-                discard_replaced: Some(discard),
-                limits: None,
-                random: None,
-            },
+            &mut commit_install_opts(discard),
         )
     }
 
@@ -539,9 +532,10 @@ impl SkillImporter for ShellSkillImporter {
         options: &CheckUpdateOptions,
         aborted: Option<Aborted<'_>>,
     ) -> Result<GitHubSkillUpdateCheck, Thrown> {
-        use main_core::packages::ai_provider::{
-            user_skills_archive as archive, user_skills_github as github,
-            user_skills_import as import, user_skills_preview as preview,
+        let parse_repo = |repo: &str| {
+            github::parse_github_skill_address(repo).ok_or_else(|| {
+                SkillImportError::new("not-github", "The source record names no repository")
+            })
         };
         import::check_github_skill_update(
             &options.skill_dir,
@@ -549,34 +543,16 @@ impl SkillImporter for ShellSkillImporter {
             &options.temp_dir,
             |repo| github::validate_repo(repo).map_err(Into::into),
             |repo, ref_| {
-                let address = github::parse_github_skill_address(repo).ok_or_else(|| {
-                    import::SkillImportError::new(
-                        "not-github",
-                        "The source record names no repository",
-                    )
-                })?;
-                let mut get =
-                    |url: &str, accept: &str, limit: usize| github_get(url, accept, limit, aborted);
-                github::github_ref_commit(&address.owner, &address.repo, ref_, &mut get)
+                let addr = parse_repo(repo)?;
+                let mut get = |u: &str, a: &str, l: usize| github_get(u, a, l, aborted);
+                github::github_ref_commit(&addr.owner, &addr.repo, ref_, &mut get)
                     .map_err(Into::into)
             },
             |repo, commit| {
-                let address = github::parse_github_skill_address(repo).ok_or_else(|| {
-                    import::SkillImportError::new(
-                        "not-github",
-                        "The source record names no repository",
-                    )
-                })?;
-                let mut get =
-                    |url: &str, accept: &str, limit: usize| github_get(url, accept, limit, aborted);
-                github::download_github_archive(
-                    &address.owner,
-                    &address.repo,
-                    commit,
-                    None,
-                    &mut get,
-                )
-                .map_err(Into::into)
+                let addr = parse_repo(repo)?;
+                let mut get = |u: &str, a: &str, l: usize| github_get(u, a, l, aborted);
+                github::download_github_archive(&addr.owner, &addr.repo, commit, None, &mut get)
+                    .map_err(Into::into)
             },
             |bytes, root, path| archive::extract(bytes, root, true, path, false),
             |dir, rel, app, ignored| {
@@ -592,50 +568,38 @@ impl SkillImporter for ShellSkillImporter {
         options: &ApplyUpdateOptions,
         discard: Discard<'_>,
     ) -> Result<InstalledSkill, Thrown> {
-        use main_core::packages::ai_provider::user_skills_import::{
-            CommitSkillInstallOptions, SkillImportError, SkillInstallPlan, SkillInstallSource,
-            commit_skill_install,
-        };
         let result = (|| {
             let candidate = check
                 .update
                 .candidates
                 .first()
                 .ok_or_else(|| SkillImportError::new("no-skills", "Nothing to update"))?;
-            if candidate.problem == Some("too-large") {
-                return Err(SkillImportError::new(
-                    "too-large",
-                    format!("{} is too large", candidate.name),
-                )
-                .into());
+            if let Some(problem) = candidate.problem {
+                let (kind, msg) = if problem == "too-large" {
+                    ("too-large", format!("{} is too large", candidate.name))
+                } else {
+                    (
+                        "not-installable",
+                        format!("{} cannot be installed", candidate.name),
+                    )
+                };
+                return Err(SkillImportError::new(kind, msg).into());
             }
-            if candidate.problem.is_some() {
-                return Err(SkillImportError::new(
-                    "not-installable",
-                    format!("{} cannot be installed", candidate.name),
-                )
-                .into());
-            }
-            let plan = SkillInstallPlan {
+            let plan = import::SkillInstallPlan {
                 candidate: candidate.clone(),
                 folder_name: jscompat::node_path::host::basename(&options.skill_dir, None),
                 replace_dirs: vec![options.skill_dir.clone()],
-                source: Some(SkillInstallSource {
+                source: Some(import::SkillInstallSource {
                     repo: check.record.repo.clone(),
                     ref_: check.record.ref_.clone(),
                     path: check.record.path.clone(),
                     commit: check.commit.clone(),
                 }),
             };
-            let mut dirs = commit_skill_install(
+            let mut dirs = import::commit_skill_install(
                 &options.app_skills_dir,
                 &[plan],
-                &mut CommitSkillInstallOptions {
-                    now_ms: now_ms(),
-                    discard_replaced: Some(discard),
-                    limits: None,
-                    random: None,
-                },
+                &mut commit_install_opts(discard),
             )?;
             Ok(InstalledSkill {
                 key: candidate.key.clone(),
@@ -649,19 +613,11 @@ impl SkillImporter for ShellSkillImporter {
     }
 
     fn export_skill_zip(&self, skill_dir: &str, out_path: &str) -> Result<(), Thrown> {
-        main_core::packages::ai_provider::user_skills_import::export_skill_bundle_zip(
-            &[skill_dir.to_owned()],
-            out_path,
-            now_ms(),
-        )
+        self.export_skill_bundle_zip(&[skill_dir.to_owned()], out_path)
     }
 
     fn export_skill_bundle_zip(&self, skill_dirs: &[String], out_path: &str) -> Result<(), Thrown> {
-        main_core::packages::ai_provider::user_skills_import::export_skill_bundle_zip(
-            skill_dirs,
-            out_path,
-            now_ms(),
-        )
+        import::export_skill_bundle_zip(skill_dirs, out_path, now_ms())
     }
 }
 
@@ -672,37 +628,28 @@ impl TemplateCopyTabs for ShellTemplateCopyTabs {
         requester: Option<ViewId>,
         done: Box<dyn FnOnce(Result<Option<OpenedCopy>, String>)>,
     ) {
-        let pending = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
-        let local = pending.clone();
-        let copy = copy.clone();
-        let started = crate::host::w::on_core_local(move |provided| {
-            let Some(done) = local.borrow_mut().take() else {
-                return;
-            };
-            let Some(tabs) = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-            else {
-                return done(Ok(None));
-            };
-            tabs.open_template_copy_owned(
-                &copy,
-                requester,
-                Box::new(move |result| {
-                    done(result.map(|opened| {
-                        opened.map(|(tab_id, view)| OpenedCopy {
-                            tab_id,
-                            view,
-                            owns_copy: false,
-                        })
-                    }));
-                }),
-            );
-        });
-        if !started && let Some(done) = pending.borrow_mut().take() {
-            done(Err("Core thread is unavailable".into()));
-        }
+        on_core_local_cb(
+            done,
+            || Err("Core thread is unavailable".into()),
+            |provided, done| {
+                let Some(tabs) = provided_first::<shell_ipc_w::tabs::TabsState>(provided) else {
+                    return done(Ok(None));
+                };
+                tabs.open_template_copy_owned(
+                    copy,
+                    requester,
+                    Box::new(move |result| {
+                        done(result.map(|opened| {
+                            opened.map(|(tab_id, view)| OpenedCopy {
+                                tab_id,
+                                view,
+                                owns_copy: false,
+                            })
+                        }));
+                    }),
+                );
+            },
+        );
     }
 
     fn opener_file_path(&self, opener: ViewId) -> Option<String> {
@@ -715,47 +662,35 @@ impl TemplateCopyTabs for ShellTemplateCopyTabs {
     }
 
     fn open_files(&self, done: Box<dyn FnOnce(Result<Vec<OpenFileState>, OpenFilesSourceFailed>)>) {
-        let mut done = Some(done);
-        let _ = crate::host::w::on_core_local(|provided| {
-            let Some(tabs) = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-            else {
-                return;
-            };
-            let Some(done) = done.take() else { return };
-            tabs.open_documents(Box::new(move |result| {
-                done(
-                    result
-                        .map(|documents| {
-                            documents
-                                .into_iter()
-                                .map(|document| OpenFileState {
-                                    file_path: document.file_path,
-                                    dirty: document.dirty,
-                                })
-                                .collect()
-                        })
-                        .map_err(|_| OpenFilesSourceFailed),
-                );
-            }));
-        });
-        if let Some(done) = done {
-            done(Err(OpenFilesSourceFailed));
-        }
+        on_core_local_cb(
+            done,
+            || Err(OpenFilesSourceFailed),
+            |provided, done| {
+                let Some(tabs) = provided_first::<shell_ipc_w::tabs::TabsState>(provided) else {
+                    return done(Err(OpenFilesSourceFailed));
+                };
+                tabs.open_documents(Box::new(move |result| {
+                    done(
+                        result
+                            .map(|documents| {
+                                documents
+                                    .into_iter()
+                                    .map(|document| OpenFileState {
+                                        file_path: document.file_path,
+                                        dirty: document.dirty,
+                                    })
+                                    .collect()
+                            })
+                            .map_err(|_| OpenFilesSourceFailed),
+                    );
+                }));
+            },
+        );
     }
 
     fn focus_tab(&self, tab_id: &str) -> bool {
         let tab_id = tab_id.to_owned();
-        crate::host::w::on_core(move |provided| {
-            let Some(tabs) = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-            else {
-                return false;
-            };
+        on_core_provided::<shell_ipc_w::tabs::TabsState, _>(move |tabs| {
             let exists = tabs
                 .with_manager(|manager, _| manager.list().iter().any(|tab| tab.id == tab_id))
                 .unwrap_or(false);
@@ -769,18 +704,12 @@ impl TemplateCopyTabs for ShellTemplateCopyTabs {
     }
 
     fn follow_opener_project(&self, copy: ViewId, opener: ViewId) {
-        let _ = crate::host::w::on_core(move |provided| {
-            if let Some(tabs) = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-            {
-                let opener = main_core::shell::projects::new_documents::NewDocumentOpener::Window {
-                    web_contents_id: i64::from(opener.0),
-                };
-                if let Err(error) = tabs.follow_opener_project(copy, &opener) {
-                    eprintln!("Could not link template copy to opener project: {error}");
-                }
+        on_core_provided::<shell_ipc_w::tabs::TabsState, _>(move |tabs| {
+            let opener = main_core::shell::projects::new_documents::NewDocumentOpener::Window {
+                web_contents_id: i64::from(opener.0),
+            };
+            if let Err(error) = tabs.follow_opener_project(copy, &opener) {
+                eprintln!("Could not link template copy to opener project: {error}");
             }
         });
     }

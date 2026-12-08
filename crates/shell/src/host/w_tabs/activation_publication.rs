@@ -259,7 +259,7 @@ fn run_publication(queue: Rc<RefCell<PublicationQueue>>, done: shell_ipc_w::tabs
     }));
 }
 
-pub(super) fn admit(
+pub(crate) fn admit(
     effects: &OwnedEffectsHost,
     authority: &TabActivationAuthority,
     participants: &[NativeRequestOwner],

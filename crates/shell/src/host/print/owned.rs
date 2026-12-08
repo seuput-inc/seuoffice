@@ -152,118 +152,108 @@ impl Owner {
             .ok_or("Print destination lifetime is unavailable.")?;
         let stop = CancelToken::default();
         let mut losses = Vec::new();
-        for loss in [&origin_loss, &destination_loss, &cancel, &pending] {
+        fn watch(losses: &mut Vec<CancelSubscription>, stop: &CancelToken, loss: &CancelToken) {
             let stop = stop.clone();
             losses.push(loss.on_cancel(move || stop.cancel()));
         }
-        if let Authority::NativeInvocation {
-            target,
-            participants,
-            actor,
-        } = &authority
-        {
-            for participant in participants {
-                let loss = participant
-                    .loss_token()
-                    .ok_or("Print participant lifetime is unavailable.")?;
-                let stop = stop.clone();
-                losses.push(loss.on_cancel(move || stop.cancel()));
-            }
-            let stop_on_actor = stop.clone();
-            losses.push(actor.on_cancel(move || stop_on_actor.cancel()));
-            let invocation_loss = target.operation().loss_token();
-            let stop_on_loss = stop.clone();
-            losses.push(invocation_loss.on_cancel(move || stop_on_loss.cancel()));
-            for loss in [
-                target.operation().cancel(),
-                target.operation().shutdown(),
-                &target.created().loss_token(),
-            ] {
-                let stop = stop.clone();
-                losses.push(loss.on_cancel(move || stop.cancel()));
+        fn watch_leases(
+            losses: &mut Vec<CancelSubscription>,
+            stop: &CancelToken,
+            owner: &NativeRequestOwner,
+        ) {
+            for token in owner
+                .context
+                .document_lease()
+                .map(|v| v.loss_token())
+                .into_iter()
+                .chain(owner.pdf_document().map(|v| v.loss_token()))
+                .chain(owner.pdf_revision().map(|v| v.loss_token()))
+            {
+                watch(losses, stop, &token);
             }
         }
-        if let Authority::ExistingDocument {
-            binding,
-            participants,
-            additional,
-        } = &authority
-        {
-            for loss in additional {
-                let stop = stop.clone();
-                losses.push(loss.on_cancel(move || stop.cancel()));
-            }
-            for owner in std::iter::once(binding.owner()).chain(participants.iter()) {
-                let mut tokens = Vec::new();
-                if let Some(document) = owner.context.document_lease() {
-                    tokens.push(document.loss_token());
-                }
-                if let Some(document) = owner.pdf_document() {
-                    tokens.push(document.loss_token());
-                }
-                if let Some(revision) = owner.pdf_revision() {
-                    tokens.push(revision.loss_token());
-                }
-                for loss in tokens {
-                    let stop = stop.clone();
-                    losses.push(loss.on_cancel(move || stop.cancel()));
-                }
-            }
-            for participant in participants {
-                let loss = participant
-                    .loss_token()
-                    .ok_or("Print participant lifetime is unavailable.")?;
-                let stop = stop.clone();
-                losses.push(loss.on_cancel(move || stop.cancel()));
-            }
-            for loss in [
-                binding.operation().cancel().clone(),
-                binding.operation().shutdown().clone(),
-                binding.operation().loss_token(),
-            ] {
-                let stop = stop.clone();
-                losses.push(loss.on_cancel(move || stop.cancel()));
-            }
+        for loss in [&origin_loss, &destination_loss, &cancel, &pending] {
+            watch(&mut losses, &stop, loss);
         }
-        if let Authority::ManyExtra {
-            participants,
-            additional,
-            invocation,
-        } = &authority
-        {
-            for owner in std::iter::once(&origin).chain(participants.iter()) {
-                let loss = owner
-                    .loss_token()
-                    .ok_or("Print participant lifetime is unavailable.")?;
-                losses.push(loss.on_cancel({
-                    let stop = stop.clone();
-                    move || stop.cancel()
-                }));
-                for loss in owner
-                    .context
-                    .document_lease()
-                    .map(|value| value.loss_token())
-                    .into_iter()
-                    .chain(owner.pdf_document().map(|value| value.loss_token()))
-                    .chain(owner.pdf_revision().map(|value| value.loss_token()))
-                {
-                    let stop = stop.clone();
-                    losses.push(loss.on_cancel(move || stop.cancel()));
+        match &authority {
+            Authority::Interactive => {}
+            Authority::NativeInvocation {
+                target,
+                participants,
+                actor,
+            } => {
+                for p in participants {
+                    watch(
+                        &mut losses,
+                        &stop,
+                        &p.loss_token()
+                            .ok_or("Print participant lifetime is unavailable.")?,
+                    );
                 }
-            }
-            for loss in additional {
-                let stop = stop.clone();
-                losses.push(loss.on_cancel(move || stop.cancel()));
-            }
-            if let Some(invocation) = invocation {
                 for loss in [
-                    invocation.created().loss_token(),
-                    invocation.operation().cancel().clone(),
-                    invocation.operation().shutdown().clone(),
-                    invocation.operation().loss_token(),
+                    actor,
+                    &target.operation().loss_token(),
+                    target.operation().cancel(),
+                    target.operation().shutdown(),
+                    &target.created().loss_token(),
                 ] {
-                    let stop = stop.clone();
-                    losses.push(loss.on_cancel(move || stop.cancel()));
+                    watch(&mut losses, &stop, loss);
+                }
+            }
+            Authority::ExistingDocument {
+                binding,
+                participants,
+                additional,
+            } => {
+                for loss in additional {
+                    watch(&mut losses, &stop, loss);
+                }
+                for owner in std::iter::once(binding.owner()).chain(participants.iter()) {
+                    watch_leases(&mut losses, &stop, owner);
+                }
+                for p in participants {
+                    watch(
+                        &mut losses,
+                        &stop,
+                        &p.loss_token()
+                            .ok_or("Print participant lifetime is unavailable.")?,
+                    );
+                }
+                for loss in [
+                    binding.operation().cancel(),
+                    binding.operation().shutdown(),
+                    &binding.operation().loss_token(),
+                ] {
+                    watch(&mut losses, &stop, loss);
+                }
+            }
+            Authority::ManyExtra {
+                participants,
+                additional,
+                invocation,
+            } => {
+                for owner in std::iter::once(&origin).chain(participants.iter()) {
+                    watch(
+                        &mut losses,
+                        &stop,
+                        &owner
+                            .loss_token()
+                            .ok_or("Print participant lifetime is unavailable.")?,
+                    );
+                    watch_leases(&mut losses, &stop, owner);
+                }
+                for loss in additional {
+                    watch(&mut losses, &stop, loss);
+                }
+                if let Some(inv) = invocation {
+                    for loss in [
+                        &inv.created().loss_token(),
+                        inv.operation().cancel(),
+                        inv.operation().shutdown(),
+                        &inv.operation().loss_token(),
+                    ] {
+                        watch(&mut losses, &stop, loss);
+                    }
                 }
             }
         }

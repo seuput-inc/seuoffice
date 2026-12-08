@@ -9,34 +9,22 @@ fn call(name: &str, input: &Value, cancel: &CancelToken) -> Result<Value, String
 }
 
 fn eligible(value: &Value) -> bool {
+    let num = |k| value.get(k).and_then(Value::as_f64);
+    let filter = value.get("filter").and_then(Value::as_str);
     value.get("subtype").and_then(Value::as_str) == Some("Image")
-        && value.get("mask").and_then(Value::as_bool) == Some(false)
-        && value.get("imageMask").and_then(Value::as_bool) == Some(false)
-        && value.get("hasMask").and_then(Value::as_bool) == Some(false)
-        && value.get("hasDecode").and_then(Value::as_bool) == Some(false)
-        && value.get("bits").and_then(Value::as_f64) == Some(8.0)
-        && value
-            .get("width")
-            .and_then(Value::as_f64)
-            .is_some_and(|value| value >= 1.0)
-        && value
-            .get("height")
-            .and_then(Value::as_f64)
-            .is_some_and(|value| value >= 1.0)
+        && ["mask", "imageMask", "hasMask", "hasDecode"]
+            .into_iter()
+            .all(|k| value.get(k).and_then(Value::as_bool) == Some(false))
+        && num("bits") == Some(8.0)
+        && num("width").is_some_and(|v| v >= 1.0)
+        && num("height").is_some_and(|v| v >= 1.0)
         && value
             .get("size")
             .and_then(Value::as_u64)
-            .is_some_and(|value| value >= 48 * 1024)
+            .is_some_and(|v| v >= 48 * 1024)
         && matches!(value.get("components").and_then(Value::as_u64), Some(1 | 3))
-        && matches!(
-            value.get("filter").and_then(Value::as_str),
-            Some("DCTDecode" | "FlateDecode")
-        )
-        && (value.get("filter").and_then(Value::as_str) != Some("FlateDecode")
-            || !value
-                .get("predictor")
-                .and_then(Value::as_f64)
-                .is_some_and(|value| value > 1.0))
+        && matches!(filter, Some("DCTDecode" | "FlateDecode"))
+        && (filter != Some("FlateDecode") || !num("predictor").is_some_and(|v| v > 1.0))
 }
 
 pub(super) fn run(

@@ -22,7 +22,7 @@ pub(super) fn compute(page: &IrPage, sections: &[PageSection], geo: &Geometry) -
         0.0
     } else {
         first.map_or(0.0, |b| {
-            (page.height_pt - geo.margin_top_pt - flow::bounds(b).y1).max(0.0)
+            (page.height_pt - geo.margin_top_pt - b.bounds().y1).max(0.0)
         })
     };
     if lead < 2.0 {

@@ -1,51 +1,36 @@
 //! Rebuild repeated PDF furniture as editable Word header/footer parts.
 use super::super::ir::FurnitureHf;
+use crate::host::d2::pdf::job_source::json_put;
 use serde_json::{Map, Value, json};
 
 fn paragraph(slot: &FurnitureHf, width: f64, left: f64, right: f64) -> Value {
     let mut run = Map::new();
-    run.insert("text".into(), json!(slot.text));
     let size = (slot.font_size_pt * 2.0).round();
-    if size > 0.0 {
-        run.insert("sizeHalfPoints".into(), json!(size));
-    }
-    if slot.bold {
-        run.insert("bold".into(), json!(true));
-    }
-    if slot.italic {
-        run.insert("italic".into(), json!(true));
-    }
-    if !slot.color.is_empty() && slot.color != "000000" {
-        run.insert("color".into(), json!(slot.color));
-    }
-    if !slot.font_family.is_empty() {
-        let cjk = slot
-            .text
-            .chars()
-            .any(|c| matches!(c as u32, 0x2e80..=0x9fff | 0xf900..=0xfaff));
-        run.insert(
-            if cjk { "font" } else { "fontAscii" }.into(),
-            json!(slot.font_family),
-        );
-    }
-    let mut para = Map::new();
-    para.insert("runs".into(), json!([run]));
-    para.insert("spaceAfter".into(), json!(0));
-    para.insert("lineRule".into(), json!("exact"));
-    para.insert(
-        "lineRawTwips".into(),
-        json!(20.0_f64.max((slot.font_size_pt * 1.16 * 20.0).round())),
+    let cjk = slot
+        .text
+        .chars()
+        .any(|c| matches!(c as u32, 0x2e80..=0x9fff | 0xf900..=0xfaff));
+    json_put!(run;
+        "text" => slot.text;
+        if size > 0.0 => "sizeHalfPoints" => size;
+        if slot.bold => "bold" => true;
+        if slot.italic => "italic" => true;
+        if !slot.color.is_empty() && slot.color != "000000" => "color" => slot.color;
+        if !slot.font_family.is_empty() => if cjk { "font" } else { "fontAscii" } => slot.font_family;
     );
-    if ((slot.x0 + slot.x1) / 2.0 - width / 2.0).abs() <= width * 0.06 {
-        para.insert("align".into(), json!("center"));
-    } else if slot.x1 >= width - right - 8.0 {
-        para.insert("align".into(), json!("right"));
-    } else {
-        let indent = ((slot.x0 - left) * 20.0).round();
-        if indent > 20.0 {
-            para.insert("indentLeft".into(), json!(indent));
-        }
-    }
+    let mut para = Map::new();
+    let centered = ((slot.x0 + slot.x1) / 2.0 - width / 2.0).abs() <= width * 0.06;
+    let righted = !centered && slot.x1 >= width - right - 8.0;
+    let indent = ((slot.x0 - left) * 20.0).round();
+    json_put!(para;
+        "runs" => [run];
+        "spaceAfter" => 0;
+        "lineRule" => "exact";
+        "lineRawTwips" => 20.0_f64.max((slot.font_size_pt * 1.16 * 20.0).round());
+        if centered => "align" => "center";
+        if righted => "align" => "right";
+        if !centered && !righted && indent > 20.0 => "indentLeft" => indent;
+    );
     Value::Object(para)
 }
 

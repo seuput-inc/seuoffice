@@ -1,39 +1,18 @@
 //! Crop-origin and display-rotation normalization for extracted page geometry.
 use super::geometry::Rect;
 use super::ir::{ImageBlock, PdfChar, RawPath};
-use super::paths::{number, ptr};
 use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
 use std::f64::consts::PI;
 
 pub(super) fn origin(s: &mut PdfiumSession, page: u64) -> Result<(f64, f64), PdfiumError> {
-    let scratch = s.alloc(16)?;
-    let result = (|| {
+    s.with_buffer(16, |s, scratch| {
         for name in ["FPDFPage_GetCropBox", "FPDFPage_GetMediaBox"] {
-            if number(
-                s,
-                name,
-                &[
-                    ptr(page, 0),
-                    ptr(scratch, 0),
-                    ptr(scratch, 4),
-                    ptr(scratch, 8),
-                    ptr(scratch, 12),
-                ],
-            )? != 0.0
-            {
-                let b = s.read(scratch, 0, 16)?;
-                let n =
-                    |i: usize| f32::from_le_bytes(b[i..i + 4].try_into().expect("page box")) as f64;
-                return Ok((-n(0).min(n(8)), -n(4).min(n(12))));
+            if let Some([x0, y0, x1, y1]) = s.call_rect_4ptr_in(name, page, scratch)? {
+                return Ok((-x0.min(x1), -y0.min(y1)));
             }
         }
         Ok((0.0, 0.0))
-    })();
-    let free = s.free(scratch);
-    match (result, free) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    })
 }
 fn point(x: f64, y: f64, rotation: i32, width: f64, height: f64) -> (f64, f64) {
     let (w, h) = if rotation % 2 == 1 {

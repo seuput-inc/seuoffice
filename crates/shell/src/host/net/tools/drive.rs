@@ -40,7 +40,7 @@ use main_core::packages::google_drive::oauth::{
 use main_core::packages::i18n::Lang;
 use notify::{RecursiveMode, Watcher};
 use shell_contract::runtime::{AppPaths, PathName, Services};
-use shell_contract::{Batch, Hosts, ViewId};
+use shell_contract::{Batch, Hosts};
 use shell_ipc_a::drive::client::{
     BrowserRound, ConnectionState, DriveAccount, DriveClient, DriveClientHost, DriveError,
     DriveFile, DriveResult, ListPage, Listing, OpenPlan, ShortcutTarget, SignInFailure,
@@ -50,13 +50,14 @@ use shell_ipc_a::drive::host::{DriveShell, DriveShellHost, ParsedText, StopWatch
 use shell_ipc_a::drive::vault::{DriveVault, SafeStorageCipher, create_drive_vault};
 use shell_ipc_a::runtime::{CallReply, Driver, NetHost};
 use shell_ipc_a::secrets::SafeStorageHost;
-use shell_ipc_w::editor_files::{FileParseHost, ParsedKind};
+use shell_ipc_w::editor_files::FileParseHost;
 use shell_ipc_w::home_files::HomeFilesHost;
 use shell_ipc_w::tabs::TabsState;
 
-use super::current_lang;
+use super::{current_lang, parsed_kind_str};
 use crate::host::HostContext;
-use crate::host::w::{on_core, post_core};
+use crate::host::net::{lock_mutex, on_core_provided, parse_view_id};
+use crate::host::w::post_core;
 use crate::paths::ShellPaths;
 
 pub(super) fn install(hosts: &mut Hosts, _cx: &HostContext) {
@@ -68,8 +69,7 @@ pub(super) fn install(hosts: &mut Hosts, _cx: &HostContext) {
         home: hosts.get::<HomeFilesHost>().cloned().expect("W home files"),
     });
     hosts.insert(shell);
-    let client: DriveClientHost = Arc::new(ShellDriveClient::new());
-    hosts.insert(client);
+    hosts.insert(Arc::new(ShellDriveClient::new()) as DriveClientHost);
     hosts.insert(shell_ipc_a::drive::factory());
 }
 
@@ -114,16 +114,9 @@ impl DriveShell for ShellDrive {
     }
 
     fn document_of(&self, id: f64) -> Option<String> {
-        if !id.is_finite() || id.fract() != 0.0 || id < 0.0 || id > u32::MAX as f64 {
-            return None;
-        }
-        let view = ViewId(id as u32);
-        on_core(move |provided| {
-            provided
-                .all::<TabsState>()
-                .into_iter()
-                .next()
-                .and_then(|tabs| tabs.document_of(view))
+        let view = parse_view_id(id)?;
+        on_core_provided::<TabsState, _>(move |tabs| {
+            tabs.document_of(view)
                 .and_then(|document| document.file_path)
         })
         .flatten()
@@ -133,14 +126,7 @@ impl DriveShell for ShellDrive {
         match self.parser.parse_file_to_text(path) {
             Ok(parsed) => ParsedText {
                 ok: parsed.ok,
-                kind: Some(
-                    match parsed.kind {
-                        ParsedKind::Text => "text",
-                        ParsedKind::Image => "image",
-                        ParsedKind::Unsupported => "unsupported",
-                    }
-                    .into(),
-                ),
+                kind: Some(parsed_kind_str(parsed.kind).into()),
                 text: parsed.text,
             },
             Err(_) => ParsedText {
@@ -199,20 +185,24 @@ struct Shared {
     listeners: Mutex<Vec<Listener>>,
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 impl Shared {
     /// The connection changed (core thread): keep its state, tell the listeners
     fn changed(&self, state: &DriveConnectionState) {
-        *locked(&self.state) = state_of(state);
-        let listeners = locked(&self.listeners).clone();
+        *lock_mutex(&self.state) = state_of(state);
+        let listeners = lock_mutex(&self.listeners).clone();
         for listener in listeners {
             listener();
         }
+    }
+}
+
+fn first_string_arg(args: &JsonValue) -> Option<String> {
+    match args {
+        JsonValue::Array(items) => match items.first() {
+            Some(JsonValue::String(value)) => Some(value.clone()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -290,55 +280,35 @@ fn rig(services: &Services, shared: &Arc<Shared>) -> Option<Rc<Rig>> {
     let driver = Driver::new(services, net);
     let browser = BrowserSlot::default();
 
-    {
+    fn register_vault(
+        driver: &Driver,
+        services: &Services,
+        vault: &Arc<DriveVault>,
+        name: &'static str,
+        work: fn(Arc<DriveVault>, JsonValue) -> Option<JsonValue>,
+    ) {
         let (vault, services) = (vault.clone(), services.clone());
-        driver.on_call("vault.load", move |_, reply| {
-            let vault: Arc<DriveVault> = vault.clone();
-            offload(&services, reply, move || {
-                Some(vault.load().map_or(JsonValue::Null, JsonValue::String))
-            });
+        driver.on_call(name, move |args, reply| {
+            let vault = vault.clone();
+            offload(&services, reply, move || work(vault, args));
         });
     }
-    {
-        let (vault, services) = (vault.clone(), services.clone());
-        driver.on_call("vault.save", move |args, reply| {
-            let token = match &args {
-                JsonValue::Array(items) => match items.first() {
-                    Some(JsonValue::String(token)) => Some(token.clone()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let vault: Arc<DriveVault> = vault.clone();
-            offload(&services, reply, move || {
-                Some(JsonValue::Bool(
-                    token.is_some_and(|token| vault.save(&token)),
-                ))
-            });
-        });
-    }
-    {
-        let (vault, services) = (vault, services.clone());
-        driver.on_call("vault.clear", move |_, reply| {
-            let vault: Arc<DriveVault> = vault.clone();
-            offload(&services, reply, move || {
-                vault.clear();
-                None
-            });
-        });
-    }
+    register_vault(&driver, services, &vault, "vault.load", |v, _| {
+        Some(v.load().map_or(JsonValue::Null, JsonValue::String))
+    });
+    register_vault(&driver, services, &vault, "vault.save", |v, args| {
+        Some(JsonValue::Bool(
+            first_string_arg(&args).is_some_and(|t| v.save(&t)),
+        ))
+    });
+    register_vault(&driver, services, &vault, "vault.clear", |v, _| {
+        v.clear();
+        None
+    });
     {
         let browser = browser.clone();
         driver.on_call("openBrowser", move |args, reply| {
-            let address = match &args {
-                JsonValue::Array(items) => match items.first() {
-                    Some(JsonValue::String(address)) => Some(address.clone()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let open = browser.borrow().clone();
-            match (open, address) {
+            match (browser.borrow().clone(), first_string_arg(&args)) {
                 (Some(open), Some(address)) => reply.value(JsonValue::Bool(open(&address))),
                 _ => reply.fail(JsError::error("no browser round is waiting")),
             }
@@ -367,14 +337,20 @@ fn rig(services: &Services, shared: &Arc<Shared>) -> Option<Rc<Rig>> {
 
 /// `DriveError` of a failed call: a rejected promise is a network failure
 fn error_of(failure: DriveFailure) -> DriveError {
-    match failure.kind() {
-        Some(DriveErrorKind::NotConnected) => DriveError::NotConnected,
-        Some(DriveErrorKind::NotFound) => DriveError::NotFound,
-        Some(DriveErrorKind::Forbidden) => DriveError::Forbidden,
-        Some(DriveErrorKind::TooLarge) => DriveError::TooLarge,
-        Some(DriveErrorKind::RateLimit) => DriveError::RateLimit,
-        Some(DriveErrorKind::Network) | None => DriveError::Network,
+    macro_rules! map_err {
+        ($v:expr, $($k:ident),* $(,)?) => {
+            match $v { $(Some(DriveErrorKind::$k) => DriveError::$k,)* None => DriveError::Network }
+        };
     }
+    map_err!(
+        failure.kind(),
+        NotConnected,
+        NotFound,
+        Forbidden,
+        TooLarge,
+        RateLimit,
+        Network
+    )
 }
 
 fn file_of(file: api::DriveFile) -> DriveFile {
@@ -395,14 +371,15 @@ fn file_of(file: api::DriveFile) -> DriveFile {
 }
 
 fn sign_in_failure(failure: ConnectFailure) -> SignInFailure {
-    match failure {
-        ConnectFailure::Google(GoogleSignInFailure::Cancelled) => SignInFailure::Cancelled,
-        ConnectFailure::Google(GoogleSignInFailure::Timeout) => SignInFailure::Timeout,
-        ConnectFailure::Google(GoogleSignInFailure::Denied) => SignInFailure::Denied,
-        ConnectFailure::Google(GoogleSignInFailure::Scope) => SignInFailure::Scope,
-        ConnectFailure::Google(GoogleSignInFailure::Network) => SignInFailure::Network,
-        ConnectFailure::Unavailable => SignInFailure::Unavailable,
+    macro_rules! map_fail {
+        ($v:expr, $($k:ident),* $(,)?) => {
+            match $v {
+                $(ConnectFailure::Google(GoogleSignInFailure::$k) => SignInFailure::$k,)*
+                ConnectFailure::Unavailable => SignInFailure::Unavailable,
+            }
+        };
     }
+    map_fail!(failure, Cancelled, Timeout, Denied, Scope, Network)
 }
 
 fn pages_of(round: &BrowserRound) -> SignInPages {
@@ -460,89 +437,87 @@ impl ShellDriveClient {
     /// An `api` call: its failure is a `DriveError`
     fn api<O: Send + 'static>(
         &self,
-        make: impl FnOnce(&Rig) -> LocalBoxFuture<Result<O, DriveFailure>> + Send + 'static,
+        make: impl FnOnce(DriveConnection, Rt) -> LocalBoxFuture<Result<O, DriveFailure>>
+        + Send
+        + 'static,
     ) -> DriveResult<O> {
         self.on_core(move |rig| -> LocalBoxFuture<DriveResult<O>> {
-            let call = make(rig);
+            let call = make(rig.connection.clone(), rig.rt.clone());
             Box::pin(async move { call.await.map_err(error_of) })
         })
         .unwrap_or(Err(DriveError::Network))
+    }
+
+    fn browser_round<O: Send + 'static>(
+        &self,
+        round: &BrowserRound,
+        make: impl FnOnce(DriveConnection, Rt, SignInPages) -> LocalBoxFuture<Result<O, ConnectFailure>>
+        + Send
+        + 'static,
+    ) -> Result<O, SignInFailure> {
+        let pages = pages_of(round);
+        let open = round.open_browser.clone();
+        self.on_core(move |rig| -> LocalBoxFuture<Result<O, SignInFailure>> {
+            *rig.browser.borrow_mut() = Some(open);
+            let call = make(rig.connection.clone(), rig.rt.clone(), pages);
+            Box::pin(async move { call.await.map_err(sign_in_failure) })
+        })
+        .unwrap_or(Err(SignInFailure::Network))
+    }
+    fn run_conn(
+        &self,
+        make: impl FnOnce(DriveConnection, Rt) -> LocalBoxFuture<()> + Send + 'static,
+    ) {
+        let _ = self.on_core(move |rig| make(rig.connection.clone(), rig.rt.clone()));
     }
 }
 
 impl DriveClient for ShellDriveClient {
     fn state(&self) -> ConnectionState {
-        locked(&self.shared.state).clone()
+        lock_mutex(&self.shared.state).clone()
     }
 
     fn connected(&self) -> bool {
         matches!(
-            *locked(&self.shared.state),
+            *lock_mutex(&self.shared.state),
             ConnectionState::Connected { .. }
         )
     }
 
     fn load(&self) {
-        let _ = self.on_core(|rig| -> LocalBoxFuture<()> {
-            let (connection, rt) = (rig.connection.clone(), rig.rt.clone());
+        self.run_conn(|c, rt| {
             Box::pin(async move {
-                connection.load(&rt).await;
+                c.load(&rt).await;
             })
         });
     }
 
     fn on_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
-        locked(&self.shared.listeners).push(listener);
+        lock_mutex(&self.shared.listeners).push(listener);
     }
 
     fn connect(&self, round: &BrowserRound) -> Result<(), SignInFailure> {
-        let pages = pages_of(round);
-        let open = round.open_browser.clone();
-        self.on_core(move |rig| -> LocalBoxFuture<Result<(), SignInFailure>> {
-            *rig.browser.borrow_mut() = Some(open);
-            let (connection, rt) = (rig.connection.clone(), rig.rt.clone());
-            Box::pin(async move {
-                connection
-                    .connect(&rt, &pages)
-                    .await
-                    .map_err(sign_in_failure)
-            })
+        self.browser_round(round, |c, rt, p| {
+            Box::pin(async move { c.connect(&rt, &p).await })
         })
-        .unwrap_or(Err(SignInFailure::Network))
     }
 
     fn pick(&self, round: &BrowserRound, multiple: bool) -> Result<Vec<String>, SignInFailure> {
-        let pages = pages_of(round);
-        let open = round.open_browser.clone();
-        self.on_core(
-            move |rig| -> LocalBoxFuture<Result<Vec<String>, SignInFailure>> {
-                *rig.browser.borrow_mut() = Some(open);
-                let (connection, rt) = (rig.connection.clone(), rig.rt.clone());
-                Box::pin(async move {
-                    connection
-                        .pick(&rt, &pages, multiple)
-                        .await
-                        .map_err(sign_in_failure)
-                })
-            },
-        )
-        .unwrap_or(Err(SignInFailure::Network))
+        self.browser_round(round, move |c, rt, p| {
+            Box::pin(async move { c.pick(&rt, &p, multiple).await })
+        })
     }
 
     fn cancel_connect(&self) {
         post_core(|_, _| {
-            let connection = RIG.with(|slot| slot.borrow().as_ref().map(|r| r.connection.clone()));
-            if let Some(connection) = connection {
-                connection.cancel_connect();
+            if let Some(c) = RIG.with(|slot| slot.borrow().as_ref().map(|r| r.connection.clone())) {
+                c.cancel_connect();
             }
         });
     }
 
     fn disconnect(&self) {
-        let _ = self.on_core(|rig| -> LocalBoxFuture<()> {
-            let (connection, rt) = (rig.connection.clone(), rig.rt.clone());
-            Box::pin(async move { connection.disconnect(&rt).await })
-        });
+        self.run_conn(|c, rt| Box::pin(async move { c.disconnect(&rt).await }));
     }
 
     fn list(
@@ -559,10 +534,9 @@ impl DriveClient for ShellDriveClient {
             page_token: page_token.map(str::to_owned),
             page_size: page_size.map(f64::from),
         };
-        self.api(move |rig| {
-            let (connection, rt) = (rig.connection.clone(), rig.rt.clone());
+        self.api(move |c, rt| {
             Box::pin(async move {
-                let list = connection.api.list(&rt, &listing, &options, None).await?;
+                let list = c.api.list(&rt, &listing, &options, None).await?;
                 Ok(ListPage {
                     files: list.files.into_iter().map(file_of).collect(),
                     next_page_token: list.next_page_token,
@@ -573,35 +547,22 @@ impl DriveClient for ShellDriveClient {
 
     fn file(&self, id: &str) -> DriveResult<DriveFile> {
         let id = id.to_owned();
-        self.api(move |rig| {
-            let (connection, rt) = (rig.connection.clone(), rig.rt.clone());
-            Box::pin(async move { connection.api.file(&rt, &id, None).await.map(file_of) })
+        self.api(move |c, rt| {
+            Box::pin(async move { c.api.file(&rt, &id, None).await.map(file_of) })
         })
     }
 
     fn download(&self, id: &str, max_bytes: usize) -> DriveResult<Vec<u8>> {
         let id = id.to_owned();
-        self.api(move |rig| {
-            let (connection, rt) = (rig.connection.clone(), rig.rt.clone());
-            Box::pin(async move {
-                connection
-                    .api
-                    .download(&rt, &id, max_bytes as f64, None)
-                    .await
-            })
+        self.api(move |c, rt| {
+            Box::pin(async move { c.api.download(&rt, &id, max_bytes as f64, None).await })
         })
     }
 
     fn export(&self, id: &str, mime: &str, max_bytes: usize) -> DriveResult<Vec<u8>> {
         let (id, mime) = (id.to_owned(), mime.to_owned());
-        self.api(move |rig| {
-            let (connection, rt) = (rig.connection.clone(), rig.rt.clone());
-            Box::pin(async move {
-                connection
-                    .api
-                    .export(&rt, &id, &mime, max_bytes as f64, None)
-                    .await
-            })
+        self.api(move |c, rt| {
+            Box::pin(async move { c.api.export(&rt, &id, &mime, max_bytes as f64, None).await })
         })
     }
 
@@ -614,11 +575,9 @@ impl DriveClient for ShellDriveClient {
             },
         };
         let (bytes, mime) = (bytes.to_vec(), mime.to_owned());
-        self.api(move |rig| {
-            let (connection, rt) = (rig.connection.clone(), rig.rt.clone());
+        self.api(move |c, rt| {
             Box::pin(async move {
-                connection
-                    .api
+                c.api
                     .upload(&rt, &target, &bytes, &mime, None)
                     .await
                     .map(file_of)
@@ -641,15 +600,12 @@ impl DriveClient for ShellDriveClient {
     fn is_google_native(&self, mime_type: &str) -> bool {
         formats::is_google_native(mime_type)
     }
-
-    fn local_file_name(&self, drive_name: &str, extension: &str) -> String {
-        formats::local_file_name(drive_name, extension)
+    fn local_file_name(&self, drive_name: &str, ext: &str) -> String {
+        formats::local_file_name(drive_name, ext)
     }
-
-    fn office_copy_name(&self, drive_name: &str, extension: &str) -> String {
-        formats::office_copy_name(drive_name, extension)
+    fn office_copy_name(&self, drive_name: &str, ext: &str) -> String {
+        formats::office_copy_name(drive_name, ext)
     }
-
     fn upload_mime(&self, name: &str) -> String {
         formats::upload_mime(name)
     }

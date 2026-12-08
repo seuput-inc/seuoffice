@@ -1,9 +1,8 @@
 //! Recover invisible OCR glyphs over page-covering scan images.
 use super::ir::PdfChar;
-use super::paths::{number, object, ptr};
 use super::quality::whitespace;
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
-use serde_json::json;
+use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, fpdf, ptr};
+
 pub(super) fn image_stats(
     s: &mut PdfiumSession,
     page: u64,
@@ -14,46 +13,28 @@ pub(super) fn image_stats(
     if area <= 0.0 {
         return Ok((0, -1));
     }
-    let buf = s.alloc(16)?;
-    let result = (|| {
-        let total = number(s, "FPDFPage_CountObjects", &[ptr(page, 0)])? as i32;
+    s.with_buffer(16, |s, buf| {
+        let total = fpdf!(f64 s, "FPDFPage_CountObjects", ptr(page))? as i32;
         let (mut count, mut top) = (0, -1);
         for i in 0..total {
-            let Some(obj) = object(s, "FPDFPage_GetObject", &[ptr(page, 0), json!(i)])? else {
+            let Some(obj) = fpdf!(handle s, "FPDFPage_GetObject", ptr(page), i)? else {
                 continue;
             };
-            if number(s, "FPDFPageObj_GetType", &[ptr(obj, 0)])? != 3.0
-                || number(
-                    s,
-                    "FPDFPageObj_GetBounds",
-                    &[
-                        ptr(obj, 0),
-                        ptr(buf, 0),
-                        ptr(buf, 4),
-                        ptr(buf, 8),
-                        ptr(buf, 12),
-                    ],
-                )? == 0.0
-            {
+            if fpdf!(f64 s, "FPDFPageObj_GetType", ptr(obj))? != 3.0 {
                 continue;
             }
-            let b = s.read(buf, 0, 16)?;
-            let f =
-                |i: usize| f32::from_le_bytes(b[i..i + 4].try_into().expect("image bounds")) as f64;
-            let w = f(8).min(width) - f(0).max(0.0);
-            let h = f(12).min(height) - f(4).max(0.0);
+            let Some([x0, y0, x1, y1]) = s.obj_bounds_in(obj, buf)? else {
+                continue;
+            };
+            let w = x1.min(width) - x0.max(0.0);
+            let h = y1.min(height) - y0.max(0.0);
             if w > 0.0 && h > 0.0 && w * h / area >= 0.8 {
                 count += 1;
                 top = i;
             }
         }
         Ok((count, top))
-    })();
-    let free = s.free(buf);
-    match (result, free) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    })
 }
 pub(super) fn recover(chars: &mut [PdfChar], covering_images: usize) -> bool {
     let body: Vec<_> = chars

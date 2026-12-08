@@ -201,225 +201,137 @@ fn new_window(
     }
 }
 
-pub(crate) fn window_owned(
-    cx: &HostContext,
-    spec: PrintWindowSpec,
-    origin: &shell_contract::ipc::NativeRequestOwner,
-    destination: &shell_contract::ipc::NativeRequestOwner,
-    cancel: &CancelToken,
-    pending: &CancelToken,
-) -> Result<Box<dyn PrintSurface>, String> {
-    let mut window = new_window(cx.app.clone(), cx.ui.clone(), cx.views.clone(), spec);
-    window.owner = Some(owned::Owner::new(
-        cx,
-        origin.clone(),
-        destination.clone(),
-        cancel.clone(),
-        pending.clone(),
-        window.loaded.clone(),
-    )?);
-    Ok(Box::new(window))
+fn static_spec() -> PrintWindowSpec {
+    PrintWindowSpec {
+        profile: PrintProfile::Static,
+        width: None,
+        height: None,
+        parent: None,
+        dialog_chrome: false,
+    }
 }
 
-pub(crate) fn window_native_invocation(
+fn owned_window(
     cx: &HostContext,
     spec: PrintWindowSpec,
-    target: &shell_contract::ipc::NativeInvocationTarget,
-    owner: &shell_contract::ipc::NativeRequestOwner,
-    cancel: &CancelToken,
-    pending: &CancelToken,
-) -> Result<Box<dyn PrintSurface>, String> {
+    make_owner: impl FnOnce(LoadSignal) -> Result<owned::Owner, String>,
+) -> Result<PrintWindow, String> {
     let mut window = new_window(cx.app.clone(), cx.ui.clone(), cx.views.clone(), spec);
-    window.owner = Some(owned::Owner::new_invocation(
-        cx,
-        target.clone(),
-        owner.clone(),
-        cancel.clone(),
-        pending.clone(),
-        window.loaded.clone(),
-    )?);
-    Ok(Box::new(window))
+    window.owner = Some(make_owner(window.loaded.clone())?);
+    Ok(window)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn window_owned_many_extra(
+fn markdown_window_with(
     cx: &HostContext,
-    spec: PrintWindowSpec,
-    origin: &shell_contract::ipc::NativeRequestOwner,
-    destination: &shell_contract::ipc::NativeRequestOwner,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    additional: &[CancelToken],
+    view: ViewId,
+    make_owner: impl FnOnce(LoadSignal) -> Result<owned::Owner, String>,
 ) -> Result<Box<dyn PrintSurface>, String> {
-    let mut window = new_window(cx.app.clone(), cx.ui.clone(), cx.views.clone(), spec);
-    window.owner = Some(owned::Owner::new_many_extra(
-        cx,
-        origin.clone(),
-        destination.clone(),
-        participants,
-        cancel.clone(),
-        pending.clone(),
-        additional,
-        None,
-        window.loaded.clone(),
-    )?);
-    Ok(Box::new(window))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn window_native_invocation_many_extra(
-    cx: &HostContext,
-    spec: PrintWindowSpec,
-    document: &shell_contract::ipc::NativeInvocationDocument,
-    origin: &shell_contract::ipc::NativeRequestOwner,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    additional: &[CancelToken],
-) -> Result<Box<dyn PrintSurface>, String> {
-    let mut window = new_window(cx.app.clone(), cx.ui.clone(), cx.views.clone(), spec);
-    window.owner = Some(owned::Owner::new_many_extra(
-        cx,
-        document.owner().clone(),
-        origin.clone(),
-        participants,
-        cancel.clone(),
-        pending.clone(),
-        additional,
-        Some(document.target().clone()),
-        window.loaded.clone(),
-    )?);
-    Ok(Box::new(window))
-}
-
-pub(crate) fn window_existing_document(
-    cx: &HostContext,
-    spec: PrintWindowSpec,
-    binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    additional: &[CancelToken],
-) -> Result<Box<dyn PrintSurface>, String> {
-    let mut window = new_window(cx.app.clone(), cx.ui.clone(), cx.views.clone(), spec);
-    window.owner = Some(owned::Owner::new_existing_document(
-        cx,
-        binding,
-        participants,
-        cancel.clone(),
-        pending.clone(),
-        additional,
-        window.loaded.clone(),
-    )?);
-    Ok(Box::new(window))
-}
-
-pub(crate) fn markdown_window_existing_document(
-    cx: &HostContext,
-    binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    additional: &[CancelToken],
-) -> Result<Box<dyn PrintSurface>, String> {
-    let mut window = new_window(
-        cx.app.clone(),
-        cx.ui.clone(),
-        cx.views.clone(),
-        PrintWindowSpec {
-            profile: PrintProfile::Static,
-            width: None,
-            height: None,
-            parent: None,
-            dialog_chrome: false,
-        },
-    );
-    window.owner = Some(owned::Owner::new_existing_document(
-        cx,
-        binding,
-        participants,
-        cancel.clone(),
-        pending.clone(),
-        additional,
-        window.loaded.clone(),
-    )?);
-    window.asset_origin = Some((
-        binding.owner().view,
-        super::document_assets::AssetKind::Markdown,
-    ));
+    let mut window = owned_window(cx, static_spec(), make_owner)?;
+    window.asset_origin = Some((view, super::document_assets::AssetKind::Markdown));
     window.document_navigation = Some(Arc::default());
     window.asset_load_failed = Some(Arc::default());
     Ok(Box::new(window))
 }
 
-pub(crate) fn markdown_window_owned(
+fn render_html_pdf_with(
     cx: &HostContext,
-    origin: &shell_contract::ipc::NativeRequestOwner,
-    destination: &shell_contract::ipc::NativeRequestOwner,
-    cancel: &CancelToken,
-    pending: &CancelToken,
-) -> Result<Box<dyn PrintSurface>, String> {
-    let mut window = new_window(
+    view: ViewId,
+    html: &str,
+    doc_path: Option<&str>,
+    make_owner: impl FnOnce(LoadSignal) -> Result<owned::Owner, String>,
+) -> Result<Vec<u8>, String> {
+    if !cx
+        .views
+        .sender_of(view)
+        .is_some_and(|sender| sender.surface == Surface::Html)
+    {
+        return Err("the HTML document view is no longer available".into());
+    }
+    let mut surface = new_window(
         cx.app.clone(),
         cx.ui.clone(),
         cx.views.clone(),
-        PrintWindowSpec {
-            profile: PrintProfile::Static,
-            width: None,
-            height: None,
-            parent: None,
-            dialog_chrome: false,
-        },
+        static_spec(),
     );
-    window.owner = Some(owned::Owner::new(
-        cx,
-        origin.clone(),
-        destination.clone(),
-        cancel.clone(),
-        pending.clone(),
-        window.loaded.clone(),
-    )?);
-    window.asset_origin = Some((
-        destination.view,
-        super::document_assets::AssetKind::Markdown,
-    ));
-    window.document_navigation = Some(Arc::default());
-    window.asset_load_failed = Some(Arc::default());
-    Ok(Box::new(window))
+    let owner = make_owner(surface.loaded.clone())?;
+    owner.worker()?;
+    surface.asset_origin = Some((view, super::document_assets::AssetKind::Html));
+    surface.document_navigation = Some(Arc::default());
+    surface.asset_load_failed = Some(Arc::default());
+    surface.owner = Some(owner.clone());
+    let result = surface
+        .load_document(html, doc_path, &owner.loss_token())
+        .and_then(|()| {
+            owner.check()?;
+            surface
+                .print_to_pdf(&json!({
+                    "pageSize": "A4", "printBackground": true,
+                    "margins": { "top": 0.6, "bottom": 0.6, "left": 0.6, "right": 0.6 }
+                }))
+                .and_then(|bytes| owner.effect(|| bytes))
+        });
+    surface.destroy();
+    result
 }
 
-pub(crate) fn markdown_window_native_invocation(
-    cx: &HostContext,
-    document: &shell_contract::ipc::NativeInvocationDocument,
-    owner: &shell_contract::ipc::NativeRequestOwner,
-    cancel: &CancelToken,
-    pending: &CancelToken,
-) -> Result<Box<dyn PrintSurface>, String> {
-    let mut window = new_window(
-        cx.app.clone(),
-        cx.ui.clone(),
-        cx.views.clone(),
-        PrintWindowSpec {
-            profile: PrintProfile::Static,
-            width: None,
-            height: None,
-            parent: None,
-            dialog_chrome: false,
-        },
-    );
-    window.owner = Some(owned::Owner::new_invocation(
-        cx,
-        document.target().clone(),
-        owner.clone(),
-        cancel.clone(),
-        pending.clone(),
-        window.loaded.clone(),
-    )?);
-    window.asset_origin = Some((owner.view, super::document_assets::AssetKind::Markdown));
-    window.document_navigation = Some(Arc::default());
-    window.asset_load_failed = Some(Arc::default());
-    Ok(Box::new(window))
+macro_rules! print_constructors {
+    (window $cx:ident; $(
+        $(#[$meta:meta])*
+        $name:ident ($($arg:ident : $ty:ty),* $(,)?) => |$loaded:ident| $make:expr ;
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub(crate) fn $name($cx: &HostContext, spec: PrintWindowSpec, $($arg: $ty),*) -> Result<Box<dyn PrintSurface>, String> {
+                owned_window($cx, spec, |$loaded| $make).map(|w| Box::new(w) as Box<dyn PrintSurface>)
+            }
+        )*
+    };
+    (markdown $cx:ident; $(
+        $name:ident ($($arg:ident : $ty:ty),* $(,)?) => $view:expr ; |$loaded:ident| $make:expr ;
+    )*) => {
+        $(
+            pub(crate) fn $name($cx: &HostContext, $($arg: $ty),*) -> Result<Box<dyn PrintSurface>, String> {
+                markdown_window_with($cx, $view, |$loaded| $make)
+            }
+        )*
+    };
+    (html_pdf $cx:ident; $(
+        $(#[$meta:meta])*
+        $name:ident ($($arg:ident : $ty:ty),* ; $html:ident, $doc_path:ident ; $($tail:ident : $tty:ty),*) => $view:expr ; |$loaded:ident| $make:expr ;
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub(crate) fn $name($cx: &HostContext, $($arg: $ty,)* $html: &str, $doc_path: Option<&str>, $($tail: $tty),*) -> Result<Vec<u8>, String> {
+                render_html_pdf_with($cx, $view, $html, $doc_path, |$loaded| $make)
+            }
+        )*
+    };
+}
+
+print_constructors! {
+    window cx;
+    window_owned(origin: &shell_contract::ipc::NativeRequestOwner, destination: &shell_contract::ipc::NativeRequestOwner, cancel: &CancelToken, pending: &CancelToken)
+        => |l| owned::Owner::new(cx, origin.clone(), destination.clone(), cancel.clone(), pending.clone(), l);
+    window_native_invocation(target: &shell_contract::ipc::NativeInvocationTarget, owner: &shell_contract::ipc::NativeRequestOwner, cancel: &CancelToken, pending: &CancelToken)
+        => |l| owned::Owner::new_invocation(cx, target.clone(), owner.clone(), cancel.clone(), pending.clone(), l);
+    #[allow(clippy::too_many_arguments)]
+    window_owned_many_extra(origin: &shell_contract::ipc::NativeRequestOwner, destination: &shell_contract::ipc::NativeRequestOwner, participants: &[shell_contract::ipc::NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, additional: &[CancelToken])
+        => |l| owned::Owner::new_many_extra(cx, origin.clone(), destination.clone(), participants, cancel.clone(), pending.clone(), additional, None, l);
+    #[allow(clippy::too_many_arguments)]
+    window_native_invocation_many_extra(document: &shell_contract::ipc::NativeInvocationDocument, origin: &shell_contract::ipc::NativeRequestOwner, participants: &[shell_contract::ipc::NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, additional: &[CancelToken])
+        => |l| owned::Owner::new_many_extra(cx, document.owner().clone(), origin.clone(), participants, cancel.clone(), pending.clone(), additional, Some(document.target().clone()), l);
+    window_existing_document(binding: &shell_contract::ipc::NativeExistingDocumentBinding, participants: &[shell_contract::ipc::NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, additional: &[CancelToken])
+        => |l| owned::Owner::new_existing_document(cx, binding, participants, cancel.clone(), pending.clone(), additional, l);
+}
+
+print_constructors! {
+    markdown cx;
+    markdown_window_existing_document(binding: &shell_contract::ipc::NativeExistingDocumentBinding, participants: &[shell_contract::ipc::NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken, additional: &[CancelToken])
+        => binding.owner().view; |l| owned::Owner::new_existing_document(cx, binding, participants, cancel.clone(), pending.clone(), additional, l);
+    markdown_window_owned(origin: &shell_contract::ipc::NativeRequestOwner, destination: &shell_contract::ipc::NativeRequestOwner, cancel: &CancelToken, pending: &CancelToken)
+        => destination.view; |l| owned::Owner::new(cx, origin.clone(), destination.clone(), cancel.clone(), pending.clone(), l);
+    markdown_window_native_invocation(document: &shell_contract::ipc::NativeInvocationDocument, owner: &shell_contract::ipc::NativeRequestOwner, cancel: &CancelToken, pending: &CancelToken)
+        => owner.view; |l| owned::Owner::new_invocation(cx, document.target().clone(), owner.clone(), cancel.clone(), pending.clone(), l);
 }
 
 /// Renders one editor's HTML on a scoped, unbridged static print browser.
@@ -441,32 +353,15 @@ pub(crate) fn render_html_pdf(
     if cancel.is_cancelled() {
         return Err("HTML printing was cancelled".into());
     }
-    let mut surface = PrintWindow {
-        app: cx.app.clone(),
-        ui: cx.ui.clone(),
-        views: cx.views.clone(),
-        spec: PrintWindowSpec {
-            profile: PrintProfile::Static,
-            width: None,
-            height: None,
-            parent: None,
-            dialog_chrome: false,
-        },
-        window: None,
-        loaded: Arc::default(),
-        allowed_page: Arc::default(),
-        asset_origin: Some((origin, super::document_assets::AssetKind::Html)),
-        asset_guard: None,
-        drawio_guard: None,
-        drawio_session: None,
-        drawio_document: None,
-        drawio_document_loss: None,
-        document_navigation: Some(Arc::default()),
-        cancel_subscription: None,
-        asset_load_failed: Some(Arc::default()),
-        destroyed: false,
-        owner: None,
-    };
+    let mut surface = new_window(
+        cx.app.clone(),
+        cx.ui.clone(),
+        cx.views.clone(),
+        static_spec(),
+    );
+    surface.asset_origin = Some((origin, super::document_assets::AssetKind::Html));
+    surface.document_navigation = Some(Arc::default());
+    surface.asset_load_failed = Some(Arc::default());
     let result = surface
         .load_document(html, doc_path, cancel)
         .and_then(|()| {
@@ -491,181 +386,15 @@ pub(crate) fn render_html_pdf(
     result
 }
 
-pub(crate) fn render_html_pdf_owned(
-    cx: &HostContext,
-    origin: &shell_contract::ipc::NativeRequestOwner,
-    destination: &shell_contract::ipc::NativeRequestOwner,
-    html: &str,
-    doc_path: Option<&str>,
-    cancel: &CancelToken,
-    pending: &CancelToken,
-) -> Result<Vec<u8>, String> {
-    if !cx
-        .views
-        .sender_of(destination.view)
-        .is_some_and(|sender| sender.surface == Surface::Html)
-    {
-        return Err("the HTML document view is no longer available".into());
-    }
-    let mut surface = new_window(
-        cx.app.clone(),
-        cx.ui.clone(),
-        cx.views.clone(),
-        PrintWindowSpec {
-            profile: PrintProfile::Static,
-            width: None,
-            height: None,
-            parent: None,
-            dialog_chrome: false,
-        },
-    );
-    let owner = owned::Owner::new(
-        cx,
-        origin.clone(),
-        destination.clone(),
-        cancel.clone(),
-        pending.clone(),
-        surface.loaded.clone(),
-    )?;
-    owner.worker()?;
-    surface.asset_origin = Some((destination.view, super::document_assets::AssetKind::Html));
-    surface.document_navigation = Some(Arc::default());
-    surface.asset_load_failed = Some(Arc::default());
-    surface.owner = Some(owner.clone());
-    let result = surface
-        .load_document(html, doc_path, &owner.loss_token())
-        .and_then(|()| {
-            owner.check()?;
-            surface
-                .print_to_pdf(&json!({
-                    "pageSize": "A4", "printBackground": true,
-                    "margins": { "top": 0.6, "bottom": 0.6, "left": 0.6, "right": 0.6 }
-                }))
-                .and_then(|bytes| owner.effect(|| bytes))
-        });
-    surface.destroy();
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_html_pdf_existing_document(
-    cx: &HostContext,
-    binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-    participants: &[shell_contract::ipc::NativeRequestOwner],
-    html: &str,
-    doc_path: Option<&str>,
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    additional: &[CancelToken],
-) -> Result<Vec<u8>, String> {
-    if !cx
-        .views
-        .sender_of(binding.owner().view)
-        .is_some_and(|sender| sender.surface == Surface::Html)
-    {
-        return Err("the HTML document view is no longer available".into());
-    }
-    let mut surface = new_window(
-        cx.app.clone(),
-        cx.ui.clone(),
-        cx.views.clone(),
-        PrintWindowSpec {
-            profile: PrintProfile::Static,
-            width: None,
-            height: None,
-            parent: None,
-            dialog_chrome: false,
-        },
-    );
-    let owner = owned::Owner::new_existing_document(
-        cx,
-        binding,
-        participants,
-        cancel.clone(),
-        pending.clone(),
-        additional,
-        surface.loaded.clone(),
-    )?;
-    owner.worker()?;
-    surface.asset_origin = Some((
-        binding.owner().view,
-        super::document_assets::AssetKind::Html,
-    ));
-    surface.document_navigation = Some(Arc::default());
-    surface.asset_load_failed = Some(Arc::default());
-    surface.owner = Some(owner.clone());
-    let result = surface
-        .load_document(html, doc_path, &owner.loss_token())
-        .and_then(|()| {
-            owner.check()?;
-            surface
-                .print_to_pdf(&json!({
-                    "pageSize": "A4", "printBackground": true,
-                    "margins": { "top": 0.6, "bottom": 0.6, "left": 0.6, "right": 0.6 }
-                }))
-                .and_then(|bytes| owner.effect(|| bytes))
-        });
-    surface.destroy();
-    result
-}
-
-pub(crate) fn render_html_pdf_native_invocation(
-    cx: &HostContext,
-    document: &shell_contract::ipc::NativeInvocationDocument,
-    owner: &shell_contract::ipc::NativeRequestOwner,
-    html: &str,
-    doc_path: Option<&str>,
-    cancel: &CancelToken,
-    pending: &CancelToken,
-) -> Result<Vec<u8>, String> {
-    if !cx
-        .views
-        .sender_of(owner.view)
-        .is_some_and(|sender| sender.surface == Surface::Html)
-    {
-        return Err("the HTML document view is no longer available".into());
-    }
-    let mut surface = new_window(
-        cx.app.clone(),
-        cx.ui.clone(),
-        cx.views.clone(),
-        PrintWindowSpec {
-            profile: PrintProfile::Static,
-            width: None,
-            height: None,
-            parent: None,
-            dialog_chrome: false,
-        },
-    );
-    let owner = owned::Owner::new_invocation(
-        cx,
-        document.target().clone(),
-        owner.clone(),
-        cancel.clone(),
-        pending.clone(),
-        surface.loaded.clone(),
-    )?;
-    owner.worker()?;
-    surface.asset_origin = Some((
-        owner.destination.view,
-        super::document_assets::AssetKind::Html,
-    ));
-    surface.document_navigation = Some(Arc::default());
-    surface.asset_load_failed = Some(Arc::default());
-    surface.owner = Some(owner.clone());
-    let result = surface
-        .load_document(html, doc_path, &owner.loss_token())
-        .and_then(|()| {
-            owner.check()?;
-            surface
-                .print_to_pdf(&json!({
-                    "pageSize": "A4", "printBackground": true,
-                    "margins": { "top": 0.6, "bottom": 0.6, "left": 0.6, "right": 0.6 }
-                }))
-                .and_then(|bytes| owner.effect(|| bytes))
-        });
-    surface.destroy();
-    result
+print_constructors! {
+    html_pdf cx;
+    render_html_pdf_owned(origin: &shell_contract::ipc::NativeRequestOwner, destination: &shell_contract::ipc::NativeRequestOwner; html, doc_path; cancel: &CancelToken, pending: &CancelToken)
+        => destination.view; |l| owned::Owner::new(cx, origin.clone(), destination.clone(), cancel.clone(), pending.clone(), l);
+    #[allow(clippy::too_many_arguments)]
+    render_html_pdf_existing_document(binding: &shell_contract::ipc::NativeExistingDocumentBinding, participants: &[shell_contract::ipc::NativeRequestOwner]; html, doc_path; cancel: &CancelToken, pending: &CancelToken, additional: &[CancelToken])
+        => binding.owner().view; |l| owned::Owner::new_existing_document(cx, binding, participants, cancel.clone(), pending.clone(), additional, l);
+    render_html_pdf_native_invocation(document: &shell_contract::ipc::NativeInvocationDocument, owner: &shell_contract::ipc::NativeRequestOwner; html, doc_path; cancel: &CancelToken, pending: &CancelToken)
+        => owner.view; |l| owned::Owner::new_invocation(cx, document.target().clone(), owner.clone(), cancel.clone(), pending.clone(), l);
 }
 
 pub(crate) fn render_diagram_pdf_native_invocation(
@@ -891,6 +620,43 @@ impl PrintWindow {
         security::scripts_enabled(self.spec.profile)
     }
 
+    fn nav_guard(&self) -> Result<std::sync::MutexGuard<'_, DocumentNavigation>, String> {
+        self.document_navigation
+            .as_ref()
+            .ok_or("missing print navigation state")?
+            .lock()
+            .map_err(|_| "print navigation state is poisoned".to_owned())
+    }
+
+    fn arm_load(
+        &self,
+        cancel: &CancelToken,
+    ) -> Result<(mpsc::Receiver<()>, CancelSubscription), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let wake = tx.clone();
+        let subscription = cancel.on_cancel(move || {
+            let _ = wake.try_send(());
+        });
+        *self
+            .loaded
+            .lock()
+            .map_err(|_| "print load state is poisoned")? = Some(tx);
+        Ok((rx, subscription))
+    }
+
+    fn navigate_window(&self, window: WebviewWindow, url: Url) -> Result<(), String> {
+        match &self.owner {
+            Some(owner) => owner.navigate(window.as_ref(), url),
+            None => on_ui(&self.ui, move || window.navigate(url)).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn asset_failed(&self) -> bool {
+        self.asset_load_failed
+            .as_ref()
+            .is_some_and(|failed| failed.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn load_drawio_document(&mut self, bytes: Vec<u8>, cancel: &CancelToken) -> Result<(), String> {
         let owner = self
             .owner
@@ -901,12 +667,7 @@ impl PrintWindow {
             return Err("The diagram print browser is not fresh".into());
         }
         let blank = Url::parse("about:blank").map_err(|error| error.to_string())?;
-        self.document_navigation
-            .as_ref()
-            .ok_or("The diagram navigation state is unavailable")?
-            .lock()
-            .map_err(|_| "The diagram navigation state is poisoned")?
-            .expected = Some(blank.clone());
+        self.nav_guard()?.expected = Some(blank.clone());
         self.window = Some(self.build(blank)?);
         let webview = self.webview()?;
         let (activation_tx, activation_rx) = mpsc::sync_channel(1);
@@ -938,25 +699,12 @@ impl PrintWindow {
         let target = Url::parse(&guard.url()).map_err(|error| error.to_string())?;
         let observed_target = target.clone();
         {
-            let mut navigation = self
-                .document_navigation
-                .as_ref()
-                .ok_or("The diagram navigation state is unavailable")?
-                .lock()
-                .map_err(|_| "The diagram navigation state is poisoned")?;
+            let mut navigation = self.nav_guard()?;
             navigation.target = Some(target.clone());
             navigation.expected = Some(target.clone());
         }
         self.drawio_guard = Some(guard);
-        let (loaded_tx, loaded_rx) = mpsc::sync_channel(1);
-        let cancelled = loaded_tx.clone();
-        let loaded_loss = cancel.on_cancel(move || {
-            let _ = cancelled.try_send(());
-        });
-        *self
-            .loaded
-            .lock()
-            .map_err(|_| "The diagram load state is poisoned")? = Some(loaded_tx);
+        let (loaded_rx, loaded_loss) = self.arm_load(cancel)?;
         let (observed_tx, observed_rx) = mpsc::sync_channel(1);
         let cancelled = observed_tx.clone();
         let observed_loss = owner.loss_token().on_cancel(move || {
@@ -1008,11 +756,7 @@ impl PrintWindow {
             .map_err(|_| "The diagram print page did not load".to_owned())?;
         drop(loaded_loss);
         owner.check()?;
-        if self
-            .asset_load_failed
-            .as_ref()
-            .is_some_and(|failed| failed.load(std::sync::atomic::Ordering::Acquire))
-        {
+        if self.asset_failed() {
             return Err("The diagram print page failed to load".into());
         }
         let start = Instant::now();
@@ -1065,6 +809,13 @@ impl PrintWindow {
     }
 
     fn load_scoped_document(&mut self, bytes: Vec<u8>, cancel: &CancelToken) -> Result<(), String> {
+        let check_cancel = || {
+            if cancel.is_cancelled() {
+                Err("HTML printing was cancelled".to_owned())
+            } else {
+                Ok(())
+            }
+        };
         if let Some(owner) = &self.owner {
             owner.worker()?;
         }
@@ -1072,22 +823,9 @@ impl PrintWindow {
         if self.destroyed || self.window.is_some() {
             return Err("a document print surface permits only one page".into());
         }
-        let (blank_tx, blank_rx) = mpsc::sync_channel(1);
-        let cancel_blank = blank_tx.clone();
-        let blank_subscription = cancel.on_cancel(move || {
-            let _ = cancel_blank.try_send(());
-        });
-        *self
-            .loaded
-            .lock()
-            .map_err(|_| "print load state is poisoned")? = Some(blank_tx);
+        let (blank_rx, blank_subscription) = self.arm_load(cancel)?;
         let blank = Url::parse("about:blank").map_err(|error| error.to_string())?;
-        self.document_navigation
-            .as_ref()
-            .ok_or("missing print navigation state")?
-            .lock()
-            .map_err(|_| "print navigation state is poisoned")?
-            .expected = Some(blank.clone());
+        self.nav_guard()?.expected = Some(blank.clone());
         self.window = Some(self.build(blank)?);
         let window = self
             .window
@@ -1097,9 +835,7 @@ impl PrintWindow {
         self.cancel_subscription = Some(cancel.on_cancel(move || {
             let _ = window.destroy();
         }));
-        if cancel.is_cancelled() {
-            return Err("HTML printing was cancelled".into());
-        }
+        check_cancel()?;
         let webview = self.webview()?;
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let cancel_ready = ready_tx.clone();
@@ -1124,45 +860,25 @@ impl PrintWindow {
                 "print",
                 "the initial blank load was not observed: navigating"
             );
-            self.document_navigation
-                .as_ref()
-                .ok_or("missing print navigation state")?
-                .lock()
-                .map_err(|_| "print navigation state is poisoned")?
-                .initial_seen = false;
+            self.nav_guard()?.initial_seen = false;
             let window = self
                 .window
                 .as_ref()
                 .ok_or("the print browser is gone")?
                 .clone();
             let to = Url::parse("about:blank").map_err(|error| error.to_string())?;
-            if let Some(owner) = &self.owner {
-                owner.navigate(window.as_ref(), to)?;
-            } else {
-                on_ui(&self.ui, move || window.navigate(to)).map_err(|error| error.to_string())?;
-            }
+            self.navigate_window(window, to)?;
             blank_rx
                 .recv_timeout(LOAD_TIMEOUT)
                 .map_err(|_| "ERR_TIMED_OUT: the print browser did not initialize".to_owned())?;
         }
         drop(blank_subscription);
-        if cancel.is_cancelled() {
-            return Err("HTML printing was cancelled".into());
-        }
-        if self
-            .asset_load_failed
-            .as_ref()
-            .is_some_and(|failed| failed.load(std::sync::atomic::Ordering::Acquire))
-        {
+        check_cancel()?;
+        if self.asset_failed() {
             return Err("the print browser failed to initialize".into());
         }
-        if cancel.is_cancelled() {
-            return Err("HTML printing was cancelled".into());
-        }
         let native = webview.native_browser()?;
-        if cancel.is_cancelled() {
-            return Err("HTML printing was cancelled".into());
-        }
+        check_cancel()?;
         let label = self
             .window
             .as_ref()
@@ -1191,18 +907,11 @@ impl PrintWindow {
         if let Some(owner) = &self.owner {
             owner.bind_asset_authority(&guard)?;
         }
-        if cancel.is_cancelled() {
-            return Err("HTML printing was cancelled".into());
-        }
+        check_cancel()?;
         let target =
             Url::parse(&guard.set_root_document(bytes)?).map_err(|error| error.to_string())?;
         {
-            let mut navigation = self
-                .document_navigation
-                .as_ref()
-                .ok_or("missing print navigation state")?
-                .lock()
-                .map_err(|_| "print navigation state is poisoned")?;
+            let mut navigation = self.nav_guard()?;
             navigation.target = Some(target.clone());
             navigation.expected = Some(target.clone());
         }
@@ -1210,36 +919,18 @@ impl PrintWindow {
         if let Some(failed) = &self.asset_load_failed {
             failed.store(false, std::sync::atomic::Ordering::Release);
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        let cancel_load = tx.clone();
-        let load_subscription = cancel.on_cancel(move || {
-            let _ = cancel_load.try_send(());
-        });
-        *self
-            .loaded
-            .lock()
-            .map_err(|_| "print load state is poisoned")? = Some(tx);
+        let (rx, load_subscription) = self.arm_load(cancel)?;
         let window = self
             .window
             .as_ref()
             .ok_or("the print browser is gone")?
             .clone();
-        if let Some(owner) = &self.owner {
-            owner.navigate(window.as_ref(), target)?;
-        } else {
-            on_ui(&self.ui, move || window.navigate(target)).map_err(|error| error.to_string())?;
-        }
+        self.navigate_window(window, target)?;
         rx.recv_timeout(LOAD_TIMEOUT)
             .map_err(|_| "ERR_TIMED_OUT: the print page did not load".to_owned())?;
         drop(load_subscription);
-        if cancel.is_cancelled() {
-            return Err("HTML printing was cancelled".into());
-        }
-        if self
-            .asset_load_failed
-            .as_ref()
-            .is_some_and(|failed| failed.load(std::sync::atomic::Ordering::Acquire))
-        {
+        check_cancel()?;
+        if self.asset_failed() {
             return Err("the scoped print page failed to load".into());
         }
         if !self
@@ -1269,16 +960,8 @@ impl PrintWindow {
         failed.store(false, std::sync::atomic::Ordering::Release);
         let (tx, rx) = mpsc::sync_channel(1);
         *self.loaded.lock().unwrap() = Some(tx);
-        match &self.window {
-            Some(window) => {
-                let window = window.clone();
-                if let Some(owner) = &self.owner {
-                    owner.navigate(window.as_ref(), url)?;
-                } else {
-                    on_ui(&self.ui, move || window.navigate(url))
-                        .map_err(|error| error.to_string())?;
-                }
-            }
+        match self.window.clone() {
+            Some(window) => self.navigate_window(window, url)?,
             None => self.window = Some(self.build(url)?),
         }
         rx.recv_timeout(LOAD_TIMEOUT)

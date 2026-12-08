@@ -1,6 +1,6 @@
 //! Isolate sufficiently long rotated text runs from the upright content stream.
 use super::super::geometry::{Rect, median};
-use super::super::ir::{Alignment, Line, PdfChar, TextBlock};
+use super::super::ir::{Line, PdfChar, TextBlock};
 use super::super::{spans, words};
 fn blank(c: &PdfChar) -> bool {
     c.code <= 0x20 || c.code == 0xa0 || c.code == 0x3000
@@ -68,12 +68,12 @@ pub(super) fn split(chars: &[PdfChar]) -> (Vec<PdfChar>, Vec<Vec<PdfChar>>) {
 }
 fn transformed(r: Rect, cos: f64, sin: f64) -> Rect {
     let points = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)];
-    let mut out = Rect {
-        x0: f64::INFINITY,
-        y0: f64::INFINITY,
-        x1: f64::NEG_INFINITY,
-        y1: f64::NEG_INFINITY,
-    };
+    let mut out = Rect::new(
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
     for (x, y) in points {
         let (x, y) = (x * cos + y * sin, -x * sin + y * cos);
         out.x0 = out.x0.min(x);
@@ -120,18 +120,10 @@ pub(super) fn block(run: &[PdfChar]) -> Option<TextBlock> {
             spans,
             bounds,
             baseline: bounds.y0,
-            ends_with_hyphen: false,
-            hard_break_before: false,
+            ..Default::default()
         }],
         bounds,
-        align: Alignment::Left,
-        first_line_indent_pt: 0.0,
         direction,
-        list: None,
-        stitched_from_line: None,
-        toc_entry: None,
-        spacing_before_pt: None,
-        border: None,
-        card_id: None,
+        ..Default::default()
     })
 }

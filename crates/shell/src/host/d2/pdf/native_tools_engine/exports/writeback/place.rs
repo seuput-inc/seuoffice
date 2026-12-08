@@ -296,6 +296,14 @@ fn near(
         own, &solid, &shapes, drawn, content, block.size,
     ))
 }
+fn content_of(block: &PlanBlock<'_>, spaces: &HashMap<usize, PageSpace>) -> Option<Rect> {
+    block.container.or_else(|| {
+        block
+            .pages
+            .first()
+            .and_then(|page| spaces.get(page).map(|s| s.content))
+    })
+}
 pub(super) fn place_blocks(
     blocks: &[PlanBlock<'_>],
     spaces: &HashMap<usize, PageSpace>,
@@ -307,13 +315,7 @@ pub(super) fn place_blocks(
         let around = (0..block.boxes.len())
             .map(|i| near(block, i, blocks, spaces, &[]))
             .collect::<Result<Vec<_>, _>>()?;
-        let content = block.container.or_else(|| {
-            block
-                .pages
-                .first()
-                .and_then(|page| spaces.get(page).map(|s| s.content))
-        });
-        if let Some((step, _)) = first_fit(block, &around, &steps, 0, content)? {
+        if let Some((step, _)) = first_fit(block, &around, &steps, 0, content_of(block, spaces))? {
             best.insert(block.key.clone(), step);
         }
     }
@@ -359,15 +361,9 @@ pub(super) fn place_blocks(
                 )
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let content = block.container.or_else(|| {
-            block
-                .pages
-                .first()
-                .and_then(|page| spaces.get(page).map(|s| s.content))
-        });
         let from = mine.max(shared.get(block.group.as_str()).copied().unwrap_or(mine));
-        let placement =
-            first_fit(block, &around, &steps, from, content)?.map(|(_, placement)| placement);
+        let placement = first_fit(block, &around, &steps, from, content_of(block, spaces))?
+            .map(|(_, placement)| placement);
         if let Some(placement) = &placement {
             for (line, ink) in placement
                 .layout

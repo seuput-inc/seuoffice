@@ -1,5 +1,5 @@
 //! Native orchestration for PDF structure exports.
-use super::super::job_source::Source;
+use super::super::job_source::{Source, ipc_field as field, ipc_str};
 use super::structure;
 use shell_contract::{IpcValue, runtime::CancelToken};
 use shell_ipc_d2::pdf::tools::{JobFailure, JobOutcome};
@@ -13,30 +13,18 @@ mod structured_text;
 mod translation;
 mod writeback;
 
-fn field<'a>(value: &'a IpcValue, name: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(fields) => fields
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value),
-        _ => None,
-    }
+pub(super) fn fail(message: &str) -> JobFailure {
+    JobFailure::new("failed", Some(message))
 }
 fn text<'a>(value: &'a IpcValue, name: &str) -> Result<&'a str, JobFailure> {
-    match field(value, name) {
-        Some(IpcValue::String(value)) => Ok(value),
-        _ => Err(JobFailure::new("failed", Some("invalid PDF export job"))),
-    }
+    ipc_str(value, name).ok_or_else(|| fail("invalid PDF export job"))
 }
-fn active(cancel: &CancelToken) -> Result<(), JobFailure> {
+pub(super) fn active(cancel: &CancelToken) -> Result<(), JobFailure> {
     if cancel.is_cancelled() {
         Err(JobFailure::new("cancelled", None))
     } else {
         Ok(())
     }
-}
-fn output(path: &str, bytes: &[u8], cancel: &CancelToken) -> Result<(), JobFailure> {
-    atomic::write(path, bytes, cancel)
 }
 fn tree_for_job(
     job: &IpcValue,
@@ -45,7 +33,7 @@ fn tree_for_job(
     cancel: &CancelToken,
 ) -> Result<(IpcValue, Option<IpcValue>), JobFailure> {
     if let Some(tree) =
-        field(job, "tree").filter(|value| !matches!(value, IpcValue::Null | IpcValue::Undefined))
+        field(job, "tree").filter(|v| !matches!(v, IpcValue::Null | IpcValue::Undefined))
     {
         return Ok((tree.clone(), None));
     }
@@ -53,10 +41,10 @@ fn tree_for_job(
     active(cancel)?;
     let tree = field(&extracted, "tree")
         .cloned()
-        .ok_or_else(|| JobFailure::new("failed", Some("invalid PDF structure response")))?;
+        .ok_or_else(|| fail("invalid PDF structure response"))?;
     Ok((tree, Some(extracted)))
 }
-fn object(fields: Vec<(&str, IpcValue)>) -> IpcValue {
+pub(super) fn object(fields: Vec<(&str, IpcValue)>) -> IpcValue {
     IpcValue::Object(
         fields
             .into_iter()
@@ -93,13 +81,9 @@ pub(super) fn run(
         }
         "markdown" => {
             let path = text(job, "outPath")?;
-            let (tree, report) = translation::apply(
-                tree,
-                &source.doc_hash,
-                field(job, "translation")
-                    .filter(|v| !matches!(v, IpcValue::Null | IpcValue::Undefined)),
-                user_data,
-            )?;
+            let tr = field(job, "translation")
+                .filter(|v| !matches!(v, IpcValue::Null | IpcValue::Undefined));
+            let (tree, report) = translation::apply(tree, &source.doc_hash, tr, user_data)?;
             let conversion = markdown::convert(&tree)?;
             let (written, reused) = asset_output::write(path, &conversion, cancel)?;
             let mut fields = vec![
@@ -117,15 +101,11 @@ pub(super) fn run(
         "epub" => {
             let path = text(job, "outPath")?;
             let cover = epub::cover(job, source, progress, cancel)?;
-            let (tree, report) = translation::apply(
-                tree,
-                &source.doc_hash,
-                field(job, "translation")
-                    .filter(|v| !matches!(v, IpcValue::Null | IpcValue::Undefined)),
-                user_data,
-            )?;
+            let tr = field(job, "translation")
+                .filter(|v| !matches!(v, IpcValue::Null | IpcValue::Undefined));
+            let (tree, report) = translation::apply(tree, &source.doc_hash, tr, user_data)?;
             let bytes = epub::write(&tree, job, cover)?;
-            output(path, &bytes, cancel)?;
+            atomic::write(path, &bytes, cancel)?;
             let mut fields = vec![
                 ("docHash", IpcValue::String(source.doc_hash.clone())),
                 ("outPath", IpcValue::String(path.to_owned())),
@@ -138,17 +118,14 @@ pub(super) fn run(
         "writeBack" => {
             let path = text(job, "outPath")?;
             let (pdf, report) = writeback::apply(job, source, &tree, user_data, progress, cancel)?;
-            output(path, &pdf, cancel)?;
+            atomic::write(path, &pdf, cancel)?;
             Ok(object(vec![
                 ("docHash", IpcValue::String(source.doc_hash.clone())),
                 ("outPath", IpcValue::String(path.to_owned())),
                 ("report", report),
             ]))
         }
-        _ => Err(JobFailure::new(
-            "failed",
-            Some("invalid PDF export operation"),
-        )),
+        _ => Err(fail("invalid PDF export operation")),
     }
 }
 

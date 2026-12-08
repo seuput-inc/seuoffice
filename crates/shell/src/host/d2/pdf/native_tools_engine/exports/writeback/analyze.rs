@@ -2,48 +2,27 @@
 use super::layout::Rect;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Debug)]
-pub(super) struct TextObject {
-    pub index: usize,
-    pub bounds: Rect,
-    pub text: String,
-    pub size: f64,
-    pub baselines: Vec<f64>,
-    pub color: [u8; 3],
-    pub invisible: bool,
-    pub vertical: bool,
+macro_rules! wb_structs {
+    ($($(#[$m:meta])* $name:ident { $($f:ident : $t:ty),* $(,)? })*) => {
+        $($(#[$m])* #[derive(Clone, Debug)] pub(super) struct $name { $(pub $f: $t,)* })*
+    };
 }
-#[derive(Clone, Copy, Debug)]
-pub(super) struct FormChar {
-    pub at: (f64, f64),
-    pub size: f64,
-}
-#[derive(Clone, Debug)]
-pub(super) struct Owner {
-    pub id: String,
-    pub bounds: Rect,
-}
-#[derive(Clone, Debug)]
-pub(super) struct CellText {
-    pub key: String,
-    pub text: String,
-    pub area: Option<Rect>,
-}
-#[derive(Clone, Debug)]
-pub(super) struct CellPlacement {
-    pub objects: Vec<usize>,
-    pub bounds: Rect,
-    pub area: Option<Rect>,
+wb_structs! {
+    TextObject {
+        index: usize, bounds: Rect, text: String, size: f64,
+        baselines: Vec<f64>, color: [u8; 3], invisible: bool, vertical: bool,
+    }
+    #[derive(Copy)]
+    FormChar { at: (f64, f64), size: f64 }
+    Owner { id: String, bounds: Rect }
+    CellText { key: String, text: String, area: Option<Rect> }
+    CellPlacement { objects: Vec<usize>, bounds: Rect, area: Option<Rect> }
+    OcrLine { text: String, bounds: Rect }
 }
 #[derive(Clone, Debug)]
 pub(super) enum CellResult {
     Shared,
     Placed(CellPlacement),
-}
-#[derive(Clone, Debug)]
-pub(super) struct OcrLine {
-    pub text: String,
-    pub bounds: Rect,
 }
 
 pub(super) fn median(values: &[f64]) -> f64 {
@@ -61,22 +40,19 @@ pub(super) fn area(r: Rect) -> f64 {
     (r.x1 - r.x0).max(0.0) * (r.y1 - r.y0).max(0.0)
 }
 pub(super) fn expand(r: Rect, d: f64) -> Rect {
-    Rect {
-        x0: r.x0 - d,
-        y0: r.y0 - d,
-        x1: r.x1 + d,
-        y1: r.y1 + d,
-    }
+    Rect::new(r.x0 - d, r.y0 - d, r.x1 + d, r.y1 + d)
 }
 pub(super) fn contains(r: Rect, p: (f64, f64)) -> bool {
     p.0 >= r.x0 && p.0 <= r.x1 && p.1 >= r.y0 && p.1 <= r.y1
 }
 pub(super) fn union(rects: &[Rect]) -> Option<Rect> {
-    rects.iter().copied().reduce(|a, r| Rect {
-        x0: a.x0.min(r.x0),
-        y0: a.y0.min(r.y0),
-        x1: a.x1.max(r.x1),
-        y1: a.y1.max(r.y1),
+    rects.iter().copied().reduce(|a, r| {
+        Rect::new(
+            a.x0.min(r.x0),
+            a.y0.min(r.y0),
+            a.x1.max(r.x1),
+            a.y1.max(r.y1),
+        )
     })
 }
 fn overlap_share(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
@@ -207,12 +183,12 @@ fn overlap(a: Rect, b: Rect) -> f64 {
     (a.x1.min(b.x1) - a.x0.max(b.x0)).max(0.0) * (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.0)
 }
 fn inset(r: Rect) -> Rect {
-    Rect {
-        x0: r.x0 + 2.0,
-        y0: r.y0 + 1.0,
-        x1: (r.x1 - 2.0).max(r.x0 + 2.0),
-        y1: (r.y1 - 1.0).max(r.y0 + 1.0),
-    }
+    Rect::new(
+        r.x0 + 2.0,
+        r.y0 + 1.0,
+        (r.x1 - 2.0).max(r.x0 + 2.0),
+        (r.y1 - 1.0).max(r.y0 + 1.0),
+    )
 }
 pub(super) fn place_cells_by_area(
     objects: &[TextObject],
@@ -240,7 +216,7 @@ pub(super) fn place_cells_by_area(
             straddling.push(object.bounds);
             continue;
         };
-        let home_area = home.area.ok_or("Table cell has no measured area.")?;
+        let _ = home.area.ok_or("Table cell has no measured area.")?;
         let reaches_other = cells.iter().any(|cell| {
             cell.key != home.key
                 && cell
@@ -250,7 +226,6 @@ pub(super) fn place_cells_by_area(
         if reaches_other {
             straddling.push(object.bounds);
         } else {
-            let _ = home_area;
             got.entry(&home.key).or_default().push(*index);
         }
     }
@@ -419,12 +394,7 @@ mod tests {
     use super::*;
     #[test]
     fn ownership_prefers_smallest_and_normalizes_fullwidth() {
-        let bounds = Rect {
-            x0: 4.0,
-            y0: 4.0,
-            x1: 6.0,
-            y1: 6.0,
-        };
+        let bounds = Rect::new(4.0, 4.0, 6.0, 6.0);
         let objects = [TextObject {
             index: 0,
             bounds,
@@ -438,12 +408,7 @@ mod tests {
         let owners = [
             Owner {
                 id: "outer".into(),
-                bounds: Rect {
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: 10.0,
-                    y1: 10.0,
-                },
+                bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
             },
             Owner {
                 id: "inner".into(),

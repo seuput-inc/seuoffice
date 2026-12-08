@@ -34,6 +34,30 @@ struct Frame {
     blend: u8,
 }
 
+fn color_channels(color: u8) -> Result<usize, String> {
+    match color {
+        0 | 3 => Ok(1),
+        2 => Ok(3),
+        4 => Ok(2),
+        6 => Ok(4),
+        _ => Err("unknown PNG color type".into()),
+    }
+}
+fn line_bytes(width: usize, bits: usize) -> Result<usize, String> {
+    Ok(width
+        .checked_mul(bits)
+        .and_then(|n| n.checked_add(7))
+        .ok_or("PNG dimensions overflow")?
+        / 8)
+}
+fn alloc_zeroed(length: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(length)
+        .map_err(|_| "PNG allocation failed")?;
+    out.resize(length, 0);
+    Ok(out)
+}
+
 /// UPNG-compatible PNG container and first-frame conversion. This remains
 /// private to differential testing: raw inflater and malformed-container
 /// equivalence must be proven before using it as a signer authorization check.
@@ -50,11 +74,7 @@ pub(super) fn rgba_png(input: &[u8]) -> Result<(usize, usize, Vec<u8>), String> 
             | u16::from(data.get(offset + 1).copied().unwrap_or(0)))
     }
     fn bytes(data: &[u8], length: usize) -> Result<Vec<u8>, String> {
-        let mut result = Vec::new();
-        result
-            .try_reserve_exact(length)
-            .map_err(|_| "PNG allocation failed")?;
-        result.resize(length, 0);
+        let mut result = alloc_zeroed(length)?;
         let count = data.len().min(length);
         result[..count].copy_from_slice(&data[..count]);
         Ok(result)
@@ -66,12 +86,7 @@ pub(super) fn rgba_png(input: &[u8]) -> Result<(usize, usize, Vec<u8>), String> 
         bits: usize,
         interlace: u8,
     ) -> Result<Vec<u8>, String> {
-        let line = width
-            .checked_mul(bits)
-            .and_then(|value| value.checked_add(7))
-            .ok_or("PNG dimensions overflow")?
-            / 8;
-        let capacity = line
+        let capacity = line_bytes(width, bits)?
             .checked_add(1 + usize::from(interlace))
             .and_then(|value| value.checked_mul(height))
             .ok_or("PNG dimensions overflow")?;
@@ -143,13 +158,7 @@ pub(super) fn rgba_png(input: &[u8]) -> Result<(usize, usize, Vec<u8>), String> 
         }
         offset = end.checked_add(4).ok_or("PNG chunk overflow")?;
     }
-    let channels = match color {
-        0 | 3 => 1usize,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        _ => return Err("unknown PNG color type".into()),
-    };
+    let channels = color_channels(color)?;
     let bits = channels
         .checked_mul(usize::from(depth))
         .ok_or("PNG dimensions overflow")?;
@@ -196,11 +205,7 @@ pub(super) fn rgba_png(input: &[u8]) -> Result<(usize, usize, Vec<u8>), String> 
         .checked_mul(height)
         .and_then(|value| value.checked_mul(4))
         .ok_or("PNG dimensions overflow")?;
-    let mut canvas = Vec::new();
-    canvas
-        .try_reserve_exact(length)
-        .map_err(|_| "PNG allocation failed")?;
-    canvas.resize(length, 0);
+    let mut canvas = alloc_zeroed(length)?;
     for y in 0..frame.height.min(height) {
         for x in 0..frame.width.min(width) {
             let from = (y * frame.width + x) * 4;
@@ -243,28 +248,13 @@ pub(super) fn pixels(
     palette: &[u8],
     transparency: Option<&Transparency>,
 ) -> Result<Vec<u8>, String> {
-    let channels = match color {
-        0 | 3 => 1usize,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        _ => return Err("unknown PNG color type".into()),
-    };
-    let bits = channels
+    let bits = color_channels(color)?
         .checked_mul(usize::from(depth))
         .ok_or("PNG dimensions overflow")?;
-    let line = width
-        .checked_mul(bits)
-        .and_then(|n| n.checked_add(7))
-        .ok_or("PNG dimensions overflow")?
-        / 8;
+    let line = line_bytes(width, bits)?;
     let area = width.checked_mul(height).ok_or("PNG dimensions overflow")?;
     let length = area.checked_mul(4).ok_or("PNG dimensions overflow")?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(length)
-        .map_err(|_| "PNG allocation failed")?;
-    output.resize(length, 0);
+    let mut output = alloc_zeroed(length)?;
     let byte = |offset: usize| data.get(offset).copied().unwrap_or(0);
     let ushort =
         |offset: usize| u16::from(byte(offset)) * 256 + u16::from(byte(offset.saturating_add(1)));
@@ -395,11 +385,7 @@ fn filter_zero(
             c as u8
         }
     }
-    let line = width
-        .checked_mul(bits)
-        .and_then(|n| n.checked_add(7))
-        .ok_or("PNG dimensions overflow")?
-        / 8;
+    let line = line_bytes(width, bits)?;
     let bytes_per_pixel = bits.checked_add(7).ok_or("PNG dimensions overflow")? / 8;
     let first = get(data, offset as isize);
     if first > 1 {
@@ -466,11 +452,7 @@ pub(super) fn unfilter(
         }
         return Ok(data.to_vec());
     }
-    let line = width
-        .checked_mul(bits)
-        .and_then(|n| n.checked_add(7))
-        .ok_or("PNG dimensions overflow")?
-        / 8;
+    let line = line_bytes(width, bits)?;
     let mut image = vec![0; line.checked_mul(height).ok_or("PNG dimensions overflow")?];
     let rows = [0, 0, 4, 0, 2, 0, 1];
     let cols = [0, 4, 0, 2, 0, 1, 0];
@@ -480,11 +462,7 @@ pub(super) fn unfilter(
     for pass in 0..7 {
         let pass_width = (cols[pass]..width).step_by(col_step[pass]).count();
         let pass_height = (rows[pass]..height).step_by(row_step[pass]).count();
-        let pass_line = pass_width
-            .checked_mul(bits)
-            .and_then(|n| n.checked_add(7))
-            .ok_or("PNG dimensions overflow")?
-            / 8;
+        let pass_line = line_bytes(pass_width, bits)?;
         filter_zero(data, offset, pass_width, pass_height, bits)?;
         for (y, row) in (rows[pass]..height).step_by(row_step[pass]).enumerate() {
             let mut bit = (offset + y * pass_line) * 8;
@@ -691,34 +669,8 @@ mod tests {
 
     #[test]
     fn gray16_transparency_differs_from_standard_png_decoder() {
-        fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
-            png.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            png.extend_from_slice(kind);
-            png.extend_from_slice(body);
-            let mut crc = !0u32;
-            for byte in kind.iter().chain(body) {
-                crc ^= u32::from(*byte);
-                for _ in 0..8 {
-                    crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-                }
-            }
-            png.extend_from_slice(&(!crc).to_be_bytes());
-        }
         let raw = [0, 0x12, 0x34, 0x56, 0x78];
-        let mut adler_a = 1u32;
-        let mut adler_b = 0u32;
-        for byte in raw {
-            adler_a = (adler_a + u32::from(byte)) % 65521;
-            adler_b = (adler_b + adler_a) % 65521;
-        }
-        let mut zlib = vec![0x78, 0x01, 1, 5, 0, 0xfa, 0xff];
-        zlib.extend_from_slice(&raw);
-        zlib.extend_from_slice(&((adler_b << 16) | adler_a).to_be_bytes());
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        chunk(&mut png, b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 1, 16, 0, 0, 0, 0]);
-        chunk(&mut png, b"tRNS", &[0x34, 0x56]);
-        chunk(&mut png, b"IDAT", &zlib);
-        chunk(&mut png, b"IEND", &[]);
+        let png = fixture(2, 1, 16, 0, 0, &[(b"tRNS", &[0x34, 0x56])], &raw);
         let standard = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
             .unwrap()
             .to_rgba8();

@@ -1,23 +1,9 @@
 //! AcroForm text, checkbox and radio widgets as positioned glyphs.
 use super::geometry::Rect;
 use super::ir::PdfChar;
-use super::paths::{number, object, ptr};
-use super::script::{east_asian, script_of};
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
-use serde_json::{Value, json};
-fn weight(c: char) -> f64 {
-    if east_asian(script_of(c as u32)) {
-        1.0
-    } else if c == ' ' {
-        0.4
-    } else if c.is_ascii_digit() || c.is_ascii_uppercase() {
-        0.6
-    } else if ".,:;!'\"|()[]{}".contains(c) {
-        0.3
-    } else {
-        0.5
-    }
-}
+use super::ocr::weight;
+use super::script::script_of;
+use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, f32_le, fpdf, ptr};
 fn glyph(c: char, b: Rect, baseline: f64, size: f64, font: &str) -> PdfChar {
     let code = c as u32;
     PdfChar {
@@ -27,24 +13,13 @@ fn glyph(c: char, b: Rect, baseline: f64, size: f64, font: &str) -> PdfChar {
         loose_box: b,
         origin_x: b.x0,
         origin_y: baseline,
-        angle: 0.0,
         font_size: size,
         font_weight: 400.0,
         font_family: font.into(),
-        italic: false,
         color: "000000".into(),
-        hscale: None,
-        invisible: false,
         is_generated: true,
-        pdf_char_index: None,
-        text_object_id: None,
-        is_hyphen: false,
         script: script_of(code),
-        highlight: None,
-        underline: false,
-        strike: false,
-        note_ref: None,
-        href: None,
+        ..Default::default()
     }
 }
 fn wrap(row: &[char], size: f64, width: f64) -> Vec<Vec<char>> {
@@ -124,12 +99,12 @@ fn text_chars(bounds: Rect, value: &str, multiline: bool, requested: f64) -> Vec
             if x + advance > bounds.x1 - 2.0 + 0.01 {
                 break;
             }
-            let b = Rect {
-                x0: x,
-                x1: x + advance,
-                y0: baseline - size * 0.21,
-                y1: baseline + size * 0.72,
-            };
+            let b = Rect::new(
+                x,
+                baseline - size * 0.21,
+                x + advance,
+                baseline + size * 0.72,
+            );
             let mut ch = glyph(*c, b, baseline, size, "Helvetica");
             if jscompat::trim(&ch.text).is_empty() {
                 ch.text = " ".into();
@@ -142,51 +117,11 @@ fn text_chars(bounds: Rect, value: &str, multiline: bool, requested: f64) -> Vec
     }
     out
 }
-fn allocated_string(
-    s: &mut PdfiumSession,
-    name: &str,
-    args: &[Value],
-) -> Result<String, PdfiumError> {
-    let mut query = args.to_vec();
-    query.extend([json!(0), json!(0)]);
-    let len = number(s, name, &query)? as usize;
-    if len <= 2 {
-        return Ok(String::new());
-    }
-    let buffer = s.alloc(len)?;
-    let result = (|| {
-        let mut read = args.to_vec();
-        read.extend([ptr(buffer, 0), json!(len)]);
-        number(s, name, &read)?;
-        let bytes = s.read(buffer, 0, len - 2)?;
-        let u: Vec<_> = bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect();
-        Ok(String::from_utf16_lossy(&u))
-    })();
-    let free = s.free(buffer);
-    match (result, free) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
-}
 fn annot_string(s: &mut PdfiumSession, annot: u64, key: &str) -> Result<String, PdfiumError> {
     if !s.supports("FPDFAnnot_GetStringValue")? {
         return Ok(String::new());
     }
-    let b = s.alloc(key.len() + 1)?;
-    let result = (|| {
-        let mut k = key.as_bytes().to_vec();
-        k.push(0);
-        s.write(b, 0, &k)?;
-        allocated_string(s, "FPDFAnnot_GetStringValue", &[ptr(annot, 0), ptr(b, 0)])
-    })();
-    let free = s.free(b);
-    match (result, free) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    s.annot_string(annot, key)
 }
 fn one(
     s: &mut PdfiumSession,
@@ -195,38 +130,20 @@ fn one(
     scratch: u64,
 ) -> Result<(Vec<PdfChar>, Vec<PdfChar>), PdfiumError> {
     let empty = || (Vec::new(), Vec::new());
-    if number(s, "FPDFAnnot_GetSubtype", &[ptr(annot, 0)])? != 20.0 {
+    if fpdf!(f64 s, "FPDFAnnot_GetSubtype", ptr(annot))? != 20.0 {
         return Ok(empty());
     }
-    let kind = number(
-        s,
-        "FPDFAnnot_GetFormFieldType",
-        &[ptr(form, 0), ptr(annot, 0)],
-    )? as i32;
-    if !matches!(kind, 2 | 3 | 6)
-        || number(s, "FPDFAnnot_GetRect", &[ptr(annot, 0), ptr(scratch, 0)])? == 0.0
-    {
+    let kind = fpdf!(f64 s, "FPDFAnnot_GetFormFieldType", ptr(form), ptr(annot))? as i32;
+    if !matches!(kind, 2 | 3 | 6) {
         return Ok(empty());
     }
-    let bytes: [u8; 16] = s
-        .read(scratch, 0, 16)?
-        .try_into()
-        .map_err(|_| PdfiumError::from("invalid widget rectangle".to_owned()))?;
-    let f =
-        |i: usize| f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as f64;
-    let bounds = Rect {
-        x0: f(0).min(f(8)),
-        x1: f(0).max(f(8)),
-        y0: f(4).min(f(12)),
-        y1: f(4).max(f(12)),
+    let Some([a, b, c, d]) = s.annot_rect(annot)? else {
+        return Ok(empty());
     };
+    let bounds = Rect::new(a.min(c), b.min(d), a.max(c), b.max(d));
     if kind == 6 {
         let flags = if s.supports("FPDFAnnot_GetFormFieldFlags")? {
-            number(
-                s,
-                "FPDFAnnot_GetFormFieldFlags",
-                &[ptr(form, 0), ptr(annot, 0)],
-            )? as u32
+            fpdf!(f64 s, "FPDFAnnot_GetFormFieldFlags", ptr(form), ptr(annot))? as u32
         } else {
             0
         };
@@ -234,11 +151,7 @@ fn one(
             return Ok(empty());
         }
         let value = if s.supports("FPDFAnnot_GetFormFieldValue")? {
-            let value = allocated_string(
-                s,
-                "FPDFAnnot_GetFormFieldValue",
-                &[ptr(form, 0), ptr(annot, 0)],
-            )?;
+            let value = s.utf16_call("FPDFAnnot_GetFormFieldValue", &[ptr(form), ptr(annot)])?;
             if value.is_empty() {
                 annot_string(s, annot, "V")?
             } else {
@@ -249,17 +162,8 @@ fn one(
         };
         let size = if s.supports("FPDFAnnot_GetFontSize")? {
             s.write(scratch, 0, &[0; 4])?;
-            if number(
-                s,
-                "FPDFAnnot_GetFontSize",
-                &[ptr(form, 0), ptr(annot, 0), ptr(scratch, 0)],
-            )? != 0.0
-            {
-                let bytes: [u8; 4] = s
-                    .read(scratch, 0, 4)?
-                    .try_into()
-                    .map_err(|_| PdfiumError::from("invalid widget font size".to_owned()))?;
-                let size = f32::from_le_bytes(bytes) as f64;
+            if fpdf!(bool s, "FPDFAnnot_GetFontSize", ptr(form), ptr(annot), ptr(scratch))? {
+                let size = f32_le(&s.read(scratch, 0, 4)?, 0)?;
                 if size.is_finite() && size > 0.0 {
                     size
                 } else {
@@ -281,7 +185,7 @@ fn one(
         return Ok(empty());
     }
     let appearance = annot_string(s, annot, "AS")?;
-    let checked = number(s, "FPDFAnnot_IsChecked", &[ptr(form, 0), ptr(annot, 0)])? == 1.0
+    let checked = fpdf!(f64 s, "FPDFAnnot_IsChecked", ptr(form), ptr(annot))? == 1.0
         || (!appearance.is_empty() && appearance != "Off");
     let c = match (kind, checked) {
         (3, true) => '◉',
@@ -305,7 +209,7 @@ pub(super) fn read(
     doc: u64,
     page: u64,
 ) -> Result<(Vec<PdfChar>, Vec<PdfChar>), PdfiumError> {
-    for name in [
+    if !s.supports_all(&[
         "FPDFPage_GetAnnotCount",
         "FPDFPage_GetAnnot",
         "FPDFPage_CloseAnnot",
@@ -317,74 +221,51 @@ pub(super) fn read(
         "PDFiumExt_InitFormFillEnvironment",
         "PDFiumExt_ExitFormFillEnvironment",
         "PDFiumExt_CloseFormFillInfo",
-    ] {
-        if !s.supports(name)? {
-            return Ok((Vec::new(), Vec::new()));
-        }
+    ])? {
+        return Ok((Vec::new(), Vec::new()));
     }
-    let total = number(s, "FPDFPage_GetAnnotCount", &[ptr(page, 0)])? as i32;
+    let total = fpdf!(f64 s, "FPDFPage_GetAnnotCount", ptr(page))? as i32;
     if total <= 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let Some(info) = object(s, "PDFiumExt_OpenFormFillInfo", &[])? else {
+    let Some(info) = fpdf!(handle s, "PDFiumExt_OpenFormFillInfo")? else {
         return Ok((Vec::new(), Vec::new()));
     };
     let result = (|| {
-        let Some(form) = object(
-            s,
-            "PDFiumExt_InitFormFillEnvironment",
-            &[ptr(doc, 0), ptr(info, 0)],
-        )?
+        let Some(form) = fpdf!(handle s, "PDFiumExt_InitFormFillEnvironment", ptr(doc), ptr(info))?
         else {
             return Ok((Vec::new(), Vec::new()));
         };
         let work = (|| {
             if s.supports("FORM_OnAfterLoadPage")? {
-                s.call("FORM_OnAfterLoadPage", &[ptr(page, 0), ptr(form, 0)])?;
+                fpdf!(s, "FORM_OnAfterLoadPage", ptr(page), ptr(form))?;
             }
-            let scratch = s.alloc(16)?;
-            let result = (|| {
+            s.with_buffer(4, |s, scratch| {
                 let (mut glyphs, mut text) = (Vec::new(), Vec::new());
                 for i in 0..total {
-                    let Some(annot) = object(s, "FPDFPage_GetAnnot", &[ptr(page, 0), json!(i)])?
-                    else {
+                    let Some(annot) = fpdf!(handle s, "FPDFPage_GetAnnot", ptr(page), i)? else {
                         continue;
                     };
-                    let result = one(s, form, annot, scratch);
-                    let close = s.call("FPDFPage_CloseAnnot", &[ptr(annot, 0)]);
-                    let (g, t) = match (result, close) {
-                        (Err(error), _) | (Ok(_), Err(error)) => return Err(error),
-                        (Ok(value), Ok(_)) => value,
-                    };
+                    let res = one(s, form, annot, scratch);
+                    let (g, t) = s.finish_close(res, "FPDFPage_CloseAnnot", annot)?;
                     glyphs.extend(g);
                     text.extend(t);
                 }
                 Ok((glyphs, text))
-            })();
-            let free = s.free(scratch);
-            match (result, free) {
-                (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-                (Ok(value), Ok(())) => Ok(value),
-            }
+            })
         })();
         let before = match s.supports("FORM_OnBeforeClosePage") {
-            Ok(true) => s
-                .call("FORM_OnBeforeClosePage", &[ptr(page, 0), ptr(form, 0)])
-                .map(|_| ()),
+            Ok(true) => fpdf!(s, "FORM_OnBeforeClosePage", ptr(page), ptr(form)).map(|_| ()),
             Ok(false) => Ok(()),
             Err(error) => Err(error),
         };
-        let exit = s.call("PDFiumExt_ExitFormFillEnvironment", &[ptr(form, 0)]);
-        match (work, before, exit) {
-            (Err(error), _, _) | (Ok(_), Err(error), _) | (Ok(_), Ok(()), Err(error)) => Err(error),
-            (Ok(value), Ok(()), Ok(_)) => Ok(value),
-        }
+        let work = match (work, before) {
+            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+            (Ok(v), Ok(())) => Ok(v),
+        };
+        s.finish_close(work, "PDFiumExt_ExitFormFillEnvironment", form)
     })();
-    let close = s.call("PDFiumExt_CloseFormFillInfo", &[ptr(info, 0)]);
-    match (result, close) {
-        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-        (Ok(value), Ok(_)) => Ok(value),
-    }
+    s.finish_close(result, "PDFiumExt_CloseFormFillInfo", info)
 }
 pub(super) fn insert(chars: &mut Vec<PdfChar>, mut glyphs: Vec<PdfChar>, text: Vec<PdfChar>) {
     chars.extend(text);
@@ -434,12 +315,7 @@ pub(super) fn insert(chars: &mut Vec<PdfChar>, mut glyphs: Vec<PdfChar>, text: V
                 label.bounds.x1 + 2.0
             };
         }
-        c.bounds = Rect {
-            x0: x,
-            x1: x + side,
-            y0: c.origin_y,
-            y1: c.origin_y + side,
-        };
+        c.bounds = Rect::new(x, c.origin_y, x + side, c.origin_y + side);
         c.loose_box = c.bounds;
         c.origin_x = x;
         let at = if c.bounds.x0 <= label.bounds.x0 {
@@ -455,12 +331,7 @@ mod tests {
     use super::*;
     #[test]
     fn field_values_wrap_and_keep_glyphs_inside_widget() {
-        let bounds = Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 48.0,
-            y1: 55.0,
-        };
+        let bounds = Rect::new(0.0, 0.0, 48.0, 55.0);
         let chars = text_chars(bounds, "Alpha Beta Gamma", true, 10.0);
         assert!(
             chars
@@ -472,12 +343,7 @@ mod tests {
     }
     #[test]
     fn field_text_retains_original_whitespace_code_and_natural_width() {
-        let bounds = Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 300.0,
-            y1: 20.0,
-        };
+        let bounds = Rect::new(0.0, 0.0, 300.0, 20.0);
         let chars = text_chars(bounds, "X\u{a0}Y", false, 10.0);
         assert_eq!(
             chars.iter().map(|c| c.text.as_str()).collect::<String>(),
@@ -490,37 +356,10 @@ mod tests {
 
     #[test]
     fn checkbox_snaps_to_nearest_overlapping_label_in_stream_order() {
-        let bounds = Rect {
-            x0: 10.0,
-            y0: 20.0,
-            x1: 22.0,
-            y1: 32.0,
-        };
-        let mut far = glyph(
-            'F',
-            Rect {
-                x0: 30.0,
-                y0: 20.0,
-                x1: 35.0,
-                y1: 30.0,
-            },
-            21.0,
-            10.0,
-            "Far",
-        );
+        let bounds = Rect::new(10.0, 20.0, 22.0, 32.0);
+        let mut far = glyph('F', Rect::new(30.0, 20.0, 35.0, 30.0), 21.0, 10.0, "Far");
         far.is_generated = false;
-        let mut near = glyph(
-            'N',
-            Rect {
-                x0: 19.0,
-                y0: 20.0,
-                x1: 24.0,
-                y1: 30.0,
-            },
-            22.0,
-            9.0,
-            "Near",
-        );
+        let mut near = glyph('N', Rect::new(19.0, 20.0, 24.0, 30.0), 22.0, 9.0, "Near");
         near.is_generated = false;
         let checkbox = glyph('☒', bounds, 20.0, 12.0, "Segoe UI Symbol");
         let mut chars = vec![far, near];

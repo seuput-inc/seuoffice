@@ -26,7 +26,7 @@ pub fn parse_nonce(text: &str) -> Option<[u8; NONCE_LEN]> {
         return None;
     }
     let mut nonce = [0u8; NONCE_LEN];
-    for (slot, pair) in nonce.iter_mut().zip(bytes.chunks_exact(2)) {
+    for (slot, pair) in nonce.iter_mut().zip(bytes.as_chunks::<2>().0) {
         *slot = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
     Some(nonce)

@@ -1,84 +1,44 @@
 //! Recognize nested bullets and ordered runs without converting headings to lists.
-use super::super::geometry::{Rect, median};
+use super::super::geometry::{Rect, median, median_or};
 use super::super::ir::{Alignment, Direction, Line, ListInfo, TextBlock};
 use super::super::{rtl, script};
 use std::collections::HashMap;
 
-#[derive(Clone, Debug)]
-struct Marker {
-    kind: &'static str,
-    weak: bool,
-    value: Option<i64>,
-    values: Option<Vec<i64>>,
-    style: Option<&'static str>,
-    text: String,
+macro_rules! list_structs {
+    ($($(#[$m:meta])* $vis:vis struct $name:ident { $($fvis:vis $f:ident : $ty:ty),* $(,)? })*) => {
+        $($(#[$m])* $vis struct $name { $($fvis $f: $ty),* })*
+    };
 }
-#[derive(Clone)]
-struct Item {
-    src: usize,
-    lines: Vec<Line>,
-    marker: Marker,
-    x: f64,
-    font: f64,
-    hanging: bool,
-}
-struct Exploded {
-    block: TextBlock,
-    prefix: Vec<Line>,
-    items: Vec<usize>,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct LastOrdered {
-    pub value: i64,
-    pub style: String,
-    pub level: usize,
-    pub sequence_id: usize,
-    pub start: i64,
-}
-#[derive(Default)]
-pub(super) struct ListSeq {
-    pub next: usize,
-    pub last_ordered: Option<LastOrdered>,
-}
-fn line_text(line: &Line) -> String {
-    line.spans.iter().map(|s| s.text.as_str()).collect()
+list_structs! {
+    #[derive(Clone, Debug)] struct Marker { kind: &'static str, weak: bool, value: Option<i64>, values: Option<Vec<i64>>, style: Option<&'static str>, text: String }
+    #[derive(Clone)] struct Item { src: usize, lines: Vec<Line>, marker: Marker, x: f64, font: f64, hanging: bool }
+    struct Exploded { block: TextBlock, prefix: Vec<Line>, items: Vec<usize> }
+    #[derive(Clone, Debug, PartialEq)] pub(super) struct LastOrdered { pub value: i64, pub style: String, pub level: usize, pub sequence_id: usize, pub start: i64 }
+    #[derive(Default)] pub(super) struct ListSeq { pub next: usize, pub last_ordered: Option<LastOrdered> }
 }
 fn parse(line: &Line) -> Option<Marker> {
-    let text = line_text(line);
+    let text = line.text();
     let first = text.chars().next()?;
     let mut end = first.len_utf8();
-    let mut values = None;
-    let (kind, weak, style, value);
-    if "•◦▪▫‣∙·●○■□◆◇".contains(first) {
-        kind = "bullet";
-        weak = false;
-        style = None;
-        value = None;
+    let (kind, weak, style, value, values) = if "•◦▪▫‣∙·●○■□◆◇".contains(first)
+    {
+        ("bullet", false, None, None, None)
     } else if "–—−-".contains(first) {
-        kind = "bullet";
-        weak = true;
-        style = None;
-        value = None;
+        ("bullet", true, None, None, None)
     } else {
         let bytes = text.as_bytes();
-        let mut p = 0;
         let parens = first == '(';
-        if parens {
-            p += 1;
-        }
+        let mut p = usize::from(parens);
         let mut numbers = Vec::new();
         loop {
             let start = p;
             while p < bytes.len() && bytes[p].is_ascii_digit() && p - start < 3 {
                 p += 1;
             }
-            if p == start {
+            if p == start || p >= bytes.len() {
                 return None;
             }
             numbers.push(text[start..p].parse::<i64>().ok()?);
-            if p >= bytes.len() {
-                return None;
-            }
             if bytes[p] == b'.'
                 && p + 1 < bytes.len()
                 && bytes[p + 1].is_ascii_digit()
@@ -90,34 +50,18 @@ fn parse(line: &Line) -> Option<Marker> {
             }
             break;
         }
-        if parens {
-            if bytes[p] != b')' {
-                return None;
-            }
-            p += 1;
-            style = Some("parens");
-        } else if numbers.len() > 1 {
-            if bytes[p] != b'.' {
-                return None;
-            }
-            p += 1;
-            style = Some("multi");
-        } else {
-            style = match bytes[p] {
-                b'.' => Some("dot"),
-                b')' => Some("paren"),
-                _ => return None,
-            };
-            p += 1;
-        }
-        value = numbers.last().copied();
-        if numbers.len() > 1 {
-            values = Some(numbers);
-        }
-        end = p;
-        kind = "ordered";
-        weak = false;
-    }
+        let style = match (parens, numbers.len() > 1, bytes[p]) {
+            (true, _, b')') => "parens",
+            (false, true, b'.') => "multi",
+            (false, false, b'.') => "dot",
+            (false, false, b')') => "paren",
+            _ => return None,
+        };
+        end = p + 1;
+        let last = numbers.last().copied();
+        let multi = (numbers.len() > 1).then_some(numbers);
+        ("ordered", false, Some(style), last, multi)
+    };
     let before_space = end;
     for c in text[end..].chars() {
         if !c.is_whitespace() {
@@ -191,11 +135,7 @@ fn block(lines: Vec<Line>, src: &TextBlock, prefix: bool, info: Option<ListInfo>
         },
         direction,
         list: info,
-        stitched_from_line: None,
-        toc_entry: None,
-        spacing_before_pt: None,
-        border: None,
-        card_id: None,
+        ..Default::default()
     }
 }
 fn info(item: &Item, level: usize, seq: Option<usize>, start: Option<i64>) -> ListInfo {
@@ -223,8 +163,7 @@ fn validate(
     is_rtl: bool,
     accepted: &mut HashMap<usize, ListInfo>,
 ) {
-    let em = median(&ids.iter().map(|&i| items[i].font).collect::<Vec<_>>());
-    let tol = 0.6 * if em == 0.0 { 12.0 } else { em };
+    let tol = 0.6 * median_or(ids.iter().map(|&i| items[i].font), 12.0);
     let mut levels = Vec::new();
     for &i in ids {
         if level(items[i].x, &levels, tol) == levels.len() {
@@ -380,9 +319,7 @@ pub(super) fn detect_list_blocks(
         let mut indexes = Vec::new();
         for line in &b.lines {
             if let Some(marker) = parse(line) {
-                let sizes: Vec<_> = line.spans.iter().map(|s| s.font_size).collect();
-                let fs = median(&sizes);
-                let fs = if fs == 0.0 { 12.0 } else { fs };
+                let fs = median_or(line.spans.iter().map(|s| s.font_size), 12.0);
                 let x = if b.direction == Direction::Rtl {
                     line.bounds.x1
                 } else {
@@ -507,53 +444,27 @@ pub(super) fn detect_list_blocks(
 #[cfg(test)]
 mod tests {
     use super::super::super::ir::Span;
-    use super::super::super::script::Script;
     use super::*;
     fn item(text: &str, y: f64) -> TextBlock {
-        let bounds = Rect {
-            x0: 10.0,
-            y0: y,
-            x1: 100.0,
-            y1: y + 10.0,
-        };
+        let bounds = Rect::new(10.0, y, 100.0, y + 10.0);
         let span = Span {
             text: text.into(),
             bounds,
             font_size: 10.0,
             font_family: "Arial".into(),
-            bold: false,
-            italic: false,
             color: "000000".into(),
-            direction: Direction::Ltr,
-            script: Script::Latin,
-            highlight: None,
-            underline: false,
-            strike: false,
-            char_scale: None,
-            char_spacing_pt: None,
-            note_ref: None,
-            invisible: false,
-            href: None,
+            ..Default::default()
         };
         let line = Line {
             spans: vec![span],
             bounds,
             baseline: y,
-            ends_with_hyphen: false,
-            hard_break_before: false,
+            ..Default::default()
         };
         TextBlock {
             lines: vec![line],
             bounds,
-            align: Alignment::Left,
-            first_line_indent_pt: 0.0,
-            direction: Direction::Ltr,
-            list: None,
-            stitched_from_line: None,
-            toc_entry: None,
-            spacing_before_pt: None,
-            border: None,
-            card_id: None,
+            ..Default::default()
         }
     }
     #[test]

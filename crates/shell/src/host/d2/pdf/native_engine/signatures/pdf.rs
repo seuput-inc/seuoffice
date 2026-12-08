@@ -1,5 +1,5 @@
 //! Tolerant pdf-lib-style field and page traversal.
-use super::super::super::crypto::pdf_lib::{Context, Object, Parser, RefKey};
+use super::super::super::crypto::pdf_lib::{Context, Object, Parser, RefKey, field as get};
 use std::collections::HashSet;
 
 type Dict = [(Vec<u8>, Object)];
@@ -8,11 +8,6 @@ pub(super) struct Field<'a> {
     pub value: &'a Dict,
     pub widget: &'a Dict,
     pub reference: Option<RefKey>,
-}
-fn get<'a>(dict: &'a Dict, key: &[u8]) -> Option<&'a Object> {
-    dict.iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value)
 }
 fn resolve<'a>(ctx: &'a Context, object: Option<&'a Object>) -> Option<&'a Object> {
     ctx.lookup(object?)
@@ -130,7 +125,7 @@ pub(super) fn fields(ctx: &Context) -> Vec<Field<'_>> {
             Some(partial) => partial,
             None => parent.to_owned(),
         };
-        let kind = name_value(ctx, d, b"FT").or(inherited);
+        let kind = self::name(ctx, d, b"FT").or(inherited);
         if kind == Some("Sig")
             && let Some(value) = dict(ctx, get(d, b"V"))
             && get(value, b"ByteRange").is_some()
@@ -147,9 +142,6 @@ pub(super) fn fields(ctx: &Context) -> Vec<Field<'_>> {
                 visit(ctx, child, &name, kind, seen, out);
             }
         }
-    }
-    fn name_value<'a>(ctx: &'a Context, d: &'a Dict, key: &[u8]) -> Option<&'a str> {
-        name(ctx, d, key)
     }
     let mut out = Vec::new();
     let mut seen = HashSet::new();

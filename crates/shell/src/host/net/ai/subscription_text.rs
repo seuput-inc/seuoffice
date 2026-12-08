@@ -4,8 +4,10 @@
 //! over the `loginWindow*` and `browserPage*` strings of
 //! `strings-ai-subscription/{en,ko}.ts`).
 
-use jscompat::{JsObject, JsonValue};
+use jscompat::JsonValue;
 use main_core::packages::i18n::{Lang, html_lang};
+
+use crate::host::net::json_obj;
 
 /// `aiSubscriptionProviderName(provider)` and `aiSubscriptionVendorName(provider)`
 fn names(provider: &str) -> Option<(&'static str, &'static str)> {
@@ -73,14 +75,6 @@ fn fill(template: &str, provider: &str, vendor: &str) -> String {
         .replace("{vendor}", vendor)
 }
 
-fn object(fields: &[(&str, String)]) -> JsonValue {
-    let mut out = JsObject::new();
-    for (key, value) in fields {
-        out.set(*key, JsonValue::String(value.clone()));
-    }
-    JsonValue::Object(out)
-}
-
 /// `aiSubscriptionLoginWindowText(lang, provider)`: `{ title, guide, closing }`.
 /// Only Claude's sign-in can hand back a code to paste, Codex takes the sign-in
 /// back from the browser by itself, and ChatGPT signs in inside the app (no
@@ -88,26 +82,25 @@ fn object(fields: &[(&str, String)]) -> JsonValue {
 pub(super) fn login_window_text(lang: Lang, provider: &str) -> Option<JsonValue> {
     let (name, vendor) = names(provider)?;
     let words = words(lang);
-    let keys: &[&str] = match provider {
-        "claude-code" => &["browser", "address", "code", "invalid"],
-        "codex" => &["browser", "address"],
+    let steps: &[&str] = match provider {
+        "claude-code" => &[
+            words.step_browser,
+            words.step_address,
+            words.step_code,
+            words.step_invalid,
+        ],
+        "codex" => &[words.step_browser, words.step_address],
         _ => &[],
     };
     let mut guide = vec![fill(words.intro, name, vendor), String::new()];
-    for (index, key) in keys.iter().enumerate() {
-        let step = match *key {
-            "browser" => words.step_browser,
-            "address" => words.step_address,
-            "code" => words.step_code,
-            _ => words.step_invalid,
-        };
+    for (index, step) in steps.iter().enumerate() {
         guide.push(format!("{}. {}", index + 1, fill(step, name, vendor)));
     }
-    Some(object(&[
-        ("title", fill(words.title, name, vendor)),
-        ("guide", guide.join("\n")),
-        ("closing", fill(words.closing, name, vendor)),
-    ]))
+    Some(json_obj! {
+        "title" => JsonValue::String(fill(words.title, name, vendor)),
+        "guide" => JsonValue::String(guide.join("\n")),
+        "closing" => JsonValue::String(fill(words.closing, name, vendor)),
+    })
 }
 
 /// `aiChatGptSignInPages(lang)`: `{ done, failed }`, each `{ lang, title, body }`
@@ -115,30 +108,25 @@ pub(super) fn chat_gpt_sign_in_pages(lang: Lang) -> JsonValue {
     let words = words(lang);
     let tag = html_lang(lang);
     let page = |title: &str, body: &str| {
-        object(&[
-            ("lang", tag.to_owned()),
-            ("title", title.to_owned()),
-            ("body", body.to_owned()),
-        ])
+        json_obj! {
+            "lang" => JsonValue::String(tag.to_owned()),
+            "title" => JsonValue::String(title.to_owned()),
+            "body" => JsonValue::String(body.to_owned()),
+        }
     };
-    let mut pages = JsObject::new();
-    pages.set("done", page(words.done_title, words.done_body));
-    pages.set("failed", page(words.failed_title, words.failed_body));
-    JsonValue::Object(pages)
+    json_obj! {
+        "done" => page(words.done_title, words.done_body),
+        "failed" => page(words.failed_title, words.failed_body),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::net::{obj_prop, str_prop};
 
-    fn field(value: &JsonValue, key: &str) -> String {
-        match value {
-            JsonValue::Object(object) => match object.get(key) {
-                Some(JsonValue::String(text)) => text.clone(),
-                other => panic!("{key}: {other:?}"),
-            },
-            other => panic!("{other:?}"),
-        }
+    fn field<'a>(value: &'a JsonValue, key: &str) -> &'a str {
+        str_prop(value, key).unwrap_or_else(|| panic!("{key}: {value:?}"))
     }
 
     #[test]
@@ -153,22 +141,19 @@ mod tests {
 
     #[test]
     fn codex_has_two_steps_and_chatgpt_none() {
-        let codex = field(&login_window_text(Lang::Ko, "codex").unwrap(), "guide");
-        assert!(codex.contains("\n2. 브라우저가 열리지 않으면"));
-        assert!(!codex.contains("\n3. "));
-        let chatgpt = field(&login_window_text(Lang::En, "chatgpt").unwrap(), "guide");
-        assert!(chatgpt.ends_with("program.\n"));
+        let codex = login_window_text(Lang::Ko, "codex").unwrap();
+        assert!(field(&codex, "guide").contains("\n2. 브라우저가 열리지 않으면"));
+        assert!(!field(&codex, "guide").contains("\n3. "));
+        let chatgpt = login_window_text(Lang::En, "chatgpt").unwrap();
+        assert!(field(&chatgpt, "guide").ends_with("program.\n"));
         assert!(login_window_text(Lang::En, "other").is_none());
     }
 
     #[test]
     fn pages_carry_the_html_language() {
         let pages = chat_gpt_sign_in_pages(Lang::Ko);
-        let done = match &pages {
-            JsonValue::Object(object) => object.get("done").unwrap().clone(),
-            _ => panic!(),
-        };
-        assert_eq!(field(&done, "lang"), "ko-KR");
-        assert_eq!(field(&done, "title"), "연결됨");
+        let done = obj_prop(&pages, "done").unwrap();
+        assert_eq!(field(done, "lang"), "ko-KR");
+        assert_eq!(field(done, "title"), "연결됨");
     }
 }

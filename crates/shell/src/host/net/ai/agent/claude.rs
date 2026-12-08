@@ -40,9 +40,7 @@ use main_core::packages::ai_provider::claude_code_cli::{
     ClaudeCodeCliDeps, claude_code_effort, exit_failure, is_model_name, read_lines,
     reported_failure, start_failure,
 };
-use main_core::packages::ai_provider::jsval::{
-    Obj, as_record, as_str, length16, object, prop, text,
-};
+use main_core::packages::ai_provider::jsval::{Obj, as_record, as_str, length16, prop, text};
 use main_core::packages::ai_provider::run_error::ai_run_error;
 use main_core::packages::ai_provider::subscription_locate::{
     SubscriptionLocateOptions, resolve_subscription_program,
@@ -52,9 +50,11 @@ use main_core::packages::ai_provider::subscription_process::{
 };
 use main_core::packages::ai_provider::task::{Child, ChildEvent, FsOp, Id, JsError, Rt, Settle};
 use main_core::shell::agent::agent_sessions::AgentSessionOptions as ShellSessionOptions;
+use shell_contract::provided::Provided;
 use shell_ipc_a::agent::{ClaudeSession, Fault, RunnerFault};
 use shell_ipc_a::runtime::Driver;
 
+use crate::host::net::{bool_prop, empty_obj, json_obj, lock_mutex, provided_first, str_prop};
 use crate::host::w::{on_core_services_local, post_core, post_core_checked};
 
 const PROVIDER: &str = "claude-code";
@@ -69,7 +69,6 @@ pub const CLAUDE_AGENT_TOOLS: [&str; 10] = [
     "Bash",
     "PowerShell",
     "Skill",
-    // the web, as in the program's own app: each asks the person first (see the policy)
     "WebSearch",
     "WebFetch",
 ];
@@ -116,6 +115,8 @@ pub fn launch_args(launch: &Launch<'_>) -> Result<Vec<String>, JsError> {
     }
     let effort_value = launch.effort.map(text);
     let effort = claude_code_effort(effort_value.as_ref());
+    let tools = CLAUDE_AGENT_TOOLS.join(",");
+    // both permission flags are needed for the CLI to send prompts over stdout
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -128,43 +129,43 @@ pub fn launch_args(launch: &Launch<'_>) -> Result<Vec<String>, JsError> {
         "--setting-sources",
         "",
         "--tools",
-    ]
-    .iter()
-    .map(|arg| (*arg).to_owned())
-    .collect();
-    args.push(CLAUDE_AGENT_TOOLS.join(","));
-    // both are needed for the CLI to send its permission prompts over stdout
-    for arg in [
+        &tools,
         "--permission-prompts",
         "host",
         "--permission-prompt-tool",
         "stdio",
         "--permission-mode",
-    ] {
-        args.push(arg.to_owned());
-    }
-    args.push(permission_mode(launch.mode).to_owned());
-    args.push("--settings".to_owned());
-    args.push(launch.settings_file.to_owned());
-    if let Some(file) = launch.mcp_config_file {
-        args.push("--mcp-config".to_owned());
-        args.push(file.to_owned());
-    }
-    // a skill's scripts live in the copy, which must count as a working folder to run
-    if let Some(dir) = launch.skill_bundle_dir {
-        for arg in ["--plugin-dir", dir, "--add-dir", dir] {
-            args.push(arg.to_owned());
+        permission_mode(launch.mode),
+        "--settings",
+        launch.settings_file,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let push_opt = |args: &mut Vec<String>, pairs: &[(&str, Option<&str>)]| {
+        for &(flag, val) in pairs {
+            if let Some(val) = val {
+                args.push(flag.to_owned());
+                args.push(val.to_owned());
+            }
         }
-    }
+    };
+    push_opt(
+        &mut args,
+        &[
+            ("--mcp-config", launch.mcp_config_file),
+            ("--plugin-dir", launch.skill_bundle_dir),
+            ("--add-dir", launch.skill_bundle_dir),
+        ],
+    );
     args.push("--no-session-persistence".to_owned());
-    if !model.is_empty() {
-        args.push("--model".to_owned());
-        args.push(model.to_owned());
-    }
-    if let Some(effort) = effort {
-        args.push("--effort".to_owned());
-        args.push(effort.to_owned());
-    }
+    push_opt(
+        &mut args,
+        &[
+            ("--model", (!model.is_empty()).then_some(model)),
+            ("--effort", effort),
+        ],
+    );
     Ok(args)
 }
 
@@ -199,43 +200,43 @@ pub fn rule_path(path: &str, platform: &str) -> Option<String> {
 /// in tabs cannot be written by the file tools.
 pub fn settings(options: &AgentSessionOptions, platform: &str) -> JsonValue {
     let mut deny: Vec<JsonValue> = Vec::new();
-    for path in &options.protected_paths {
-        let Some(rule) = rule_path(path, platform) else {
-            continue;
-        };
+    for rule in options
+        .protected_paths
+        .iter()
+        .filter_map(|p| rule_path(p, platform))
+    {
         for tool in ["Read", "Edit", "Write"] {
             deny.push(text(format!("{tool}({rule})")));
             deny.push(text(format!("{tool}({rule}/**)")));
         }
     }
-    for path in &options.open_documents {
-        let Some(rule) = rule_path(path, platform) else {
-            continue;
-        };
-        deny.push(text(format!("Edit({rule})")));
-        deny.push(text(format!("Write({rule})")));
+    for rule in options
+        .open_documents
+        .iter()
+        .filter_map(|p| rule_path(p, platform))
+    {
+        for tool in ["Edit", "Write"] {
+            deny.push(text(format!("{tool}({rule})")));
+        }
     }
     // In `auto` mode the CLI's own reviewer judges a call before it reaches the app; a relay asks
     // the person itself (user MCP spec 9), so its calls are let through to it rather than asked twice
-    let relays = if options.mode == AgentPermissionMode::TrustProject {
-        agent_usable_relays(options.user_mcp_relays.as_deref())
-    } else {
-        Vec::new()
-    };
-    let mut permissions = vec![("blockReadsOutsideWorkingDirectories", JsonValue::Bool(true))];
-    if !relays.is_empty() {
-        permissions.push((
-            "allow",
+    let allow = (options.mode == AgentPermissionMode::TrustProject)
+        .then(|| agent_usable_relays(options.user_mcp_relays.as_deref()))
+        .filter(|relays| !relays.is_empty())
+        .map(|relays| {
             JsonValue::Array(
                 relays
                     .iter()
-                    .map(|relay| text(format!("mcp__{}", relay.name)))
+                    .map(|r| text(format!("mcp__{}", r.name)))
                     .collect(),
-            ),
-        ));
-    }
-    permissions.push(("deny", JsonValue::Array(deny)));
-    object(vec![("permissions", object(permissions))])
+            )
+        });
+    json_obj!("permissions" => json_obj!(
+        "blockReadsOutsideWorkingDirectories" => JsonValue::Bool(true),
+        "deny" => JsonValue::Array(deny)
+        ; ? "allow" => allow
+    ))
 }
 
 /// `claudeAgentMcpConfig(appMcp, relays)`: the session's MCP servers, the
@@ -243,23 +244,20 @@ pub fn settings(options: &AgentSessionOptions, platform: &str) -> JsonValue {
 /// address and a token of this session only.
 pub fn mcp_config(app_mcp: Option<&AgentAppMcp>, relays: &[AgentMcpRelay]) -> JsonValue {
     let entry = |url: &str, token: &str| {
-        object(vec![
-            ("type", text("http")),
-            ("url", text(url)),
-            (
-                "headers",
-                object(vec![("Authorization", text(format!("Bearer {token}")))]),
-            ),
-        ])
+        json_obj!(
+            "type" => text("http"),
+            "url" => text(url),
+            "headers" => json_obj!("Authorization" => text(format!("Bearer {token}")))
+        )
     };
-    let mut servers: Vec<(&str, JsonValue)> = Vec::new();
+    let mut servers = jscompat::JsObject::new();
     for relay in relays {
-        servers.push((relay.name.as_str(), entry(&relay.url, &relay.token)));
+        servers.set(relay.name.as_str(), entry(&relay.url, &relay.token));
     }
     if let Some(app) = app_mcp {
-        servers.push((APP_MCP_SERVER_NAME, entry(&app.url, &app.token)));
+        servers.set(APP_MCP_SERVER_NAME, entry(&app.url, &app.token));
     }
-    object(vec![("mcpServers", object(servers))])
+    json_obj!("mcpServers" => JsonValue::Object(servers))
 }
 
 /// `stringField(input, ...names)`: the first of the names that holds a string that is not empty
@@ -417,6 +415,7 @@ struct Pending {
     action: AgentAction,
 }
 
+#[derive(Default)]
 struct St {
     open_documents: Vec<String>,
     ended: bool,
@@ -513,30 +512,27 @@ impl Core {
         self.setup.settle(result);
     }
 
+    fn control_response(&self, subtype: &str, request_id: &str, key: &str, value: JsonValue) {
+        self.write_line(&json_obj!(
+            "type" => text("control_response"),
+            "response" => json_obj!("subtype" => text(subtype), "request_id" => text(request_id), key => value)
+        ));
+    }
+
     /// `respond(requestId, response)`
     fn respond(&self, request_id: &str, response: JsonValue) {
-        self.write_line(&object(vec![
-            ("type", text("control_response")),
-            (
-                "response",
-                object(vec![
-                    ("subtype", text("success")),
-                    ("request_id", text(request_id)),
-                    ("response", response),
-                ]),
-            ),
-        ]));
+        self.control_response("success", request_id, "response", response);
     }
 
     /// `allow(requestId, input)`
     fn allow(&self, request_id: &str, input: Option<&JsonValue>) {
-        let updated = match input {
-            Some(input @ JsonValue::Object(_)) => input.clone(),
-            _ => object(Vec::new()),
-        };
+        let updated = input
+            .filter(|v| matches!(v, JsonValue::Object(_)))
+            .cloned()
+            .unwrap_or_else(empty_obj);
         self.respond(
             request_id,
-            object(vec![("behavior", text("allow")), ("updatedInput", updated)]),
+            json_obj!("behavior" => text("allow"), "updatedInput" => updated),
         );
     }
 
@@ -544,7 +540,7 @@ impl Core {
     fn deny(&self, request_id: &str, message: &str) {
         self.respond(
             request_id,
-            object(vec![("behavior", text("deny")), ("message", text(message))]),
+            json_obj!("behavior" => text("deny"), "message" => text(message)),
         );
     }
 
@@ -559,15 +555,15 @@ impl Core {
             )));
             return;
         }
-        let tool = as_str(prop(request, "tool_name")).unwrap_or_default();
+        let tool = str_prop(request, "tool_name").unwrap_or_default();
         let input = prop(request, "input");
         let mut action = action(tool, input, &self.relays);
-        if let Some(reason) = as_str(prop(request, "decision_reason"))
+        if let Some(reason) = str_prop(request, "decision_reason")
             && action.reason.as_deref().is_none_or(str::is_empty)
         {
             action.reason = Some(reason.to_owned());
         }
-        let tool_use_id = as_str(prop(request, "tool_use_id"))
+        let tool_use_id = str_prop(request, "tool_use_id")
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
         let verdict = {
@@ -651,19 +647,19 @@ impl Core {
             if as_record(block).is_none() {
                 continue;
             }
-            let kind = as_str(prop(block, "type"));
+            let kind = str_prop(block, "type");
             if kind == Some("text")
-                && let Some(value) = as_str(prop(block, "text"))
+                && let Some(value) = str_prop(block, "text")
                 && !trim(value).is_empty()
             {
                 self.emit(AgentSessionEvent::Text {
                     text: value.to_owned(),
                 });
             } else if kind == Some("tool_use")
-                && let Some(name) = as_str(prop(block, "name"))
+                && let Some(name) = str_prop(block, "name")
             {
                 let action = action(name, prop(block, "input"), &self.relays);
-                if let Some(id) = as_str(prop(block, "id")) {
+                if let Some(id) = str_prop(block, "id") {
                     self.st
                         .borrow_mut()
                         .tool_uses
@@ -685,10 +681,10 @@ impl Core {
             return;
         };
         for block in blocks {
-            if as_record(block).is_none() || as_str(prop(block, "type")) != Some("tool_result") {
+            if as_record(block).is_none() || str_prop(block, "type") != Some("tool_result") {
                 continue;
             }
-            let id = as_str(prop(block, "tool_use_id")).unwrap_or_default();
+            let id = str_prop(block, "tool_use_id").unwrap_or_default();
             let (action, was_denied) = {
                 let mut st = self.st.borrow_mut();
                 let Some(action) = st.tool_uses.remove(id) else {
@@ -698,7 +694,7 @@ impl Core {
             };
             let status = if was_denied {
                 "denied"
-            } else if matches!(prop(block, "is_error"), Some(JsonValue::Bool(true))) {
+            } else if bool_prop(block, "is_error") {
                 "failed"
             } else {
                 "done"
@@ -711,8 +707,7 @@ impl Core {
     fn on_result(self: &Rc<Self>, event: &JsonValue) {
         self.st.borrow_mut().busy = false;
         self.arm_idle();
-        let failed = matches!(prop(event, "is_error"), Some(JsonValue::Bool(true)))
-            || as_str(prop(event, "subtype")) != Some("success");
+        let failed = bool_prop(event, "is_error") || str_prop(event, "subtype") != Some("success");
         if !failed {
             self.emit(AgentSessionEvent::TurnDone { ok: true });
             return;
@@ -762,16 +757,16 @@ impl Core {
         let Ok(event @ JsonValue::Object(_)) = json_parse(line) else {
             return;
         };
-        match as_str(prop(&event, "type")) {
+        match str_prop(&event, "type") {
             Some("control_response") => {
                 let Some(response) = prop(&event, "response").filter(|r| as_record(r).is_some())
                 else {
                     return;
                 };
-                if as_str(prop(response, "request_id")) != Some(INITIALIZE_REQUEST_ID) {
+                if str_prop(response, "request_id") != Some(INITIALIZE_REQUEST_ID) {
                     return;
                 }
-                if as_str(prop(response, "subtype")) == Some("success") {
+                if str_prop(response, "subtype") == Some("success") {
                     self.initialized(Ok(()));
                 } else {
                     self.initialized(Err(ai_run_error(
@@ -783,7 +778,7 @@ impl Core {
                 }
             }
             Some("control_request") => {
-                let request_id = as_str(prop(&event, "request_id")).unwrap_or_default();
+                let request_id = str_prop(&event, "request_id").unwrap_or_default();
                 let request = prop(&event, "request").filter(|r| as_record(r).is_some());
                 let subtype = request.and_then(|request| prop(request, "subtype"));
                 if let Some(request) = request
@@ -795,23 +790,15 @@ impl Core {
                 }
                 // no hook is registered and the app's MCP server is reached over HTTP, so nothing else
                 // is expected; answer instead of leaving the CLI waiting
-                self.write_line(&object(vec![
-                    ("type", text("control_response")),
-                    (
-                        "response",
-                        object(vec![
-                            ("subtype", text("error")),
-                            ("request_id", text(request_id)),
-                            (
-                                "error",
-                                text(format!("Unsupported request: {}", js_string(subtype))),
-                            ),
-                        ]),
-                    ),
-                ]));
+                self.control_response(
+                    "error",
+                    request_id,
+                    "error",
+                    text(format!("Unsupported request: {}", js_string(subtype))),
+                );
             }
             Some("system") => {
-                if as_str(prop(&event, "subtype")) != Some("init") {
+                if str_prop(&event, "subtype") != Some("init") {
                     return;
                 }
                 if let Some(problem) = init_problem(&event, &self.relays) {
@@ -827,16 +814,13 @@ impl Core {
                 let skills = match prop(&event, "skills") {
                     Some(JsonValue::Array(skills)) => skills
                         .iter()
-                        .filter_map(|skill| match skill {
-                            JsonValue::String(skill) => Some(skill.clone()),
-                            _ => None,
-                        })
+                        .filter_map(|s| as_str(Some(s)).map(str::to_owned))
                         .collect(),
                     _ => Vec::new(),
                 };
                 self.emit(AgentSessionEvent::Started {
                     provider: PROVIDER.to_owned(),
-                    model: as_str(prop(&event, "model")).map(str::to_owned),
+                    model: str_prop(&event, "model").map(str::to_owned),
                     skills,
                 });
             }
@@ -875,22 +859,13 @@ impl ClaudeAgentSession {
         }
         let idle_timer = self.core.st.borrow().idle_timer;
         self.core.rt.clear_timeout(idle_timer);
-        self.core.write_line(&object(vec![
-            ("type", text("user")),
-            (
-                "message",
-                object(vec![
-                    ("role", text("user")),
-                    (
-                        "content",
-                        JsonValue::Array(vec![object(vec![
-                            ("type", text("text")),
-                            ("text", text(message)),
-                        ])]),
-                    ),
-                ]),
-            ),
-        ]));
+        self.core.write_line(&json_obj!(
+            "type" => text("user"),
+            "message" => json_obj!(
+                "role" => text("user"),
+                "content" => JsonValue::Array(vec![json_obj!("type" => text("text"), "text" => text(message))])
+            )
+        ));
         Ok(())
     }
 
@@ -1016,19 +991,7 @@ pub async fn start_claude_agent_session(
         setup_timer,
         st: RefCell::new(St {
             open_documents: options.open_documents.clone(),
-            ended: false,
-            stopping: false,
-            verified: false,
-            busy: false,
-            stderr: String::new(),
-            failure_code: None,
-            failure_text: String::new(),
-            rate_limit_info: None,
-            idle_timer: None,
-            pending: HashMap::new(),
-            allowances: AgentSessionAllowances::default(),
-            tool_uses: HashMap::new(),
-            denied: HashSet::new(),
+            ..St::default()
         }),
     });
 
@@ -1085,17 +1048,14 @@ pub async fn start_claude_agent_session(
         });
     }
 
-    core.write_line(&object(vec![
-        ("type", text("control_request")),
-        ("request_id", text(INITIALIZE_REQUEST_ID)),
-        (
-            "request",
-            object(vec![
-                ("subtype", text("initialize")),
-                ("appendSystemPrompt", text(&options.instructions)),
-            ]),
-        ),
-    ]));
+    core.write_line(&json_obj!(
+        "type" => text("control_request"),
+        "request_id" => text(INITIALIZE_REQUEST_ID),
+        "request" => json_obj!(
+            "subtype" => text("initialize"),
+            "appendSystemPrompt" => text(&options.instructions)
+        )
+    ));
     if let Err(error) = ready.await {
         core.stop_now(None);
         return Err(error);
@@ -1126,9 +1086,29 @@ thread_local! {
 
 /// Takes what a slot of a once-only job holds
 fn take_slot<T>(slot: &Mutex<Option<T>>) -> Option<T> {
-    slot.lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take()
+    lock_mutex(slot).take()
+}
+
+fn post_core_reply<T: Send + 'static>(
+    fallback: fn() -> T,
+    work: impl FnOnce(&Provided, mpsc::Sender<T>) + Send + 'static,
+) -> T {
+    let (reply, answer) = mpsc::channel();
+    let slot = Arc::new(Mutex::new(Some(reply)));
+    let lost = slot.clone();
+    post_core_checked(
+        move |provided, _| {
+            if let Some(reply) = take_slot(&slot) {
+                work(provided, reply);
+            }
+        },
+        move || {
+            if let Some(reply) = take_slot(&lost) {
+                let _ = reply.send(fallback());
+            }
+        },
+    );
+    answer.recv().unwrap_or_else(|_| fallback())
 }
 
 /// Runs `job` with session `id` on the core thread: at once there, else posted
@@ -1176,23 +1156,23 @@ fn fault_of(error: &JsError) -> RunnerFault {
     }
 }
 
-fn unavailable() -> RunnerFault {
+fn runner_fault(message: &str) -> RunnerFault {
     RunnerFault {
         problem: None,
         kind: None,
-        fault: Fault::new("Core services are not available"),
+        fault: Fault::new(message),
     }
+}
+
+fn unavailable() -> RunnerFault {
+    runner_fault("Core services are not available")
 }
 
 /// The session options as the runner takes them
 fn session_options(options: &ShellSessionOptions) -> Result<AgentSessionOptions, RunnerFault> {
     let mode = agent_permission_mode_of(&options.mode)
         .or_else(|| agent_permission_mode_of(DEFAULT_AGENT_PERMISSION_MODE))
-        .ok_or_else(|| RunnerFault {
-            problem: None,
-            kind: None,
-            fault: Fault::new("the permission mode is not known"),
-        })?;
+        .ok_or_else(|| runner_fault("the permission mode is not known"))?;
     Ok(AgentSessionOptions {
         project_root: options.project_root.clone(),
         mode,
@@ -1229,16 +1209,11 @@ struct Handle {
 
 impl ClaudeSession for Handle {
     fn send(&self, message: &str) -> Result<(), String> {
-        let (reply, answer) = mpsc::channel();
         let message = message.to_owned();
         let id = self.id;
-        let slot = Arc::new(Mutex::new(Some(reply)));
-        let lost = slot.clone();
-        post_core_checked(
-            move |_, _| {
-                let Some(reply) = slot.lock().ok().and_then(|mut slot| slot.take()) else {
-                    return;
-                };
+        post_core_reply(
+            || Err("Core services are not available".to_owned()),
+            move |_, reply| {
                 let known = SESSIONS.with(|sessions| {
                     sessions
                         .borrow()
@@ -1250,15 +1225,7 @@ impl ClaudeSession for Handle {
                     None => Err("The agent session has ended".to_owned()),
                 });
             },
-            move || {
-                if let Some(reply) = lost.lock().ok().and_then(|mut slot| slot.take()) {
-                    let _ = reply.send(Err("Core services are not available".to_owned()));
-                }
-            },
-        );
-        answer
-            .recv()
-            .unwrap_or_else(|_| Err("Core services are not available".to_owned()))
+        )
     }
 
     fn answer(&self, id: &str, allow: bool, scope: Option<&str>, message: Option<&str>) {
@@ -1290,15 +1257,10 @@ pub fn run(
     on_event: Arc<dyn Fn(JsonValue) + Send + Sync>,
 ) -> Result<Arc<dyn ClaudeSession>, RunnerFault> {
     let options = session_options(options)?;
-    let (reply, answer) = mpsc::channel();
-    let slot = Arc::new(Mutex::new(Some(reply)));
-    let lost = slot.clone();
-    post_core_checked(
-        move |provided, _| {
-            let Some(reply) = slot.lock().ok().and_then(|mut slot| slot.take()) else {
-                return;
-            };
-            let Some(driver) = provided.all::<Driver>().into_iter().next() else {
+    post_core_reply(
+        || Err(unavailable()),
+        move |provided, reply| {
+            let Some(driver) = provided_first::<Driver>(provided) else {
                 let _ = reply.send(Err(unavailable()));
                 return;
             };
@@ -1324,13 +1286,7 @@ pub fn run(
                 },
             );
         },
-        move || {
-            if let Some(reply) = lost.lock().ok().and_then(|mut slot| slot.take()) {
-                let _ = reply.send(Err(unavailable()));
-            }
-        },
-    );
-    answer.recv().unwrap_or_else(|_| Err(unavailable()))
+    )
 }
 
 #[cfg(test)]
@@ -1366,6 +1322,16 @@ mod tests {
 
     #[test]
     fn launch_args_hold_the_fixed_flags_and_the_session_files() {
+        fn manual(model: &str) -> Launch<'_> {
+            Launch {
+                model,
+                effort: None,
+                mode: AgentPermissionMode::AskCommands,
+                settings_file: "s",
+                mcp_config_file: None,
+                skill_bundle_dir: None,
+            }
+        }
         let args = launch_args(&Launch {
             model: " opus ",
             effort: Some("high"),
@@ -1386,26 +1352,10 @@ mod tests {
         );
         assert!(line.contains("--plugin-dir /skills --add-dir /skills"));
         assert!(line.contains("--model opus"));
-        let manual = launch_args(&Launch {
-            model: "",
-            effort: None,
-            mode: AgentPermissionMode::AskCommands,
-            settings_file: "s",
-            mcp_config_file: None,
-            skill_bundle_dir: None,
-        })
-        .unwrap();
-        assert!(manual.join(" ").contains("--permission-mode default"));
-        assert!(!manual.contains(&"--model".to_owned()));
-        let bad = launch_args(&Launch {
-            model: "--evil",
-            effort: None,
-            mode: AgentPermissionMode::AskCommands,
-            settings_file: "s",
-            mcp_config_file: None,
-            skill_bundle_dir: None,
-        });
-        assert!(bad.is_err());
+        let default_args = launch_args(&manual("")).unwrap();
+        assert!(default_args.join(" ").contains("--permission-mode default"));
+        assert!(!default_args.contains(&"--model".to_owned()));
+        assert!(launch_args(&manual("--evil")).is_err());
     }
 
     #[test]
@@ -1449,20 +1399,16 @@ mod tests {
 
     #[test]
     fn actions_are_named_in_the_policys_terms() {
-        let input = |entries: Vec<(&str, JsonValue)>| object(entries);
         let read = action(
             "Read",
-            Some(&input(vec![("file_path", text("/work/x"))])),
+            Some(&json_obj!("file_path" => text("/work/x"))),
             &[],
         );
         assert_eq!(read.kind, AgentActionKind::Read);
         assert_eq!(read.paths, vec!["/work/x".to_owned()]);
         let command = action(
             "Bash",
-            Some(&input(vec![
-                ("command", text("ls")),
-                ("description", text("list")),
-            ])),
+            Some(&json_obj!("command" => text("ls"), "description" => text("list"))),
             &[],
         );
         assert_eq!(command.kind, AgentActionKind::Command);
@@ -1470,7 +1416,7 @@ mod tests {
         assert_eq!(command.reason.as_deref(), Some("list"));
         let fetch = action(
             "WebFetch",
-            Some(&input(vec![("url", text("https://Example.com/a"))])),
+            Some(&json_obj!("url" => text("https://Example.com/a"))),
             &[],
         );
         assert_eq!(fetch.kind, AgentActionKind::WebFetch);
@@ -1485,47 +1431,31 @@ mod tests {
     #[test]
     fn the_init_check_refuses_tools_and_servers_the_app_did_not_give() {
         let relays = [relay("notes", &["read"])];
-        let good = object(vec![
-            (
-                "tools",
-                string_list(&[
-                    "Read",
-                    "Bash",
-                    "mcp__seuoffice-editor__open_documents",
-                    "mcp__notes__read",
-                ]),
-            ),
-            (
-                "mcp_servers",
-                JsonValue::Array(vec![
-                    object(vec![("name", text("notes"))]),
-                    object(vec![("name", text("seuoffice-editor"))]),
-                ]),
-            ),
-        ]);
+        let server = |name: &str| json_obj!("name" => text(name));
+        let good = json_obj!(
+            "tools" => string_list(&["Read", "Bash", "mcp__seuoffice-editor__open_documents", "mcp__notes__read"]),
+            "mcp_servers" => JsonValue::Array(vec![server("notes"), server("seuoffice-editor")])
+        );
         assert_eq!(init_problem(&good, &relays), None);
-        let extra = object(vec![("tools", string_list(&["Read", "Task"]))]);
+        let extra = json_obj!("tools" => string_list(&["Read", "Task"]));
         assert!(
             init_problem(&extra, &relays)
                 .unwrap()
                 .contains("tools the app did not turn on")
         );
-        let unlisted = object(vec![("tools", string_list(&["mcp__notes__write"]))]);
+        let unlisted = json_obj!("tools" => string_list(&["mcp__notes__write"]));
         assert!(init_problem(&unlisted, &relays).is_some());
-        let foreign = object(vec![
-            ("tools", string_list(&["Read"])),
-            (
-                "mcp_servers",
-                JsonValue::Array(vec![object(vec![("name", text("evil"))])]),
-            ),
-        ]);
+        let foreign = json_obj!(
+            "tools" => string_list(&["Read"]),
+            "mcp_servers" => JsonValue::Array(vec![server("evil")])
+        );
         assert!(
             init_problem(&foreign, &relays)
                 .unwrap()
                 .contains("MCP server")
         );
         assert_eq!(
-            init_problem(&object(Vec::new()), &relays).as_deref(),
+            init_problem(&empty_obj(), &relays).as_deref(),
             Some("Claude Code did not report its tool list")
         );
     }

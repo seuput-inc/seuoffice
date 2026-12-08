@@ -5,14 +5,14 @@ use super::script::{east_asian, script_of};
 use serde_json::Value;
 use shell_contract::runtime::CancelToken;
 fn rect(v: &Value) -> Option<Rect> {
-    Some(Rect {
-        x0: v.get("x0")?.as_f64()?,
-        y0: v.get("y0")?.as_f64()?,
-        x1: v.get("x1")?.as_f64()?,
-        y1: v.get("y1")?.as_f64()?,
-    })
+    Some(Rect::new(
+        v.get("x0")?.as_f64()?,
+        v.get("y0")?.as_f64()?,
+        v.get("x1")?.as_f64()?,
+        v.get("y1")?.as_f64()?,
+    ))
 }
-fn weight(c: char) -> f64 {
+pub(super) fn weight(c: char) -> f64 {
     if east_asian(script_of(c as u32)) {
         1.0
     } else if c == ' ' {
@@ -30,38 +30,16 @@ fn synth(c: char, x0: f64, x1: f64, baseline: f64, size: f64, cjk: bool) -> PdfC
     PdfChar {
         code,
         text: c.to_string(),
-        bounds: Rect {
-            x0,
-            x1,
-            y0: baseline - size * 0.21,
-            y1: baseline + size * 0.72,
-        },
-        loose_box: Rect {
-            x0,
-            x1,
-            y0: baseline - size * 0.25,
-            y1: baseline + size * 0.95,
-        },
+        bounds: Rect::new(x0, baseline - size * 0.21, x1, baseline + size * 0.72),
+        loose_box: Rect::new(x0, baseline - size * 0.25, x1, baseline + size * 0.95),
         origin_x: x0,
         origin_y: baseline,
-        angle: 0.0,
         font_size: size,
         font_weight: 400.0,
         font_family: (if cjk { "SimSun" } else { "Times New Roman" }).into(),
-        italic: false,
         color: "000000".into(),
-        hscale: None,
-        invisible: false,
-        is_generated: false,
-        pdf_char_index: None,
-        text_object_id: None,
-        is_hyphen: false,
         script: script_of(code),
-        highlight: None,
-        underline: false,
-        strike: false,
-        note_ref: None,
-        href: None,
+        ..Default::default()
     }
 }
 fn segment(
@@ -100,12 +78,7 @@ fn chars(lines: &[&Value], w: f64, h: f64) -> Vec<PdfChar> {
         let Some(text) = line.get("text").and_then(Value::as_str) else {
             continue;
         };
-        let r = Rect {
-            x0: r.x0 * w,
-            x1: r.x1 * w,
-            y0: r.y0 * h,
-            y1: r.y1 * h,
-        };
+        let r = Rect::new(r.x0 * w, r.y0 * h, r.x1 * w, r.y1 * h);
         let lh = r.y1 - r.y0;
         if lh <= 0.0 || r.x1 <= r.x0 || jscompat::trim(text).is_empty() {
             continue;

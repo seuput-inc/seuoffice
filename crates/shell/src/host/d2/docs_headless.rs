@@ -11,9 +11,7 @@ use crate::native::{
 };
 use main_core::packages::electron_utils::headless_export::HeadlessExportRequest;
 use main_core::shell::headless_export::HeadlessExportProduct;
-use shell_contract::ipc::{
-    NativeInvocationOperation, NativeInvocationSelection, NativeInvocationTarget,
-};
+use shell_contract::ipc::{NativeInvocationOperation, NativeInvocationTarget};
 use shell_contract::{
     Surface, ViewId, WindowId,
     runtime::{RendererGeneration, Views},
@@ -53,6 +51,10 @@ struct ReservedCreation {
     owner: shell_contract::ipc::NativeBrowserOwner,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 struct Construction {
     job: Arc<Export>,
     result: Option<Result<Created, String>>,
@@ -70,15 +72,8 @@ impl Drop for Construction {
             }
             Err(error) => format!("{error}; the Docs construction core continuation was discarded"),
         };
-        self.job.creation_finished.store(true, Ordering::Release);
-        self.job.watch_installing.store(false, Ordering::Release);
-        if self.job.settled.load(Ordering::Acquire) {
-            self.job.close_created();
-        } else {
-            self.job.finish(Err(error));
-        }
         self.job
-            .retry_failed("The Docs construction continuation was discarded".into());
+            .abort_construction(error, "The Docs construction continuation was discarded");
     }
 }
 struct ConstructionDispatch {
@@ -101,16 +96,10 @@ impl Drop for ConstructionDispatch {
                     construction_error: Some("The Docs constructor dispatch was discarded".into()),
                 });
             }
-            self.job.creation_finished.store(true, Ordering::Release);
-            self.job.watch_installing.store(false, Ordering::Release);
-            if self.job.settled.load(Ordering::Acquire) {
-                self.job.close_created();
-            } else {
-                self.job
-                    .finish(Err("The Docs constructor dispatch was discarded".into()));
-            }
-            self.job
-                .retry_failed("The Docs constructor dispatch was discarded".into());
+            self.job.abort_construction(
+                "The Docs constructor dispatch was discarded".into(),
+                "The Docs constructor dispatch was discarded",
+            );
         }
     }
 }
@@ -128,11 +117,7 @@ impl CloseDispatch {
         };
         let outcome = self.proof.dispatch_close(permit);
         let failure = {
-            let mut retry = self
-                .job
-                .retry_permit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut retry = lock(&self.job.retry_permit);
             let failure = match outcome {
                 Ok(_) => None,
                 Err((error, permit)) => {
@@ -157,12 +142,7 @@ impl Drop for CloseDispatch {
         if let Some(permit) = self.permit.take() {
             let error = "The Docs native close dispatch was discarded".to_owned();
             {
-                let mut retry = self
-                    .job
-                    .retry_permit
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *retry = Some((permit, error.clone()));
+                *lock(&self.job.retry_permit) = Some((permit, error.clone()));
                 self.job.dispatch_finished.store(true, Ordering::Release);
             }
             self.job.retry_failed(error);
@@ -208,6 +188,17 @@ struct Export {
 }
 
 impl Export {
+    fn abort_construction(self: &Arc<Self>, error: String, retry_error: &'static str) {
+        self.creation_finished.store(true, Ordering::Release);
+        self.watch_installing.store(false, Ordering::Release);
+        if self.settled.load(Ordering::Acquire) {
+            self.close_created();
+        } else {
+            self.finish(Err(error));
+        }
+        self.retry_failed(retry_error.into());
+    }
+
     fn fail(self: &Arc<Self>, error: String) {
         let job = self.clone();
         let unavailable = self.clone();
@@ -253,10 +244,7 @@ impl Export {
                 _ => Err("the Docs export renderer was replaced".into()),
             };
         }
-        *self
-            .result
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(result);
+        *lock(&self.result) = Some(result);
         self.close_created();
     }
 
@@ -281,12 +269,7 @@ impl Export {
         if !self.watch_ready.load(Ordering::Acquire) {
             return;
         }
-        let action = self
-            .close_action
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(action) = action {
+        if let Some(action) = lock(&self.close_action).clone() {
             if self.closing_started.swap(true, Ordering::AcqRel) {
                 return;
             }
@@ -300,12 +283,7 @@ impl Export {
         }
     }
     fn retry_failed(&self, error: String) {
-        let waiter = self
-            .retry_waiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(waiter) = waiter {
+        if let Some(waiter) = lock(&self.retry_waiter).take() {
             waiter(Err(error));
         }
     }
@@ -319,12 +297,7 @@ impl Export {
             self.terminal_queued.store(false, Ordering::Release);
             return;
         }
-        let action = self
-            .terminal_action
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some(action) = action else {
+        let Some(action) = lock(&self.terminal_action).clone() else {
             self.terminal_queued.store(false, Ordering::Release);
             return self.retry_failed("The Docs terminal continuation is unavailable".into());
         };
@@ -361,12 +334,7 @@ impl Export {
             terminal_job
                 .terminal_processed
                 .store(true, Ordering::Release);
-            let proof = terminal_job
-                .terminal_receipt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let Some(proof) = proof else {
+            let Some(proof) = lock(&terminal_job.terminal_receipt).clone() else {
                 terminal_job.terminal_queued.store(false, Ordering::Release);
                 return terminal_job
                     .retry_failed("The Docs terminal receipt is unavailable".into());
@@ -396,24 +364,13 @@ impl Export {
             }
             terminal_job.terminal_queued.store(false, Ordering::Release);
         });
-        let previous = self
-            .terminal_action
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(terminal);
-        if let Some(previous) = previous {
+        if let Some(previous) = lock(&self.terminal_action).replace(terminal) {
             previous.cancel();
         }
         let closed = move |proof: shell_contract::ipc::NativeClosureReceipt| {
             {
-                let _permit = closed_job
-                    .retry_permit
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *closed_job
-                    .terminal_receipt
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(proof);
+                let _permit = lock(&closed_job.retry_permit);
+                *lock(&closed_job.terminal_receipt) = Some(proof);
                 closed_job.closed.store(true, Ordering::Release);
             }
             closed_job.post_terminal();
@@ -421,24 +378,19 @@ impl Export {
         match created.proof.when_closed(closed) {
             Ok(closing) => {
                 retry.cancel();
-                *self.closing.lock().unwrap_or_else(|e| e.into_inner()) = Some(closing);
+                *lock(&self.closing) = Some(closing);
                 self.watch_ready.store(true, Ordering::Release);
                 self.watch_installing.store(false, Ordering::Release);
-                let _ = self
-                    .watch_error
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
+                let _ = lock(&self.watch_error).take();
                 if self.settled.load(Ordering::Acquire) {
                     self.close_created();
                 }
             }
             Err(error) => {
-                *self.watch_action.lock().unwrap_or_else(|e| e.into_inner()) = Some(retry);
-                *self.watch_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
+                *lock(&self.watch_action) = Some(retry);
+                *lock(&self.watch_error) = Some(error.clone());
                 if !self.settled.swap(true, Ordering::AcqRel) {
-                    *self.result.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(Err(error.clone()));
+                    *lock(&self.result) = Some(Err(error.clone()));
                 }
                 self.watch_installing.store(false, Ordering::Release);
                 self.retry_failed(error);
@@ -448,21 +400,19 @@ impl Export {
 
     fn retain_close_retry(
         self: &Arc<Self>,
-        candidate: Option<
-            std::rc::Rc<std::cell::RefCell<Option<shell_ipc_d2::docs::editors::DocsActorDisposal>>>,
-        >,
-        receipt: Option<std::rc::Rc<shell_ipc_d2::docs::editors::DocsRegisteredView>>,
+        candidate: Option<Candidate>,
+        receipt: Option<Receipt>,
         error: String,
     ) {
         let retry_error = error.clone();
-        *self.actor_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+        *lock(&self.actor_error) = Some(error);
         self.actor_done.store(false, Ordering::Release);
         let job = self.clone();
         let installed = crate::host::w::on_core_services_local(|_, services| {
             let action = shell_ipc_d2::docs::editors::replay_on_core(services, move || {
                 job.retire_created(candidate, receipt)
             });
-            *self.close_action.lock().unwrap_or_else(|e| e.into_inner()) = Some(action);
+            *lock(&self.close_action) = Some(action);
         });
         if installed {
             self.closing_started.store(false, Ordering::Release);
@@ -510,7 +460,7 @@ impl Export {
                     job.retain_close_retry(Some(restore), receipt, error);
                 }
                 shell_ipc_d2::docs::editors::DocsDisposalOutcome::Retired { cleanup } => {
-                    *job.actor_error.lock().unwrap_or_else(|e| e.into_inner()) = cleanup.err();
+                    *lock(&job.actor_error) = cleanup.err();
                     job.actor_done.store(true, Ordering::Release);
                     if job.dispatch_finished.load(Ordering::Acquire) {
                         job.complete_closed();
@@ -520,20 +470,9 @@ impl Export {
         );
     }
 
-    fn retire_created(
-        self: &Arc<Self>,
-        candidate: Option<
-            std::rc::Rc<std::cell::RefCell<Option<shell_ipc_d2::docs::editors::DocsActorDisposal>>>,
-        >,
-        receipt: Option<std::rc::Rc<shell_ipc_d2::docs::editors::DocsRegisteredView>>,
-    ) {
+    fn retire_created(self: &Arc<Self>, candidate: Option<Candidate>, receipt: Option<Receipt>) {
         let job = self.clone();
-        let terminal = job
-            .terminal_receipt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(terminal) = terminal {
+        if let Some(terminal) = lock(&job.terminal_receipt).clone() {
             job.dispatch_finished.store(true, Ordering::Release);
             return job.retire_terminal(candidate, receipt, terminal);
         }
@@ -590,10 +529,7 @@ impl Export {
                             cleanup.err()
                         }
                     };
-                    *retired_job
-                        .actor_error
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = error;
+                    *lock(&retired_job.actor_error) = error;
                     retired_job.actor_done.store(true, Ordering::Release);
                     if retired_job.closed.load(Ordering::Acquire)
                         && retired_job.dispatch_finished.load(Ordering::Acquire)
@@ -623,10 +559,7 @@ impl Export {
                         }
                         return job.complete(result.err());
                     }
-                    let error = job
-                        .actor_error
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                    let error = lock(&job.actor_error)
                         .take()
                         .unwrap_or_else(|| "the captured Docs retirement was not admitted".into());
                     job.retain_close_retry(Some(candidate), receipt, error);
@@ -664,28 +597,13 @@ impl Export {
     }
 
     fn complete_closed(&self) {
-        if self
-            .result
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
+        if lock(&self.result).is_none()
+            || self.close_completion_started.swap(true, Ordering::AcqRel)
         {
             return;
         }
-        if self.close_completion_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let actor = self
-            .actor_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let dispatch = self
-            .retry_permit
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .map(|(_, error)| error);
+        let actor = lock(&self.actor_error).take();
+        let dispatch = lock(&self.retry_permit).take().map(|(_, error)| error);
         if let Some(error) = actor {
             self.complete(Some(match dispatch {
                 Some(dispatch) => format!("{error}; native close dispatch failed: {dispatch}"),
@@ -694,7 +612,7 @@ impl Export {
             return;
         }
         if let Some(error) = dispatch {
-            let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+            let mut result = lock(&self.result);
             if let Some(previous) = result.take() {
                 *result = Some(Err(match previous {
                     Ok(()) => format!("the Docs native close dispatch failed: {error}"),
@@ -707,82 +625,36 @@ impl Export {
 
     fn complete(&self, cleanup_error: Option<String>) {
         if let Some(error) = cleanup_error {
-            *self
-                .cleanup_failure
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
+            *lock(&self.cleanup_failure) = Some(error.clone());
             self.retry_failed(error);
             return;
         }
-        let result = self
-            .result
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        let Some(result) = result else {
+        let Some(result) = lock(&self.result).take() else {
             return;
         };
-        let action = self
-            .close_action
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(action) = action {
-            action.cancel();
+        for slot in [
+            &self.close_action,
+            &self.watch_action,
+            &self.terminal_action,
+        ] {
+            if let Some(action) = lock(slot).take() {
+                action.cancel();
+            }
         }
-        let watch_action = self
-            .watch_action
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(action) = watch_action {
-            action.cancel();
-        }
-        let terminal_action = self
-            .terminal_action
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(action) = terminal_action {
-            action.cancel();
-        }
-        let subscription = self
-            .closing
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        drop(subscription);
-        let cancellation = std::mem::take(
-            &mut *self
-                .cancellation
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-        );
-        drop(cancellation);
+        drop(lock(&self.closing).take());
+        drop(std::mem::take(&mut *lock(&self.cancellation)));
         if self.closed.load(Ordering::Acquire)
             && let Some(created) = self.created.get()
         {
             self.cx.views.remove_window(created.window);
         }
-        let mut registration = self.registration.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(registration) = registration.take() {
+        if let Some(registration) = lock(&self.registration).take() {
             registration.complete();
         }
-        drop(registration);
-        let waiter = self
-            .retry_waiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(waiter) = waiter {
+        if let Some(waiter) = lock(&self.retry_waiter).take() {
             waiter(Ok(()));
         }
-        let done = self
-            .done
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(done) = done {
+        if let Some(done) = lock(&self.done).take() {
             done(result.map(|()| None));
         }
     }
@@ -790,31 +662,24 @@ impl Export {
 
 impl crate::host::headless_cleanup::CleanupTask for Export {
     fn retry(&self, done: crate::host::headless_cleanup::Done) {
-        let registration = self.registration.lock().unwrap_or_else(|e| e.into_inner());
+        let registration = lock(&self.registration);
         if registration.is_none() {
             drop(registration);
             done(Ok(()));
             return;
         }
-        let mut waiter = self.retry_waiter.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiter = lock(&self.retry_waiter);
         if waiter.is_some() {
-            drop(waiter);
-            drop(registration);
+            drop((waiter, registration));
             done(Err("The Docs cleanup retry is already active".into()));
             return;
         }
         *waiter = Some(done);
-        drop(waiter);
-        drop(registration);
+        drop((waiter, registration));
         let Some(job) = self.self_ref.upgrade() else {
             return self.retry_failed("The Docs cleanup was released".into());
         };
-        let cleanup_failure = self
-            .cleanup_failure
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(error) = cleanup_failure {
+        if let Some(error) = lock(&self.cleanup_failure).clone() {
             return self.retry_failed(error);
         }
         if !self.settled.load(Ordering::Acquire) {
@@ -834,12 +699,7 @@ impl crate::host::headless_cleanup::CleanupTask for Export {
             if self.watch_installing.swap(true, Ordering::AcqRel) {
                 return;
             }
-            let action = self
-                .watch_action
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(action) = action {
+            if let Some(action) = lock(&self.watch_action).clone() {
                 let failed = job.clone();
                 action.post(Box::new(move |result| {
                     if let Err(error) = result {
@@ -869,7 +729,7 @@ impl crate::host::headless_cleanup::CleanupTask for Export {
                     let action = shell_ipc_d2::docs::editors::replay_on_core(services, move || {
                         close_job.retire_created(None, None)
                     });
-                    *ready.close_action.lock().unwrap_or_else(|e| e.into_inner()) = Some(action);
+                    *lock(&ready.close_action) = Some(action);
                     ready.install_watcher(services, None, None);
                 },
                 move || {
@@ -880,7 +740,7 @@ impl crate::host::headless_cleanup::CleanupTask for Export {
             return;
         }
         let permit = {
-            let mut retry = self.retry_permit.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retry = lock(&self.retry_permit);
             if self.closed.load(Ordering::Acquire) {
                 None
             } else {
@@ -910,23 +770,17 @@ pub(crate) fn export_headless(
     operation: &NativeInvocationOperation,
     done: Done,
 ) -> Result<(), String> {
-    match operation.selection() {
-        NativeInvocationSelection::HeadlessExport {
-            surface: Surface::Docs,
-            input: selected_input,
-            output: selected_out,
-            format: selected_format,
-            page,
-            ops,
-            batch,
-        } if selected_input == std::path::Path::new(input)
-            && selected_out == std::path::Path::new(out)
-            && selected_format == format
-            && request.target_format == format
-            && *page == request.page
-            && ops == &request.ops
-            && batch.as_deref() == request.batch => {}
-        _ => return Err("the native Docs export does not match the selected invocation".into()),
+    if request.target_format != format
+        || !crate::headless::matches_export_selection(
+            operation,
+            Surface::Docs,
+            input,
+            out,
+            format,
+            request,
+        )
+    {
+        return Err("the native Docs export does not match the selected invocation".into());
     }
     let operation = operation.clone();
     let mut accepted = Err("Docs headless export requires the registered core thread".to_owned());
@@ -985,7 +839,7 @@ pub(crate) fn export_headless(
                 return;
             }
         };
-        *job.registration.lock().unwrap_or_else(|e| e.into_inner()) = Some(registration);
+        *lock(&job.registration) = Some(registration);
         let cancelled = job.clone();
         let mut cancellation = vec![
             operation
@@ -1006,9 +860,7 @@ pub(crate) fn export_headless(
                 .loss_token()
                 .on_cancel(move || cancelled.fail("the Docs headless invocation was ended".into())),
         );
-        *job.cancellation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = cancellation;
+        *lock(&job.cancellation) = cancellation;
         let prepared_job = job.clone();
         let callback_services = services.clone();
         let ready = shell_ipc_d2::docs::editors::back_on_core(
@@ -1101,10 +953,7 @@ pub(crate) fn export_headless(
                     shell_ipc_d2::docs::editors::replay_on_core(&callback_services, move || {
                         close_job.retire_created(close_candidate, close_receipt)
                     });
-                *prepared_job
-                    .close_action
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(action);
+                *lock(&prepared_job.close_action) = Some(action);
                 prepared_job.install_watcher(&callback_services, candidate, receipt);
                 if !prepared_job.watch_ready.load(Ordering::Acquire) {
                     return;

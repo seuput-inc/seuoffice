@@ -1,4 +1,5 @@
-use super::registry::{OpContext, SlideTarget, field, op_name, record, resolve_slide, string};
+use std::cmp::Ordering;
+
 use jscompat::{JsNum, math_round};
 use pptx_engine::align::{AlignPoint, AlignRect, align_rects, distribute_rects};
 use pptx_engine::animation::element_spid;
@@ -6,98 +7,70 @@ use pptx_engine::deck::{
     ConnectionPatch, ConnectionSide, connection_site_for_side, set_element_connection,
     update_connectors_for_moved,
 };
-use pptx_engine::identity::{element_durable_id, matches_element_ref};
+use pptx_engine::identity::matches_element_ref;
 use pptx_engine::insert::{NewElementOptions, NewStroke, add_element};
 use pptx_engine::types::{ConnectionEnd, EmuRect, Slide, SlideElement, Transform};
 use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
-use std::cmp::Ordering;
 
-fn js_string(v: &IpcValue) -> String {
-    match v {
-        IpcValue::String(s) => s.clone(),
-        IpcValue::Number(n) => jscompat::number_to_string(*n),
-        IpcValue::Bool(b) => b.to_string(),
-        IpcValue::Null => "null".into(),
-        IpcValue::Undefined => "undefined".into(),
-        IpcValue::Array(a) => a.iter().map(js_string).collect::<Vec<_>>().join(","),
-        _ => "[object Object]".into(),
-    }
-}
-fn items(slide: &Slide) -> &[SlideElement] {
-    slide.elements.as_deref().unwrap_or(&[])
-}
-fn available(slide: &Slide) -> Result<String, String> {
-    items(slide)
-        .iter()
-        .map(|e| {
-            Ok(match element_durable_id(e)? {
-                Some(d) => format!("{} ({d})", e.id()),
-                None => e.id().to_owned(),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()
-        .map(|a| a.join(", "))
-}
+use super::registry::{
+    OpContext, SlideTarget, array_field, available_elements, ensure_op, field, field_clone,
+    ipc_obj, is_hex_digits, js_string, map_str, nonempty_str, now_ms, num_v, op_name, opt_field,
+    record, rect_ipc, resolve_slide, slide_elements, str_field, text,
+};
+
 fn index_of(slide: &Slide, id: &str) -> Result<Option<usize>, String> {
-    for (i, e) in items(slide).iter().enumerate() {
+    for (i, e) in slide_elements(slide).iter().enumerate() {
         if matches_element_ref(e, id)? {
             return Ok(Some(i));
         }
     }
     Ok(None)
 }
+
 fn top_level(
     op: &IpcValue,
     ctx: &mut OpContext<'_>,
     min: usize,
 ) -> Result<(SlideTarget, Vec<usize>), String> {
     let target = resolve_slide(ctx, op, false)?;
-    let SlideTarget::Slide(slide_index) = &target else {
-        unreachable!()
-    };
+    let slide_index = target.index();
     let slide = ctx.slide(&target);
     let name = op_name(op);
-    let ids = match field(op, "els") {
-        Some(IpcValue::Array(a)) if a.len() >= min => a,
-        _ => {
-            return Err(format!(
-                "op \"{name}\" needs \"els\": at least {min} element ids."
-            ));
-        }
-    };
+    let ids = array_field(op, "els")
+        .filter(|a| a.len() >= min)
+        .ok_or_else(|| format!("op \"{name}\" needs \"els\": at least {min} element ids."))?;
     let mut indices = Vec::with_capacity(ids.len());
     for raw in ids {
         let id = js_string(raw);
         let Some(i) = index_of(slide, &id)? else {
-            for el in items(slide) {
+            for el in slide_elements(slide) {
                 if let SlideElement::Group(g) = el {
                     for child in g.children.as_deref().unwrap_or(&[]) {
-                        if matches_element_ref(child, &id)? {
-                            return Err(format!(
-                                "op \"{name}\": \"{id}\" is inside a group — arrange the group itself, or ungroupElement first."
-                            ));
-                        }
+                        ensure_op!(
+                            !matches_element_ref(child, &id)?,
+                            "op \"{name}\": \"{id}\" is inside a group — arrange the group itself, or ungroupElement first."
+                        );
                     }
                 }
             }
             return Err(format!(
                 "op \"{name}\": no element \"{id}\" on slide {slide_index}. Available: [{}].",
-                available(slide)?
+                available_elements(slide)
             ));
         };
-        if indices.contains(&i) {
-            return Err(format!(
-                "op \"{name}\": \"els\" lists the same element twice."
-            ));
-        }
+        ensure_op!(
+            !indices.contains(&i),
+            "op \"{name}\": \"els\" lists the same element twice."
+        );
         indices.push(i);
     }
     Ok((target, indices))
 }
+
 fn to_slide(op: &IpcValue) -> Result<bool, String> {
-    match field(op, "to") {
-        None | Some(IpcValue::Undefined) => Ok(false),
+    match opt_field(op, "to") {
+        None => Ok(false),
         Some(IpcValue::String(s)) if s == "selection" => Ok(false),
         Some(IpcValue::String(s)) if s == "slide" => Ok(true),
         _ => Err(format!(
@@ -106,15 +79,17 @@ fn to_slide(op: &IpcValue) -> Result<bool, String> {
         )),
     }
 }
+
 fn transform(e: &SlideElement) -> Result<Transform, String> {
     pptx_engine::with_element!(e, e => *e.transform)
         .ok_or_else(|| "element has no transform".into())
 }
+
 fn rects(slide: &Slide, indices: &[usize]) -> Result<Vec<AlignRect>, String> {
     indices
         .iter()
         .map(|i| {
-            let r = transform(&items(slide)[*i])?.offset;
+            let r = transform(&slide_elements(slide)[*i])?.offset;
             Ok(AlignRect {
                 x: r.x.0,
                 y: r.y.0,
@@ -124,15 +99,11 @@ fn rects(slide: &Slide, indices: &[usize]) -> Result<Vec<AlignRect>, String> {
         })
         .collect()
 }
+
 fn offset_value(id: &str, o: EmuRect) -> IpcValue {
-    IpcValue::Object(vec![
-        ("id".into(), IpcValue::String(id.into())),
-        ("x".into(), IpcValue::Number(o.x.0)),
-        ("y".into(), IpcValue::Number(o.y.0)),
-        ("cx".into(), IpcValue::Number(o.cx.0)),
-        ("cy".into(), IpcValue::Number(o.cy.0)),
-    ])
+    ipc_obj! { "id" => text(id), "x" => num_v(o.x.0), "y" => num_v(o.y.0), "cx" => num_v(o.cx.0), "cy" => num_v(o.cy.0) }
 }
+
 fn move_to(
     slide: &mut Slide,
     indices: &[usize],
@@ -142,8 +113,7 @@ fn move_to(
     for (&i, p) in indices.iter().zip(positions) {
         let e = &mut slide.elements.as_mut().ok_or("slide has no elements")?[i];
         let mut t = transform(e)?;
-        let x = math_round(p.x.0);
-        let y = math_round(p.y.0);
+        let (x, y) = (math_round(p.x.0), math_round(p.y.0));
         if x == t.offset.x.0 && y == t.offset.y.0 {
             continue;
         }
@@ -157,45 +127,31 @@ fn move_to(
     }
     Ok(moved.len())
 }
+
 fn mode(op: &IpcValue) -> Result<&'static str, String> {
-    match field(op, "mode").and_then(string) {
-        Some("left") => Ok("left"),
-        Some("centerH") => Ok("center-h"),
-        Some("right") => Ok("right"),
-        Some("top") => Ok("top"),
-        Some("centerV") => Ok("center-v"),
-        Some("bottom") => Ok("bottom"),
-        _ => Err(
-            "op \"alignElements\" needs \"mode\": left/centerH/right/top/centerV/bottom.".into(),
-        ),
-    }
+    str_field(op, "mode")
+        .and_then(|s| map_str!(s, "left" => "left", "centerH" => "center-h", "right" => "right", "top" => "top", "centerV" => "center-v", "bottom" => "bottom"))
+        .ok_or_else(|| "op \"alignElements\" needs \"mode\": left/centerH/right/top/centerV/bottom.".into())
 }
+
 fn axis(op: &IpcValue) -> Result<&str, String> {
-    match field(op, "axis").and_then(string) {
-        Some("horizontal") => Ok("horizontal"),
-        Some("vertical") => Ok("vertical"),
-        _ => {
-            Err("op \"distributeElements\" needs \"axis\": \"horizontal\" or \"vertical\".".into())
-        }
-    }
+    str_field(op, "axis")
+        .filter(|a| matches!(*a, "horizontal" | "vertical"))
+        .ok_or_else(|| {
+            "op \"distributeElements\" needs \"axis\": \"horizontal\" or \"vertical\".".into()
+        })
 }
+
 fn side(op: &IpcValue, key: &str) -> Result<Option<ConnectionSide>, String> {
-    match field(op, key) {
-        None | Some(IpcValue::Undefined) => Ok(None),
-        Some(IpcValue::String(s)) => match s.as_str() {
-            "top" => Ok(Some(ConnectionSide::Top)),
-            "left" => Ok(Some(ConnectionSide::Left)),
-            "bottom" => Ok(Some(ConnectionSide::Bottom)),
-            "right" => Ok(Some(ConnectionSide::Right)),
-            _ => Err(format!(
-                "op \"addConnector\": \"{key}\" must be top/left/bottom/right."
-            )),
-        },
-        _ => Err(format!(
-            "op \"addConnector\": \"{key}\" must be top/left/bottom/right."
-        )),
-    }
+    opt_field(op, key)
+        .map(|v| {
+            super::registry::string(v)
+                .and_then(|s| map_str!(s, "top" => ConnectionSide::Top, "left" => ConnectionSide::Left, "bottom" => ConnectionSide::Bottom, "right" => ConnectionSide::Right))
+                .ok_or_else(|| format!("op \"addConnector\": \"{key}\" must be top/left/bottom/right."))
+        })
+        .transpose()
 }
+
 fn side_name(s: ConnectionSide) -> &'static str {
     match s {
         ConnectionSide::Top => "top",
@@ -204,6 +160,7 @@ fn side_name(s: ConnectionSide) -> &'static str {
         ConnectionSide::Right => "right",
     }
 }
+
 fn midpoint(el: &SlideElement, side: ConnectionSide) -> Result<(f64, f64), String> {
     let t = transform(el)?;
     let r = t.offset;
@@ -219,56 +176,54 @@ fn midpoint(el: &SlideElement, side: ConnectionSide) -> Result<(f64, f64), Strin
         r.y.0 + r.cy.0 / 2.0 + x * angle.sin() + y * angle.cos(),
     ))
 }
+
 fn endpoint(op: &IpcValue, slide: &Slide, slide_index: usize, key: &str) -> Result<usize, String> {
-    let id = field(op, key)
-        .and_then(string)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            format!("op \"addConnector\" needs \"{key}\": an element id on slide {slide_index}.")
-        })?;
-    let Some(i) = index_of(slide, id)? else {
-        return Err(format!(
+    let id = nonempty_str(op, key).ok_or_else(|| {
+        format!("op \"addConnector\" needs \"{key}\": an element id on slide {slide_index}.")
+    })?;
+    let i = index_of(slide, id)?.ok_or_else(|| {
+        format!(
             "op \"addConnector\": no element \"{id}\" on slide {slide_index}. Available: [{}].",
-            available(slide)?
-        ));
-    };
-    if element_spid(&items(slide)[i]).is_none() {
-        return Err(format!(
-            "op \"addConnector\": \"{id}\" has no shape id to attach to."
-        ));
-    }
+            available_elements(slide)
+        )
+    })?;
+    ensure_op!(
+        element_spid(&slide_elements(slide)[i]).is_some(),
+        "op \"addConnector\": \"{id}\" has no shape id to attach to."
+    );
     Ok(i)
 }
+
+fn opt_choice<'a>(
+    op: &'a IpcValue,
+    key: &str,
+    default: &'a str,
+    allowed: &[&str],
+) -> Result<&'a str, String> {
+    match opt_field(op, key) {
+        None => Ok(default),
+        Some(IpcValue::String(s)) if allowed.contains(&s.as_str()) => Ok(s),
+        _ => Err(format!(
+            "op \"addConnector\": \"{key}\" must be {}.",
+            allowed.join("/")
+        )),
+    }
+}
+
 fn arrow(op: &IpcValue) -> Result<&str, String> {
-    match field(op, "arrow") {
-        None | Some(IpcValue::Undefined) => Ok("end"),
-        Some(IpcValue::String(s)) if ["none", "end", "both"].contains(&s.as_str()) => Ok(s),
-        _ => Err("op \"addConnector\": \"arrow\" must be none/end/both.".into()),
-    }
+    opt_choice(op, "arrow", "end", &["none", "end", "both"])
 }
+
 fn connector_kind(op: &IpcValue) -> Result<&str, String> {
-    match field(op, "kind") {
-        None | Some(IpcValue::Undefined) => Ok("straight"),
-        Some(IpcValue::String(s)) if ["straight", "elbow", "curved"].contains(&s.as_str()) => Ok(s),
-        _ => Err("op \"addConnector\": \"kind\" must be straight/elbow/curved.".into()),
-    }
+    opt_choice(op, "kind", "straight", &["straight", "elbow", "curved"])
 }
+
 fn line(op: &IpcValue) -> Result<(String, f64, Option<String>), String> {
     let l = field(op, "line");
-    let value = |k| {
-        l.and_then(|v| field(v, k))
-            .filter(|v| !matches!(v, IpcValue::Undefined))
-    };
+    let value = |k| l.and_then(|v| opt_field(v, k));
     let color = match value("color") {
         None => "#000000",
-        Some(IpcValue::String(s))
-            if {
-                let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
-                (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|c| c.is_ascii_hexdigit())
-            } =>
-        {
-            s
-        }
+        Some(IpcValue::String(s)) if is_hex_digits(s.trim(), true) => s,
         Some(v) => {
             return Err(format!(
                 "op \"addConnector\": \"line.color\" must be a hex color \"#RRGGBB\" (or \"#RRGGBBAA\"), got {}.",
@@ -276,54 +231,53 @@ fn line(op: &IpcValue) -> Result<(String, f64, Option<String>), String> {
             ));
         }
     };
-    let finite = |key| -> Result<Option<f64>, String> {
-        match value(key) {
-            None => Ok(None),
-            Some(IpcValue::Number(n)) if n.is_finite() => Ok(Some(*n)),
-            _ => Err(format!(
-                "op \"addConnector\": \"line.{key}\" must be a finite number."
-            )),
-        }
+    let finite = |key| match value(key) {
+        None => Ok(None),
+        Some(IpcValue::Number(n)) if n.is_finite() => Ok(Some(*n)),
+        _ => Err(format!(
+            "op \"addConnector\": \"line.{key}\" must be a finite number."
+        )),
     };
-    let pt = finite("widthPt")?;
-    let emu = finite("widthEmu")?;
+    let (pt, emu) = (finite("widthPt")?, finite("widthEmu")?);
     let dash = value("dash").map(js_string);
-    if dash.as_deref().is_some_and(|d| {
-        ![
-            "solid",
-            "dash",
-            "dot",
-            "lgDash",
-            "dashDot",
-            "lgDashDot",
-            "sysDash",
-            "sysDot",
-            "sysDashDot",
-        ]
-        .contains(&d)
-    }) {
-        return Err("op \"addConnector\": \"line.dash\" must be one of solid/dash/dot/lgDash/dashDot/lgDashDot/sysDash/sysDot/sysDashDot.".into());
-    }
+    const DASHES: &[&str] = &[
+        "solid",
+        "dash",
+        "dot",
+        "lgDash",
+        "dashDot",
+        "lgDashDot",
+        "sysDash",
+        "sysDot",
+        "sysDashDot",
+    ];
+    ensure_op!(
+        dash.as_deref().is_none_or(|d| DASHES.contains(&d)),
+        "op \"addConnector\": \"line.dash\" must be one of solid/dash/dot/lgDash/dashDot/lgDashDot/sysDash/sysDot/sysDashDot."
+    );
     let width = math_round(emu.unwrap_or_else(|| pt.map_or(12700.0, |p| p * 12700.0)));
-    if !width.is_finite() || width <= 0.0 {
-        return Err("op \"addConnector\": line width must be a finite number > 0.".into());
-    }
+    ensure_op!(
+        width.is_finite() && width > 0.0,
+        "op \"addConnector\": line width must be a finite number > 0."
+    );
     Ok((color.to_owned(), width, dash.filter(|d| d != "solid")))
 }
+
 fn connector_targets(
     op: &IpcValue,
     ctx: &mut OpContext<'_>,
 ) -> Result<(SlideTarget, usize, usize), String> {
     let target = resolve_slide(ctx, op, false)?;
-    let SlideTarget::Slide(index) = &target else {
-        unreachable!()
-    };
+    let index = target.index();
     let slide = ctx.slide(&target);
-    let from = endpoint(op, slide, *index, "from")?;
-    let to = endpoint(op, slide, *index, "to")?;
-    if from == to {
-        return Err("op \"addConnector\": \"from\" and \"to\" must differ.".into());
-    }
+    let (from, to) = (
+        endpoint(op, slide, index, "from")?,
+        endpoint(op, slide, index, "to")?,
+    );
+    ensure_op!(
+        from != to,
+        "op \"addConnector\": \"from\" and \"to\" must differ."
+    );
     connector_kind(op)?;
     side(op, "fromSide")?;
     side(op, "toSide")?;
@@ -331,59 +285,56 @@ fn connector_targets(
     line(op)?;
     Ok((target, from, to))
 }
+
 pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<(), String>> {
     Some(match op_name(op) {
         "alignElements" => (|| {
             mode(op)?;
-            let slide = to_slide(op)?;
-            top_level(op, ctx, if slide { 1 } else { 2 })?;
-            Ok(())
+            let min = if to_slide(op)? { 1 } else { 2 };
+            top_level(op, ctx, min).map(|_| ())
         })(),
         "distributeElements" => (|| {
             axis(op)?;
-            let slide = to_slide(op)?;
-            top_level(op, ctx, if slide { 1 } else { 3 })?;
-            Ok(())
+            let min = if to_slide(op)? { 1 } else { 3 };
+            top_level(op, ctx, min).map(|_| ())
         })(),
         "addConnector" => connector_targets(op, ctx).map(|_| ()),
         _ => return None,
     })
 }
+
 pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<TxnRecord, String>> {
-    if !matches!(
+    matches!(
         op_name(op),
         "alignElements" | "distributeElements" | "addConnector"
-    ) {
-        return None;
-    }
-    Some((|| {
+    )
+    .then(|| {
         let mut result = record(op);
         if op_name(op) == "addConnector" {
             let (target, from, to) = connector_targets(op, ctx)?;
             let slide = ctx.slide(&target);
-            let a = &items(slide)[from];
-            let b = &items(slide)[to];
+            let (a, b) = (&slide_elements(slide)[from], &slide_elements(slide)[to]);
             let candidates = [
                 ConnectionSide::Top,
                 ConnectionSide::Left,
                 ConnectionSide::Bottom,
                 ConnectionSide::Right,
             ];
+            let (from_s, to_s) = (side(op, "fromSide")?, side(op, "toSide")?);
             let mut best = (
-                side(op, "fromSide")?.unwrap_or(ConnectionSide::Right),
-                side(op, "toSide")?.unwrap_or(ConnectionSide::Left),
+                from_s.unwrap_or(ConnectionSide::Right),
+                to_s.unwrap_or(ConnectionSide::Left),
             );
             let mut distance = f64::INFINITY;
             for s in candidates {
-                if side(op, "fromSide")?.is_some_and(|v| v != s) {
+                if from_s.is_some_and(|v| v != s) {
                     continue;
                 }
                 for t in candidates {
-                    if side(op, "toSide")?.is_some_and(|v| v != t) {
+                    if to_s.is_some_and(|v| v != t) {
                         continue;
                     }
-                    let p = midpoint(a, s)?;
-                    let q = midpoint(b, t)?;
+                    let (p, q) = (midpoint(a, s)?, midpoint(b, t)?);
                     let d = (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2);
                     if d < distance {
                         distance = d;
@@ -391,8 +342,7 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                     }
                 }
             }
-            let p = midpoint(a, best.0)?;
-            let q = midpoint(b, best.1)?;
+            let (p, q) = (midpoint(a, best.0)?, midpoint(b, best.1)?);
             let start = ConnectionEnd {
                 id: element_spid(a).ok_or("missing shape id")?,
                 idx: JsNum(connection_site_for_side(a, best.0)),
@@ -429,12 +379,8 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                 flip_h: None,
                 flip_v: None,
             };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_millis() as f64;
             let slide = ctx.slide_mut(&target);
-            let inserted = add_element(slide, &opts, &jscompat::random_uuid(), now)?;
+            let inserted = add_element(slide, &opts, &jscompat::random_uuid(), now_ms()?)?;
             let id = inserted.id.as_deref().unwrap_or_default().to_owned();
             let el = slide
                 .elements
@@ -475,45 +421,31 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
                     end: Some(Some(end)),
                 },
             );
-            result.created = Some(vec![IpcValue::String(id)]);
-            result.after = IpcValue::Object(vec![
-                (
-                    "fromSide".into(),
-                    IpcValue::String(side_name(best.0).into()),
-                ),
-                ("toSide".into(), IpcValue::String(side_name(best.1).into())),
-                (
-                    "offset".into(),
-                    IpcValue::Object(vec![
-                        ("x".into(), IpcValue::Number(offset.x.0)),
-                        ("y".into(), IpcValue::Number(offset.y.0)),
-                        ("cx".into(), IpcValue::Number(offset.cx.0)),
-                        ("cy".into(), IpcValue::Number(offset.cy.0)),
-                    ]),
-                ),
-            ]);
+            result.created = Some(vec![text(id)]);
+            result.after = ipc_obj! {
+                "fromSide" => text(side_name(best.0)),
+                "toSide" => text(side_name(best.1)),
+                "offset" => rect_ipc(offset),
+            };
         } else {
             let slide_ref = to_slide(op)?;
             let is_align = op_name(op) == "alignElements";
-            let (target, indices) = top_level(
-                op,
-                ctx,
-                if slide_ref {
-                    1
-                } else if is_align {
-                    2
-                } else {
-                    3
-                },
-            )?;
+            let min = if slide_ref {
+                1
+            } else if is_align {
+                2
+            } else {
+                3
+            };
+            let (target, indices) = top_level(op, ctx, min)?;
             let slide = ctx.slide(&target);
             let rects = rects(slide, &indices)?;
             let before = indices
                 .iter()
                 .map(|i| {
                     Ok(offset_value(
-                        items(slide)[*i].id(),
-                        transform(&items(slide)[*i])?.offset,
+                        slide_elements(slide)[*i].id(),
+                        transform(&slide_elements(slide)[*i])?.offset,
                     ))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -568,39 +500,30 @@ pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<Txn
             let moved = move_to(ctx.slide_mut(&target), &indices, &positions)?;
             result.before = IpcValue::Array(before);
             let field_name = if is_align { "mode" } else { "axis" };
-            result.after = IpcValue::Object(vec![
-                (
-                    field_name.into(),
-                    field(op, field_name)
-                        .cloned()
-                        .unwrap_or(IpcValue::Undefined),
-                ),
-                (
-                    "to".into(),
-                    IpcValue::String(if slide_ref { "slide" } else { "selection" }.into()),
-                ),
-                ("moved".into(), IpcValue::Number(moved as f64)),
-            ]);
+            result.after = ipc_obj! {
+                field_name => field_clone(op, field_name),
+                "to" => text(if slide_ref { "slide" } else { "selection" }),
+                "moved" => num_v(moved as f64),
+            };
         }
         Ok(result)
-    })())
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::registry::string;
+    use super::super::registry::test_util::{deck, slide0};
     use super::*;
+
     #[test]
     fn connector_width_rejects_overflow_and_rounds_points() {
-        let make = |n| {
-            IpcValue::Object(vec![(
-                "line".into(),
-                IpcValue::Object(vec![("widthPt".into(), IpcValue::Number(n))]),
-            )])
-        };
+        let make = |n| ipc_obj! { "line" => ipc_obj! { "widthPt" => num_v(n) } };
         assert_eq!(line(&make(1.5)).unwrap().1, 19050.0);
         assert!(line(&make(1e308)).is_err());
         assert!(line(&make(0.0)).is_err());
     }
+
     #[test]
     fn alignment_respects_slide_reference_and_invalid_modes() {
         let rects = [AlignRect {
@@ -620,16 +543,12 @@ mod tests {
             }),
         );
         assert_eq!(points[0].x.0, 40.0);
-        let op = IpcValue::Object(vec![(
-            "mode".into(),
-            IpcValue::String("constructor".into()),
-        )]);
-        assert!(mode(&op).is_err());
+        assert!(mode(&ipc_obj! { "mode" => text("constructor") }).is_err());
     }
+
     #[test]
     fn connector_is_glued_to_inserted_shapes() {
-        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let mut opened = pptx_engine::deck::open_pptx(&bytes).unwrap();
+        let mut opened = deck();
         let mut opts = NewElementOptions {
             kind: "rect".into(),
             offset: EmuRect {
@@ -661,40 +580,17 @@ mod tests {
             2.0,
         )
         .unwrap();
-        let mut ctx = OpContext {
-            opened: &mut opened,
-            parts: Default::default(),
-            touched_parts: Default::default(),
-            withhold: false,
+        let mut ctx = OpContext::new(&mut opened);
+        let op = ipc_obj! {
+            "op" => text("addConnector"), "target" => slide0(),
+            "from" => text(first.id.as_deref().unwrap()), "to" => text(second.id.as_deref().unwrap()),
         };
-        let op = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("addConnector".into())),
-            (
-                "target".into(),
-                IpcValue::Object(vec![("slide".into(), IpcValue::Number(0.0))]),
-            ),
-            (
-                "from".into(),
-                IpcValue::String(first.id.as_deref().unwrap().into()),
-            ),
-            (
-                "to".into(),
-                IpcValue::String(second.id.as_deref().unwrap().into()),
-            ),
-        ]);
         validate(&op, &mut ctx).unwrap().unwrap();
         let result = apply(&op, &mut ctx).unwrap().unwrap();
-        assert_eq!(
-            field(&result.after, "fromSide").and_then(string),
-            Some("right")
-        );
-        assert_eq!(
-            field(&result.after, "toSide").and_then(string),
-            Some("left")
-        );
-        let created = result.created.unwrap();
-        let id = string(&created[0]).unwrap();
-        let connector = items(&ctx.opened.deck.slides[0])
+        assert_eq!(str_field(&result.after, "fromSide"), Some("right"));
+        assert_eq!(str_field(&result.after, "toSide"), Some("left"));
+        let id = string(&result.created.unwrap()[0]).unwrap().to_owned();
+        let connector = slide_elements(&ctx.opened.deck.slides[0])
             .iter()
             .find(|e| e.id() == id)
             .unwrap();

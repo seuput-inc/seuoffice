@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 
 use jscompat::js_regex;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::super::crypto::pdf_lib::{self, Object as PdfLibObject};
-use super::super::pdfium_session::{PdfiumSession, wire_number};
+use super::super::pdfium_session::{PdfiumSession, fpdf, ptr};
 
 pub(super) struct FormDrawTree {
     pages: Vec<Option<Vec<ObjectId>>>,
@@ -14,8 +14,8 @@ pub(super) struct FormDrawTree {
     draws: HashMap<ObjectId, usize>,
 }
 
-fn dictionary<'a>(doc: &'a Document, value: &'a Object) -> Option<&'a Dictionary> {
-    doc.dereference(value).ok()?.1.as_dict().ok()
+fn deref_dict<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Dictionary> {
+    doc.dereference(dict.get(key).ok()?).ok()?.1.as_dict().ok()
 }
 
 fn page_resources(doc: &Document, page: ObjectId) -> Option<&Dictionary> {
@@ -23,8 +23,8 @@ fn page_resources(doc: &Document, page: ObjectId) -> Option<&Dictionary> {
     let mut visited = HashSet::new();
     while visited.insert(current) {
         let node = doc.get_dictionary(current).ok()?;
-        if let Ok(value) = node.get(b"Resources") {
-            return dictionary(doc, value);
+        if let Some(res) = deref_dict(doc, node, b"Resources") {
+            return Some(res);
         }
         current = node.get(b"Parent").ok()?.as_reference().ok()?;
     }
@@ -127,9 +127,7 @@ fn form_children(
 ) -> Option<Vec<ObjectId>> {
     let text: String = content.iter().copied().map(char::from).collect();
     let code = js_regex!(r"\bBI\b[\s\S]*?\bEI\b", "g").replace_all(&text, |_| " ".to_owned());
-    let xobjects = resources
-        .and_then(|r| r.get(b"XObject").ok())
-        .and_then(|value| dictionary(doc, value));
+    let xobjects = resources.and_then(|r| deref_dict(doc, r, b"XObject"));
     let mut children = Vec::new();
     for found in js_regex!(r"/([^\s/\[\]<>(){}%]+)\s+Do\b", "g").find_iter(&code) {
         let Some(name) = found.get(1) else { continue };
@@ -170,11 +168,7 @@ fn cache_children(
             .ok()
             .and_then(|value| value.as_stream().ok())
             .and_then(|stream: &Stream| {
-                let resources = stream
-                    .dict
-                    .get(b"Resources")
-                    .ok()
-                    .and_then(|value| dictionary(doc, value));
+                let resources = deref_dict(doc, &stream.dict, b"Resources");
                 form_children(doc, resources, &decode_stream(doc, stream)?)
             })
     });
@@ -250,67 +244,22 @@ impl FormDrawTree {
     }
 }
 
-fn integer(session: &mut PdfiumSession, name: &str, args: &[Value]) -> Result<i64, String> {
-    session
-        .call(name, args)
-        .map_err(|error| error.to_string())?
-        .as_i64()
-        .ok_or_else(|| "invalid PDFium integer result".into())
-}
-
 fn object_index(
     session: &mut PdfiumSession,
     page: u64,
     object: u64,
 ) -> Result<Option<i64>, String> {
-    let count = integer(session, "FPDFPage_CountObjects", &[json!({"ref": page})])?;
+    let count = fpdf!(i64 session, "FPDFPage_CountObjects", ptr(page))?;
     if count < 0 {
         return Err("could not count page objects".into());
     }
     for index in 0..count {
-        let value = session
-            .call("FPDFPage_GetObject", &[json!({"ref": page}), json!(index)])
-            .map_err(|error| error.to_string())?;
+        let value = fpdf!(session, "FPDFPage_GetObject", ptr(page), index)?;
         if value.get("ref").and_then(Value::as_u64) == Some(object) {
             return Ok(Some(index));
         }
     }
     Ok(None)
-}
-
-fn matrix(session: &mut PdfiumSession, object: u64) -> Result<[f64; 6], String> {
-    let buffer = session.alloc(24).map_err(|error| error.to_string())?;
-    let result = (|| {
-        let ok = integer(
-            session,
-            "FPDFPageObj_GetMatrix",
-            &[json!({"ref": object}), json!({"ref": buffer})],
-        )?;
-        if ok == 0 {
-            return Ok([1., 0., 0., 1., 0., 0.]);
-        }
-        let bytes = session
-            .read(buffer, 0, 24)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() != 24 {
-            return Err("invalid PDFium matrix".into());
-        }
-        let mut matrix = [0.; 6];
-        for (out, bytes) in matrix.iter_mut().zip(bytes.chunks_exact(4)) {
-            *out = f64::from(f32::from_le_bytes(
-                bytes.try_into().map_err(|_| "invalid PDFium matrix")?,
-            ));
-        }
-        Ok(matrix)
-    })();
-    let freed = session.free(buffer).map_err(|error| error.to_string());
-    match result {
-        Err(error) => Err(error),
-        Ok(matrix) => {
-            freed?;
-            Ok(matrix)
-        }
-    }
 }
 
 /// Move each nested form and finally the target to page level in paint order.
@@ -330,48 +279,21 @@ pub(super) fn lift(
         if object_index(session, page, child)?.is_some() {
             continue;
         }
-        let parent_matrix = matrix(session, parent)?;
+        let parent_matrix = session.obj_matrix(parent)?;
         let index = object_index(session, page, parent)?.map(|index| index + 1);
-        let indexed = index.is_some()
-            && session
-                .supports("FPDFPage_InsertObjectAtIndex")
-                .map_err(|error| error.to_string())?;
-        if integer(
-            session,
-            "FPDFFormObj_RemoveObject",
-            &[json!({"ref": parent}), json!({"ref": child})],
-        )? == 0
-        {
+        let indexed = index.is_some() && session.supports("FPDFPage_InsertObjectAtIndex")?;
+        if !fpdf!(bool session, "FPDFFormObj_RemoveObject", ptr(parent), ptr(child))? {
             return Err("could not detach the object from its template".into());
         }
         if let Some(index) = index.filter(|_| indexed) {
-            if integer(
-                session,
-                "FPDFPage_InsertObjectAtIndex",
-                &[json!({"ref": page}), json!({"ref": child}), json!(index)],
-            )? == 0
-            {
-                session
-                    .call(
-                        "FPDFPage_InsertObject",
-                        &[json!({"ref": page}), json!({"ref": child})],
-                    )
-                    .map_err(|error| error.to_string())?;
+            if !fpdf!(bool session, "FPDFPage_InsertObjectAtIndex", ptr(page), ptr(child), index)? {
+                fpdf!(session, "FPDFPage_InsertObject", ptr(page), ptr(child))?;
                 return Err("FPDFPage_InsertObjectAtIndex failed".into());
             }
         } else {
-            session
-                .call(
-                    "FPDFPage_InsertObject",
-                    &[json!({"ref": page}), json!({"ref": child})],
-                )
-                .map_err(|error| error.to_string())?;
+            fpdf!(session, "FPDFPage_InsertObject", ptr(page), ptr(child))?;
         }
-        let mut args = vec![json!({"ref": child})];
-        args.extend(parent_matrix.into_iter().map(wire_number));
-        session
-            .call("FPDFPageObj_Transform", &args)
-            .map_err(|error| error.to_string())?;
+        session.transform_obj(child, parent_matrix)?;
     }
     Ok(())
 }

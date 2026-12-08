@@ -172,77 +172,76 @@ enum OwnedRequest {
     },
 }
 
+fn push_op_tokens(
+    tokens: &mut Vec<CancelToken>,
+    op: &shell_contract::ipc::NativeInvocationOperation,
+) {
+    tokens.extend([op.cancel().clone(), op.shutdown().clone(), op.loss_token()]);
+}
+
+fn push_owner_tokens(tokens: &mut Vec<CancelToken>, owners: &[NativeRequestOwner]) {
+    tokens.extend(owners.iter().filter_map(NativeRequestOwner::loss_token));
+}
+
 impl OwnedRequest {
     fn with_active<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
+        use crate::ipc::native_owner as no;
         match self {
             Self::Interactive {
                 owner,
                 destination,
                 cancel,
                 pending,
-            } => crate::ipc::native_owner::with_paired_effect(
-                owner,
-                destination,
-                cancel,
-                pending,
-                effect,
-            ),
+            } => no::with_paired_effect(owner, destination, cancel, pending, effect),
             Self::InteractiveMany {
                 owner,
                 participants,
                 cancel,
                 pending,
-            } => crate::ipc::native_owner::with_many_owner_transition(
-                owner,
-                participants,
-                cancel,
-                pending,
-                |_| effect(),
-            ),
+            } => no::with_many_owner_transition(owner, participants, cancel, pending, |_| effect()),
             Self::NativeInvocation {
                 target,
                 owner,
                 cancel,
                 pending,
-            } => crate::ipc::native_owner::with_native_invocation_effect(
-                target, owner, cancel, pending, effect,
-            ),
+            } => no::with_native_invocation_effect(target, owner, cancel, pending, effect),
             Self::Recovery {
                 receipt,
                 receiver,
                 cancel,
-            } => crate::ipc::native_owner::with_recovery_open_effect(
-                receipt, receiver, cancel, effect,
+            } => no::with_recovery_open_effect(receipt, receiver, cancel, effect),
+            Self::NativeCommandPreparation {
+                operation,
+                expected,
+                startup: Some((root, shell)),
+                participants,
+                cancel,
+                pending,
+            } => no::with_startup_command_preparation_effect(
+                root,
+                shell,
+                operation,
+                expected,
+                participants,
+                cancel,
+                pending,
+                effect,
             ),
             Self::NativeCommandPreparation {
                 operation,
                 expected,
-                startup,
+                startup: None,
                 participants,
                 cancel,
                 pending,
-            } => match startup {
-                Some((root, shell)) => {
-                    crate::ipc::native_owner::with_startup_command_preparation_effect(
-                        root,
-                        shell,
-                        operation,
-                        expected,
-                        participants,
-                        cancel,
-                        pending,
-                        effect,
-                    )
-                }
-                None => crate::ipc::native_owner::with_native_command_preparation_effect(
-                    operation,
-                    expected,
-                    participants,
-                    cancel,
-                    pending,
-                    effect,
-                ),
-            },
+            } => no::with_native_command_preparation_effect(
+                operation,
+                expected,
+                participants,
+                cancel,
+                pending,
+                effect,
+            ),
             Self::ExistingDocumentSave {
                 binding,
                 participants,
@@ -250,13 +249,13 @@ impl OwnedRequest {
                 pending,
                 additional,
             } => {
-                let additional: Vec<_> = additional.iter().collect();
-                crate::ipc::native_owner::with_existing_document_save_many_effect(
+                let extra: Vec<_> = additional.iter().collect();
+                no::with_existing_document_save_many_effect(
                     binding,
                     participants,
                     cancel,
                     pending,
-                    &additional,
+                    &extra,
                     effect,
                 )
             }
@@ -264,17 +263,19 @@ impl OwnedRequest {
     }
 
     fn with_service<T>(&self, service: &ServiceProof, effect: impl FnOnce() -> T) -> Option<T> {
+        use crate::ipc::native_owner as no;
+        let (origin, generation) = (&service.origin, service.generation());
         match self {
             Self::Interactive {
                 owner,
                 destination,
                 cancel,
                 pending,
-            } => crate::ipc::native_owner::with_service_pair_effect(
+            } => no::with_service_pair_effect(
                 owner,
                 destination,
-                &service.origin,
-                service.generation(),
+                origin,
+                generation,
                 cancel,
                 pending,
                 effect,
@@ -284,11 +285,11 @@ impl OwnedRequest {
                 participants,
                 cancel,
                 pending,
-            } => crate::ipc::native_owner::with_service_many_effect(
+            } => no::with_service_many_effect(
                 owner,
                 participants,
-                &service.origin,
-                service.generation(),
+                origin,
+                generation,
                 cancel,
                 pending,
                 effect,
@@ -298,26 +299,15 @@ impl OwnedRequest {
                 owner,
                 cancel,
                 pending,
-            } => crate::ipc::native_owner::with_service_native_invocation_effect(
-                target,
-                owner,
-                &service.origin,
-                service.generation(),
-                cancel,
-                pending,
-                effect,
+            } => no::with_service_native_invocation_effect(
+                target, owner, origin, generation, cancel, pending, effect,
             ),
             Self::Recovery {
                 receipt,
                 receiver,
                 cancel,
-            } => crate::ipc::native_owner::with_service_recovery_open_effect(
-                receipt,
-                receiver,
-                &service.origin,
-                service.generation(),
-                cancel,
-                effect,
+            } => no::with_service_recovery_open_effect(
+                receipt, receiver, origin, generation, cancel, effect,
             ),
             Self::NativeCommandPreparation {
                 operation,
@@ -326,13 +316,13 @@ impl OwnedRequest {
                 participants,
                 cancel,
                 pending,
-            } => crate::ipc::native_owner::with_command_preparation_service_effect(
+            } => no::with_command_preparation_service_effect(
                 operation,
                 expected,
-                startup.as_ref().map(|(root, shell)| (root, shell)),
+                startup.as_ref().map(|(r, s)| (r, s)),
                 participants,
-                &service.origin,
-                service.generation(),
+                origin,
+                generation,
                 cancel,
                 pending,
                 effect,
@@ -344,15 +334,15 @@ impl OwnedRequest {
                 pending,
                 additional,
             } => {
-                let additional: Vec<_> = additional.iter().collect();
-                crate::ipc::native_owner::with_existing_document_service_effect(
+                let extra: Vec<_> = additional.iter().collect();
+                no::with_existing_document_service_effect(
                     binding,
                     participants,
-                    &service.origin,
-                    service.generation(),
+                    origin,
+                    generation,
                     cancel,
                     pending,
-                    &additional,
+                    &extra,
                     effect,
                 )
             }
@@ -368,16 +358,9 @@ impl OwnedRequest {
                 cancel,
                 pending,
             } => {
-                tokens.extend(
-                    [
-                        Some(cancel.clone()),
-                        Some(pending.clone()),
-                        owner.loss_token(),
-                        destination.loss_token(),
-                    ]
-                    .into_iter()
-                    .flatten(),
-                );
+                tokens.extend([cancel.clone(), pending.clone()]);
+                tokens.extend(owner.loss_token());
+                tokens.extend(destination.loss_token());
             }
             Self::InteractiveMany {
                 owner,
@@ -387,11 +370,7 @@ impl OwnedRequest {
             } => {
                 tokens.extend([cancel.clone(), pending.clone()]);
                 tokens.extend(owner.loss_token());
-                tokens.extend(
-                    participants
-                        .iter()
-                        .filter_map(NativeRequestOwner::loss_token),
-                );
+                push_owner_tokens(&mut tokens, participants);
             }
             Self::NativeInvocation {
                 target,
@@ -399,18 +378,9 @@ impl OwnedRequest {
                 cancel,
                 pending,
             } => {
-                tokens.extend(
-                    [
-                        Some(cancel.clone()),
-                        Some(pending.clone()),
-                        owner.loss_token(),
-                        Some(target.operation().cancel().clone()),
-                        Some(target.operation().shutdown().clone()),
-                        Some(target.operation().loss_token()),
-                    ]
-                    .into_iter()
-                    .flatten(),
-                );
+                tokens.extend([cancel.clone(), pending.clone()]);
+                tokens.extend(owner.loss_token());
+                push_op_tokens(&mut tokens, target.operation());
             }
             Self::Recovery {
                 receipt,
@@ -420,14 +390,10 @@ impl OwnedRequest {
                 tokens.push(cancel.clone());
                 tokens.extend(receiver.loss_token());
                 tokens.push(receipt.target().created().loss_token());
-                if let shell_contract::ipc::RecoveryOpenContext::NativeStartup(operation) =
+                if let shell_contract::ipc::RecoveryOpenContext::NativeStartup(op) =
                     receipt.target().context()
                 {
-                    tokens.extend([
-                        operation.cancel().clone(),
-                        operation.shutdown().clone(),
-                        operation.loss_token(),
-                    ]);
+                    push_op_tokens(&mut tokens, op);
                 }
             }
             Self::NativeCommandPreparation {
@@ -438,24 +404,11 @@ impl OwnedRequest {
                 pending,
                 ..
             } => {
-                tokens.extend([
-                    cancel.clone(),
-                    pending.clone(),
-                    operation.cancel().clone(),
-                    operation.shutdown().clone(),
-                    operation.loss_token(),
-                ]);
-                tokens.extend(
-                    participants
-                        .iter()
-                        .filter_map(NativeRequestOwner::loss_token),
-                );
+                tokens.extend([cancel.clone(), pending.clone()]);
+                push_op_tokens(&mut tokens, operation);
+                push_owner_tokens(&mut tokens, participants);
                 if let Some((root, shell)) = startup {
-                    tokens.extend([
-                        root.cancel().clone(),
-                        root.shutdown().clone(),
-                        root.loss_token(),
-                    ]);
+                    push_op_tokens(&mut tokens, root);
                     tokens.extend(shell.loss_token());
                 }
             }
@@ -466,21 +419,11 @@ impl OwnedRequest {
                 pending,
                 additional,
             } => {
-                let operation = binding.operation();
-                tokens.extend([
-                    cancel.clone(),
-                    pending.clone(),
-                    operation.cancel().clone(),
-                    operation.shutdown().clone(),
-                    operation.loss_token(),
-                ]);
+                tokens.extend([cancel.clone(), pending.clone()]);
+                push_op_tokens(&mut tokens, binding.operation());
                 tokens.extend(binding.owner().loss_token());
                 tokens.extend(additional.iter().cloned());
-                tokens.extend(
-                    participants
-                        .iter()
-                        .filter_map(NativeRequestOwner::loss_token),
-                );
+                push_owner_tokens(&mut tokens, participants);
             }
         }
         tokens
@@ -1700,11 +1643,42 @@ pub(crate) fn call_with_slides_owner(
     )
 }
 
-pub fn call_cancellable(name: &str, input: &Value, cancel: &CancelToken) -> Reply {
-    let host = HOST_INSTANCE
+fn host_instance() -> Result<&'static Arc<EngineHost>, HostError> {
+    HOST_INSTANCE
         .get()
-        .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-    host.call_cancellable(name, input, Some(cancel))
+        .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))
+}
+
+fn call_owned_worker(
+    name: &str,
+    input: &Value,
+    timeout: Duration,
+    cancel: &CancelToken,
+    owned: OwnedRequest,
+) -> Reply {
+    let host = host_instance()?;
+    let ipc = host.app.try_state::<crate::ipc::Ipc>();
+    require_owned_worker(&host.ui, ipc.as_ref().map(|ipc| ipc.core.as_ref()))?;
+    host.call_with_progress_inner(
+        name,
+        input,
+        Some(timeout),
+        Some(cancel),
+        None,
+        None,
+        Some(owned),
+    )
+}
+
+fn map_ipc_error(reply: Reply) -> Result<Value, shell_contract::IpcError> {
+    reply.map_err(|failure| shell_contract::IpcError {
+        name: Some(failure.name),
+        message: failure.message,
+    })
+}
+
+pub fn call_cancellable(name: &str, input: &Value, cancel: &CancelToken) -> Reply {
+    host_instance()?.call_cancellable(name, input, Some(cancel))
 }
 
 /// Request-owned dependency execution. Only a worker may wait for this reply.
@@ -1726,24 +1700,17 @@ pub fn call_owned_pair(
     cancel: &CancelToken,
     pending: &CancelToken,
 ) -> Reply {
-    let host = HOST_INSTANCE
-        .get()
-        .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-    let ipc = host.app.try_state::<crate::ipc::Ipc>();
-    require_owned_worker(&host.ui, ipc.as_ref().map(|ipc| ipc.core.as_ref()))?;
-    host.call_with_progress_inner(
+    call_owned_worker(
         name,
         input,
-        Some(WAIT),
-        Some(cancel),
-        None,
-        None,
-        Some(OwnedRequest::Interactive {
+        WAIT,
+        cancel,
+        OwnedRequest::Interactive {
             owner: origin.clone(),
             destination: destination.clone(),
             cancel: cancel.clone(),
             pending: pending.clone(),
-        }),
+        },
     )
 }
 
@@ -1756,33 +1723,21 @@ pub(crate) fn call_owned_many(
     cancel: &CancelToken,
     pending: &CancelToken,
 ) -> Result<Value, shell_contract::IpcError> {
-    let run = || -> Reply {
-        if name != "diagram.open" {
-            return Err(error("HostUnavailable", "invalid owned diagram dependency"));
-        }
-        let host = HOST_INSTANCE
-            .get()
-            .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-        let ipc = host.app.try_state::<crate::ipc::Ipc>();
-        require_owned_worker(&host.ui, ipc.as_ref().map(|ipc| ipc.core.as_ref()))?;
-        host.call_with_progress_inner(
+    map_ipc_error(if name != "diagram.open" {
+        Err(error("HostUnavailable", "invalid owned diagram dependency"))
+    } else {
+        call_owned_worker(
             name,
             input,
-            Some(WAIT),
-            Some(cancel),
-            None,
-            None,
-            Some(OwnedRequest::InteractiveMany {
+            WAIT,
+            cancel,
+            OwnedRequest::InteractiveMany {
                 owner: owner.clone(),
                 participants: participants.to_vec(),
                 cancel: cancel.clone(),
                 pending: pending.clone(),
-            }),
+            },
         )
-    };
-    run().map_err(|failure| shell_contract::IpcError {
-        name: Some(failure.name),
-        message: failure.message,
     })
 }
 
@@ -1809,24 +1764,17 @@ pub fn call_native_invocation_with_timeout(
     pending: &CancelToken,
     timeout: Duration,
 ) -> Reply {
-    let host = HOST_INSTANCE
-        .get()
-        .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-    let ipc = host.app.try_state::<crate::ipc::Ipc>();
-    require_owned_worker(&host.ui, ipc.as_ref().map(|ipc| ipc.core.as_ref()))?;
-    host.call_with_progress_inner(
+    call_owned_worker(
         name,
         input,
-        Some(timeout),
-        Some(cancel),
-        None,
-        None,
-        Some(OwnedRequest::NativeInvocation {
+        timeout,
+        cancel,
+        OwnedRequest::NativeInvocation {
             target: target.clone(),
             owner: owner.clone(),
             cancel: cancel.clone(),
             pending: pending.clone(),
-        }),
+        },
     )
 }
 
@@ -1845,7 +1793,7 @@ pub(crate) fn call_native_command_preparation(
     cancel: &CancelToken,
     pending: &CancelToken,
 ) -> Result<Value, shell_contract::IpcError> {
-    let run = || -> Reply {
+    map_ipc_error(
         if name != "diagram.open"
             || !matches!(
                 expected,
@@ -1855,37 +1803,27 @@ pub(crate) fn call_native_command_preparation(
                 }
             )
         {
-            return Err(error(
+            Err(error(
                 "HostUnavailable",
                 "invalid native command dependency",
-            ));
-        }
-        let host = HOST_INSTANCE
-            .get()
-            .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-        let ipc = host.app.try_state::<crate::ipc::Ipc>();
-        require_owned_worker(&host.ui, ipc.as_ref().map(|ipc| ipc.core.as_ref()))?;
-        host.call_with_progress_inner(
-            name,
-            input,
-            Some(WAIT),
-            Some(cancel),
-            None,
-            None,
-            Some(OwnedRequest::NativeCommandPreparation {
-                operation: operation.clone(),
-                expected: expected.clone(),
-                startup: startup.map(|(root, shell)| (root.clone(), shell.clone())),
-                participants: participants.to_vec(),
-                cancel: cancel.clone(),
-                pending: pending.clone(),
-            }),
-        )
-    };
-    run().map_err(|failure| shell_contract::IpcError {
-        name: Some(failure.name),
-        message: failure.message,
-    })
+            ))
+        } else {
+            call_owned_worker(
+                name,
+                input,
+                WAIT,
+                cancel,
+                OwnedRequest::NativeCommandPreparation {
+                    operation: operation.clone(),
+                    expected: expected.clone(),
+                    startup: startup.map(|(root, shell)| (root.clone(), shell.clone())),
+                    participants: participants.to_vec(),
+                    cancel: cancel.clone(),
+                    pending: pending.clone(),
+                },
+            )
+        },
+    )
 }
 
 /// Save an already-existing native document through its captured service.
@@ -1921,25 +1859,18 @@ pub(crate) fn call_existing_document_save_with_timeout(
             ));
         }
     }
-    let host = HOST_INSTANCE
-        .get()
-        .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-    let ipc = host.app.try_state::<crate::ipc::Ipc>();
-    require_owned_worker(&host.ui, ipc.as_ref().map(|ipc| ipc.core.as_ref()))?;
-    host.call_with_progress_inner(
+    call_owned_worker(
         name,
         input,
-        Some(timeout),
-        Some(cancel),
-        None,
-        None,
-        Some(OwnedRequest::ExistingDocumentSave {
+        timeout,
+        cancel,
+        OwnedRequest::ExistingDocumentSave {
             binding: binding.clone(),
             participants: participants.to_vec(),
             cancel: cancel.clone(),
             pending: pending.clone(),
             additional: additional.to_vec(),
-        }),
+        },
     )
 }
 
@@ -1951,23 +1882,16 @@ pub(crate) fn call_recovery_seed(
     receiver: &NativeRequestOwner,
     cancel: &CancelToken,
 ) -> Reply {
-    let host = HOST_INSTANCE
-        .get()
-        .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-    let ipc = host.app.try_state::<crate::ipc::Ipc>();
-    require_owned_worker(&host.ui, ipc.as_ref().map(|ipc| ipc.core.as_ref()))?;
-    host.call_with_progress_inner(
+    call_owned_worker(
         name,
         input,
-        Some(WAIT),
-        Some(cancel),
-        None,
-        None,
-        Some(OwnedRequest::Recovery {
+        WAIT,
+        cancel,
+        OwnedRequest::Recovery {
             receipt: receipt.clone(),
             receiver: receiver.clone(),
             cancel: cancel.clone(),
-        }),
+        },
     )
 }
 
@@ -1987,17 +1911,11 @@ pub fn call_with_timeout_cancellable(
     timeout: Duration,
     cancel: &CancelToken,
 ) -> Reply {
-    let host = HOST_INSTANCE
-        .get()
-        .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-    host.call_with_options(name, input, Some(timeout), Some(cancel))
+    host_instance()?.call_with_options(name, input, Some(timeout), Some(cancel))
 }
 
 pub fn call_without_timeout_cancellable(name: &str, input: &Value, cancel: &CancelToken) -> Reply {
-    let host = HOST_INSTANCE
-        .get()
-        .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-    host.call_with_options(name, input, None, Some(cancel))
+    host_instance()?.call_with_options(name, input, None, Some(cancel))
 }
 
 pub fn call_with_progress(
@@ -2006,17 +1924,19 @@ pub fn call_with_progress(
     cancel: &CancelToken,
     progress: &(dyn Fn(f64, f64) + Sync),
 ) -> Reply {
-    let host = HOST_INSTANCE
-        .get()
-        .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-    host.call_with_progress_inner(name, input, None, Some(cancel), Some(progress), None, None)
+    host_instance()?.call_with_progress_inner(
+        name,
+        input,
+        None,
+        Some(cancel),
+        Some(progress),
+        None,
+        None,
+    )
 }
 
 pub fn call_without_timeout(name: &str, input: &Value) -> Reply {
-    let host = HOST_INSTANCE
-        .get()
-        .ok_or_else(|| error("HostUnavailable", "engine service is not installed"))?;
-    host.call_with_options(name, input, None, None)
+    host_instance()?.call_with_options(name, input, None, None)
 }
 
 static HOST_INSTANCE: std::sync::OnceLock<Arc<EngineHost>> = std::sync::OnceLock::new();

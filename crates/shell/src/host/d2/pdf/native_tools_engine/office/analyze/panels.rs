@@ -1,58 +1,6 @@
 //! Merge adjacent lattice panels while retaining cell spans and soft edges.
 use super::super::geometry::Rect;
 use super::super::ir::{SoftEdges, TableBlock, TableCell};
-fn row_boundaries(t: &TableBlock) -> Option<Vec<f64>> {
-    let n = t.rows.len();
-    if n == 0 {
-        return None;
-    }
-    let mut ys = vec![None; n + 1];
-    ys[0] = Some(t.bounds.y1);
-    ys[n] = Some(t.bounds.y0);
-    for r in 0..n {
-        for c in &t.rows[r] {
-            if c.v_merge.as_deref() == Some("continue") {
-                continue;
-            }
-            if ys[r].is_none() {
-                ys[r] = Some(c.bounds.y1);
-            }
-            let mut span = 1;
-            while r + span < n
-                && t.rows[r + span].iter().any(|p| {
-                    p.v_merge.as_deref() == Some("continue")
-                        && (p.bounds.y0 - c.bounds.y0).abs() < 0.1
-                        && (p.bounds.x0 - c.bounds.x0).abs() < 0.1
-                })
-            {
-                span += 1;
-            }
-            if ys[r + span].is_none() {
-                ys[r + span] = Some(c.bounds.y0);
-            }
-        }
-    }
-    for i in 1..n {
-        if ys[i].is_some() {
-            continue;
-        }
-        let mut hi = i + 1;
-        while ys[hi].is_none() {
-            hi += 1;
-        }
-        let lo = i - 1;
-        let start = ys[lo]?;
-        let step = (ys[hi]? - start) / (hi - lo) as f64;
-        for (k, slot) in ys.iter_mut().enumerate().take(hi).skip(lo + 1) {
-            *slot = Some(start + step * (k - lo) as f64);
-        }
-    }
-    let ys: Vec<_> = ys.into_iter().collect::<Option<_>>()?;
-    if ys.windows(2).any(|p| p[1] >= p[0] - 0.1) {
-        return None;
-    }
-    Some(ys)
-}
 fn snap(v: &[f64], value: f64) -> usize {
     (0..v.len())
         .min_by(|&a, &b| (v[a] - value).abs().total_cmp(&(v[b] - value).abs()))
@@ -61,7 +9,7 @@ fn snap(v: &[f64], value: f64) -> usize {
 fn merge_group(group: &[&TableBlock]) -> Option<TableBlock> {
     let mut panels = Vec::new();
     for t in group {
-        let ys = row_boundaries(t)?;
+        let ys = t.row_boundaries()?;
         if t.rows.len() < 2 {
             return None;
         }
@@ -159,10 +107,7 @@ fn merge_group(group: &[&TableBlock]) -> Option<TableBlock> {
                         bounds: p.cell.bounds,
                         grid_span: span,
                         v_merge: Some("continue".into()),
-                        fill: None,
-                        v_align: None,
-                        soft_edges: None,
-                        blocks: vec![],
+                        ..Default::default()
                     });
                 }
                 c = p.c1;
@@ -172,23 +117,15 @@ fn merge_group(group: &[&TableBlock]) -> Option<TableBlock> {
                     end += 1;
                 }
                 row.push(TableCell {
-                    bounds: Rect {
-                        x0: xs[c],
-                        x1: xs[end],
-                        y0: ys[r + 1],
-                        y1: ys[r],
-                    },
+                    bounds: Rect::new(xs[c], ys[r + 1], xs[end], ys[r]),
                     grid_span: end - c,
-                    v_merge: None,
-                    fill: None,
-                    v_align: None,
                     soft_edges: Some(SoftEdges {
                         left: true,
                         right: true,
                         top: true,
                         bottom: true,
                     }),
-                    blocks: vec![],
+                    ..Default::default()
                 });
                 c = end;
             }
@@ -202,11 +139,8 @@ fn merge_group(group: &[&TableBlock]) -> Option<TableBlock> {
         bounds: group.iter().map(|t| t.bounds).reduce(Rect::union)?,
         col_widths_pt: xs.windows(2).map(|v| v[1] - v[0]).collect(),
         rows,
-        confidence: None,
         border_color: group.iter().find_map(|t| t.border_color.clone()),
-        form: false,
-        separator_rule: None,
-        spacing_before_pt: None,
+        ..Default::default()
     })
 }
 pub(super) fn merge_side_by_side_panels(tables: Vec<TableBlock>) -> (Vec<TableBlock>, Vec<String>) {

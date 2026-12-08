@@ -1,14 +1,10 @@
 //! Codex's built-in image generator, using the shared subscription runtime.
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, mpsc};
-use std::time::Duration;
+use std::sync::OnceLock;
 
-use crate::host::w::post_core;
 use main_core::packages::ai_provider::subscription_locate::{
     SubscriptionLocateOptions, SubscriptionProgram, resolve_subscription_program,
 };
@@ -19,14 +15,14 @@ use main_core::packages::ai_provider::subscription_process::{
 use main_core::packages::ai_provider::task::{ChildEvent, JsError, Rt, Signal, Stdio};
 use shell_contract::runtime::CancelToken;
 use shell_ipc_a::app_ai_image::CodexImage;
-use shell_ipc_a::runtime::Driver;
 use shell_ipc_a::subscription::SubscriptionShared;
+
+use super::{RunTaskError, run_subscription_task};
+use crate::host::net::on_core_provided;
 
 const MAX_IMAGE: u64 = 25 * 1024 * 1024;
 const MAX_OUTPUT: usize = 256 * 1024;
 static USER_DATA: OnceLock<PathBuf> = OnceLock::new();
-static NEXT: AtomicU64 = AtomicU64::new(1);
-thread_local! { static RUNS: RefCell<HashMap<u64, (Driver, Signal)>> = RefCell::new(HashMap::new()); }
 
 pub(crate) struct CodexImageRequest {
     pub prompt: String,
@@ -54,12 +50,7 @@ fn configured_path() -> Option<String> {
 struct WorkDir(PathBuf);
 impl WorkDir {
     fn create(root: &Path) -> Result<Self, JsError> {
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|e| JsError::error(e.to_string()))?;
-        let name = random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let name = jscompat::random_uuid().replace('-', "");
         let path = root.join(format!("ieum-codex-image-{name}"));
         #[cfg(unix)]
         let builder = {
@@ -103,30 +94,32 @@ fn args(request: &CodexImageRequest, work: &Path) -> Vec<String> {
     );
     let work = work.to_string_lossy().into_owned();
     [
-        "exec".into(),
-        prompt,
-        "-C".into(),
-        work,
-        "-s".into(),
-        "workspace-write".into(),
-        "--skip-git-repo-check".into(),
-        "--ephemeral".into(),
-        "-c".into(),
-        "features.image_generation=true".into(),
-        "-c".into(),
-        "features.plugins=false".into(),
-        "-c".into(),
-        "features.apps=false".into(),
-        "-c".into(),
-        "features.memories=false".into(),
-        "-c".into(),
-        "web_search=\"disabled\"".into(),
-        "-c".into(),
-        "history.persistence=\"none\"".into(),
-        "-c".into(),
-        "model_reasoning_effort=\"medium\"".into(),
+        "exec",
+        &prompt,
+        "-C",
+        &work,
+        "-s",
+        "workspace-write",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "-c",
+        "features.image_generation=true",
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "features.apps=false",
+        "-c",
+        "features.memories=false",
+        "-c",
+        "web_search=\"disabled\"",
+        "-c",
+        "history.persistence=\"none\"",
+        "-c",
+        "model_reasoning_effort=\"medium\"",
     ]
-    .into()
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 #[derive(Default)]
@@ -369,68 +362,32 @@ pub(crate) fn generate(
     let work = WorkDir::create(&std::env::temp_dir())?;
     let argv = args(request, &work.0);
     let cwd = work.0.to_string_lossy().into_owned();
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::sync_channel(1);
-    post_core(move |provided, _| {
-        let Some(subscription) = provided.all::<SubscriptionShared>().into_iter().next() else {
-            let _ = tx.send(Err(JsError::error("AI runtime is unavailable")));
-            return;
-        };
-        let driver = subscription.driver();
-        let rt = driver.rt();
-        let signal = rt.controller();
+    let result = run_subscription_task(cancel, None, true, move |_, driver, rt, signal| {
         let providers = driver.providers();
         let (locate, shared) = {
             let codex = providers.codex.borrow();
             (codex.locate.clone(), codex.shared.clone())
         };
-        RUNS.with(|runs| {
-            runs.borrow_mut()
-                .insert(id, (driver.clone(), signal.clone()));
-        });
-        driver.run(
-            async move {
-                let program = resolve_subscription_program(
-                    &rt,
-                    &locate,
-                    "codex",
-                    &SubscriptionLocateOptions {
-                        configured_path: path,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-                run(&rt, &shared, &program, &argv, cwd, &signal).await
-            },
-            move |result| {
-                RUNS.with(|runs| {
-                    runs.borrow_mut().remove(&id);
-                });
-                let _ = tx.send(result);
-            },
-        );
-    });
-    let mut aborted = false;
-    let result = loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(result) => break result?,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(JsError::error("AI runtime is unavailable"));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) if cancel.is_cancelled() && !aborted => {
-                aborted = true;
-                post_core(move |_, _| {
-                    if let Some((driver, signal)) =
-                        RUNS.with(|runs| runs.borrow().get(&id).cloned())
-                    {
-                        signal.abort(Some(JsError::abort()));
-                        driver.run(async {}, |_| {});
-                    }
-                });
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        async move {
+            let program = resolve_subscription_program(
+                &rt,
+                &locate,
+                "codex",
+                &SubscriptionLocateOptions {
+                    configured_path: path,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            run(&rt, &shared, &program, &argv, cwd, &signal).await
         }
-    };
+    })
+    .map_err(|err| match err {
+        RunTaskError::Provider(error) => error,
+        RunTaskError::Unavailable => JsError::error("AI runtime is unavailable"),
+        RunTaskError::Aborted => JsError::abort(),
+        RunTaskError::TimedOut => JsError::error("Timed out"),
+    })?;
     if cancel.is_cancelled() {
         return Err(JsError::abort());
     }
@@ -439,13 +396,11 @@ pub(crate) fn generate(
     }
     let (error, unsupported) = failure(&result);
     if unsupported {
-        let _ = crate::host::w::on_core(|provided| {
-            if let Some(shared) = provided.all::<SubscriptionShared>().into_iter().next() {
-                shared
-                    .image
-                    .borrow_mut()
-                    .set_codex_image_generation_available(false);
-            }
+        let _ = on_core_provided::<SubscriptionShared, _>(|shared| {
+            shared
+                .image
+                .borrow_mut()
+                .set_codex_image_generation_available(false);
         });
     }
     Err(error)
@@ -470,20 +425,20 @@ mod tests {
         assert!(argv.contains(&"features.image_generation=true".to_owned()));
     }
 
-    #[test]
-    fn missing_tool_disables_route_but_generic_failure_does_not() {
-        let result = SubscriptionCommandResult {
+    fn cmd_err(stderr: impl Into<String>) -> SubscriptionCommandResult {
+        SubscriptionCommandResult {
             code: Some(1.0),
             stdout: String::new(),
-            stderr: "image tool not exposed".into(),
-        };
-        let (error, disabled) = failure(&result);
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn missing_tool_disables_route_but_generic_failure_does_not() {
+        let (error, disabled) = failure(&cmd_err("image tool not exposed"));
         assert!(disabled);
         assert!(error.message.contains("ChatGPT Plus/Team/Enterprise"));
-        let (error, disabled) = failure(&SubscriptionCommandResult {
-            stderr: "network failure".into(),
-            ..result
-        });
+        let (error, disabled) = failure(&cmd_err("network failure"));
         assert!(!disabled);
         assert!(error.message.contains("Codex said: network failure"));
     }
@@ -491,54 +446,34 @@ mod tests {
     #[test]
     fn unsupported_model_orders_and_hint_only_cases_match_cli() {
         for text in ["model is not supported", "not supported by this model"] {
-            let result = SubscriptionCommandResult {
-                code: Some(1.0),
-                stdout: String::new(),
-                stderr: text.into(),
-            };
-            let (error, disabled) = failure(&result);
+            let (error, disabled) = failure(&cmd_err(text));
             assert!(disabled);
             assert!(error.message.contains("ChatGPT Plus/Team/Enterprise"));
         }
-        let result = SubscriptionCommandResult {
-            code: Some(1.0),
-            stdout: String::new(),
-            stderr: "image_gen unavailable".into(),
-        };
-        let (error, disabled) = failure(&result);
+        let (error, disabled) = failure(&cmd_err("image_gen unavailable"));
         assert!(!disabled);
         assert!(error.message.contains("ChatGPT Plus/Team/Enterprise"));
     }
 
     #[test]
     fn output_limit_keeps_crossing_chunk_and_failure_uses_its_tail() {
-        let mut state = Run::default();
-        collect(&mut state, &vec![b'x'; MAX_OUTPUT - 1], false);
-        collect(&mut state, b"\nnot supported by this model", false);
-        collect(&mut state, b"\nthis chunk is dropped", false);
-        let result = SubscriptionCommandResult {
-            code: Some(1.0),
-            stdout: String::new(),
-            stderr: String::from_utf8(state.stderr).unwrap(),
+        let run = |chunks: &[&[u8]]| {
+            let mut state = Run::default();
+            for chunk in chunks {
+                collect(&mut state, chunk, false);
+            }
+            failure(&cmd_err(String::from_utf8(state.stderr).unwrap()))
         };
-        let (error, disabled) = failure(&result);
+        let pad = vec![b'x'; MAX_OUTPUT - 1];
+        let (error, disabled) = run(&[
+            &pad,
+            b"\nnot supported by this model",
+            b"\nthis chunk is dropped",
+        ]);
         // The final eight lines are then sliced from the front, just as in JS.
         assert!(!disabled);
         assert!(!error.message.contains("this chunk is dropped"));
-
-        let mut state = Run::default();
-        collect(&mut state, &vec![b'x'; MAX_OUTPUT - 1], false);
-        collect(
-            &mut state,
-            b"\n1\n2\n3\n4\n5\n6\n7\nnot supported by this model",
-            false,
-        );
-        let result = SubscriptionCommandResult {
-            code: Some(1.0),
-            stdout: String::new(),
-            stderr: String::from_utf8(state.stderr).unwrap(),
-        };
-        assert!(failure(&result).1);
+        assert!(run(&[&pad, b"\n1\n2\n3\n4\n5\n6\n7\nnot supported by this model"]).1);
     }
 
     #[test]

@@ -1146,7 +1146,7 @@ mod tests {
             &document,
             MARGINS,
             &templates(header, NONE),
-            &[2..=3],
+            &[std::ops::RangeInclusive::new(2, 3)],
             &context(),
         );
         let plan = plan.unwrap();
@@ -1237,7 +1237,14 @@ mod tests {
     fn stamped(inherit: bool) -> (Document, Vec<Stamp>) {
         let mut document = Document::load_mem(&pdf(&[A4, A4], inherit)).unwrap();
         let t = templates(NUMBERED, NONE);
-        let Plan { jobs, stamps } = plan(&document, MARGINS, &t, &[2..=2], &context()).unwrap();
+        let Plan { jobs, stamps } = plan(
+            &document,
+            MARGINS,
+            &t,
+            &[std::ops::RangeInclusive::new(2, 2)],
+            &context(),
+        )
+        .unwrap();
         assert_eq!(
             (jobs.len(), jobs[0].header, jobs[0].footer),
             (1, true, false)

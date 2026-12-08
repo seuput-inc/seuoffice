@@ -51,7 +51,7 @@ fn authorize(request: &Request) -> Result<(), String> {
     (request.guard)()
 }
 
-fn signing_times(time: DateTime<Utc>) -> Result<(String, Vec<u8>), String> {
+pub(super) fn signing_times(time: DateTime<Utc>) -> Result<(String, Vec<u8>), String> {
     let pdf_time = time.format("D:%Y%m%d%H%M%SZ").to_string();
     let (tag, formatted) = if (1950..2050).contains(&time.year()) {
         (0x17, time.format("%y%m%d%H%M%SZ").to_string())
@@ -64,6 +64,22 @@ fn signing_times(time: DateTime<Utc>) -> Result<(String, Vec<u8>), String> {
     ];
     der_time.extend_from_slice(formatted.as_bytes());
     Ok((pdf_time, der_time))
+}
+
+fn revision_attributes(
+    revision: &[u8],
+    range: [usize; 4],
+    der_time: &[u8],
+    range_err: &str,
+) -> Result<Vec<u8>, String> {
+    let [_, first, second, tail] = range;
+    if second.checked_add(tail) != Some(revision.len()) || first > second {
+        return Err(range_err.into());
+    }
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(&revision[..first]);
+    hash.update(&revision[second..]);
+    Ok(cms::attributes(hash.finish().as_ref(), der_time))
 }
 
 /// Parent-side first-attempt verification. Chain, input, options and time must
@@ -83,14 +99,12 @@ pub(super) fn verify_first_retry(
     if evidence.byte_range != expected.range || evidence.revision != expected.file {
         return Err("first revision differs from native request".into());
     }
-    let [_, first, second, tail] = expected.range;
-    if second.checked_add(tail) != Some(evidence.revision.len()) || first > second {
-        return Err("invalid first byte range".into());
-    }
-    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    hash.update(&evidence.revision[..first]);
-    hash.update(&evidence.revision[second..]);
-    let attributes = cms::attributes(hash.finish().as_ref(), &der_time);
+    let attributes = revision_attributes(
+        &evidence.revision,
+        expected.range,
+        &der_time,
+        "invalid first byte range",
+    )?;
     if evidence.attributes_der != attributes {
         return Err("first attributes differ from native request".into());
     }
@@ -161,15 +175,13 @@ impl Session {
                 &request.pdf_time,
                 capacity,
             )?;
-            let [_, first, second, tail] = assembled.range;
-            if second.checked_add(tail) != Some(assembled.file.len()) || first > second {
-                return Err("invalid native signing byte range".into());
-            }
-            let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-            hash.update(&assembled.file[..first]);
-            hash.update(&assembled.file[second..]);
-            let digest = hash.finish();
-            let attributes = cms::attributes(digest.as_ref(), &request.der_time);
+            let first = assembled.range[1];
+            let attributes = revision_attributes(
+                &assembled.file,
+                assembled.range,
+                &request.der_time,
+                "invalid native signing byte range",
+            )?;
             let digest = ring::digest::digest(&ring::digest::SHA256, &attributes);
             let digest: &[u8; 32] = digest
                 .as_ref()
@@ -220,7 +232,7 @@ impl Session {
                 .get_mut(start..end)
                 .ok_or("invalid signature range")?;
             const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            for (byte, target) in cms.iter().zip(destination.chunks_exact_mut(2)) {
+            for (byte, target) in cms.iter().zip(destination.as_chunks_mut::<2>().0) {
                 target[0] = HEX[usize::from(byte >> 4)];
                 target[1] = HEX[usize::from(byte & 15)];
             }
@@ -233,60 +245,94 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{sign_rsa_sha256, test_identity};
     use super::*;
-    use openssl::asn1::Asn1Time;
-    use openssl::bn::BigNum;
-    use openssl::hash::MessageDigest;
-    use openssl::pkey::PKey;
-    use openssl::rsa::Rsa;
-    use openssl::x509::{X509, X509NameBuilder};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
 
     fn certificate() -> Vec<u8> {
-        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "Synthetic capability")
-            .unwrap();
-        let name = name.build();
-        let mut cert = X509::builder().unwrap();
-        cert.set_version(2).unwrap();
-        cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
-            .unwrap();
-        cert.set_subject_name(&name).unwrap();
-        cert.set_issuer_name(&name).unwrap();
-        cert.set_pubkey(&key).unwrap();
-        cert.set_not_before(&Asn1Time::from_unix(0).unwrap())
-            .unwrap();
-        cert.set_not_after(&Asn1Time::from_unix(2_000_000_000).unwrap())
-            .unwrap();
-        cert.sign(&key, MessageDigest::sha256()).unwrap();
-        cert.build().to_der().unwrap()
+        test_identity("Synthetic capability", 1).1.to_der().unwrap()
+    }
+
+    fn counting_signer(calls: &Arc<AtomicUsize>) -> Signer {
+        let observed = calls.clone();
+        Box::new(move |_: &[u8; 32]| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        })
+    }
+
+    fn test_time() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
+    fn session(
+        original: Vec<u8>,
+        options: SignOptions,
+        chain: Vec<Vec<u8>>,
+        ttl: Option<Duration>,
+        guard: Box<dyn Fn() -> Result<(), String> + Send>,
+        admit: Admit,
+        signer: Signer,
+    ) -> Session {
+        Session::new(
+            original,
+            options,
+            test_time(),
+            chain,
+            ttl,
+            guard,
+            admit,
+            signer,
+        )
+        .unwrap()
+    }
+    fn guard_session(
+        guard: Box<dyn Fn() -> Result<(), String> + Send>,
+        admit: Admit,
+        signer: Signer,
+    ) -> Session {
+        session(
+            pdf_lib::synthetic_classic_pdf(),
+            SignOptions::default(),
+            vec![certificate()],
+            None,
+            guard,
+            admit,
+            signer,
+        )
+    }
+    fn ok_session(
+        original: Vec<u8>,
+        options: SignOptions,
+        chain: Vec<Vec<u8>>,
+        signer: Signer,
+    ) -> Session {
+        session(
+            original,
+            options,
+            chain,
+            None,
+            Box::new(|| Ok(())),
+            Box::new(|_| Ok(())),
+            signer,
+        )
     }
 
     #[test]
     fn expired_requests_never_reach_signer() {
         let count = Arc::new(AtomicUsize::new(0));
-        let signer = |count: Arc<AtomicUsize>| {
-            Box::new(move |_: &[u8; 32]| {
-                count.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            }) as Box<dyn FnMut(&[u8; 32]) -> Result<Vec<u8>, String> + Send>
-        };
-        let time = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let expired = Session::new(
+        let expired = session(
             Vec::new(),
             SignOptions::default(),
-            time,
             vec![certificate()],
             Some(Duration::ZERO),
             Box::new(|| Ok(())),
             Box::new(|_| Ok(())),
-            signer(count.clone()),
-        )
-        .unwrap();
+            counting_signer(&count),
+        );
         assert!(expired.sign().is_err());
         assert_eq!(count.load(Ordering::SeqCst), 0);
     }
@@ -294,30 +340,17 @@ mod tests {
     #[test]
     fn native_assembly_rejects_invalid_input_before_using_signer() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
-        let signer = Box::new(move |_: &[u8; 32]| {
-            observed.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
-        });
-        let time = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let session = Session::new(
-            b"%PDF-1.7\nbroken".to_vec(),
-            SignOptions::default(),
-            time,
-            vec![certificate()],
-            None,
-            Box::new(|| Ok(())),
-            Box::new(|_| Ok(())),
-            signer,
-        )
-        .unwrap();
-        assert!(session.sign().is_err());
+        assert!(
+            ok_session(
+                b"%PDF-1.7\nbroken".to_vec(),
+                SignOptions::default(),
+                vec![certificate()],
+                counting_signer(&calls),
+            )
+            .sign()
+            .is_err()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        let observed = calls.clone();
-        let signer = Box::new(move |_: &[u8; 32]| {
-            observed.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
-        });
         let options = SignOptions {
             visible: Some(shell_contract::pdf_sign_options::VisibleSignature {
                 page_index: 0.0,
@@ -328,24 +361,21 @@ mod tests {
             }),
             ..Default::default()
         };
-        let session = Session::new(
-            pdf_lib::synthetic_classic_pdf(),
-            options,
-            time,
-            vec![certificate()],
-            None,
-            Box::new(|| Ok(())),
-            Box::new(|_| Ok(())),
-            signer,
-        )
-        .unwrap();
-        assert!(session.sign().is_err());
+        assert!(
+            ok_session(
+                pdf_lib::synthetic_classic_pdf(),
+                options,
+                vec![certificate()],
+                counting_signer(&calls),
+            )
+            .sign()
+            .is_err()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn document_revoke_is_checked_at_provider_boundary_and_after_return() {
-        let time = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let checks = Arc::new(AtomicUsize::new(0));
         let observed = checks.clone();
         let guard = Box::new(move || {
@@ -356,43 +386,19 @@ mod tests {
             }
         });
         let calls = Arc::new(AtomicUsize::new(0));
-        let called = calls.clone();
-        let signer = Box::new(move |_: &[u8; 32]| {
-            called.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
-        });
-        let session = Session::new(
-            pdf_lib::synthetic_classic_pdf(),
-            SignOptions::default(),
-            time,
-            vec![certificate()],
-            None,
-            guard,
-            Box::new(|_| Ok(())),
-            signer,
-        )
-        .unwrap();
-        assert!(session.sign().is_err());
+        assert!(
+            guard_session(guard, Box::new(|_| Ok(())), counting_signer(&calls))
+                .sign()
+                .is_err()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        let called = calls.clone();
-        let signer = Box::new(move |_: &[u8; 32]| {
-            called.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
-        });
         let admit: Admit = Box::new(|_| Err("admission revoked".into()));
-        let session = Session::new(
-            pdf_lib::synthetic_classic_pdf(),
-            SignOptions::default(),
-            time,
-            vec![certificate()],
-            None,
-            Box::new(|| Ok(())),
-            admit,
-            signer,
-        )
-        .unwrap();
-        assert!(session.sign().is_err());
+        assert!(
+            guard_session(Box::new(|| Ok(())), admit, counting_signer(&calls))
+                .sign()
+                .is_err()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -408,71 +414,28 @@ mod tests {
             active.store(false, Ordering::SeqCst);
             Ok(Vec::new())
         });
-        let session = Session::new(
-            pdf_lib::synthetic_classic_pdf(),
-            SignOptions::default(),
-            time,
-            vec![certificate()],
-            None,
-            guard,
-            Box::new(|_| Ok(())),
-            signer,
-        )
-        .unwrap();
-        assert!(session.sign().is_err());
+        assert!(
+            guard_session(guard, Box::new(|_| Ok(())), signer)
+                .sign()
+                .is_err()
+        );
     }
 
     #[test]
     fn native_assembly_signs_only_its_own_request_with_a_synthetic_key() {
-        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "Synthetic signer").unwrap();
-        let name = name.build();
-        let mut cert = X509::builder().unwrap();
-        cert.set_version(2).unwrap();
-        cert.set_serial_number(&BigNum::from_u32(7).unwrap().to_asn1_integer().unwrap())
-            .unwrap();
-        cert.set_subject_name(&name).unwrap();
-        cert.set_issuer_name(&name).unwrap();
-        cert.set_pubkey(&key).unwrap();
-        cert.set_not_before(&Asn1Time::from_unix(0).unwrap())
-            .unwrap();
-        cert.set_not_after(&Asn1Time::from_unix(2_000_000_000).unwrap())
-            .unwrap();
-        cert.sign(&key, MessageDigest::sha256()).unwrap();
-        let retry_key = key.clone();
-        let second_key = key.clone();
-        let cert = cert.build().to_der().unwrap();
-        let signer = Box::new(move |digest: &[u8; 32]| {
-            let mut context =
-                openssl::pkey_ctx::PkeyCtx::new(&key).map_err(|error| error.to_string())?;
-            context.sign_init().map_err(|error| error.to_string())?;
-            context
-                .set_rsa_padding(openssl::rsa::Padding::PKCS1)
-                .map_err(|error| error.to_string())?;
-            context
-                .set_signature_md(openssl::md::Md::sha256())
-                .map_err(|error| error.to_string())?;
-            let mut signature = Vec::new();
-            context
-                .sign_to_vec(digest, &mut signature)
-                .map_err(|error| error.to_string())?;
-            Ok(signature)
-        });
+        let (key, cert) = test_identity("Synthetic signer", 7);
+        let (retry_key, second_key) = (key.clone(), key.clone());
+        let cert = cert.to_der().unwrap();
         let original = pdf_lib::synthetic_classic_pdf();
-        let time = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let session = Session::new(
+        let time = test_time();
+        let signed = ok_session(
             original.clone(),
             SignOptions::default(),
-            time,
             vec![cert.clone()],
-            None,
-            Box::new(|| Ok(())),
-            Box::new(|_| Ok(())),
-            signer,
+            Box::new(move |digest: &[u8; 32]| sign_rsa_sha256(&key, digest)),
         )
+        .sign()
         .unwrap();
-        let signed = session.sign().unwrap();
         assert!(signed.starts_with(&original));
         assert!(
             signed
@@ -481,33 +444,12 @@ mod tests {
         );
         let parsed = pdf_lib::Parser::new(&signed).document().unwrap();
         assert!(parsed.objects.values().any(|object| matches!(object, pdf_lib::Object::Dictionary(dict) if dict.iter().any(|(key, value)| key == b"Type" && *value == pdf_lib::Object::Name(b"Sig".to_vec())))));
-        let signer = Box::new(move |digest: &[u8; 32]| {
-            let mut context =
-                openssl::pkey_ctx::PkeyCtx::new(&second_key).map_err(|error| error.to_string())?;
-            context.sign_init().map_err(|error| error.to_string())?;
-            context
-                .set_rsa_padding(openssl::rsa::Padding::PKCS1)
-                .map_err(|error| error.to_string())?;
-            context
-                .set_signature_md(openssl::md::Md::sha256())
-                .map_err(|error| error.to_string())?;
-            let mut signature = Vec::new();
-            context
-                .sign_to_vec(digest, &mut signature)
-                .map_err(|error| error.to_string())?;
-            Ok(signature)
-        });
-        let second = Session::new(
+        let second = ok_session(
             signed.clone(),
             SignOptions::default(),
-            time,
             vec![cert.clone()],
-            None,
-            Box::new(|| Ok(())),
-            Box::new(|_| Ok(())),
-            signer,
+            Box::new(move |digest: &[u8; 32]| sign_rsa_sha256(&second_key, digest)),
         )
-        .unwrap()
         .sign()
         .unwrap();
         assert!(second.starts_with(&signed));
@@ -515,42 +457,19 @@ mod tests {
             certify_level: Some(1),
             ..Default::default()
         };
-        let signer = Box::new(|_: &[u8; 32]| -> Result<Vec<u8>, String> {
+        let panic_signer = Box::new(|_: &[u8; 32]| -> Result<Vec<u8>, String> {
             panic!("already signed document must not be certified")
         });
         assert!(
-            Session::new(
-                signed,
-                certify,
-                time,
-                vec![cert.clone()],
-                None,
-                Box::new(|| Ok(())),
-                Box::new(|_| Ok(())),
-                signer
-            )
-            .unwrap()
-            .sign()
-            .is_err()
+            ok_session(signed, certify, vec![cert.clone()], panic_signer)
+                .sign()
+                .is_err()
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
         let signer = Box::new(move |digest: &[u8; 32]| {
             observed.fetch_add(1, Ordering::SeqCst);
-            let mut context =
-                openssl::pkey_ctx::PkeyCtx::new(&retry_key).map_err(|error| error.to_string())?;
-            context.sign_init().map_err(|error| error.to_string())?;
-            context
-                .set_rsa_padding(openssl::rsa::Padding::PKCS1)
-                .map_err(|error| error.to_string())?;
-            context
-                .set_signature_md(openssl::md::Md::sha256())
-                .map_err(|error| error.to_string())?;
-            let mut signature = Vec::new();
-            context
-                .sign_to_vec(digest, &mut signature)
-                .map_err(|error| error.to_string())?;
-            Ok(signature)
+            sign_rsa_sha256(&retry_key, digest)
         });
         let admissions = Arc::new(AtomicUsize::new(0));
         let observed = admissions.clone();
@@ -564,124 +483,42 @@ mod tests {
                 Admission::Retry(evidence) => {
                     assert_eq!(number, 1);
                     let options = SignOptions::default();
+                    let check = |t, ch: &[Vec<u8>], ev: &RetryEvidence| {
+                        verify_first_retry(&trusted_original, &options, t, ch, ev)
+                    };
+                    assert!(check(time, &verify_chain, evidence).is_ok());
+                    let mutations: [fn(&mut RetryEvidence); 6] = [
+                        |e| e.revision[0] ^= 1,
+                        |e| e.byte_range[1] += 1,
+                        |e| e.attributes_der[0] ^= 1,
+                        |e| e.signature[0] ^= 1,
+                        |e| e.cms_der[0] ^= 1,
+                        |e| e.cms_der.truncate(16 * 1024),
+                    ];
+                    for mutate in mutations {
+                        let mut changed = evidence.clone();
+                        mutate(&mut changed);
+                        assert!(check(time, &verify_chain, &changed).is_err());
+                    }
                     assert!(
-                        verify_first_retry(
-                            &trusted_original,
-                            &options,
-                            time,
-                            &verify_chain,
-                            evidence
-                        )
-                        .is_ok()
+                        check(time + chrono::Duration::seconds(1), &verify_chain, evidence)
+                            .is_err()
                     );
-                    let mut changed = evidence.clone();
-                    changed.revision[0] ^= 1;
-                    assert!(
-                        verify_first_retry(
-                            &trusted_original,
-                            &options,
-                            time,
-                            &verify_chain,
-                            &changed
-                        )
-                        .is_err()
-                    );
-                    changed = evidence.clone();
-                    changed.byte_range[1] += 1;
-                    assert!(
-                        verify_first_retry(
-                            &trusted_original,
-                            &options,
-                            time,
-                            &verify_chain,
-                            &changed
-                        )
-                        .is_err()
-                    );
-                    changed = evidence.clone();
-                    changed.attributes_der[0] ^= 1;
-                    assert!(
-                        verify_first_retry(
-                            &trusted_original,
-                            &options,
-                            time,
-                            &verify_chain,
-                            &changed
-                        )
-                        .is_err()
-                    );
-                    changed = evidence.clone();
-                    changed.signature[0] ^= 1;
-                    assert!(
-                        verify_first_retry(
-                            &trusted_original,
-                            &options,
-                            time,
-                            &verify_chain,
-                            &changed
-                        )
-                        .is_err()
-                    );
-                    changed = evidence.clone();
-                    changed.cms_der[0] ^= 1;
-                    assert!(
-                        verify_first_retry(
-                            &trusted_original,
-                            &options,
-                            time,
-                            &verify_chain,
-                            &changed
-                        )
-                        .is_err()
-                    );
-                    changed = evidence.clone();
-                    changed.cms_der.truncate(16 * 1024);
-                    assert!(
-                        verify_first_retry(
-                            &trusted_original,
-                            &options,
-                            time,
-                            &verify_chain,
-                            &changed
-                        )
-                        .is_err()
-                    );
-                    assert!(
-                        verify_first_retry(
-                            &trusted_original,
-                            &options,
-                            time + chrono::Duration::seconds(1),
-                            &verify_chain,
-                            evidence
-                        )
-                        .is_err()
-                    );
-                    assert!(
-                        verify_first_retry(
-                            &trusted_original,
-                            &options,
-                            time,
-                            &[certificate()],
-                            evidence
-                        )
-                        .is_err()
-                    );
+                    assert!(check(time, &[certificate()], evidence).is_err());
                 }
             }
             Ok(())
         });
-        let session = Session::new(
+        let sess = session(
             original,
             SignOptions::default(),
-            time,
             trusted_chain,
             None,
             Box::new(|| Ok(())),
             admit,
             signer,
-        )
-        .unwrap();
-        assert!(session.sign().is_ok());
+        );
+        assert!(sess.sign().is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(admissions.load(Ordering::SeqCst), 2);
     }

@@ -1,45 +1,12 @@
 //! AcroForm widget policy over the request-owned pdf-lib object session.
 use super::forms::{date_format, widget_box};
 use super::session::Session;
-use super::{field, list};
+use super::{boolean, field, ipc_as_rect, list, number, page_idx, text};
 use serde_json::{Value, json};
 use shell_contract::IpcValue;
 
-fn text(value: Option<&IpcValue>) -> Option<&str> {
-    match value {
-        Some(IpcValue::String(value)) => Some(value),
-        _ => None,
-    }
-}
-fn number(value: Option<&IpcValue>) -> Option<f64> {
-    match value {
-        Some(IpcValue::Number(value)) => Some(*value),
-        _ => None,
-    }
-}
-fn boolean(value: Option<&IpcValue>) -> Option<bool> {
-    match value {
-        Some(IpcValue::Bool(value)) => Some(*value),
-        _ => None,
-    }
-}
-fn index(value: Option<&IpcValue>, count: usize) -> Option<usize> {
-    let value = number(value)?;
-    (value.is_finite() && value >= 0. && value.fract() == 0. && value < count as f64)
-        .then_some(value as usize)
-}
 fn rect(value: Option<&IpcValue>) -> Result<[f64; 4], String> {
-    let Some(IpcValue::Array(values)) = value else {
-        return Err("invalid form widget rectangle".into());
-    };
-    if values.len() != 4 {
-        return Err("invalid form widget rectangle".into());
-    }
-    let mut rect = [0.; 4];
-    for (slot, value) in rect.iter_mut().zip(values) {
-        *slot = number(Some(value)).ok_or("invalid form widget rectangle")?;
-    }
-    Ok(rect)
+    ipc_as_rect(value).ok_or_else(|| "invalid form widget rectangle".into())
 }
 fn normalized(rect: [f64; 4]) -> [f64; 4] {
     [
@@ -55,9 +22,6 @@ fn handle(value: &Value) -> Result<u64, String> {
         .as_u64()
         .filter(|n| *n != 0)
         .ok_or_else(|| "invalid PDF object handle".into())
-}
-fn command(session: &mut Session, value: Value) -> Result<(), String> {
-    session.exchange(value).map(|_| ())
 }
 fn get_handle(session: &mut Session, value: Value) -> Result<u64, String> {
     handle(&session.exchange(value)?)
@@ -91,18 +55,12 @@ fn append_annotation(session: &mut Session, page: usize, reference: u64) -> Resu
         session.exchange(json!({"op":"read", "target":page, "key":"Annots", "resolve":true}))?;
     let array = if current.is_null() {
         let array = get_handle(session, json!({"op":"make", "value":{"array":[]}}))?;
-        command(
-            session,
-            json!({"op":"set", "target":page, "key":"Annots", "value":{"ref":array}}),
-        )?;
+        session.set(page, "Annots", json!({"ref":array}))?;
         array
     } else {
         handle(&current)?
     };
-    command(
-        session,
-        json!({"op":"push", "target":array, "value":{"ref":reference}}),
-    )
+    session.cmd(json!({"op":"push", "target":array, "value":{"ref":reference}}))
 }
 fn detach_annotation(
     session: &mut Session,
@@ -127,7 +85,7 @@ fn detach_annotation(
                 json!({"op":"arrayRead", "target":array, "index":at}),
             )?;
             if same(session, item, reference)? {
-                command(session, json!({"op":"remove", "target":array, "index":at}))?;
+                session.cmd(json!({"op":"remove", "target":array, "index":at}))?;
             }
         }
     }
@@ -139,10 +97,7 @@ fn install_date_actions(session: &mut Session, target: u64, format: &str) -> Res
         "F":{"dict":{"S":{"name":"JavaScript"},"JS":{"literal":format!("AFDate_FormatEx(\"{format}\");")}}},
         "K":{"dict":{"S":{"name":"JavaScript"},"JS":{"literal":format!("AFDate_KeystrokeEx(\"{format}\");")}}}
     }});
-    command(
-        session,
-        json!({"op":"set", "target":target, "key":"AA", "value":actions}),
-    )
+    session.set(target, "AA", actions)
 }
 fn add_signature(
     session: &mut Session,
@@ -152,17 +107,17 @@ fn add_signature(
     area: [f64; 4],
 ) -> Result<(), String> {
     let page_ref = get_handle(session, json!({"op":"pageRef", "index":page}))?;
-    let area = normalized(area);
     let value = json!({"dict":{
         "Type":{"name":"Annot"}, "Subtype":{"name":"Widget"}, "FT":{"name":"Sig"},
         "T":{"text":name}, "Ff":if required {2} else {0}, "F":4,
-        "Rect":{"array":area}, "P":{"ref":page_ref}, "MK":{"dict":{"BC":{"array":[0.45,0.45,0.45]}}}
+        "Rect":{"array":normalized(area)}, "P":{"ref":page_ref},
+        "MK":{"dict":{"BC":{"array":[0.45,0.45,0.45]}}}
     }});
     let reference = get_handle(
         session,
         json!({"op":"make", "value":value, "register":true}),
     )?;
-    command(session, json!({"op":"formAddField", "ref":reference}))?;
+    session.cmd(json!({"op":"formAddField", "ref":reference}))?;
     append_annotation(session, page, reference)
 }
 fn apply_widget_edits(
@@ -190,11 +145,7 @@ fn apply_widget_edits(
         {
             let value = session
                 .exchange(json!({"op":"lookupRef", "object":object, "generation":generation}))?;
-            if value.is_null() {
-                None
-            } else {
-                Some(handle(&value)?)
-            }
+            (!value.is_null()).then(|| handle(&value)).transpose()?
         } else {
             None
         };
@@ -219,12 +170,10 @@ fn apply_widget_edits(
         let reference = handle(widget.get("ref").ok_or("invalid PDF widget")?)?;
         if boolean(field(edit, "remove")) == Some(true) {
             if widgets.len() <= 1 {
-                command(session, json!({"op":"fieldRemove", "field":field_handle}))?;
+                session.cmd(json!({"op":"fieldRemove", "field":field_handle}))?;
             } else {
-                command(
-                    session,
-                    json!({"op":"fieldRemoveWidget", "field":field_handle, "index":index}),
-                )?;
+                session
+                    .cmd(json!({"op":"fieldRemoveWidget", "field":field_handle, "index":index}))?;
                 detach_annotation(session, page_count, reference)?;
             }
             continue;
@@ -232,19 +181,13 @@ fn apply_widget_edits(
         if let Some(area) =
             field(edit, "rect").filter(|v| !matches!(v, IpcValue::Null | IpcValue::Undefined))
         {
-            command(
-                session,
-                json!({"op":"set", "target":dict, "key":"Rect", "value":{"array":normalized(rect(Some(area))?)}}),
-            )?;
+            session.set(dict, "Rect", json!({"array":normalized(rect(Some(area))?)}))?;
             if kind != "signature" {
-                command(session, json!({"op":"fieldDirty", "field":field_handle}))?;
+                session.cmd(json!({"op":"fieldDirty", "field":field_handle}))?;
             }
         }
         if let Some(required) = boolean(field(edit, "required")) {
-            command(
-                session,
-                json!({"op":"fieldRequired", "field":field_handle, "value":required}),
-            )?;
+            session.cmd(json!({"op":"fieldRequired", "field":field_handle, "value":required}))?;
         }
     }
     Ok(())
@@ -255,7 +198,7 @@ fn apply_fields(
     page_count: usize,
 ) -> Result<(), String> {
     for entry in fields {
-        let Some(page) = index(field(entry, "pageIndex"), page_count) else {
+        let Some(page) = page_idx(field(entry, "pageIndex"), page_count) else {
             continue;
         };
         let name = text(field(entry, "name")).unwrap_or("");
@@ -295,10 +238,7 @@ fn apply_fields(
             "checkbox" | "radio" | "choice" => kind,
             _ => "text",
         };
-        let rotation = session
-            .exchange(json!({"op":"rotation", "index":page}))?
-            .as_f64()
-            .ok_or("invalid PDF page rotation")?;
+        let rotation = session.rotation(page)?;
         let area = widget_box(area, rotation);
         let field_handle = if existing.is_null() {
             get_handle(
@@ -309,10 +249,7 @@ fn apply_fields(
             handle(existing.get("handle").ok_or("invalid PDF field response")?)?
         };
         if required {
-            command(
-                session,
-                json!({"op":"fieldRequired", "field":field_handle, "value":true}),
-            )?;
+            session.cmd(json!({"op":"fieldRequired", "field":field_handle, "value":true}))?;
         }
         let mut option = None;
         if kind == "radio" {
@@ -327,70 +264,45 @@ fn apply_fields(
         } else if kind == "choice" {
             let mut options = Vec::new();
             for value in list(field(entry, "options")) {
-                let value = text(Some(value)).ok_or("invalid PDF choice option")?;
-                let value = jscompat::trim(value);
+                let value = jscompat::trim(text(Some(value)).ok_or("invalid PDF choice option")?);
                 if !value.is_empty() {
                     options.push(value.to_owned());
                 }
             }
-            command(
-                session,
-                json!({"op":"fieldAddOptions", "field":field_handle, "options":options}),
-            )?;
+            session
+                .cmd(json!({"op":"fieldAddOptions", "field":field_handle, "options":options}))?;
             if let Some(value) = text(field(entry, "value"))
-                .filter(|value| !value.is_empty() && options.iter().any(|option| option == *value))
+                .filter(|value| !value.is_empty() && options.iter().any(|o| o == *value))
             {
-                command(
-                    session,
-                    json!({"op":"fieldSelect", "field":field_handle, "value":value}),
-                )?;
+                session.cmd(json!({"op":"fieldSelect", "field":field_handle, "value":value}))?;
             }
         } else if kind == "text" {
             if boolean(field(entry, "multiLine")) == Some(true) {
-                command(
-                    session,
-                    json!({"op":"fieldMultiline", "field":field_handle}),
-                )?;
+                session.cmd(json!({"op":"fieldMultiline", "field":field_handle}))?;
             }
             if let Some(value) = number(field(entry, "maxLen")).filter(|n| *n > 0.) {
-                command(
-                    session,
+                session.cmd(
                     json!({"op":"fieldMaxLength", "field":field_handle, "value":value.floor()}),
                 )?;
             }
             let alignment = text(field(entry, "textAlignment")).unwrap_or("left");
-            command(
-                session,
-                json!({"op":"fieldAlignment", "field":field_handle, "value":alignment}),
-            )?;
+            session.cmd(json!({"op":"fieldAlignment", "field":field_handle, "value":alignment}))?;
         }
-        command(
-            session,
-            json!({"op":"fieldAddToPage", "field":field_handle, "page":page,
-            "box":{"x":area.x,"y":area.y,"width":area.width,"height":area.height,"rotation":rotation}, "option":option}),
-        )?;
+        session.cmd(json!({
+            "op":"fieldAddToPage", "field":field_handle, "page":page,
+            "box":{"x":area.x,"y":area.y,"width":area.width,"height":area.height,"rotation":rotation},
+            "option":option
+        }))?;
         if kind == "checkbox" && boolean(field(entry, "checked")) == Some(true) {
-            command(
-                session,
-                json!({"op":"fieldCheck", "field":field_handle, "checked":true}),
-            )?;
+            session.cmd(json!({"op":"fieldCheck", "field":field_handle, "checked":true}))?;
         } else if kind == "radio" && boolean(field(entry, "checked")) == Some(true) {
-            command(
-                session,
-                json!({"op":"fieldSelect", "field":field_handle, "value":option}),
-            )?;
+            session.cmd(json!({"op":"fieldSelect", "field":field_handle, "value":option}))?;
         } else if kind == "text" {
             if let Some(value) = text(field(entry, "value")).filter(|value| !value.is_empty()) {
-                command(
-                    session,
-                    json!({"op":"fieldText", "field":field_handle, "value":value}),
-                )?;
+                session.cmd(json!({"op":"fieldText", "field":field_handle, "value":value}))?;
             }
             if let Some(value) = number(field(entry, "fontSize")).filter(|n| *n > 0.) {
-                command(
-                    session,
-                    json!({"op":"fieldFontSize", "field":field_handle, "value":value}),
-                )?;
+                session.cmd(json!({"op":"fieldFontSize", "field":field_handle, "value":value}))?;
             }
             if let Some(format) =
                 text(field(entry, "dateFormat")).filter(|format| !format.is_empty())

@@ -18,13 +18,13 @@ use jscompat::{
     math_max, math_min, slice_utf16, to_number, trim,
 };
 use main_core::packages::ai_provider::jsval::{
-    as_str, js_string, js_string_or_empty, number, object, prop, text,
+    as_str, js_string, js_string_or_empty, number, prop, text,
 };
 use main_core::packages::ai_search::index::{SEARCH_BACKENDS, filter_usable_images};
 use main_core::packages::ai_search::search_tools::{SearchAnswer, SearchOptions};
 
 use super::parallel_mcp;
-use crate::host::net::http;
+use crate::host::net::{http, json_obj};
 
 /// How this app names itself in a User-Agent header; search services log it
 const USER_AGENT: &str = "seuoffice";
@@ -39,7 +39,6 @@ const COPYRIGHT_HOSTS: [&str; 4] = ["gettyimages", "istockphoto", "shutterstock"
 
 // ── the request ─────────────────────────────────────────────────────
 
-/// One request: a GET, or a POST when `body` is set
 struct Call {
     url: String,
     body: Option<String>,
@@ -84,7 +83,6 @@ impl Call {
 
 struct Reply {
     status: u16,
-    /// read only for an answer that is ok
     body: Vec<u8>,
 }
 
@@ -93,7 +91,6 @@ impl Reply {
         (200..300).contains(&self.status)
     }
 
-    /// `await resp.json()`
     fn json(&self) -> Option<JsonValue> {
         json_parse(&String::from_utf8_lossy(&self.body)).ok()
     }
@@ -103,7 +100,6 @@ impl Reply {
     }
 }
 
-/// `String(err)` of what `fetch` throws
 fn describe(error: &reqwest::Error) -> String {
     if error.is_timeout() {
         "AbortError: This operation was aborted".to_owned()
@@ -112,7 +108,6 @@ fn describe(error: &reqwest::Error) -> String {
     }
 }
 
-/// `fetchWithTimeout`: `Err` is the thrown error as `String(err)` reads it
 fn send(call: Call) -> Result<Reply, String> {
     let client = http::client(&call.url, call.keyless);
     let mut request = match call.body {
@@ -135,15 +130,22 @@ fn send(call: Call) -> Result<Reply, String> {
     })
 }
 
-/// A keyed backend's JSON answer; `None` for a failed call, an answer that is
-/// not ok (a redirect included) and a body that is not JSON: each makes the
-/// backend answer `null`
 fn keyed_json(call: Call) -> Option<JsonValue> {
     let reply = send(call).ok()?;
-    if !reply.ok() {
-        return None;
-    }
-    reply.json()
+    reply.ok().then(|| reply.json()).flatten()
+}
+
+fn keyed_post(
+    key: &str,
+    url: &str,
+    body: &JsonValue,
+    headers: Vec<(&'static str, String)>,
+) -> Option<JsonValue> {
+    (!key.is_empty()).then(|| keyed_json(Call::post(url, body, headers)))?
+}
+
+fn keyed_get(key: &str, url: String, headers: Vec<(&'static str, String)>) -> Option<JsonValue> {
+    (!key.is_empty()).then(|| keyed_json(Call::get(url, headers)))?
 }
 
 // ── what the backends read ──────────────────────────────────────────
@@ -179,13 +181,11 @@ fn field<'a>(value: Option<&'a JsonValue>, key: &str) -> Option<&'a JsonValue> {
 
 /// `/^https?:\/\//i`
 fn is_http(url: &str) -> bool {
-    let bytes = url.as_bytes();
-    bytes
-        .get(..7)
-        .is_some_and(|head| head.eq_ignore_ascii_case(b"http://"))
-        || bytes
-            .get(..8)
-            .is_some_and(|head| head.eq_ignore_ascii_case(b"https://"))
+    let b = url.as_bytes();
+    b.get(..7)
+        .is_some_and(|h| h.eq_ignore_ascii_case(b"http://"))
+        || b.get(..8)
+            .is_some_and(|h| h.eq_ignore_ascii_case(b"https://"))
 }
 
 /// `typeof value === 'string'` and an http(s) address
@@ -253,11 +253,7 @@ fn is_copyright_host(image_url: &str) -> bool {
 }
 
 fn hit(title: String, url: &str, snippet: String) -> JsonValue {
-    object(vec![
-        ("title", text(title)),
-        ("url", text(url)),
-        ("snippet", text(snippet)),
-    ])
+    json_obj!("title" => text(title), "url" => text(url), "snippet" => text(snippet))
 }
 
 fn image_entry(
@@ -267,19 +263,13 @@ fn image_entry(
     source: String,
     size: (Option<f64>, Option<f64>),
 ) -> JsonValue {
-    let mut fields = vec![
-        ("title", text(title)),
-        ("imageUrl", text(image_url)),
-        ("sourceUrl", text(source_url)),
-        ("source", text(source)),
-    ];
-    if let Some(width) = size.0 {
-        fields.push(("width", number(width)));
-    }
-    if let Some(height) = size.1 {
-        fields.push(("height", number(height)));
-    }
-    object(fields)
+    json_obj!(
+        "title" => text(title),
+        "imageUrl" => text(image_url),
+        "sourceUrl" => text(source_url),
+        "source" => text(source)
+        ; ? "width" => size.0.map(number), ? "height" => size.1.map(number)
+    )
 }
 
 /// `typeof value === 'number'`
@@ -288,6 +278,79 @@ fn number_of(value: Option<&JsonValue>) -> Option<f64> {
         Some(JsonValue::Number(x)) => Some(*x),
         _ => None,
     }
+}
+
+fn str_or_else(value: Option<&JsonValue>, fallback: impl FnOnce() -> String) -> String {
+    match value {
+        None | Some(JsonValue::Null) => fallback(),
+        Some(v) => js_string(v),
+    }
+}
+
+fn nonempty_str_or(value: Option<&JsonValue>, fallback: &str) -> String {
+    as_str(value)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn collect_hits(
+    items: &[JsonValue],
+    max: usize,
+    url_key: &str,
+    mut build: impl FnMut(&JsonValue, &str) -> (String, String),
+) -> Vec<JsonValue> {
+    let mut results = Vec::new();
+    for item in items {
+        if results.len() >= max {
+            break;
+        }
+        let Some(url) = http_url(prop(item, url_key)) else {
+            continue;
+        };
+        let (title, snippet) = build(item, url);
+        results.push(hit(title, url, snippet));
+    }
+    results
+}
+
+fn simple_hits(
+    items: &[JsonValue],
+    max: usize,
+    url_key: &str,
+    snippet_key: &str,
+) -> Vec<JsonValue> {
+    collect_hits(items, max, url_key, |item, _| {
+        (
+            js_string_or_empty(prop(item, "title")),
+            js_string_or_empty(prop(item, snippet_key)),
+        )
+    })
+}
+
+fn collect_images(
+    items: &[JsonValue],
+    max: usize,
+    require_http: bool,
+    mut extract: impl FnMut(&JsonValue) -> (String, String, String, String, (Option<f64>, Option<f64>)),
+) -> Vec<JsonValue> {
+    let mut out = Vec::new();
+    for item in items {
+        if out.len() >= max {
+            break;
+        }
+        let (title, image_url, source_url, source, size) = extract(item);
+        let bad = if require_http {
+            !is_http(&image_url)
+        } else {
+            image_url.is_empty()
+        };
+        if bad || is_copyright_host(&image_url) {
+            continue;
+        }
+        out.push(image_entry(title, image_url, source_url, source, size));
+    }
+    out
 }
 
 // ── web search ──────────────────────────────────────────────────────
@@ -307,60 +370,47 @@ impl Web {
         })
     }
 
+    fn with_answer(
+        results: Vec<JsonValue>,
+        method: &'static str,
+        raw_answer: Option<&JsonValue>,
+    ) -> Option<Web> {
+        let mut web = Self::found(results, method)?;
+        web.answer = as_str(raw_answer)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Some(web)
+    }
+
     fn json(self) -> JsonValue {
-        let mut fields = vec![("results", JsonValue::Array(self.results))];
-        if let Some(answer) = self.answer {
-            fields.push(("answer", text(answer)));
-        }
-        fields.push(("method", text(self.method)));
-        object(fields)
+        json_obj!(
+            "results" => JsonValue::Array(self.results),
+            "method" => text(self.method)
+            ; ? "answer" => self.answer.map(text)
+        )
     }
 }
 
-/// `answerRaw` when it is a non-empty string
-fn answer_of(raw: Option<&JsonValue>) -> Option<String> {
-    as_str(raw).filter(|s| !s.is_empty()).map(str::to_owned)
+fn serper_call(key: &str, endpoint: &str, query: &str, num: usize) -> Option<JsonValue> {
+    let body = json_obj!(
+        "q" => text(query), "num" => number(num as f64), "gl" => text("us"), "hl" => text("en")
+    );
+    keyed_post(key, endpoint, &body, vec![("X-API-KEY", key.to_owned())])
 }
 
 fn serper_web(key: &str, query: &str, max: usize) -> Option<Web> {
-    if key.is_empty() {
-        return None;
-    }
-    let body = object(vec![
-        ("q", text(query)),
-        ("num", number(max as f64)),
-        ("gl", text("us")),
-        ("hl", text("en")),
-    ]);
-    let data = keyed_json(Call::post(
-        "https://google.serper.dev/search",
-        &body,
-        vec![("X-API-KEY", key.to_owned())],
-    ))?;
-    let mut results = Vec::new();
-    for item in list(prop(&data, "organic")) {
-        let Some(link) = http_url(prop(item, "link")) else {
-            continue;
-        };
-        results.push(hit(
-            js_string_or_empty(prop(item, "title")),
-            link,
-            js_string_or_empty(prop(item, "snippet")),
-        ));
-        if results.len() >= max {
-            break;
-        }
-    }
+    let data = serper_call(key, "https://google.serper.dev/search", query, max)?;
     let answer_box = prop(&data, "answerBox");
     let raw = first_truthy(&[
         field(answer_box, "answer"),
         field(answer_box, "snippet"),
         field(prop(&data, "knowledgeGraph"), "description"),
     ]);
-    let answer = answer_of(raw);
-    let mut web = Web::found(results, "serper")?;
-    web.answer = answer;
-    Some(web)
+    Web::with_answer(
+        simple_hits(list(prop(&data, "organic")), max, "link", "snippet"),
+        "serper",
+        raw,
+    )
 }
 
 fn serply_headers(key: &str) -> Vec<(&'static str, String)> {
@@ -377,204 +427,111 @@ fn searchapi_headers(key: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// `${base}?${new URLSearchParams(pairs)}`
 fn with_query(base: &str, pairs: &[(&str, &str)]) -> String {
     let mut url = reqwest::Url::parse(base).expect("a literal address");
-    {
-        let mut query = url.query_pairs_mut();
-        for (name, value) in pairs {
-            query.append_pair(name, value);
-        }
-    }
+    url.query_pairs_mut().extend_pairs(pairs.iter().copied());
     url.into()
 }
 
 fn serply_web(key: &str, query: &str, max: usize) -> Option<Web> {
-    if key.is_empty() {
-        return None;
-    }
     let url = with_query(
         "https://api.serply.io/v1/search",
         &[("q", query), ("num", &max.to_string())],
     );
-    let data = keyed_json(Call::get(url, serply_headers(key)))?;
-    let mut results = Vec::new();
-    for item in list(prop(&data, "results")) {
-        let Some(link) = http_url(prop(item, "link")) else {
-            continue;
-        };
-        results.push(hit(
-            js_string_or_empty(prop(item, "title")),
-            link,
-            js_string_or_empty(prop(item, "description")),
-        ));
-        if results.len() >= max {
-            break;
-        }
-    }
-    Web::found(results, "serply")
+    let data = keyed_get(key, url, serply_headers(key))?;
+    Web::found(
+        simple_hits(list(prop(&data, "results")), max, "link", "description"),
+        "serply",
+    )
 }
 
-/// Google no longer honors a result count, so one call returns one page (up to
-/// 10 organic rows) and the limit is applied locally
 fn searchapi_web(key: &str, query: &str, max: usize) -> Option<Web> {
-    if key.is_empty() {
-        return None;
-    }
     let url = with_query(
         "https://www.searchapi.io/api/v1/search",
         &[("engine", "google"), ("q", query)],
     );
-    let data = keyed_json(Call::get(url, searchapi_headers(key)))?;
-    let mut results = Vec::new();
-    for item in list(prop(&data, "organic_results")) {
-        let Some(link) = http_url(prop(item, "link")) else {
-            continue;
-        };
-        results.push(hit(
-            js_string_or_empty(prop(item, "title")),
-            link,
-            js_string_or_empty(prop(item, "snippet")),
-        ));
-        if results.len() >= max {
-            break;
-        }
-    }
-    Web::found(results, "searchapi")
+    let data = keyed_get(key, url, searchapi_headers(key))?;
+    Web::found(
+        simple_hits(list(prop(&data, "organic_results")), max, "link", "snippet"),
+        "searchapi",
+    )
 }
 
 fn tavily_web(key: &str, query: &str, max: usize) -> Option<Web> {
-    if key.is_empty() {
-        return None;
-    }
-    let body = object(vec![
-        ("api_key", text(key)),
-        ("query", text(query)),
-        ("max_results", number(max as f64)),
-        ("include_answer", JsonValue::Bool(true)),
-    ]);
-    let data = keyed_json(Call::post(
-        "https://api.tavily.com/search",
-        &body,
-        Vec::new(),
-    ))?;
-    let mut results = Vec::new();
-    for item in list(prop(&data, "results")) {
-        let Some(url) = http_url(prop(item, "url")) else {
-            continue;
-        };
-        results.push(hit(
-            js_string_or_empty(prop(item, "title")),
-            url,
-            js_string_or_empty(prop(item, "content")),
-        ));
-        if results.len() >= max {
-            break;
-        }
-    }
-    let answer = answer_of(prop(&data, "answer"));
-    let mut web = Web::found(results, "tavily")?;
-    web.answer = answer;
-    Some(web)
+    let body = json_obj!(
+        "api_key" => text(key),
+        "query" => text(query),
+        "max_results" => number(max as f64),
+        "include_answer" => JsonValue::Bool(true)
+    );
+    let data = keyed_post(key, "https://api.tavily.com/search", &body, Vec::new())?;
+    Web::with_answer(
+        simple_hits(list(prop(&data, "results")), max, "url", "content"),
+        "tavily",
+        prop(&data, "answer"),
+    )
 }
 
-/// Parallel's API and free Search MCP return source excerpts, not a
-/// synthesized answer. Without a key the anonymous MCP runs, so an
-/// unconfigured install still gets real results before the DuckDuckGo scrape.
 fn parallel_web(key: &str, query: &str, max: usize) -> Option<Web> {
     let key = trim(key);
     let data = if key.is_empty() {
         parallel_mcp::search(query)?
     } else {
-        let body = object(vec![
-            ("search_queries", JsonValue::Array(vec![text(query)])),
-            ("mode", text("fast")),
-        ]);
+        let body = json_obj!(
+            "search_queries" => JsonValue::Array(vec![text(query)]),
+            "mode" => text("fast")
+        );
         keyed_json(Call::post(
             "https://api.parallel.ai/v1/search",
             &body,
             vec![("x-api-key", key.to_owned())],
         ))?
     };
-    let mut results = Vec::new();
-    for item in list(prop(&data, "results")) {
-        // v1 search has no result-count parameter, so the limit is applied here
-        if results.len() >= max {
-            break;
-        }
-        let Some(url) = http_url(prop(item, "url")) else {
-            continue;
-        };
-        let title = as_str(prop(item, "title"))
-            .filter(|title| !title.is_empty())
-            .unwrap_or(url);
+    let results = collect_hits(list(prop(&data, "results")), max, "url", |item, url| {
         let snippet = list(prop(item, "excerpts"))
             .iter()
-            .filter_map(|excerpt| as_str(Some(excerpt)))
+            .filter_map(|e| as_str(Some(e)))
             .collect::<Vec<_>>()
             .join("\n");
-        results.push(hit(title.to_owned(), url, snippet));
-    }
+        (nonempty_str_or(prop(item, "title"), url), snippet)
+    });
     Web::found(results, "parallel")
 }
 
-/// Exa's AI search: results carry the page contents asked for, so a capped
-/// text pass serves as the snippet
 fn exa_web(key: &str, query: &str, max: usize) -> Option<Web> {
-    if key.is_empty() {
-        return None;
-    }
-    let body = object(vec![
-        ("query", text(query)),
-        ("numResults", number(max as f64)),
-        (
-            "contents",
-            object(vec![(
-                "text",
-                object(vec![("maxCharacters", number(500.0))]),
-            )]),
-        ),
-    ]);
-    let data = keyed_json(Call::post(
+    let body = json_obj!(
+        "query" => text(query),
+        "numResults" => number(max as f64),
+        "contents" => json_obj!("text" => json_obj!("maxCharacters" => number(500.0)))
+    );
+    let data = keyed_post(
+        key,
         "https://api.exa.ai/search",
         &body,
         vec![("x-api-key", key.to_owned())],
-    ))?;
-    let mut results = Vec::new();
-    for item in list(prop(&data, "results")) {
-        if results.len() >= max {
-            break;
-        }
-        let url = as_str(prop(item, "url")).unwrap_or_default();
-        if !is_http(url) {
-            continue;
-        }
+    )?;
+    let results = collect_hits(list(prop(&data, "results")), max, "url", |item, url| {
         let snippet = match (as_str(prop(item, "text")), as_str(prop(item, "summary"))) {
-            (Some(text), _) if !text.is_empty() => text,
-            (_, Some(summary)) => summary,
+            (Some(t), _) if !t.is_empty() => t,
+            (_, Some(s)) => s,
             _ => "",
         };
-        let title = match prop(item, "title") {
-            None | Some(JsonValue::Null) => url.to_owned(),
-            Some(title) => js_string(title),
-        };
-        results.push(hit(title, url, snippet.to_owned()));
-    }
+        (
+            str_or_else(prop(item, "title"), || url.to_owned()),
+            snippet.to_owned(),
+        )
+    });
     Web::found(results, "exa")
 }
 
-/// Firecrawl's /v2/search groups results by source; the web list is the
-/// snippet-bearing one (news serves as the fallback)
 fn firecrawl_web(key: &str, query: &str, max: usize) -> Option<Web> {
-    if key.is_empty() {
-        return None;
-    }
-    let body = object(vec![("query", text(query)), ("limit", number(max as f64))]);
-    let data = keyed_json(Call::post(
+    let body = json_obj!("query" => text(query), "limit" => number(max as f64));
+    let data = keyed_post(
+        key,
         "https://api.firecrawl.dev/v2/search",
         &body,
         vec![("Authorization", format!("Bearer {key}"))],
-    ))?;
+    )?;
     let data = prop(&data, "data");
     // an empty web list must fall through to news, not read as "no results"
     let web = list(field(data, "web"));
@@ -583,67 +540,35 @@ fn firecrawl_web(key: &str, query: &str, max: usize) -> Option<Web> {
     } else {
         web
     };
-    let mut results = Vec::new();
-    for item in raw {
-        if results.len() >= max {
-            break;
-        }
-        let url = as_str(prop(item, "url")).unwrap_or_default();
-        if !is_http(url) {
-            continue;
-        }
-        let title = match prop(item, "title") {
-            None | Some(JsonValue::Null) => url.to_owned(),
-            Some(title) => js_string(title),
-        };
+    let results = collect_hits(raw, max, "url", |item, url| {
         let snippet = js_string_or_empty(nullish(prop(item, "description"), prop(item, "snippet")));
-        results.push(hit(title, url, snippet));
-    }
+        (str_or_else(prop(item, "title"), || url.to_owned()), snippet)
+    });
     Web::found(results, "firecrawl")
 }
 
-/// Keenable's search API: with a key /v1/search, without one the free
-/// /v1/search/public (rate-limited per IP). The keyless call runs only when
-/// Keenable is the selected provider.
 fn keenable_web(key: &str, query: &str, max: usize, keyless: bool) -> Option<Web> {
     let key = trim(key);
     if key.is_empty() && !keyless {
         return None;
     }
     let mut headers = vec![("X-Keenable-Title", PRODUCT_NAME.to_owned())];
-    if !key.is_empty() {
-        headers.push(("X-API-Key", key.to_owned()));
-    }
     let url = if key.is_empty() {
         "https://api.keenable.ai/v1/search/public"
     } else {
+        headers.push(("X-API-Key", key.to_owned()));
         "https://api.keenable.ai/v1/search"
     };
-    let body = object(vec![
-        ("query", text(query)),
-        ("max_results", number(max as f64)),
-    ]);
+    let body = json_obj!("query" => text(query), "max_results" => number(max as f64));
     let data = keyed_json(Call::post(url, &body, headers))?;
-    let mut results = Vec::new();
-    for item in list(prop(&data, "results")) {
-        if results.len() >= max {
-            break;
-        }
-        let url = as_str(prop(item, "url")).unwrap_or_default();
-        if !is_http(url) {
-            continue;
-        }
+    let results = collect_hits(list(prop(&data, "results")), max, "url", |item, url| {
         let raw = first_truthy(&[prop(item, "snippet"), prop(item, "description")]);
         let snippet = trim(&js_string_or_empty(raw)).to_owned();
-        let title = as_str(prop(item, "title"))
-            .filter(|title| !title.is_empty())
-            .unwrap_or(url);
-        results.push(hit(
-            title.to_owned(),
-            url,
+        (
+            nonempty_str_or(prop(item, "title"), url),
             slice_utf16(&snippet, 0.0, Some(KEENABLE_SNIPPET_CHARS)),
-        ));
-    }
+        )
+    });
     Web::found(results, "keenable")
 }
 
@@ -658,15 +583,29 @@ fn normalize_args(query: &str, max_results: f64, fallback: f64) -> (String, usiz
     (slice_utf16(query, 0.0, Some(500.0)), max as usize)
 }
 
+fn prefer_order<'a>(prefer: &'a str, backends: &[&'static str], only_known: bool) -> Vec<&'a str> {
+    let mut order: Vec<&'a str> = backends
+        .iter()
+        .copied()
+        .filter(|id| *id != prefer)
+        .collect();
+    if !only_known || backends.contains(&prefer) {
+        order.insert(0, prefer);
+    }
+    order
+}
+fn duck_error(key: &str, error: &str) -> JsonValue {
+    json_obj!(
+        key => JsonValue::Array(Vec::new()),
+        "method" => text("error"),
+        "error" => text(format!("duckduckgo: {error}"))
+    )
+}
+
 /// `webSearch(query, maxResults, options)`
 pub(super) fn web_search(query: &str, max_results: f64, options: &SearchOptions) -> SearchAnswer {
     let (query, max) = normalize_args(query, max_results, 6.0);
-    let order = std::iter::once(options.prefer).chain(
-        SEARCH_BACKENDS
-            .into_iter()
-            .filter(|id| *id != options.prefer),
-    );
-    for id in order {
+    for id in prefer_order(options.prefer, &SEARCH_BACKENDS, false) {
         let found = match id {
             "serper" => serper_web(&options.serper_key, &query, max),
             "serply" => serply_web(&options.serply_key, &query, max),
@@ -687,16 +626,11 @@ pub(super) fn web_search(query: &str, max_results: f64, options: &SearchOptions)
         }
     }
     Ok(match duck_web(&query, max) {
-        Ok(results) => object(vec![
-            ("results", JsonValue::Array(results)),
-            ("method", text("duckduckgo")),
-        ]),
+        Ok(results) => {
+            json_obj!("results" => JsonValue::Array(results), "method" => text("duckduckgo"))
+        }
         // an unreachable backend must not read as an empty result set
-        Err(error) => object(vec![
-            ("results", JsonValue::Array(Vec::new())),
-            ("method", text("error")),
-            ("error", text(format!("duckduckgo: {error}"))),
-        ]),
+        Err(error) => duck_error("results", &error),
     })
 }
 
@@ -712,125 +646,65 @@ fn found_images(images: Vec<JsonValue>, method: &'static str) -> Option<Images> 
 }
 
 fn serper_images(key: &str, query: &str, max: usize) -> Option<Images> {
-    if key.is_empty() {
-        return None;
-    }
-    let body = object(vec![
-        ("q", text(query)),
-        ("num", number(max.min(10) as f64)),
-        ("gl", text("us")),
-        ("hl", text("en")),
-    ]);
-    let data = keyed_json(Call::post(
-        "https://google.serper.dev/images",
-        &body,
-        vec![("X-API-KEY", key.to_owned())],
-    ))?;
-    let mut images = Vec::new();
-    for img in list(prop(&data, "images")) {
-        let image_url = js_string_or_empty(nullish(prop(img, "imageUrl"), prop(img, "original")));
-        if image_url.is_empty() || is_copyright_host(&image_url) {
-            continue;
-        }
-        let source = match prop(img, "source") {
-            None | Some(JsonValue::Null) => safe_host(prop(img, "link")),
-            Some(source) => js_string(source),
-        };
-        images.push(image_entry(
+    let data = serper_call(key, "https://google.serper.dev/images", query, max.min(10))?;
+    let images = collect_images(list(prop(&data, "images")), max, false, |img| {
+        (
             js_string_or_empty(prop(img, "title")),
-            image_url,
+            js_string_or_empty(nullish(prop(img, "imageUrl"), prop(img, "original"))),
             js_string_or_empty(prop(img, "link")),
-            source,
+            str_or_else(prop(img, "source"), || safe_host(prop(img, "link"))),
             (
                 number_of(prop(img, "imageWidth")),
                 number_of(prop(img, "imageHeight")),
             ),
-        ));
-        if images.len() >= max {
-            break;
-        }
-    }
+        )
+    });
     found_images(images, "serper")
 }
 
-/// Serply returns a fixed page of 20 images, so the limit is applied locally
 fn serply_images(key: &str, query: &str, max: usize) -> Option<Images> {
-    if key.is_empty() {
-        return None;
-    }
     let url = with_query("https://api.serply.io/v1/image", &[("q", query)]);
-    let data = keyed_json(Call::get(url, serply_headers(key)))?;
-    let mut images = Vec::new();
-    for result in list(prop(&data, "image_results")) {
-        let original = prop(result, "original_image");
-        let thumb = prop(result, "image");
-        let link = prop(result, "link");
-        let image_url = js_string_or_empty(nullish(field(original, "src"), field(thumb, "src")));
-        if !is_http(&image_url) || is_copyright_host(&image_url) {
-            continue;
-        }
-        let source = match field(link, "domain") {
-            None | Some(JsonValue::Null) => safe_host(field(link, "href")),
-            Some(domain) => js_string(domain),
+    let data = keyed_get(key, url, serply_headers(key))?;
+    let images = collect_images(list(prop(&data, "image_results")), max, true, |result| {
+        let (original, thumb, link) = (
+            prop(result, "original_image"),
+            prop(result, "image"),
+            prop(result, "link"),
+        );
+        let pos = |k| {
+            let v = js_number(field(original, k));
+            (v.is_finite() && v > 0.0).then_some(v)
         };
-        // dimensions arrive as strings ("330")
-        let width = js_number(field(original, "width"));
-        let height = js_number(field(original, "height"));
-        images.push(image_entry(
+        (
             js_string_or_empty(nullish(field(link, "title"), field(thumb, "alt"))),
-            image_url,
+            js_string_or_empty(nullish(field(original, "src"), field(thumb, "src"))),
             js_string_or_empty(field(link, "href")),
-            source,
-            (
-                (width.is_finite() && width > 0.0).then_some(width),
-                (height.is_finite() && height > 0.0).then_some(height),
-            ),
-        ));
-        if images.len() >= max {
-            break;
-        }
-    }
+            str_or_else(field(link, "domain"), || safe_host(field(link, "href"))),
+            (pos("width"), pos("height")),
+        )
+    });
     found_images(images, "serply")
 }
 
-/// SearchApi returns a fixed page of Google Images results, so the limit is
-/// applied locally
 fn searchapi_images(key: &str, query: &str, max: usize) -> Option<Images> {
-    if key.is_empty() {
-        return None;
-    }
     let url = with_query(
         "https://www.searchapi.io/api/v1/search",
         &[("engine", "google_images"), ("q", query)],
     );
-    let data = keyed_json(Call::get(url, searchapi_headers(key)))?;
-    let mut images = Vec::new();
-    for result in list(prop(&data, "images")) {
-        let original = prop(result, "original");
-        let source = prop(result, "source");
-        let image_url =
-            js_string_or_empty(nullish(field(original, "link"), prop(result, "thumbnail")));
-        if !is_http(&image_url) || is_copyright_host(&image_url) {
-            continue;
-        }
-        let name = match field(source, "name") {
-            None | Some(JsonValue::Null) => safe_host(field(source, "link")),
-            Some(name) => js_string(name),
-        };
-        images.push(image_entry(
+    let data = keyed_get(key, url, searchapi_headers(key))?;
+    let images = collect_images(list(prop(&data, "images")), max, true, |result| {
+        let (original, source) = (prop(result, "original"), prop(result, "source"));
+        (
             js_string_or_empty(prop(result, "title")),
-            image_url,
+            js_string_or_empty(nullish(field(original, "link"), prop(result, "thumbnail"))),
             js_string_or_empty(field(source, "link")),
-            name,
+            str_or_else(field(source, "name"), || safe_host(field(source, "link"))),
             (
                 positive_number(field(original, "width")),
                 positive_number(field(original, "height")),
             ),
-        ));
-        if images.len() >= max {
-            break;
-        }
-    }
+        )
+    });
     found_images(images, "searchapi")
 }
 
@@ -839,14 +713,7 @@ pub(super) fn image_search(query: &str, max_results: f64, options: &SearchOption
     let (query, max) = normalize_args(query, max_results, 8.0);
     // Tavily and Parallel have no image endpoint; Serper, Serply and SearchApi
     // are the keyed image backends. The preferred one goes first.
-    let mut order: Vec<&str> = ["serper", "serply", "searchapi"]
-        .into_iter()
-        .filter(|id| *id != options.prefer)
-        .collect();
-    if ["serper", "serply", "searchapi"].contains(&options.prefer) {
-        order.insert(0, options.prefer);
-    }
-    for id in order {
+    for id in prefer_order(options.prefer, &["serper", "serply", "searchapi"], true) {
         let found = match id {
             "serper" => serper_images(&options.serper_key, &query, max),
             "serply" => serply_images(&options.serply_key, &query, max),
@@ -863,19 +730,12 @@ pub(super) fn image_search(query: &str, max_results: f64, options: &SearchOption
     Ok(match duck_images(&query, max) {
         Ok(images) => images_answer(filter_usable_images(&images), "duckduckgo"),
         // an unreachable backend must not read as an empty gallery
-        Err(error) => object(vec![
-            ("images", JsonValue::Array(Vec::new())),
-            ("method", text("error")),
-            ("error", text(format!("duckduckgo: {error}"))),
-        ]),
+        Err(error) => duck_error("images", &error),
     })
 }
 
 fn images_answer(images: Vec<JsonValue>, method: &str) -> JsonValue {
-    object(vec![
-        ("images", JsonValue::Array(images)),
-        ("method", text(method)),
-    ])
+    json_obj!("images" => JsonValue::Array(images), "method" => text(method))
 }
 
 // ── DuckDuckGo fallback (no key / quota exhausted) ──────────────────
@@ -901,16 +761,18 @@ fn duck_reply(call: Call) -> Result<Reply, String> {
 /// `stripTags(s)`
 fn strip_tags(s: &str) -> String {
     let bare = js_regex!(r"<[^>]+>", "g").replace_all(s, |_| String::new());
-    trim(
-        &bare
-            .replace("&quot;", "\"")
-            .replace("&#x27;", "'")
-            .replace("&#39;", "'")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&amp;", "&"),
-    )
-    .to_owned()
+    const ENTITIES: [(&str, &str); 6] = [
+        ("&quot;", "\""),
+        ("&#x27;", "'"),
+        ("&#39;", "'"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&amp;", "&"),
+    ];
+    let decoded = ENTITIES
+        .into_iter()
+        .fold(bare, |acc, (a, b)| acc.replace(a, b));
+    trim(&decoded).to_owned()
 }
 
 /// `decodeDuckUrl(href)`: result links are often /l/?uddg=<encoded>
@@ -980,27 +842,23 @@ fn duck_images(query: &str, max: usize) -> Result<Vec<JsonValue>, String> {
     ))?
     .json()
     .ok_or_else(|| "SyntaxError: Unexpected end of JSON input".to_owned())?;
-    let mut out = Vec::new();
-    for img in list(prop(&data, "results")) {
-        let image_url = js_string_or_empty(prop(img, "image"));
-        if image_url.is_empty() || is_copyright_host(&image_url) {
-            continue;
-        }
-        out.push(image_entry(
-            js_string_or_empty(prop(img, "title")),
-            image_url,
-            js_string_or_empty(prop(img, "url")),
-            safe_host(prop(img, "url")),
+    Ok(collect_images(
+        list(prop(&data, "results")),
+        max,
+        false,
+        |img| {
             (
-                number_of(prop(img, "width")),
-                number_of(prop(img, "height")),
-            ),
-        ));
-        if out.len() >= max {
-            break;
-        }
-    }
-    Ok(out)
+                js_string_or_empty(prop(img, "title")),
+                js_string_or_empty(prop(img, "image")),
+                js_string_or_empty(prop(img, "url")),
+                safe_host(prop(img, "url")),
+                (
+                    number_of(prop(img, "width")),
+                    number_of(prop(img, "height")),
+                ),
+            )
+        },
+    ))
 }
 
 #[cfg(test)]

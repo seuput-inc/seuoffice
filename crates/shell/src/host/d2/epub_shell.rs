@@ -84,40 +84,10 @@ impl EpubShell for Shell {
         });
     }
 
-    fn file_saved_owned(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        effects: &shell_contract::hosts::OwnedEffectsHost,
-        path: &str,
-        done: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<String>, String>)>,
-    ) {
-        crate::host::d1::shells::file_saved_many_owned_extra(
-            origin.clone(),
-            destination.clone(),
-            participants.to_vec(),
-            cancel.clone(),
-            pending.clone(),
-            additional.to_vec(),
-            effects.clone(),
-            std::path::PathBuf::from(path),
-            false,
-            Box::new(move |result| {
-                done(result.and_then(|saved| {
-                    let path = saved
-                        .path
-                        .to_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| "The saved path is not valid Unicode".to_owned())?;
-                    Ok(saved.map_path(|_| path))
-                }));
-            }),
-        );
-    }
+    crate::host::d1::shells::delegate_shell_methods!(
+        file_saved_owned_utf8 false,
+        "The saved path is not valid Unicode"
+    );
 
     fn file_saved_existing_document(
         &self,
@@ -137,16 +107,7 @@ impl EpubShell for Shell {
             additional,
             effects,
             false,
-            Box::new(move |result| {
-                done(result.and_then(|saved| {
-                    let path = saved
-                        .path
-                        .to_str()
-                        .ok_or("The saved path is not valid Unicode")?
-                        .to_owned();
-                    Ok(saved.map_path(|_| path))
-                }));
-            }),
+            crate::host::d1::shells::map_saved_utf8("The saved path is not valid Unicode", done),
         );
     }
 
@@ -155,9 +116,7 @@ impl EpubShell for Shell {
     }
 
     fn random_token(&self) -> String {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).expect("operating system random source failed");
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        crate::host::d1::shells::random_hex_token()
     }
 
     fn now(&self) -> f64 {
