@@ -1,23 +1,7 @@
 import type { en } from './en'
 
 export const ko = {
-  loading: '불러오는 중…',
-  loadFailed: '파일을 열 수 없습니다',
-  untitled: '제목 없음',
-  saveFailed: '저장 실패: {error}',
-  saveFailedStatus: '저장 실패',
-  saving: '저장 중…',
-  savedOk: '저장됨',
-  unsaved: '저장 안 됨',
-  autoSave: '자동 저장',
-  autoSaveTip: '30초마다, 그리고 다른 창으로 넘어갈 때 저장합니다',
-  zoomIn: '확대',
-  zoomOut: '축소',
-  undo: '실행 취소',
-  redo: '다시 실행',
   save: '저장 (⌘S)',
-  saveAs: '다른 이름으로 저장…',
-  cancel: '취소',
   appName: '마인드맵',
   tbAddChild: '하위 토픽',
   tbAddSibling: '형제 토픽',
