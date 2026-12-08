@@ -41,7 +41,6 @@ export const ko = {
   appNew: '새로 만들기',
   appReady: '준비',
   appParagraph: '단락',
-  appCharacter: '문자',
   // File / save status
   appUntitledDocx: '제목 없는 문서.docx',
   appOpenedFile: '{name}을(를) 열었습니다',
@@ -52,8 +51,6 @@ export const ko = {
   appDocLargeSpellOff:
     '큰 문서({blocks}개 단락): 입력 시 맞춤법 검사가 꺼져 있습니다. 검토 › 맞춤법에서 켤 수 있습니다',
   appFontsMissing: '문서 글꼴이 설치되어 있지 않습니다: {names} (대체 글꼴로 표시)',
-  appVerticalTextNotice:
-    '세로쓰기 텍스트가 포함된 문서입니다(현재 가로쓰기로 표시되며 저장에는 영향이 없습니다)',
   appNewDocCreated: '빈 문서를 만들었습니다. 왼쪽 AI 창에서 생성할 내용을 바로 입력할 수 있습니다',
   appNewFailed: '새로 만들기 실패: {error}',
   appSaveFailed: '저장 실패: {error}',
@@ -104,7 +101,6 @@ export const ko = {
   appPrintRangeCustom: '사용자 지정 범위',
   appPrintRangeHint: '예: 1,3,5-8',
   appPrintPageCount: '총 {n}페이지',
-  appPrintNoPages: '인쇄할 페이지가 없습니다',
   appPrintRendering: '미리 보기 생성 중…',
   appPrintFailed: '인쇄 실패: {error}',
   appPrintPrevPage: '이전 페이지',
@@ -148,7 +144,6 @@ export const ko = {
   appCommentBtn: '메모',
   appAttachImage: '그림 삽입',
   appUnknownAuthor: '(작성자 알 수 없음)',
-  appResolved: '해결됨',
   appResolvedComments: '해결된 메모 ({n})',
   appEditComment: '메모 편집',
   appDeleteComment: '메모 삭제',
@@ -248,13 +243,11 @@ export const ko = {
     '이 문서를 해독할 수 없습니다. 지원되지 않는 암호화 방식(예: WPS 계정 암호화)일 수 있습니다. 원본 앱에서 암호화를 해제한 후 다시 시도하세요.',
   appEncConfirmLabel: '암호 확인',
   appEncMismatch: '암호가 일치하지 않습니다',
-  appRecentDocs: '최근에 사용한 문서',
   // View
   appSplitPaneLabel: '분할 창(읽기 전용 미리 보기, 독립 스크롤 가능)',
   appRemoveSplit: '분할 제거',
   appExitReadMode: '읽기 모드 끝내기 (Esc)',
   appExpandAiPanel: 'AI 편집 패널 펼치기',
-  appAiRail: 'AI',
   // Status bar / word count
   appPageOf: '{current}/{total} 페이지',
   appWordCountTitle: '단어 개수',
@@ -335,8 +328,6 @@ export const ko = {
   appTabBar: '세로 막대',
   appTabClear: '지우기',
   // AI settings
-  appAiSettings: 'AI 설정',
-  appModel: '모델',
   // Context menu
   appCut: '잘라내기',
   appCopy: '복사',
@@ -375,15 +366,6 @@ export const ko = {
   appEasyWords: '쉬운 말로 풀기',
   appEasyWordsPrompt:
     '고른 글을 쉬운 글이 필요한 사람(어린이, 어르신, 한국어를 배우는 사람)도 알 수 있게 한국어로 풀어 설명해 주세요. 날마다 쓰는 쉬운 낱말과 짧은 문장으로 쓰고, 사실·숫자·조건은 하나도 빼지 마세요. 문서는 고치지 마세요: "{text}"',
-  redactMenuLabel: '선택한 부분을 AI에서 숨기기',
-  redactDialogDesc:
-    '문서는 그대로 두고 AI에게는 아래 자리표시자만 보냅니다. 이름을 붙이면 AI가 무엇을 뜻하는지 알 수 있습니다.',
-  redactDialogScope:
-    '이 앱의 AI에만 적용됩니다. CLI, MCP 도구, 창 없는 내보내기는 파일을 직접 읽으므로 이 단어들은 여전히 보입니다.',
-  redactDialogPlaceholder: '자리표시자 이름, 예: 고객 전화',
-  redactCancel: '취소',
-  redactInsert: '숨기기',
-  redactShowLabel: '선택 영역을 AI에 다시 표시',
   appLangEnglish: '영어',
   appLangSimplifiedChinese: '중국어 간체',
   appLangJapanese: '일본어',
@@ -429,7 +411,6 @@ export const ko = {
   appSendToBack: '맨 뒤로 보내기',
   // Font dialog
   appFontDialogTitle: '글꼴',
-  appFontFamilyLabel: '한글 글꼴 / 영어 글꼴',
   appFontStyleLabel: '글꼴 스타일',
   appFontSizeLabel: '크기',
   appFontRegular: '보통',
@@ -476,7 +457,6 @@ export const ko = {
   appLineValue: '값',
   appIndentLeft: '왼쪽 들여쓰기',
   appIndentRight: '오른쪽 들여쓰기',
-  appIndentFirstLine: '첫 줄 들여쓰기',
   appSpaceBefore: '단락 앞 간격',
   appSpaceAfter: '단락 뒤 간격',
   appParaTabIndents: '들여쓰기 및 간격',
@@ -558,12 +538,6 @@ export const ko = {
     '미리 보기 그대로 페이지 단위로 내보냅니다. 머리글/바닥글과 페이지 번호가 화면과 일치합니다',
   // Styles pane
   appStylesTitle: '스타일',
-  appParagraphStyles: '단락 스타일',
-  appCharacterStyles: '문자 스타일',
-  appApplyStyle: '{name} 스타일 적용',
-  appUpdateStyleTip: '현재 선택 영역의 서식으로 이 스타일을 업데이트합니다(styles.xml에 기록)',
-  appNewStyleFromSelection: '선택 영역에서 새 스타일 만들기',
-  appStyleNamePlaceholder: '스타일 이름',
   appOdtEncrypted:
     '"{name}" 파일에는 암호가 걸려 있어 열 수 없습니다. 암호를 건 프로그램(예: 한컴오피스)에서 암호를 푼 뒤 다시 열어 주세요.',
   appSavingAsFormat: '{format} 형식으로 저장하는 중…',
@@ -623,7 +597,6 @@ export const ko = {
   appExportHwpCanceled: '한글 문서 내보내기를 취소했습니다',
   appExportHwpReadback: '이 문서는 .hwp로 정확히 쓰지 못했습니다. .hwpx로 저장해 보세요.',
   appReviewPaneTitle: '변경 내용',
-  appReviewPaneCount: '변경 {n}개',
   appReviewPaneHidden: '필터로 숨겨진 항목 {n}개',
   appReviewPaneEmpty: '변경 내용 없음',
   appReviewSumInsertions: '삽입',
