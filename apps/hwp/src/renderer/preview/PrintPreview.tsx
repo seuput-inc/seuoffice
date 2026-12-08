@@ -43,7 +43,7 @@ let rememberedZoom: ZoomMode = 'fit-page'
 let rememberedMargins = false
 
 interface Props {
-  bridge: Pick<AgentBridge, 'previewPage'>
+  bridge: Pick<AgentBridge, 'previewPage'> & Partial<Pick<AgentBridge, 'previewPages'>>
   /** 0-based page the cursor was on; clamped once the document's count is known. */
   initialPage: number
   /** A File > Print / Ctrl+P that arrived while the preview was open. */
@@ -93,44 +93,118 @@ export function PrintPreview({
   const printingRef = useRef(false)
   const handledSignal = useRef(printSignal)
 
-  const loadPage = useCallback(
-    async (target: number): Promise<void> => {
-      if (cacheRef.current.has(target) || loadingRef.current.has(target) || staleRef.current) return
-      loadingRef.current.add(target)
+  const loadPages = useCallback(
+    async (requested: readonly number[]): Promise<void> => {
+      if (staleRef.current) return
+      const targets: number[] = []
+      const seen = new Set<number>()
+      for (const target of requested) {
+        if (seen.has(target)) continue
+        seen.add(target)
+        if (cacheRef.current.has(target) || loadingRef.current.has(target)) continue
+        targets.push(target)
+      }
+      if (targets.length === 0) return
+
+      for (const target of targets) loadingRef.current.add(target)
       setLoading(new Set(loadingRef.current))
-      try {
-        const result = await bridge.previewPage(target)
-        if (!mountedRef.current) return
-        if (pageCountRef.current === null) {
-          pageCountRef.current = result.pageCount
-          setPageCount(result.pageCount)
-        } else if (pageCountRef.current !== result.pageCount) {
-          // An edit moved the pages under the preview. Do not mix old and new pages.
-          staleRef.current = true
-          setStale(true)
-          return
+
+      if (bridge.previewPages && targets.length > 1) {
+        let remaining = targets
+        try {
+          while (remaining.length > 0 && mountedRef.current && !staleRef.current) {
+            const batch = await bridge.previewPages(remaining)
+            if (!mountedRef.current) return
+            if (pageCountRef.current === null) {
+              pageCountRef.current = batch.pageCount
+              setPageCount(batch.pageCount)
+            } else if (pageCountRef.current !== batch.pageCount) {
+              // An edit moved the pages under the preview. Do not mix old and new pages.
+              staleRef.current = true
+              setStale(true)
+              return
+            }
+            const handled = new Set<number>()
+            let errorsChanged = false
+            for (const item of batch.pages) {
+              handled.add(item.page)
+              loadingRef.current.delete(item.page)
+              const url = URL.createObjectURL(new Blob([item.svg], { type: 'image/svg+xml' }))
+              cacheRef.current.set(item.page, {
+                url,
+                width: item.width,
+                height: item.height,
+                margins: item.margins,
+              })
+              if (errorsRef.current.delete(item.page)) errorsChanged = true
+            }
+            for (const bad of batch.invalid) {
+              handled.add(bad)
+              loadingRef.current.delete(bad)
+              if (!errorsRef.current.has(bad)) {
+                errorsRef.current.add(bad)
+                errorsChanged = true
+              }
+            }
+            if (errorsChanged) setErrors(new Set(errorsRef.current))
+            if (batch.pages.length > 0) setRevision((value) => value + 1)
+            setLoading(new Set(loadingRef.current))
+            if (handled.size === 0) break
+            remaining = remaining.filter((page) => !handled.has(page))
+          }
+        } catch {
+          if (mountedRef.current) {
+            for (const target of remaining) errorsRef.current.add(target)
+            setErrors(new Set(errorsRef.current))
+          }
+        } finally {
+          for (const target of targets) loadingRef.current.delete(target)
+          if (mountedRef.current) setLoading(new Set(loadingRef.current))
         }
-        const url = URL.createObjectURL(new Blob([result.svg], { type: 'image/svg+xml' }))
-        cacheRef.current.set(target, {
-          url,
-          width: result.width,
-          height: result.height,
-          margins: result.margins,
-        })
-        errorsRef.current.delete(target)
-        setErrors(new Set(errorsRef.current))
-        setRevision((value) => value + 1)
-      } catch {
-        if (!mountedRef.current) return
-        errorsRef.current.add(target)
-        setErrors(new Set(errorsRef.current))
-      } finally {
-        loadingRef.current.delete(target)
-        if (mountedRef.current) setLoading(new Set(loadingRef.current))
+        return
+      }
+
+      // Single-page or legacy bridge fallback
+      for (const target of targets) {
+        if (!mountedRef.current || staleRef.current) {
+          loadingRef.current.delete(target)
+          continue
+        }
+        try {
+          const result = await bridge.previewPage(target)
+          if (!mountedRef.current) return
+          if (pageCountRef.current === null) {
+            pageCountRef.current = result.pageCount
+            setPageCount(result.pageCount)
+          } else if (pageCountRef.current !== result.pageCount) {
+            // An edit moved the pages under the preview. Do not mix old and new pages.
+            staleRef.current = true
+            setStale(true)
+            return
+          }
+          const url = URL.createObjectURL(new Blob([result.svg], { type: 'image/svg+xml' }))
+          cacheRef.current.set(target, {
+            url,
+            width: result.width,
+            height: result.height,
+            margins: result.margins,
+          })
+          if (errorsRef.current.delete(target)) setErrors(new Set(errorsRef.current))
+          setRevision((value) => value + 1)
+        } catch {
+          if (!mountedRef.current) return
+          errorsRef.current.add(target)
+          setErrors(new Set(errorsRef.current))
+        } finally {
+          loadingRef.current.delete(target)
+          if (mountedRef.current) setLoading(new Set(loadingRef.current))
+        }
       }
     },
     [bridge],
   )
+
+  const loadPage = useCallback((target: number) => loadPages([target]), [loadPages])
 
   // the first page (and its count) when the preview opens; the cache dies with the view
   useEffect(() => {
@@ -154,23 +228,29 @@ export function PrintPreview({
     [page, view, pageCount],
   )
 
-  // Draw what is on screen first, then the screens just before and after it. A big
-  // grid (5x5 and above) only prefetches the first pages of its neighbours: drawing
-  // another 25-64 pages would queue work nobody asked to see.
+  // Draw what is on screen first in a single batched pass, then the screens just before
+  // and after it. A big grid (5x5 and above) only prefetches the first pages of its
+  // neighbours: drawing another 25-64 pages would queue work nobody asked to see.
   useEffect(() => {
     if (pageCount === null || staleRef.current) return
     const visible = slots.filter((slot): slot is number => slot !== null)
     cacheRef.current.pin(visible)
-    for (const target of visible) void loadPage(target)
+    for (const target of visible) cacheRef.current.get(target)
     const perScreen = gridOf(view).cols * gridOf(view).rows
     const prefetch = perScreen > 16 ? 2 : perScreen
+    const neighbours: number[] = []
     for (const direction of [1, -1] as const) {
       const nearby = stepPage(page, view, pageCount, direction)
       for (const target of visibleSlots(nearby, view, pageCount).slice(0, prefetch)) {
-        if (target !== null) void loadPage(target)
+        if (target !== null) neighbours.push(target)
       }
     }
-  }, [page, view, pageCount, slots, loadPage])
+    void loadPages(visible).then(() => {
+      if (neighbours.length > 0 && mountedRef.current && !staleRef.current) {
+        void loadPages(neighbours)
+      }
+    })
+  }, [page, view, pageCount, slots, loadPages])
 
   useEffect(() => {
     rememberedView = view
@@ -187,7 +267,9 @@ export function PrintPreview({
     const paneEl = paneRef.current
     if (!paneEl) return
     const measure = (): void => {
-      setPane({ width: paneEl.clientWidth, height: paneEl.clientHeight })
+      const width = paneEl.clientWidth
+      const height = paneEl.clientHeight
+      setPane((prev) => (prev.width === width && prev.height === height ? prev : { width, height }))
     }
     measure()
     const observer = new ResizeObserver(measure)
@@ -201,7 +283,7 @@ export function PrintPreview({
 
   const sizes = slots
     .filter((slot): slot is number => slot !== null)
-    .map((slot) => cacheRef.current.get(slot))
+    .map((slot) => cacheRef.current.peek(slot))
     .filter((bitmap): bitmap is PageBitmap => bitmap !== undefined)
   const firstSize = sizes[0] ?? FALLBACK_SIZE
   const maxWidth = Math.max(firstSize.width, ...sizes.map((bitmap) => bitmap.width))
@@ -221,7 +303,7 @@ export function PrintPreview({
       : 1
   const scale = Math.min(MAX_ZOOM / 100, Math.max(MIN_ZOOM / 100, fitted))
   const percent = clampZoom(Math.round(scale * 100))
-  const currentBitmap = cacheRef.current.get(page)
+  const currentBitmap = cacheRef.current.peek(page)
   const statusSize = currentBitmap ?? firstSize
   const zoomText =
     zoomMode === 'fit-page'
@@ -527,7 +609,7 @@ export function PrintPreview({
                   />
                 )
               }
-              const bitmap = cacheRef.current.get(slot)
+              const bitmap = cacheRef.current.peek(slot)
               const size = bitmap ?? firstSize
               const failed = errors.has(slot)
               return (

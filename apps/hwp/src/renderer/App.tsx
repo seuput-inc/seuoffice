@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createEditor } from '@rhwp/editor'
 import type { ChromeVisibility, RhwpEditor } from '@rhwp/editor'
 import type { Params } from '@seuoffice/i18n'
@@ -17,8 +17,6 @@ import {
   whenLoaded,
   type TemplateDocument,
 } from '@seuoffice/ui'
-import { HwpAiDock } from './ai/AiDock'
-import { DocCheckPanel } from './check/DocCheckPanel'
 import { createAgentBridge } from './ai/agent-bridge'
 import { afterPrefillTaken, easyWordsRequest, type AiPrefill } from './ai/easy-words'
 import {
@@ -31,13 +29,28 @@ import {
 } from '../../studio-plugin/agent-plugin.mjs'
 import blankHwpUrl from './assets/blank.hwp?url'
 import { t as translateNow, useI18n, type StringKey } from './i18n/locale'
-import { MEMO_INSERT_EVENT, memoNoticeOf, type MemoNotice } from './MemoPanel'
-import { MemoSide, MemoToggle, memoPanelInitiallyOpen, rememberMemoPanelOpen } from './MemoSide'
+import {
+  MEMO_INSERT_EVENT,
+  MemoToggle,
+  memoNoticeOf,
+  memoPanelInitiallyOpen,
+  rememberMemoPanelOpen,
+  type MemoNotice,
+} from './memo-shell'
 import { openDocumentsDroppedOn } from './editor-drop'
-import { drawFirstPage } from './first-page-image'
 import { hwpPresentationKeyOf } from './presentation-keys'
 import { createAiHoldWiring, runPrintJob, type AiHoldWiring } from './print-flow'
-import { PrintPreview } from './preview/PrintPreview'
+
+// Defer heavy non-initial panels out of the startup bundle so the editor iframe boots first.
+const loadAiDock = () => import('./ai/AiDock').then((m) => ({ default: m.HwpAiDock }))
+const HwpAiDock = lazy(loadAiDock)
+const DocCheckPanel = lazy(() =>
+  import('./check/DocCheckPanel').then((m) => ({ default: m.DocCheckPanel })),
+)
+const MemoSide = lazy(() => import('./MemoSide').then((m) => ({ default: m.MemoSide })))
+const PrintPreview = lazy(() =>
+  import('./preview/PrintPreview').then((m) => ({ default: m.PrintPreview })),
+)
 import {
   RECOVERY_TICK_MS,
   createRecoveryCopier,
@@ -262,7 +275,10 @@ export default function App() {
   useEffect(
     () =>
       window.hwpApi.onThumbnailRequest?.(async (request) => {
-        await whenLoaded(() => (phaseRef.current === 'ready' ? true : null), request.signal)
+        const [, { drawFirstPage }] = await Promise.all([
+          whenLoaded(() => (phaseRef.current === 'ready' ? true : null), request.signal),
+          import('./first-page-image'),
+        ])
         return drawFirstPage(pluginBridge, request)
       }),
     [pluginBridge],
@@ -311,10 +327,15 @@ export default function App() {
         )
         const host = hostRef.current!
         startingEditor = true
+        // When opening a blank document, fetch its bytes in parallel with the iframe boot.
+        const blankFetch = !path ? fetch(blankHwpUrl).then((res) => res.arrayBuffer()) : null
         const opening = createEditor(host, {
           studioUrl: studioUrl(lang),
           handshakeTimeoutMs: STUDIO_HANDSHAKE_MS,
         })
+        // Warm the AI dock chunk in parallel with iframe boot when AI is enabled so it paints
+        // immediately once the document is ready, while staying unloaded when WEB_AI_OFF is true.
+        if (!WEB_AI_OFF) void loadAiDock().catch(() => {})
         // createEditor appends its iframe synchronously, before the frame runs or its ready promise settles.
         collab?.mount(host, host.lastElementChild, {
           recoveryHost: recoveryHostRef.current!,
@@ -343,7 +364,7 @@ export default function App() {
         if (!path) {
           // a new document: the blank one bundled with the app, which has no file until
           // its first save (Save As)
-          const blank = new Uint8Array(await (await fetch(blankHwpUrl)).arrayBuffer())
+          const blank = new Uint8Array(await blankFetch!)
           await editor.loadFile(blank, BLANK_NAME, { skipUnsavedGuard: true })
           if (!disposed) setPhase('ready')
           return
@@ -353,13 +374,15 @@ export default function App() {
         setDocFormat(formatRef.current)
         // an untitled copy (a skill template's, spec 5.7) is read from its temp file but
         // has no file of its own: the AI conversation and the first save treat it as new
-        const copy = (await window.hwpApi.untitledCopy?.().catch(() => null)) ?? null
+        const [copy, bytes] = await Promise.all([
+          window.hwpApi.untitledCopy?.().catch(() => null) ?? Promise.resolve(null),
+          window.hwpApi.readFile(path),
+        ])
         if (copy) {
           formatRef.current = copy.format
           setDocFormat(copy.format)
           copyNameRef.current = copy.name
         } else setFilePath(path)
-        const bytes = await window.hwpApi.readFile(path)
         await editor.loadFile(bytes, copy ? copy.name : fileNameOf(path), {
           skipUnsavedGuard: true,
         })
@@ -1241,42 +1264,48 @@ export default function App() {
         {/* the AI dock, then the memo column beside the document (as the PDF editor's notes);
             both can be out at once, and both need an open document. The preview covers both. */}
         {phase === 'ready' && !preview.open && !WEB_AI_OFF && (
-          <HwpAiDock
-            open={aiOpen}
-            setOpen={setAiOpen}
-            bridge={aiBridge}
-            filePath={filePath}
-            templateDocument={templateDocument}
-            prefill={aiPrefill}
-            onPrefillTaken={takeAiPrefill}
-            onRunHold={aiHoldWiring.onRunHold}
-          />
+          <Suspense fallback={null}>
+            <HwpAiDock
+              open={aiOpen}
+              setOpen={setAiOpen}
+              bridge={aiBridge}
+              filePath={filePath}
+              templateDocument={templateDocument}
+              prefill={aiPrefill}
+              onPrefillTaken={takeAiPrefill}
+              onRunHold={aiHoldWiring.onRunHold}
+            />
+          </Suspense>
         )}
         {phase === 'ready' && !WEB_VIEW && (
-          <MemoSide
-            open={memoOpen}
-            bridge={agentBridge}
-            changeTick={docTick}
-            insertTick={memoInsertTick}
-            onCollapse={() => setMemoOpen(false)}
-            onModalOpenChange={setMemoBlocked}
-            onNotice={showMemoNotice}
-          />
+          <Suspense fallback={null}>
+            <MemoSide
+              open={memoOpen}
+              bridge={agentBridge}
+              changeTick={docTick}
+              insertTick={memoInsertTick}
+              onCollapse={() => setMemoOpen(false)}
+              onModalOpenChange={setMemoBlocked}
+              onNotice={showMemoNotice}
+            />
+          </Suspense>
         )}
         <div className="hwp-stage">
           <div ref={hostRef} className="hwp-editor-host" />
           {phase === 'ready' && !WEB_VIEW && checkOpen && (
-            <DocCheckPanel
-              bridge={agentBridge}
-              aiHold={aiHold}
-              format={docFormat}
-              revision={docRevision}
-              onClose={() => setCheckOpen(false)}
-              onHandOff={(request) => {
-                setAiPrefill({ text: request, nonce: Date.now() })
-                setAiOpen(true)
-              }}
-            />
+            <Suspense fallback={null}>
+              <DocCheckPanel
+                bridge={agentBridge}
+                aiHold={aiHold}
+                format={docFormat}
+                revision={docRevision}
+                onClose={() => setCheckOpen(false)}
+                onHandOff={(request) => {
+                  setAiPrefill({ text: request, nonce: Date.now() })
+                  setAiOpen(true)
+                }}
+              />
+            </Suspense>
           )}
           {phase === 'booting' && <div className="hwp-cover">{t('loading')}</div>}
           {notice && (
@@ -1301,14 +1330,16 @@ export default function App() {
         </div>
       </div>
       {preview.open && (
-        <PrintPreview
-          bridge={agentBridge}
-          initialPage={preview.initialPage}
-          printSignal={printSignal}
-          onClose={closePreview}
-          onPrint={runPrint}
-          onEditPage={editPage}
-        />
+        <Suspense fallback={null}>
+          <PrintPreview
+            bridge={agentBridge}
+            initialPage={preview.initialPage}
+            printSignal={printSignal}
+            onClose={closePreview}
+            onPrint={runPrint}
+            onEditPage={editPage}
+          />
+        </Suspense>
       )}
     </div>
   )

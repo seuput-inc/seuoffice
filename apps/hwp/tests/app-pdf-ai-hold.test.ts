@@ -182,6 +182,7 @@ async function bootApp(editor: TestEditor) {
     root!.render(createElement(LocaleProvider, { initial: 'en', children: createElement(App) }))
   })
   await vi.waitFor(() => expect(container.querySelector('.hwp-topbar')).not.toBeNull())
+  await vi.waitFor(() => expect(container.querySelector('.ai-starter')).not.toBeNull())
   await settle()
   return { main, batches }
 }

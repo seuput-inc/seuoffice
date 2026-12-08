@@ -23,7 +23,7 @@ import {
 import { documentStats, engineChars, engineLength, engineSlice } from './document-info.mjs'
 import { installDialogTheme } from './dialog-theme.mjs'
 import { missingFonts, setMissingFontLabels, whenPcFontsSettled } from './pc-fonts.mjs'
-import { measureTab, NESTED_CONTROLS_TRIED } from './measure-tab.mjs'
+import { measureTabBatch, NESTED_CONTROLS_TRIED } from './measure-tab.mjs'
 import { studioCollab } from './collab-input.mjs'
 
 export const AGENT_PLUGIN_ID = 'ieum-agent'
@@ -6376,6 +6376,49 @@ export const agentPlugin = {
       ),
 
       /**
+       * Multiple pages as the print path draws them, in a single portable-widths layout
+       * pass, up to PRINT_BATCH_MS (always drawing at least the first valid page). Avoids
+       * toggling canvas metrics twice per page in multi-page preview grids.
+       */
+      previewPages: guarded((requested) => {
+        if (!Array.isArray(requested) || requested.length === 0 || requested.length > 72) {
+          throw fail('BAD_ARGUMENT', 'pages must be a non-empty list of at most 72 page numbers')
+        }
+        return host.read((doc) =>
+          withPortableWidths(doc, () => {
+            const pageCount = doc.pageCount()
+            const began = Date.now()
+            const seen = new Set()
+            const pages = []
+            const invalid = []
+            for (const page of requested) {
+              if (seen.has(page)) continue
+              seen.add(page)
+              if (!Number.isInteger(page) || page < 0 || page >= pageCount) {
+                invalid.push(page)
+                continue
+              }
+              if (pages.length > 0 && Date.now() - began > PRINT_BATCH_MS) break
+              const info = JSON.parse(doc.getPageInfo(page))
+              pages.push({
+                page,
+                svg: doc.renderPageSvgWithProfile(page, 'print'),
+                width: info.width,
+                height: info.height,
+                margins: {
+                  left: info.marginLeft,
+                  top: info.marginTop,
+                  right: info.marginRight,
+                  bottom: info.marginBottom,
+                },
+              })
+            }
+            return { pageCount, pages, invalid }
+          }),
+        )
+      }),
+
+      /**
        * The first body paragraph that starts on `page` (0-based), as the target
        * focusTarget takes. Ctrl+Enter in the preview closes it and puts the caret
        * there. A page whose text is one long paragraph starting earlier has no
@@ -8470,13 +8513,7 @@ export const agentPlugin = {
           throw fail('BAD_ARGUMENT', 'spots must be a list of tab places')
         }
         return host.read((doc) => ({
-          tabs: spots.map((spot) => {
-            try {
-              return measureTab(doc, spot)
-            } catch {
-              return null
-            }
-          }),
+          tabs: measureTabBatch(doc, spots),
         }))
       }),
 
