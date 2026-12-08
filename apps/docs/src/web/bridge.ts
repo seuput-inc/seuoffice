@@ -28,10 +28,9 @@ import {
   commitDocPasswordSave,
   currentDocPasswordIntentRevision,
   discardDocPasswordIntents,
-  encryptDocx,
   setDocPassword,
   snapshotDocPassword,
-} from '../main/docx-encryption'
+} from '../main/docx-encryption-core'
 import { notifySubEditorState } from '../renderer/editor/active-editor'
 import type { DesktopApi } from '../shared/ipc'
 import type { DocsOp } from './collab-adapter'
@@ -94,11 +93,20 @@ function onSessionStatus(): void {
 async function fileBytes(path: string, data: Uint8Array) {
   const format = docFormatOfPath(path) ?? 'docx'
   const passwordState = format === 'docx' ? snapshotDocPassword(WEB_RENDERER, path) : null
-  const { bytes } = await prepareSaveBytes(format, Buffer.from(data), {
-    materialize: async (plain) => ({ bytes: plain, hashes: new Set() }),
-    encrypt: encryptDocx,
-    password: passwordState?.password ?? null,
-  })
+  const password = passwordState?.password ?? null
+  // Lazy-load officecrypto-tool only when saving a password-protected document.
+  const encrypt = password
+    ? (await import('../main/docx-encryption')).encryptDocx
+    : (plain: Buffer) => plain
+  const { bytes } = await prepareSaveBytes(
+    format,
+    Buffer.from(data.buffer, data.byteOffset, data.byteLength),
+    {
+      materialize: async (plain) => ({ bytes: plain, hashes: new Set() }),
+      encrypt,
+      password,
+    },
+  )
   return { bytes, passwordState }
 }
 

@@ -1,4 +1,5 @@
 import type { Editor } from '@tiptap/core'
+import { isBlankDocument } from './doc-seen'
 import { REDACT_MARK } from './redact'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { TextSelection } from '@tiptap/pm/state'
@@ -965,12 +966,7 @@ export function buildCommentsContext(editor: Editor, comments: CommentInfo[], al
 }
 
 /** Blank = exactly one empty paragraph; a textContent check would misread image/chart-only documents as blank. */
-export function isBlankDocument(editor: Editor): boolean {
-  const doc = editor.state.doc
-  if (doc.childCount !== 1) return false
-  const first = doc.child(0)
-  return first.type.name === 'docParagraph' && first.content.size === 0
-}
+export { isBlankDocument }
 
 /**
  * Per-turn context: fresh document skeleton + selection fragment injected

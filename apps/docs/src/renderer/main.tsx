@@ -54,14 +54,19 @@ async function bootstrap(): Promise<void> {
   let theme: UiTheme = 'system'
   let docTheme: DocTheme = 'follow'
   let documentLocale: string | undefined
+  let aiPanelPrefs:
+    Awaited<ReturnType<NonNullable<typeof window.desktop.getAiPanelPrefs>>> | undefined
+  let authorName: string | undefined
   try {
     // per-promise catch: standalone runs have no app:get-theme handler, and
     // that rejection must not drop a resolved language
-    ;[lang, theme, docTheme, documentLocale] = await Promise.all([
+    ;[lang, theme, docTheme, documentLocale, aiPanelPrefs, authorName] = await Promise.all([
       window.desktop.getLanguage().catch(() => 'en' as const),
       window.desktop.getTheme().catch(() => 'system' as const),
       window.desktop.getDocumentTheme?.().catch(() => 'follow' as const),
       window.desktop.getDocumentLocale?.().catch(() => undefined),
+      window.desktop.getAiPanelPrefs?.().catch(() => undefined),
+      window.desktop.getAuthorName?.().catch(() => undefined),
     ])
   } catch {
     /* dev renderer without the preload bridge */
@@ -77,15 +82,9 @@ async function bootstrap(): Promise<void> {
   applyDocumentTheme(docTheme ?? 'follow')
   window.desktop?.onThemeChanged(applyTheme)
   window.desktop?.onDocumentThemeChanged?.(applyDocumentTheme)
-  await window.desktop
-    ?.getAiPanelPrefs?.()
-    .then(applyAiPanelPrefs)
-    .catch(() => {})
+  if (aiPanelPrefs) applyAiPanelPrefs(aiPanelPrefs)
   window.desktop?.onAiPanelPrefsChanged?.(applyAiPanelPrefs)
-  await window.desktop
-    ?.getAuthorName?.()
-    .then(setAuthorName)
-    .catch(() => {})
+  if (authorName !== undefined) setAuthorName(authorName)
   window.desktop?.onAuthorNameChanged?.(setAuthorName)
   const root = createRoot(document.getElementById('root')!)
   flushSync(() =>
