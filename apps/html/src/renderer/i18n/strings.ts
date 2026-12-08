@@ -1,7 +1,5 @@
+import { commonStrings, mergeAppStrings } from '@seuoffice/i18n'
 import { aiStrings } from './strings-ai'
 import { appStrings } from './strings-app'
 
-export const strings = {
-  en: { ...appStrings.en, ...aiStrings.en },
-  ko: { ...appStrings.ko, ...aiStrings.ko },
-}
+export const strings = mergeAppStrings(commonStrings, appStrings, aiStrings)

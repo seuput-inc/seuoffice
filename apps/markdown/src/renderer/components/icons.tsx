@@ -1,11 +1,10 @@
 /**
- * Icon set for the markdown app. Everything that exists in the docs ribbon
- * library is re-exported from there so glyph style stays uniform across the
- * suite; the handful of markdown-only glyphs below are drawn on the same
- * 16-grid / pinned-stroke contract. (Long term this belongs in packages/ui.)
+ * Icon set for the markdown app. Shared suite glyphs are re-exported from
+ * `@seuoffice/ui`; markdown-only glyphs below use `RibbonIconSvg` on the same
+ * 16-grid / pinned-stroke contract.
  */
 
-import type { ReactNode } from 'react'
+import { RibbonIconSvg as Svg, type IconProps } from '@seuoffice/ui'
 
 export {
   IconBullets,
@@ -17,6 +16,7 @@ export {
   IconTable,
   IconPicture,
   IconLink,
+  IconPalette,
   IconSave,
   IconUndo,
   IconRedo,
@@ -24,35 +24,7 @@ export {
   IconSearch,
   IconEyeOff,
   IconSpellcheck,
-} from '../../../../docs/src/renderer/components/icons'
-
-interface IconProps {
-  size?: number
-}
-
-/** same pinned-stroke rule as the docs icon library */
-function pinnedStroke(size: number): number {
-  const painted = size >= 20 ? 1.5 : size >= 13 ? 1.25 : 1.1
-  return (painted * 16) / size
-}
-
-function Svg({ size = 20, children }: IconProps & { children: ReactNode }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={pinnedStroke(size)}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      {children}
-    </svg>
-  )
-}
+} from '@seuoffice/ui'
 
 export function IconTaskList(props: IconProps) {
   return (
@@ -205,18 +177,6 @@ export function IconCloudUpload(props: IconProps) {
       <path d="M4.4 11.2a3 3 0 0 1 .4-5.9 3.6 3.6 0 0 1 7 0 3 3 0 0 1 .2 5.9" />
       <path d="M8 7.6v5" />
       <path d="M6.2 9.4 8 7.6l1.8 1.8" />
-    </Svg>
-  )
-}
-
-export function IconPalette(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <path d="M8 1.8A6.2 6.2 0 0 0 1.8 8c0 3.4 2.8 5.4 5.2 5.4 1.2 0 1.9-.7 1.9-1.6 0-.8-.6-1.2-.6-2 0-.9.7-1.6 1.7-1.6h1.4c2 0 3.8-1.5 3.8-3.6C14.2 3 11.4 1.8 8 1.8Z" />
-      <circle cx="4.6" cy="6.4" r="0.45" fill="currentColor" stroke="none" />
-      <circle cx="7.4" cy="4.4" r="0.45" fill="currentColor" stroke="none" />
-      <circle cx="10.6" cy="4.8" r="0.45" fill="currentColor" stroke="none" />
-      <circle cx="4.9" cy="9.6" r="0.45" fill="currentColor" stroke="none" />
     </Svg>
   )
 }
