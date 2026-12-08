@@ -41,10 +41,13 @@ import {
   AiFirstConnectionNotice,
   aiProviderDisplayName,
   useAiSendGate,
-  type AiModelPickerBridge,
 } from '@seuoffice/ui'
 import type { TFunc } from '../i18n/locale'
-import { useSubscriptionConnection } from '../ai/useSubscriptionConnection'
+import {
+  useSubscriptionConnection,
+  PDF_AI_SETTINGS_BRIDGE,
+  pdfConnectPromptProps,
+} from '../ai/useSubscriptionConnection'
 import type { DocumentJobSession } from '../doc-jobs/job-session'
 import { documentJobRoute, type DocumentJobRoute } from '../doc-jobs/route'
 import {
@@ -62,13 +65,6 @@ import {
   type BilingualSlots,
 } from './BilingualColumn'
 import type { BilingualData } from './useBilingualData'
-
-const SETTINGS_BRIDGE: AiModelPickerBridge = {
-  getSettings: () => window.pdfApi.getAiSettings(),
-  setSettings: (settings) => window.pdfApi.setAiSettings(settings),
-  onSettingsChanged: (handler) => window.pdfApi.onAiSettingsChanged(handler),
-  openModelSettings: () => window.pdfApi.openAiModelSettings().catch(() => {}),
-}
 
 export interface UseBilingualActionsOptions {
   session: DocumentJobSession
@@ -181,7 +177,7 @@ function BilingualActionsHost(props: {
   const sendGate = useAiSendGate<BilingualActionRequest>({
     settings,
     statuses: connection.statuses,
-    store: SETTINGS_BRIDGE,
+    store: PDF_AI_SETTINGS_BRIDGE,
     start: (request) => {
       setPrompted(false)
       ctl.run(request)
@@ -222,19 +218,7 @@ function BilingualActionsHost(props: {
     <div className="bl-gate" role="region" aria-label={t('blToggle')}>
       {connectChoice && (
         <AiConnectPrompt
-          choice={connectChoice}
-          statuses={connection.statuses}
-          lang={lang}
-          disabled={connection.busy}
-          attention={sendGate.connectAttention}
-          onOpenSettings={() => void window.pdfApi.openAiModelSettings().catch(() => {})}
-          onInstall={connection.install}
-          onUpdate={connection.update}
-          onCancelLogin={connection.cancelLogin}
-          onLogin={connection.login}
-          onRecheck={connection.recheck}
-          onAcceptMetered={connection.acceptMetered}
-          onOpenInstallHelp={connection.openInstallHelp}
+          {...pdfConnectPromptProps(connectChoice, connection, lang, sendGate.connectAttention)}
         />
       )}
       {notice && (

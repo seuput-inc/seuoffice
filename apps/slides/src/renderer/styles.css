@@ -1,9 +1,3 @@
-/* Bundled metric substitutes for fonts most decks assume but macOS/Linux lack:
- * Carlito ↔ Calibri (document content rendering — the canvas font chains in
- * konva-adapter.ts list Carlito right after Calibri). The files are the suite's
- * shared copy (@seuoffice/ui/fonts); their internal family name is "SeuOffice Sans GO"
- * (docs' Vietnamese-diacritics rebuild), which is what the main-process metrics
- * report as the draw family — declare both names. */
 @font-face {
   font-family: 'Carlito';
   src: url('@seuoffice/ui/fonts/Carlito-Regular.ttf');
@@ -60,195 +54,6 @@
   font-style: italic;
   font-display: block;
 }
-
-/* Per-app accent (powerpoint-orange family) + slides-only tokens.
- * Chrome tokens (surface/text/border/…, AI panel --color-*) come from
- * @seuoffice/ui/tokens.css; nothing here may shadow those names. */
-:root {
-  --accent: #c43e1c;
-  --accent-dark: #a33517;
-  --accent-soft: #fbeae5;
-
-  /* slides-local chrome shades */
-  --slides-statusbar-bg: #f3f4f6;
-  --slides-rail-bg: #ececec;
-  --slides-statusbar-border: #e1e4e8;
-  --slides-statusbar-hover: rgb(0 0 0 / 8%);
-  /* same relative darkening as the ribbon's --active-bg selected gray on white */
-  --slides-statusbar-active: rgb(0 0 0 / 8%);
-  --slides-ctl-border: #8a8886;
-  --slides-thumb-shadow: 0 0 1px rgb(0 0 0 / 28%), 0 1px 4px rgb(0 0 0 / 30%);
-  --slides-text-disabled: #b0b0b0;
-  --slides-hover-wash: color-mix(in srgb, var(--accent) 10%, transparent);
-  --slides-hover-wash-soft: color-mix(in srgb, var(--accent) 8%, transparent);
-  --slides-stagebar-ink: #374151;
-  --slides-comment-bg: #fffdfa;
-  --slides-chip-bg: #f6f8fc;
-  --slides-att-bg: #fafafa;
-  --slides-att-border: #ececee;
-  --slides-select-border: var(--accent);
-  --slides-select-hover-bg: color-mix(in srgb, var(--accent) 6%, var(--surface));
-  --slides-select-active-bg: var(--accent-soft);
-  --slides-cell-focus-bg: color-mix(in srgb, var(--accent) 8%, var(--surface));
-  --slides-ok: #2e9e44;
-  --slides-error: #ef4444;
-  --slides-error-bg: #fdecec;
-  --slides-danger-bg: #fbe9e7;
-  --slides-ai-error: #c62828;
-  --slides-ai-error-border: rgb(198 40 40 / 45%);
-  --slides-ai-error-bg: rgb(198 40 40 / 8%);
-  --slides-ai-step-error: #b91c1c;
-  --slides-focus-ring: rgb(35 36 37 / 20%);
-  --slides-focus-ring-soft: rgb(35 36 37 / 18%);
-  --slides-focus-ring-strong: rgb(35 36 37 / 35%);
-  --slides-focus-ring-blue: rgb(74 141 246 / 30%);
-  --slides-shimmer-base: #666666;
-  --slides-shimmer-hi: #d9d9d9;
-  --slides-scroll-thumb: rgb(0 0 0 / 25%);
-  --slides-swatch-ring: rgb(0 0 0 / 15%);
-  --slides-swatch-ring-strong: rgb(0 0 0 / 25%);
-  /* PowerPoint animation categories: entrance / emphasis / exit / motion path */
-  --slides-anim-entr: #107c41;
-  --slides-anim-emph: #c28e00;
-  --slides-anim-exit: #c43e1c;
-  --slides-anim-path: #2b7cd3;
-  --slides-anim-media: #7a5cc4;
-  --slides-choice-check: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M2.5 6.5l2.5 2.5 4.5-5' fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
-
-  /* content-side constants: thumbnails/sorter/master previews and layout
-   * placeholders are paper; grid/guide/crop/laser overlays draw on the slide
-   * itself — none of these follow the theme */
-  --slides-paper: #fff;
-  --slides-on-accent: #fff;
-  --slides-on-accent-border: rgb(255 255 255 / 60%);
-  --slides-on-accent-bg: rgb(255 255 255 / 12%);
-  --slides-on-accent-hover: rgb(255 255 255 / 25%);
-  --slides-knob-dot: #fff;
-  --slides-badge-ink: #fff;
-  --slides-badge-bg: rgb(0 0 0 / 45%);
-  --slides-grid-line: rgb(60 60 60 / 16%);
-  --slides-guide: rgb(196 62 28 / 75%);
-  --slides-theme-card-gloss: inset 0 0 0 1px rgb(255 255 255 / 8%);
-  --slides-ph-border: rgb(0 0 0 / 30%);
-  --slides-ph-bg: rgb(0 0 0 / 4%);
-  --slides-ph-ink: rgb(0 0 0 / 40%);
-  --slides-swatch-none-ink: #888;
-  --slides-laser-core: rgb(255 82 82 / 95%);
-  --slides-laser-mid: rgb(255 82 82 / 55%);
-  --slides-laser-edge: rgb(255 82 82 / 0%);
-  --slides-laser-glow: 0 0 10px 3px rgb(255 82 82 / 50%);
-  --slides-crop-mask: rgb(0 0 0 / 45%);
-  --slides-crop-ink: #fff;
-  --slides-crop-ring: rgb(0 0 0 / 50%);
-  --slides-crop-thirds: rgb(255 255 255 / 35%);
-  --slides-crop-hint-bg: rgb(0 0 0 / 70%);
-
-  /* black playback chrome (slideshow / presenter / reading view) holds in
-   * both themes; numeric suffix = white alpha % */
-  --slides-show-black: #000;
-  --slides-show-white: #fff;
-  --slides-show-ink: #fff;
-  --slides-show-ink-88: rgb(255 255 255 / 88%);
-  --slides-show-ink-85: rgb(255 255 255 / 85%);
-  --slides-show-ink-75: rgb(255 255 255 / 75%);
-  --slides-show-ink-60: rgb(255 255 255 / 60%);
-  --slides-show-ink-55: rgb(255 255 255 / 55%);
-  --slides-show-ink-45: rgb(255 255 255 / 45%);
-  --slides-show-ink-40: rgb(255 255 255 / 40%);
-  --slides-show-fill-8: rgb(255 255 255 / 8%);
-  --slides-show-fill-12: rgb(255 255 255 / 12%);
-  --slides-show-fill-14: rgb(255 255 255 / 14%);
-  --slides-show-fill-18: rgb(255 255 255 / 18%);
-  --slides-show-fill-20: rgb(255 255 255 / 20%);
-  --slides-show-fill-22: rgb(255 255 255 / 22%);
-  --slides-show-line-10: rgb(255 255 255 / 10%);
-  --slides-show-line-15: rgb(255 255 255 / 15%);
-  --slides-show-line-18: rgb(255 255 255 / 18%);
-  --slides-show-line-25: rgb(255 255 255 / 25%);
-  --slides-show-counter-bg: rgb(0 0 0 / 35%);
-  --slides-show-pill-bg: rgb(0 0 0 / 55%);
-  --slides-reading-bg: #2b2b2b;
-  --slides-reading-ink: #eee;
-  --slides-reading-ink-dim: #ddd;
-  --slides-pv-ink: #e8e8e8;
-  --slides-pv-accent: #d75342;
-  --slides-pv-exit-hover: rgb(211 47 47 / 60%);
-
-  /* dark chips and black translucent masks/shadows hold in both themes */
-  --slides-chip-remove-bg: #000;
-  --slides-chip-remove-hover: #4b4e51;
-  --slides-chip-remove-ink: #fff;
-  --slides-toast-bg: rgb(35 35 37 / 92%);
-  --slides-toast-error-bg: rgb(196 49 75 / 95%);
-  --slides-toast-ink: #fff;
-  --slides-toast-ok: #34c759;
-  --slides-mask-bg: rgb(0 0 0 / 50%);
-  --slides-copilot-grad: linear-gradient(135deg, #6a5cff 0%, #2b88f8 55%, #29c3a6 120%);
-  --slides-shadow-badge: 0 2px 6px rgb(74 92 255 / 35%);
-  --slides-shadow-badge-soft: 0 2px 6px rgb(74 92 255 / 25%);
-  --slides-shadow-menu: 0 8px 24px rgb(0 0 0 / 18%);
-  --slides-shadow-drop: 0 6px 20px rgb(0 0 0 / 14%), 0 1px 3px rgb(0 0 0 / 8%);
-  --slides-shadow-popup: 0 6px 20px rgb(0 0 0 / 15%);
-  --slides-shadow-float: 0 1px 4px rgb(0 0 0 / 18%);
-  --slides-shadow-modal: 0 3px 30px rgb(0 0 0 / 8%);
-  --slides-shadow-toolbar: 0 2px 8px rgb(0 0 0 / 6%);
-  --slides-shadow-card: 0 1px 2px rgb(0 0 0 / 4%), 0 2px 6px rgb(0 0 0 / 3%);
-  --slides-shadow-tip: 0 4px 6px rgb(0 0 0 / 10%);
-  --slides-shadow-toast: 0 4px 16px rgb(0 0 0 / 18%);
-  --slides-shadow-copilot: 4px 0 16px rgb(82 41 31 / 5%);
-  --slides-shadow-composer: 0 1px 3px rgb(0 0 0 / 8%);
-  --slides-shadow-stage: 0 2px 14px rgb(0 0 0 / 18%);
-  --slides-shadow-reading: 0 10px 36px rgb(0 0 0 / 50%);
-}
-
-[data-theme='dark'] {
-  --accent: #e8663f;
-  --accent-dark: #d4552f;
-  --accent-soft: #43261d;
-  --slides-statusbar-bg: #252525;
-  --slides-rail-bg: #252525;
-  --slides-statusbar-border: #3a3a3a;
-  --slides-statusbar-hover: rgb(255 255 255 / 10%);
-  --slides-statusbar-active: rgb(255 255 255 / 12%);
-  --slides-ctl-border: #777;
-  --slides-thumb-shadow: 0 0 1px rgb(0 0 0 / 55%), 0 1px 4px rgb(0 0 0 / 60%);
-  --slides-text-disabled: #666;
-  --slides-hover-wash: color-mix(in srgb, var(--accent) 15%, transparent);
-  --slides-hover-wash-soft: color-mix(in srgb, var(--accent) 12%, transparent);
-  --slides-stagebar-ink: #d0d0d0;
-  --slides-comment-bg: #2b2a26;
-  --slides-chip-bg: #2a2f36;
-  --slides-att-bg: #2a2a2a;
-  --slides-att-border: #3a3a3a;
-  --slides-select-border: var(--accent);
-  --slides-select-hover-bg: color-mix(in srgb, var(--accent) 12%, var(--surface));
-  --slides-select-active-bg: var(--accent-soft);
-  --slides-cell-focus-bg: color-mix(in srgb, var(--accent) 14%, var(--surface));
-  --slides-ok: #58b380;
-  --slides-error: #e57373;
-  --slides-error-bg: rgb(229 115 115 / 12%);
-  --slides-danger-bg: #3a2020;
-  --slides-ai-error: #f28b82;
-  --slides-ai-error-border: rgb(242 139 130 / 45%);
-  --slides-ai-error-bg: rgb(242 139 130 / 12%);
-  --slides-ai-step-error: #f28b82;
-  --slides-focus-ring: rgb(228 228 228 / 25%);
-  --slides-focus-ring-soft: rgb(228 228 228 / 22%);
-  --slides-focus-ring-strong: rgb(228 228 228 / 40%);
-  --slides-focus-ring-blue: rgb(74 158 255 / 40%);
-  --slides-shimmer-base: #8a8a8a;
-  --slides-shimmer-hi: #d0d0d0;
-  --slides-scroll-thumb: rgb(255 255 255 / 28%);
-  --slides-swatch-ring: rgb(255 255 255 / 25%);
-  --slides-swatch-ring-strong: rgb(255 255 255 / 35%);
-  --slides-anim-entr: #58b380;
-  --slides-anim-emph: #d9a834;
-  --slides-anim-exit: #e8663f;
-  --slides-anim-path: #5aa0e8;
-  --slides-anim-media: #a58cf0;
-  --slides-choice-check: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M2.5 6.5l2.5 2.5 4.5-5' fill='none' stroke='%231e1e1e' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
-}
-
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']):not([data-theme='dark']) {
     --accent: #e8663f;
@@ -266,27 +71,17 @@
     --slides-hover-wash-soft: color-mix(in srgb, var(--accent) 12%, transparent);
     --slides-stagebar-ink: #d0d0d0;
     --slides-comment-bg: #2b2a26;
-    --slides-chip-bg: #2a2f36;
-    --slides-att-bg: #2a2a2a;
-    --slides-att-border: #3a3a3a;
     --slides-select-border: var(--accent);
     --slides-select-hover-bg: color-mix(in srgb, var(--accent) 12%, var(--surface));
     --slides-select-active-bg: var(--accent-soft);
     --slides-cell-focus-bg: color-mix(in srgb, var(--accent) 14%, var(--surface));
-    --slides-ok: #58b380;
     --slides-error: #e57373;
-    --slides-error-bg: rgb(229 115 115 / 12%);
     --slides-danger-bg: #3a2020;
     --slides-ai-error: #f28b82;
-    --slides-ai-error-border: rgb(242 139 130 / 45%);
-    --slides-ai-error-bg: rgb(242 139 130 / 12%);
     --slides-ai-step-error: #f28b82;
     --slides-focus-ring: rgb(228 228 228 / 25%);
     --slides-focus-ring-soft: rgb(228 228 228 / 22%);
     --slides-focus-ring-strong: rgb(228 228 228 / 40%);
-    --slides-focus-ring-blue: rgb(74 158 255 / 40%);
-    --slides-shimmer-base: #8a8a8a;
-    --slides-shimmer-hi: #d0d0d0;
     --slides-scroll-thumb: rgb(255 255 255 / 28%);
     --slides-swatch-ring: rgb(255 255 255 / 25%);
     --slides-swatch-ring-strong: rgb(255 255 255 / 35%);
@@ -298,28 +93,18 @@
     --slides-choice-check: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M2.5 6.5l2.5 2.5 4.5-5' fill='none' stroke='%231e1e1e' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
   }
 }
-
 * {
   box-sizing: border-box;
 }
-
-/* UI CJK fonts per language (documentElement.lang is set at bootstrap and on switch);
- * the zh expansion must keep the historical stack byte-identical */
-:root {
-  --ui-cjk: 'PingFang SC', 'Microsoft YaHei';
-}
-
 :root:lang(ko) {
   --ui-cjk: 'Apple SD Gothic Neo', 'Malgun Gothic';
 }
-
 html,
 body,
 #root {
   height: 100%;
   margin: 0;
 }
-
 body {
   font-family:
     'Segoe UI',
@@ -331,27 +116,20 @@ body {
   background: var(--chrome-bg);
   font-size: 13px;
   -webkit-font-smoothing: antialiased;
-  /* The document itself never scrolls: a too-wide ribbon (or any other
-     overflowing chrome) must scroll inside its own container, not drag the
-     whole page sideways. */
+
   overflow: hidden;
 }
-
 .app {
   display: flex;
   flex-direction: column;
   height: 100%;
-  /* ribbon-body keeps overflow visible for dropdowns; stop that overflow here
-     so a wide tab (e.g. Animations) can't become a document-level scroll */
+
   overflow: hidden;
 }
-
 button {
   font-family: inherit;
 }
-
 /* ================= title bar ================= */
-
 .autosave-toggle {
   display: flex;
   align-items: center;
@@ -362,11 +140,6 @@ button {
   -webkit-app-region: no-drag;
   user-select: none;
 }
-
-.autosave-toggle input {
-  display: none;
-}
-
 .autosave-knob {
   width: 26px;
   height: 14px;
@@ -375,7 +148,6 @@ button {
   position: relative;
   transition: background 0.15s;
 }
-
 .autosave-knob::after {
   content: '';
   position: absolute;
@@ -387,364 +159,25 @@ button {
   background: var(--slides-knob-dot);
   transition: left 0.15s;
 }
-
 .autosave-toggle.on .autosave-knob {
   background: var(--accent);
 }
-
 .autosave-toggle.on .autosave-knob::after {
   left: 14px;
 }
-
-.autosave-text {
+.autosave-text,
+.rb-label {
   font-size: 11px;
   color: var(--text-dim);
   white-space: nowrap;
 }
-
-.qa-btn {
-  width: 30px;
-  height: 28px;
-  border: none;
-  background: none;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 13px;
-  color: var(--text-primary);
-}
-
 .qa-btn svg {
   display: block;
   margin: 0 auto;
 }
-
-.qa-btn:hover:not(:disabled) {
-  background: var(--hover);
-}
-
-.qa-btn:disabled {
-  color: var(--text-tertiary);
-  cursor: default;
-}
-
-/* ================= ribbon ================= */
-
-.ribbon {
-  flex-shrink: 0;
-  background: var(--chrome-bg);
-  border-bottom: 1px solid var(--border-strong);
-  user-select: none;
-  /* shared toolbar ink (glyphs, letterforms, labels) — same as the sheets ribbon */
-  color: var(--text-primary);
-}
-
-.ribbon-tabs {
-  display: flex;
-  align-items: center;
-  padding: 5px 10px 0;
-  gap: 2px;
-  /* Title bar row removed; the tab row doubles as the frameless-window drag region */
-  -webkit-app-region: drag;
-  user-select: none;
-}
-
-.ribbon-tabs button,
-.ribbon-tabs .file-tab-wrap,
-.ribbon-tabs .autosave-toggle,
-.ribbon-tabs .qa-btn {
-  -webkit-app-region: no-drag;
-}
-
-/* While a ribbon popup is open the row must deliver mousedown (drag regions
-   swallow it), so outside-press dismissal can see presses on the blank band */
 .ribbon-tabs.ribbon-tabs-nodrag {
   -webkit-app-region: no-drag;
 }
-
-.ribbon-tabs-mac {
-  padding-left: 84px; /* room for traffic lights */
-}
-
-.ribbon-tabs-win {
-  padding-right: 150px; /* room for windows caption buttons overlay */
-}
-
-.ribbon-file {
-  max-width: 40%;
-  font-size: 12px;
-  color: var(--text-dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  margin-right: 4px;
-}
-
-.ribbon-tab {
-  position: relative;
-  border: none;
-  background: none;
-  padding: 7px 9px 6px;
-  font-size: 13px;
-  /* every tab label is semibold, not just the active one */
-  font-weight: 600;
-  color: inherit;
-  cursor: pointer;
-  /* transparent border keeps the row height; the visible underline is the
-   * ::after below, sized to the label text rather than the padded button */
-  border-bottom: 2.5px solid transparent;
-  border-radius: 4px 4px 0 0;
-}
-
-.ribbon-tab:hover {
-  color: var(--accent);
-}
-
-.ribbon-tab.active {
-  color: var(--accent);
-  font-weight: 600;
-}
-
-/* active underline: exactly the text width (insets = horizontal padding),
- * ends slightly rounded — not a full capsule */
-.ribbon-tab.active::after {
-  content: '';
-  position: absolute;
-  left: 13px;
-  right: 13px;
-  bottom: -2.5px;
-  height: 2.5px;
-  border-radius: 1px;
-  background: var(--accent);
-}
-
-.ribbon-tab-file {
-  color: var(--slides-on-accent);
-  background: var(--accent);
-  border-radius: 4px;
-  padding: 6px 16px;
-  margin-right: 6px;
-}
-
-.ribbon-tab-file:hover,
-.ribbon-tab-file.open {
-  background: var(--accent-dark);
-}
-
-.file-tab-wrap {
-  position: relative;
-}
-
-.file-menu {
-  position: absolute;
-  top: calc(100% + 2px);
-  left: 0;
-  z-index: 60;
-  /* as wide as its longest row: the box hangs off the narrow File tab, so left
-     to itself it shrinks to min-width and a long label with a shortcut wraps */
-  width: max-content;
-  min-width: 210px;
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  box-shadow: var(--slides-shadow-menu);
-  padding: 5px;
-}
-
-.file-menu button {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 24px;
-  width: 100%;
-  white-space: nowrap;
-  border: none;
-  background: none;
-  padding: 8px 12px;
-  font-size: 13px;
-  border-radius: 4px;
-  cursor: pointer;
-  color: var(--text);
-}
-
-.file-menu button:hover:not(:disabled) {
-  background: var(--hover);
-}
-
-.file-menu button:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-.file-menu-key {
-  color: var(--text-dim);
-  font-size: 12px;
-}
-
-.ribbon-tabs-spacer {
-  flex: 1;
-}
-
-.qa-sep {
-  width: 1px;
-  height: 16px;
-  margin: 0 6px;
-  background: var(--border-strong);
-  flex-shrink: 0;
-}
-
-/* AI badge shared by ribbon button and (later) AI panel title */
-.copilot-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 7px;
-  color: var(--slides-on-accent);
-  background: var(--slides-copilot-grad);
-  box-shadow: var(--slides-shadow-badge);
-}
-
-/* Mini variant: corner marker on ribbon buttons whose action calls AI (Spelling / Translate) */
-.rb-ai-icon {
-  position: relative;
-}
-
-.copilot-badge-mini {
-  position: absolute;
-  /* hugs the bottom-right corner of the centered 28px icon */
-  left: calc(50% + 7px);
-  bottom: -1px;
-  width: 13px;
-  height: 13px;
-  border-radius: 4px;
-  box-shadow: none;
-}
-
-/* AI entry points all use the app icon (Ribbon AI button / AI panel title / collapsed entry) */
-.app-badge {
-  display: block;
-  width: 22px;
-  height: 22px;
-  border-radius: 7px;
-  box-shadow: var(--slides-shadow-badge-soft);
-}
-
-/* ---- ribbon body ---- */
-
-.ribbon-body {
-  display: flex;
-  /* groups stretch to the full ribbon height, buttons fill it:
-   * the icon area grows (hover paints edge to edge), labels sit at the bottom */
-  align-items: stretch;
-  padding: 6px 12px 6px;
-  /* HARD-fixed height, not min-height: constant ribbon height across tabs,
-     so switching/auto-jumping to contextual tabs never pushes the canvas
-     below (root cause of the selected-element jitter). min-height still let any
-     taller tab stretch the row — a tab that outgrows this must compact its own
-     content instead. Sized to the tallest tab content: the font group's two 30px
-     rows + gaps/padding = 80px. */
-  height: 80px;
-  /* Groups never shrink (flex-shrink: 0 below), so a narrow window overflows
-     the row: scroll it inside the ribbon instead of stretching the document
-     (matching the sheets ribbon). Dropdown panels are NOT clipped by this —
-     .rb-drop escapes the scroll container via anchor positioning. */
-  /* `scroll`, not `auto`: styled scrollbars are classic (non-overlay), so
-     `scroll` keeps the 5px lane reserved even without overflow — the content
-     area never changes and crossing the overflow threshold cannot cause a
-     vertical layout jump (same reasoning as .ai-attachments). */
-  overflow-x: scroll;
-  overflow-y: hidden;
-  /* Slim visible scrollbar so mouse users can reach overflowed groups
-     (upstream issue #55). Its 5px lane is carved out of the bottom
-     padding, keeping the 80px band and the content area unchanged; Chromium
-     paints a thumb only while the row actually overflows. */
-  padding-bottom: 1px;
-}
-
-.ribbon-body::-webkit-scrollbar {
-  height: 5px;
-}
-
-.ribbon-body::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.ribbon-body::-webkit-scrollbar-thumb {
-  border-radius: 2.5px;
-  background: var(--slides-scroll-thumb);
-}
-
-.ribbon-group {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  padding: 2px 4px;
-  flex-shrink: 0;
-}
-
-.ribbon-group-items {
-  display: flex;
-  /* center like docs/sheets — stretch made tall buttons grow to the group
-     height, sitting their glyphs ~1px lower than the other apps' */
-  align-items: center;
-  gap: 2px;
-  flex: 1;
-}
-
-.ribbon-group-label {
-  display: none;
-}
-
-.ribbon-sep {
-  width: 1px;
-  flex-shrink: 0;
-  /* separators keep spanning the full ribbon height while groups center */
-  align-self: stretch;
-  background: var(--border);
-  /* 2px matches the groups' vertical padding, so the line spans exactly the
-     tallest group content (the two 30px font rows) instead of stopping short
-     of it — same inset across all three apps */
-  margin: 2px 6px;
-}
-
-.ribbon-placeholder {
-  align-self: center;
-  color: var(--text-dim);
-  font-size: 12.5px;
-  padding: 0 14px;
-}
-
-.rb-big {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  border: none;
-  background: none;
-  border-radius: 4px;
-  /* PowerPoint-density: minimal side padding; the icon row flexes to fill */
-  padding: 4px 7px 6px;
-  font-size: 12px;
-  cursor: pointer;
-  color: inherit;
-  /* Don't compress button width when space is tight, avoiding CJK labels wrapping character by character (table → vertical) */
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.rb-big-icon {
-  min-height: 28px;
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-primary);
-}
-
-/* Home-tab AI entry: the AI mark with its label below (mirrors the sheets
-   Home ribbon). */
-/* AI feature buttons next to the entry: purple glyphs, label below */
 .ai-feature-icon {
   display: grid;
   place-items: center;
@@ -752,119 +185,52 @@ button {
   height: 28px;
   color: var(--color-brand-secondary);
 }
-
 .ai-feature-icon svg {
-  /* 24px renders the 24-unit viewBox 1:1, so the 1.5 stroke paints 1.5px,
-     keeping the 1:16 stroke standard */
   width: 24px;
   height: 24px;
 }
-
-/* the dropdown chevron sits beside the icon (top row), not the label */
 .rb-caret {
   flex-shrink: 0;
   display: block;
 }
-
 .rb-big-icon .rb-caret {
   margin-left: 3px;
   color: var(--text-dim);
 }
-
 .rb-big:hover:not(:disabled) .rb-big-icon {
   background: var(--hover);
 }
-
-.rb-big:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-/* left to the desktop app on the web page: reads as off, but still hovers for its tip (web-support.ts) */
-.rb-big[data-web-off] {
-  opacity: 0.4;
-  cursor: default;
-}
-
 .rb-big[data-web-off]:hover .rb-big-icon {
   background: none;
 }
-
-.rb-big.active {
-  color: var(--text);
-}
-
 .rb-big.active .rb-big-icon {
   background: var(--active-bg);
 }
-
-/* The AI entry keeps a black label even while the panel is open. */
 .rb-big.ai-entry.active {
   color: var(--text);
 }
-
-/* The AI entry buttons read as one piece: hover/press tint the whole button
-   (icon + label together), unlike the other tall buttons where only the icon
-   row is painted. */
-.rb-big.ai-entry {
-  border-radius: 4px;
-}
-
 .rb-big.ai-entry:hover:not(:disabled) {
   background: var(--hover);
 }
-
 .rb-big.ai-entry.active {
-  /* neutral gray, shared with the docs/sheets AI entries */
   background: var(--active-bg);
 }
-
 .rb-big.ai-entry:hover:not(:disabled) .rb-big-icon,
 .rb-big.ai-entry.active .rb-big-icon {
   background: transparent;
 }
-
-/* hover/open paint only the icon row — the label below
-
-/* AI button: brand logo only — no gray plate behind the icon, label stays black */
-.rb-big.rb-ai {
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.rb-big.rb-ai > span:not(.rb-big-icon) {
-  margin-top: -1px;
-}
-
-.rb-big.rb-ai.active {
-  color: var(--color-text-primary);
-}
-
-.rb-big.rb-ai.active .rb-big-icon,
-.rb-big.rb-ai:hover .rb-big-icon {
-  background: none;
-}
-
-/* PowerPoint-style: hover/open paint only the icon row — the label below
- * stays outside the gray. The box spans the whole button width (align-self
- * stretch + horizontal bleed), not just the icon content. Negative margins
- * cancel the bleed so button layout/alignment is unchanged. */
 .rb-big .rb-big-icon {
   align-self: stretch;
   border-radius: 4px;
   padding: 3px 4px;
   margin: 0 -4px;
 }
-
 .rb-col {
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 4px;
 }
-
-/* compact stacked mini buttons (cut/copy/format painter ONLY): 3 × 18px lines up with a big button (57px).
-   Scoped to .rb-clip-col — .rb-col is also the font group's row container and must keep normal sizing. */
 .rb-clip-col {
   gap: 0;
 }
@@ -873,12 +239,6 @@ button {
   min-width: 24px;
   padding: 0 4px;
 }
-
-/* PowerPoint-style combined slides group: big new-slide button + stacked
-   small labeled rows (layout / add section). The column stretches to the big
-   button's height; 4px top tracks .rb-big's icon row, and the 1px bottom
-   (rather than the geometric 3px) offsets the row's centered line box so the
-   add-section text bottom-aligns with the new-slide label (measured) */
 .rb-slides-col {
   align-items: stretch;
   align-self: stretch;
@@ -886,9 +246,6 @@ button {
   gap: 0;
   padding: 4px 0 1px;
 }
-/* these rows pair with a big button, so their glyphs use the 20px inline-row
-   size (not the 14px .rb-small default); 1.8 × 20/24 paints the standard
-   1.5px stroke at 20px */
 .rb-slides-col .rb-small svg {
   width: 20px;
   height: 20px;
@@ -898,37 +255,10 @@ button {
   width: 10px;
   height: 10px;
 }
-
-/* ---- Compact ribbon (⌥⌘K / Ctrl+Alt+K), docs parity, see #362 ----
- * The middle density: the band stays and every command stays reachable, it
- * just drops to icon-only on a shorter band. The band keeps the HARD-fixed
- * height contract (switching tabs never resizes the row) and the horizontal
- * scroll, so a narrow window still scrolls instead of wrapping.
- */
-.ribbon-compact .ribbon-body {
-  /* same fixed-height contract as the full band, only shorter (docs measured
-     45px as the smallest that holds its tabs unclipped; slides' tallest
-     compact content is the 28px font combos, so it fits the same band) */
-  height: 45px;
-  padding-top: 5px;
-  padding-bottom: 1px;
-}
-
-.ribbon-compact .rb-big {
-  /* the label is taken out of flow entirely (below), so the button is just
-     the icon row plus its padding */
-  gap: 0;
-  padding: 2px 5px;
-}
-
 .ribbon-compact .rb-big-icon {
   min-height: 22px;
   flex: none;
 }
-
-/* Keep the label in the accessibility tree and in the DOM (Playwright's
- * hasText and getByRole(name) both read it) but take it out of the visual
- * flow. display: none here would strip the accessible name. */
 .ribbon-compact .rb-big > span:not(.rb-big-icon) {
   position: absolute;
   width: 1px;
@@ -940,51 +270,30 @@ button {
   white-space: nowrap;
   border: 0;
 }
-
-/* the icon row is the whole button now, so let the hover/open paint cover it */
 .ribbon-compact .rb-big .rb-big-icon {
   align-self: stretch;
   padding: 1px 3px;
   margin: 0 -2px;
 }
-
-/* Split buttons (paste dropdown, color pickers) paint their hover in two
- * inner zones that stretch to the icon row — the extra padding above would
- * stack on the zones' own, putting the pair 4px over every plain button. */
 .ribbon-compact .rb-split .rb-big-icon {
   padding: 0;
 }
-
 .ribbon-compact .rb-split .rb-split-main,
 .ribbon-compact .rb-split .rb-caret-hit {
   padding-top: 1px;
   padding-bottom: 1px;
 }
-
-/* Groups centre on the shorter band. */
-.ribbon-compact .ribbon-group {
-  padding: 0 3px;
-}
-
-/* `.rb-col` stacks rows that cannot fit a short band side by side — the font
- * group's two 28px combo rows, the zoom stack, the clipboard mini-column —
- * exactly the docs treatment of .rb-col/.rb-font-group. */
 .ribbon-compact .rb-col {
   flex-direction: row;
   align-items: center;
   gap: 4px;
 }
-
-/* the slides group's stacked rows pair with the big New Slide button; in
- * compact there is no pairing height to track anymore */
 .ribbon-compact .rb-slides-col {
   align-items: center;
   align-self: auto;
   justify-content: center;
   padding: 0;
 }
-
-/* Pen slots stack a 28px glyph over the stroke bar: 58px in a 40px band. */
 .ribbon-compact .ink-pen-slot {
   flex-direction: row;
   width: auto;
@@ -992,49 +301,33 @@ button {
   padding: 1px 4px;
   gap: 4px;
 }
-
 .ribbon-compact .ink-pen-bar {
   width: 14px;
 }
-
 .ribbon-compact .ink-pen-slot > .rb-caret {
   position: static;
 }
-
-/* Animations' Timing block stacks three 22px rows (trigger / duration /
- * delay = 70px); side by side like the docs compact band. */
 .ribbon-compact .rb-anim-timing {
   flex-direction: row;
   align-items: center;
   gap: 4px;
 }
-
-/* View tab's Show group is a 3-row checkbox grid (68px); compact flattens it
- * to one row and lets the band's horizontal scroll carry the width. */
 .ribbon-compact .rb-check-grid {
   grid-template-rows: none;
   column-gap: 10px;
 }
-
-/* Design tab theme cards: 62px preview cards shrink like the docs style
- * gallery — the name line goes away and the swatch row carries the card. */
 .ribbon-compact .theme-card {
   width: 46px;
   height: 30px;
   padding: 2px 4px;
 }
-
 .ribbon-compact .theme-card-aa {
   font-size: 12px;
 }
-
 .ribbon-compact .theme-card-dot {
   width: 6px;
   height: 6px;
 }
-
-/* same visually-hidden treatment as the rb-big labels: the name stays in the
- * accessibility tree (the card's data-tip is the translated theme name) */
 .ribbon-compact .theme-card-name {
   position: absolute;
   width: 1px;
@@ -1046,7 +339,6 @@ button {
   white-space: nowrap;
   border: 0;
 }
-
 .rb-small {
   display: flex;
   align-items: center;
@@ -1061,37 +353,23 @@ button {
   color: inherit;
   white-space: nowrap;
 }
-
 .rb-small svg {
   flex-shrink: 0;
   width: 14px;
   height: 14px;
   color: var(--text-primary);
-  /* CSS resizes these below their attr size — re-pin the painted stroke
-     (2.15 units × 14/24 ≈ 1.25px) */
+
   stroke-width: 2.15;
 }
-
 .rb-small:hover:not(:disabled) {
   background: var(--hover);
 }
-
 .rb-small.active {
   background: var(--active-bg);
 }
-
 .rb-small.active svg {
   color: var(--accent);
 }
-
-.rb-small:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-/* Checkbox rows (View tab's Show group): one column-flow grid so the second
-   column's rows sit level with the first's (notes ↔ ruler, thumbnail pane ↔
-   gridlines) instead of each column centering independently */
 .rb-check-grid {
   display: grid;
   grid-auto-flow: column;
@@ -1100,7 +378,6 @@ button {
   column-gap: 2px;
   row-gap: 4px;
 }
-
 .rb-check {
   display: flex;
   align-items: center;
@@ -1115,16 +392,15 @@ button {
   color: inherit;
   white-space: nowrap;
 }
-
 .rb-check:hover:not(:disabled) {
   background: var(--hover);
 }
-
+.rb-big[data-web-off],
+.rb-small:disabled,
 .rb-check:disabled {
   opacity: 0.4;
   cursor: default;
 }
-
 .rb-check-box {
   flex-shrink: 0;
   display: flex;
@@ -1137,18 +413,16 @@ button {
   background: var(--surface);
   color: var(--slides-on-accent);
 }
-
 .rb-check.on .rb-check-box {
   background: var(--accent);
   border-color: var(--accent);
 }
-
-.rb-row {
+.rb-row,
+.rb-bullet-tile-row {
   display: flex;
   align-items: center;
   gap: 3px;
 }
-
 .rb-icon {
   min-width: 28px;
   height: 30px;
@@ -1164,96 +438,65 @@ button {
   color: inherit;
   padding: 0 4px;
 }
-
 .rb-icon:hover:not(:disabled) {
   background: var(--hover);
 }
-
 .rb-icon.active {
   background: var(--active-bg);
   color: var(--accent);
 }
-
-.rb-icon:disabled {
-  opacity: 0.35;
-  cursor: default;
-}
-
 .rb-icon svg {
   display: block;
 }
-
-/* pushes an item to the row's right edge (MS: Clear Formatting aligns with row 2's end) */
 .rb-push-right {
   margin-left: auto;
 }
-
-/* dropdown chevron inside compact toggle buttons hugs the glyph */
 .rb-icon .rb-caret {
   margin-left: 1px;
   flex-shrink: 0;
 }
-
 .rb-mini-sep {
   width: 1px;
   height: 20px;
   background: var(--border);
   margin: 0 5px;
 }
-
 /* ================= workspace ================= */
-
 .workspace {
   flex: 1;
   display: flex;
   overflow: hidden;
   background: var(--canvas);
 }
-
 .slide-list {
-  width: 120px; /* fallback; App drives the actual width via inline style (drag-resizable) */
+  width: 120px;
   flex-shrink: 0;
   background: var(--surface);
   border-right: 1px solid var(--border);
   overflow-y: auto;
-  /* keep the scrollbar lane even when nothing scrolls: App sizes the thumbnails
-     to the width left beside it, so a scrollbar never covers their right edge */
+
   scrollbar-gutter: stable;
   padding: 10px;
 }
-
-/* drag handle between the thumbnail list and the canvas — resize the sidebar
- * horizontally (overlaps the list's right border; cursor-only affordance) */
 .thumb-resizer {
   width: 6px;
   margin-left: -3px;
   flex-shrink: 0;
-  cursor: col-resize; /* horizontal double-arrow on the splitter */
+  cursor: col-resize;
   z-index: 20;
   background: transparent;
 }
-
-/* macOS vibrancy (body.vib set at bootstrap): only the body stays
- * transparent for the window material; the workspace, mode containers and
- * the thumbnail pane paint solid so content never shows the desktop
- * through. */
 body.vib {
   background: transparent;
 }
-
-body.vib .workspace {
-  background: var(--canvas);
-}
-
+body.vib .workspace,
 body.vib .stage-col,
 body.vib .sorter-view {
   background: var(--canvas);
 }
-
 body.vib .slide-list {
   background: var(--slides-rail-bg);
 }
-
 .thumb {
   background: var(--slides-paper);
   border: 2px solid var(--border-strong);
@@ -1265,29 +508,19 @@ body.vib .slide-list {
   display: block;
   line-height: 0;
 }
-
-/* Thumbnail drag-to-reorder: source page translucent, insertion line shown on the drop target's top/bottom edge (box-shadow not clipped by overflow) */
 .thumb.dragging {
   opacity: 0.4;
 }
-
 .thumb.drop-before {
   box-shadow: 0 -7px 0 -2.5px var(--accent);
 }
-
 .thumb.drop-after {
   box-shadow: 0 7px 0 -2.5px var(--accent);
 }
-
 .thumb.selected {
   border-color: var(--accent);
   border-style: dashed;
 }
-
-.thumb.active {
-  border-color: var(--accent);
-}
-
 .thumb-num {
   position: absolute;
   left: 4px;
@@ -1299,8 +532,6 @@ body.vib .slide-list {
   border-radius: 3px;
   padding: 1px 4px;
 }
-
-/* Paste-options floater button on the just-pasted slide's thumbnail (PowerPoint-style) */
 .paste-floater-btn {
   position: absolute;
   right: 3px;
@@ -1317,17 +548,10 @@ body.vib .slide-list {
   line-height: 0;
   box-shadow: var(--slides-shadow-float);
 }
-
-.paste-floater-btn:hover {
-  background: var(--hover);
-}
-
 .paste-floater-caret {
   font-size: 8px;
   line-height: 1;
 }
-
-/* ── Sidebar section grouping ─────────────────────────────────────── */
 .section-header {
   display: flex;
   align-items: center;
@@ -1341,30 +565,21 @@ body.vib .slide-list {
   user-select: none;
   line-height: 1.3;
 }
-
-.section-header:hover {
-  background: var(--hover);
-}
-
 .section-header-none {
   cursor: default;
   opacity: 0.7;
 }
-
 .section-header-none:hover {
   background: none;
 }
-
 .section-arrow {
   flex-shrink: 0;
   font-size: 10px;
   transition: transform 120ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 .section-arrow.open {
   transform: rotate(90deg);
 }
-
 .section-name {
   flex: 1;
   min-width: 0;
@@ -1373,13 +588,11 @@ body.vib .slide-list {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-
 .section-count {
   flex-shrink: 0;
   font-size: 11px;
   opacity: 0.65;
 }
-
 .section-rename-input {
   flex: 1;
   min-width: 0;
@@ -1390,43 +603,29 @@ body.vib .slide-list {
   border-radius: 3px;
   outline: none;
 }
-
-/* the stage stays ltr under an RTL UI: Konva Text inherits this direction */
-
 .stage-wrap {
   direction: ltr;
   flex: 1;
   overflow: auto;
-  /* 48px top: headroom for the .stage-ai-bar overhanging the slide card, so it
-     is never clipped by the pane edge at any window/zoom size */
+
   padding: 48px 32px 32px;
   display: flex;
-  /* flex-start + auto margins on the zoom-box: centered (both axes) while it
-   * fits, but all edges stay scroll-reachable once zoomed content overflows
-   * (justify-content/align-items: center makes the leading overflow unreachable) */
+
   justify-content: flex-start;
   align-items: flex-start;
 }
-
-/* SlideCanvas carries a transparent 160px Konva bleed for off-page objects.
- * Ignore that implementation-only overflow while the nominal slide fits; at
- * larger zoom levels the base overflow:auto rule restores canvas panning. */
 .stage-wrap.stage-fits-viewport {
   overflow: hidden;
 }
-
 .stage-zoom-box {
   flex-shrink: 0;
   margin: auto;
   position: relative;
 }
-
 .stage-scale {
   display: inline-block;
 }
-
 /* ================= start screen ================= */
-
 .start-screen {
   flex: 1;
   overflow-y: auto;
@@ -1435,7 +634,6 @@ body.vib .slide-list {
   background: var(--color-bg-page);
   font-family: var(--gs-font-sans);
 }
-
 .btn-primary {
   display: inline-flex;
   align-items: center;
@@ -1450,37 +648,9 @@ body.vib .slide-list {
   font-size: 13px;
   cursor: pointer;
 }
-
 .btn-primary:hover:not(:disabled) {
   background: var(--accent-dark);
 }
-
-.btn-primary:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.btn-primary.btn-lg,
-.btn-secondary.btn-lg {
-  height: 42px;
-  padding: 0 30px;
-  font-size: 14px;
-}
-
-.btn-secondary {
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--text);
-  border-radius: 12px;
-  cursor: pointer;
-  font-size: 13px;
-}
-
-.btn-secondary:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
 .btn-ghost {
   border: none;
   background: none;
@@ -1490,53 +660,13 @@ body.vib .slide-list {
   padding: 4px 8px;
   border-radius: 12px;
 }
-
-.btn-ghost:hover {
-  background: var(--hover);
-}
-
 .recent {
   width: 520px;
   max-width: 90vw;
   margin: 44px auto 0;
   text-align: left;
 }
-
-.recent-title {
-  font-size: 12px;
-  color: var(--text-dim);
-  margin-bottom: 8px;
-  font-weight: 600;
-}
-
-.recent-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  text-align: left;
-  padding: 9px 12px;
-  margin-bottom: 3px;
-  border: none;
-  border-radius: 4px;
-  background: var(--surface);
-  font-size: 13px;
-  color: var(--text);
-  cursor: pointer;
-}
-
-.recent-item:hover {
-  background: var(--active-bg);
-}
-
-.recent-path {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* ================= status bar ================= */
-
 .status-bar {
   flex-shrink: 0;
   display: flex;
@@ -1549,7 +679,6 @@ body.vib .slide-list {
   background: var(--slides-statusbar-bg);
   border-top: 1px solid var(--slides-statusbar-border);
 }
-
 .status-left {
   display: flex;
   align-items: center;
@@ -1557,25 +686,21 @@ body.vib .slide-list {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
 .status-item {
   margin-right: 14px;
   flex-shrink: 0;
 }
-
 .status-msg {
   opacity: 0.85;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-
 .status-right {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
 }
-
 .zoom-btn {
   border: none;
   background: none;
@@ -1587,14 +712,6 @@ body.vib .slide-list {
   border-radius: 3px;
   line-height: 1;
 }
-
-.zoom-btn:hover {
-  background: var(--slides-statusbar-hover);
-}
-
-/* Same self-drawn treatment as the format-pane sliders (.fp-slider): quiet
- * two-tone track, white knob with the shared contact-ring shadow. The thumb
- * stays at the native 16px so only its color/shadow changes. */
 .zoom-slider {
   appearance: none;
   width: 110px;
@@ -1608,7 +725,6 @@ body.vib .slide-list {
     var(--slides-swatch-ring) var(--zoom-pct, 0%)
   );
 }
-
 .zoom-slider::-webkit-slider-thumb {
   appearance: none;
   width: 16px;
@@ -1618,13 +734,10 @@ body.vib .slide-list {
   background: var(--surface);
   box-shadow: var(--slides-thumb-shadow);
 }
-
 .zoom-value {
   min-width: 38px;
   text-align: right;
 }
-
-/* Status-bar quick toggle button for notes */
 .status-notes-btn {
   display: inline-flex;
   align-items: center;
@@ -1633,8 +746,7 @@ body.vib .slide-list {
   background: none;
   color: inherit;
   font-size: 11px;
-  /* 20px tall in the 24px status bar: the active/hover block keeps 2px of
-   * air above and below instead of touching the bar edges */
+
   height: 20px;
   padding: 0 5px;
   border-radius: 3px;
@@ -1644,19 +756,13 @@ body.vib .slide-list {
     background 0.1s,
     color 0.1s;
 }
-
+.zoom-btn:hover,
 .status-notes-btn:hover {
   background: var(--slides-statusbar-hover);
 }
-
-/* Active = neutral pressed gray, not accent (PPT's Notes button stays plain);
- * translucent wash so the shade matches the ribbon's selected gray on the
- * darker statusbar background */
 .status-notes-btn.on {
   background: var(--slides-statusbar-active);
 }
-
-/* Start-show-from-current-slide (PowerPoint keeps this next to the zoom slider) */
 .status-play-btn {
   display: inline-flex;
   align-items: center;
@@ -1668,258 +774,36 @@ body.vib .slide-list {
   cursor: pointer;
   margin-right: 8px;
 }
-
-.status-play-btn:hover {
-  background: var(--hover);
-}
-
 /* ================= AI panel (Copilot-style pane, isomorphic to docs) ================= */
-
-.ai-panel {
-  position: relative;
-  width: 360px;
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--surface);
-  border-left: var(--ai-panel-border-left, 0px) solid var(--border);
-  border-right: var(--ai-panel-border-right, 1px) solid var(--border);
-  box-shadow: var(--slides-shadow-copilot);
-  font-family: var(--gs-font-sans);
-  color: var(--color-text-primary);
-}
-
-/* drag handle on the panel's right edge — resize the panel horizontally (no highlight, cursor-only affordance) */
-.ai-panel-resizer {
-  position: absolute;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  width: 6px;
-  cursor: col-resize;
-  z-index: 20;
-  background: transparent;
-}
-
-/* while dragging: keep the col-resize cursor everywhere, no text selection */
-.ai-panel-resizing {
-  cursor: col-resize;
-  user-select: none;
-}
-
-.ai-panel-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 12px 10px 14px;
-  border-bottom: 1px solid var(--border);
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.ai-panel-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  white-space: nowrap;
-}
-
-.ai-panel-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-}
-
-.ai-header-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  flex-shrink: 0;
-  border: none;
-  background: none;
-  border-radius: 6px;
-  color: var(--text-dim);
-  cursor: pointer;
-  padding: 0;
-}
-
-.ai-header-btn:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.ai-header-btn.ai-undo-btn {
-  width: auto;
-  gap: 4px;
-  padding: 0 7px;
-  font: inherit;
-  font-size: 12px;
-}
-
 .ai-header-btn:disabled {
   opacity: 0.45;
   cursor: default;
 }
-
-/* Collapsed state: vertical bar on the left edge */
-.ai-rail {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  width: 34px;
-  padding: 12px 2px;
-  border: none;
-  border-left: var(--ai-panel-border-left, 0px) solid var(--border);
-  border-right: var(--ai-panel-border-right, 1px) solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-.ai-rail:hover {
-  background: var(--hover);
-}
-
-.ai-rail-text {
-  writing-mode: vertical-rl;
-  font-size: 12px;
-  letter-spacing: 2px;
-  color: var(--text-dim);
-}
-
-.ai-chat {
-  flex: 1;
-  overflow-y: auto;
-  padding: 32px 16px;
-  display: flex;
-  flex-direction: column;
-  /* uniform 16px flex gap between blocks, messages carry no margin */
-  gap: 16px;
-  font-family: var(--gs-font-sans);
-}
-
-/* Boundary between the restored transcript and the live turn */
-.ai-history-sep {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  height: 30px;
-  font-size: 14px;
-  color: var(--text-tertiary);
-}
-
-/* Empty-state title/body: same specs as the docs AI panel (family/size/color); copy unchanged */
-.ai-chat-empty {
-  margin-top: 36px;
-  padding: 0 10px;
-  text-align: center;
-  font-family: var(--gs-font-sans);
-}
-
-.ai-chat-empty-title {
-  font-size: var(--text-body-lg);
-  font-weight: 600;
-  color: var(--color-text-primary);
-  margin-bottom: 8px;
-}
-
-.ai-chat-empty-body {
-  color: var(--color-text-secondary);
-  font-size: var(--text-small);
-  font-weight: 400;
-  line-height: 1.5;
-}
-
-/* clickable starter prompts in the empty state — suggestion chips,
- * same spec as the docs AI panel: 30px-radius outline pills, 13px/400 */
-.ai-starter-list {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  margin-top: 16px;
-}
-
-.ai-starter {
-  padding: 8px 16px;
-  border-radius: 999px;
-  border: 1px solid var(--color-border-default);
-  background: var(--color-bg-page);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 1.4;
-  color: var(--color-text-primary);
-  cursor: pointer;
-  transition: all var(--transition-fast);
-}
-
-.ai-starter:hover {
-  border-color: var(--color-border-strong);
-  background: var(--color-bg-subtle);
-}
-
-.ai-starter:active {
-  filter: brightness(0.88);
-  transform: scale(0.98);
-}
-
-/* Chat messages (agent-shell spec): user = gray bubble, AI = plain text without a bubble, no accent colors */
-.ai-msg {
-  position: relative;
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
 .ai-md {
   white-space: normal;
 }
-
 .ai-md p,
 .ai-md ul,
 .ai-md ol {
   margin: 0 0 16px;
 }
-
 .ai-md :last-child {
   margin-bottom: 0;
 }
-
-/* blank markdown paragraphs would each eat a 16px margin — the stream never renders them */
-.ai-md p:empty {
-  display: none;
-}
-
 .ai-md ul,
 .ai-md ol {
   margin-bottom: 20px;
   padding-left: 20px;
 }
-
 .ai-md li {
   margin-left: 20px;
   line-height: 28px;
 }
-
 .ai-md .ai-md-h {
   font-weight: 700;
   line-height: 1.3;
   margin: 20px 0 8px;
 }
-
-.ai-md .ai-md-h:first-child {
-  margin-top: 0;
-}
-
-/* inline code: neutral gray chip (deliberately not red), 2px below body size */
 .ai-md code {
   padding: 1px 6px;
   border-radius: 4px;
@@ -1928,340 +812,11 @@ body.vib .slide-list {
   font-size: 14px;
   font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
 }
-
-/* User pill: gray, fully rounded (no tail) */
-.ai-msg-user {
-  align-self: flex-end;
-  background: var(--color-bg-subtle);
-  color: var(--color-text-primary);
-  padding: 8px 16px;
-  border-radius: 14px;
-  max-width: 80%;
-  line-height: 1.5;
-}
-
-.ai-msg-assistant {
-  align-self: stretch;
-  background: none;
-  border: none;
-  padding: 0;
-  max-width: 100%;
-  color: var(--color-text-primary);
-}
-
-/* Collapsible tool-activity group */
-.ai-work-group {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  margin-top: 12px;
-}
-
+.ai-md .ai-md-h:first-child,
 .ai-msg-assistant .ai-work-group:first-child,
 .ai-work-group:only-child {
   margin-top: 0;
 }
-
-.ai-work-group-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 0;
-  margin: 0;
-  background: none;
-  border: none;
-  cursor: pointer;
-  user-select: none;
-  font-family: inherit;
-  font-size: 14px;
-  line-height: 1.5;
-  color: var(--color-text-tertiary);
-  transition: color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-work-group-summary:hover {
-  color: var(--color-text-secondary);
-}
-
-.ai-work-group-summary:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--slides-focus-ring);
-  border-radius: 4px;
-}
-
-.ai-work-group-summary.running {
-  color: var(--color-text-secondary);
-}
-
-.ai-work-group-summary.running .ai-work-group-label {
-  animation: ai-summary-pulse 1500ms linear infinite;
-}
-
-@keyframes ai-summary-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.45;
-  }
-}
-
-.ai-work-group-body {
-  align-self: stretch;
-  display: grid;
-  grid-template-rows: 0fr;
-  transition: grid-template-rows 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-work-group-body.open {
-  grid-template-rows: 1fr;
-}
-
-.ai-work-group-body-inner {
-  overflow: hidden;
-  min-height: 0;
-  padding: 0 0 0 8px;
-  transition: padding 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-work-group-body.open .ai-work-group-body-inner {
-  padding: 4px 0 8px 8px;
-}
-
-/* Step rows inside the group: 20px icon slot + 1px connector */
-.ai-step-row {
-  position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 8px 0;
-  color: var(--color-text-tertiary);
-  animation: ai-row-ease-in 320ms ease-out;
-}
-
-.ai-step-row:not(:last-child) {
-  padding-bottom: 16px;
-}
-
-.ai-step-row:not(:last-child)::after {
-  content: '';
-  position: absolute;
-  left: 9.5px;
-  top: 32px;
-  bottom: -4px;
-  width: 1px;
-  background: var(--color-border-default);
-}
-
-.ai-step-icon {
-  flex-shrink: 0;
-  width: 20px;
-  height: 20px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-text-tertiary);
-}
-
-.ai-step-icon.done {
-  color: var(--color-text-secondary);
-}
-
-.ai-step-icon.error {
-  color: var(--slides-ai-step-error);
-}
-
-.ai-step-icon.running svg {
-  animation: ai-hourglass-flip 1.8s ease-in-out infinite;
-}
-
-@keyframes ai-hourglass-flip {
-  0%,
-  12% {
-    transform: rotate(0);
-  }
-  44%,
-  56% {
-    transform: rotate(180deg);
-  }
-  88%,
-  100% {
-    transform: rotate(360deg);
-  }
-}
-
-.ai-step-content {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-top: 1px;
-}
-
-.ai-step-title {
-  font-size: 14px;
-  line-height: 1.3;
-  color: var(--color-text-secondary);
-  text-align: left;
-  background: none;
-  border: none;
-  padding: 0;
-  margin: 0;
-  font-family: inherit;
-}
-
-.ai-step-title.clickable {
-  cursor: pointer;
-  transition: color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-step-title.clickable:hover {
-  color: var(--color-text-primary);
-}
-
-.ai-step-title.clickable:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--slides-focus-ring);
-  border-radius: 4px;
-}
-
-/* Step detail opens instantly, no animation */
-.ai-step-detail {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ai-step-row,
-  .ai-step-icon.running svg,
-  .ai-work-group-summary.running .ai-work-group-label {
-    animation: none;
-  }
-}
-
-/* Running tool row: two grow/shrink brand dots */
-.ai-tool-chip-spinner {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  height: 12px;
-}
-
-.ai-tool-chip-spinner::before,
-.ai-tool-chip-spinner::after {
-  content: '';
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: var(--color-brand-secondary);
-}
-
-.ai-tool-chip-spinner::before {
-  animation: ai-tool-dot-grow 2s infinite;
-}
-
-.ai-tool-chip-spinner::after {
-  animation: ai-tool-dot-shrink 2s infinite;
-}
-
-@keyframes ai-tool-dot-grow {
-  0%,
-  100% {
-    transform: scale(0.333);
-    opacity: 0.45;
-  }
-  50% {
-    transform: scale(1);
-    opacity: 1;
-  }
-}
-
-@keyframes ai-tool-dot-shrink {
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 1;
-  }
-  50% {
-    transform: scale(0.333);
-    opacity: 0.45;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ai-tool-chip-spinner::before,
-  .ai-tool-chip-spinner::after {
-    animation: none;
-    opacity: 0.65;
-  }
-}
-
-/* Elapsed run time next to the typing indicator */
-.ai-typing-row {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 8px;
-}
-
-.ai-elapsed {
-  font-size: 14px;
-  color: var(--text-dim);
-  font-variant-numeric: tabular-nums;
-}
-
-/* caret: text glyph right after the label, always visible, rotates open */
-.ai-tool-chip-caret {
-  margin-left: 4px;
-  opacity: 0.7;
-  display: inline-block;
-  transition: transform 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-tool-chip-caret.open {
-  transform: rotate(90deg);
-}
-
-/* stream rows ease in */
-@keyframes ai-row-ease-in {
-  from {
-    opacity: 0;
-    transform: translateY(5px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-/* Generic tool output container: subtle gray card, no border */
-.ai-tool-output {
-  background: var(--color-bg-subtle);
-  border: none;
-  border-radius: 12px;
-  font-family:
-    ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
-  font-size: 14px;
-  color: var(--color-text-primary);
-  max-height: 300px;
-  overflow-y: auto;
-  width: 100%;
-  box-sizing: border-box;
-}
-
-/* pre-wrap plain text output */
-.ai-tool-output-pre {
-  padding: 12px 16px;
-  white-space: pre-wrap;
-  word-break: break-word;
-  line-height: 1.5;
-}
-
-/* Web search: one per line, clickable URLs */
 .ai-tool-output-text {
   padding: 6px 10px;
   line-height: 1.55;
@@ -2279,8 +834,6 @@ body.vib .slide-list {
 .ai-tool-output-link:hover {
   opacity: 0.8;
 }
-
-/* display.kind='links': link list (title + clickable link per row) */
 .ai-tool-output-links {
   padding: 6px 10px;
   line-height: 1.6;
@@ -2294,8 +847,6 @@ body.vib .slide-list {
 .ai-tool-output-link-row .ai-tool-output-link {
   font-size: 11.5px;
 }
-
-/* Image search: thumbnail grid */
 .ai-tool-output-images {
   display: flex;
   flex-wrap: wrap;
@@ -2317,655 +868,46 @@ body.vib .slide-list {
   justify-content: center;
   transition: border-color 0.15s;
 }
-.ai-tool-output-img-btn:hover {
-  border-color: var(--accent);
-}
 .ai-tool-output-img-btn img {
   max-width: 96px;
   max-height: 72px;
   object-fit: cover;
   display: block;
 }
-
-/* Thinking indicator (white background, no container):
- * phase one = two bouncing blue dots (alternating small/large); phase two = shimmering "Thinking…" text + streaming caret block */
-.ai-typing {
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 0;
-  font-size: 15px;
-} /* Thinking indicator: shimmer label above two grow/shrink dots */
-.ai-typing {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 4px 0;
-}
-
-.ai-typing-label {
-  display: inline-block;
-  position: relative;
-  font-size: 14px;
-  line-height: 1;
-  letter-spacing: 0.01em;
-  color: var(--slides-shimmer-base);
-  -webkit-text-fill-color: transparent;
-  background: var(--slides-shimmer-base)
-    linear-gradient(
-      to left,
-      var(--slides-shimmer-base),
-      var(--slides-shimmer-hi) 50%,
-      var(--slides-shimmer-base)
-    );
-  background-clip: text;
-  -webkit-background-clip: text;
-  background-repeat: no-repeat;
-  background-size: 70% 100%;
-  animation: ai-thinking-shimmer 1.2s infinite alternate linear;
-}
-
-.ai-typing-elapsed {
-  font-variant-numeric: tabular-nums;
-}
-
-@keyframes ai-thinking-shimmer {
-  0% {
-    background-position: -100% top;
-  }
-  100% {
-    background-position: 250% top;
-  }
-}
-
-.ai-typing-dots {
-  height: 12px;
-  display: flex;
-  gap: 2px;
-}
-
-.ai-typing-dot-slot {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  width: 12px;
-}
-
-.ai-typing-dot-grow,
-.ai-typing-dot-shrink {
-  background: var(--color-brand-secondary);
-  border-radius: 50%;
-}
-
-.ai-typing-dot-grow {
-  animation: ai-dot-grow 2s infinite;
-}
-
-.ai-typing-dot-shrink {
-  animation: ai-dot-shrink 2s infinite;
-}
-
-@keyframes ai-dot-grow {
-  0%,
-  100% {
-    width: 4px;
-    height: 4px;
-    opacity: 0.45;
-  }
-  50% {
-    width: 12px;
-    height: 12px;
-    opacity: 1;
-  }
-}
-
-@keyframes ai-dot-shrink {
-  0%,
-  100% {
-    width: 12px;
-    height: 12px;
-    opacity: 1;
-  }
-  50% {
-    width: 4px;
-    height: 4px;
-    opacity: 0.45;
-  }
-}
-
-/* streaming caret at the tail of streaming assistant text */
-.ai-msg-streaming .ai-md > :last-child::after {
-  content: '';
-  display: inline-block;
-  width: 6px;
-  height: 1em;
-  margin-left: 2px;
-  border-radius: 1px;
-  background: var(--color-text-secondary);
-  vertical-align: text-bottom;
-  animation: ai-caret-blink 900ms steps(1, end) infinite;
-}
-
-@keyframes ai-caret-blink {
-  0%,
-  50% {
-    opacity: 1;
-  }
-  51%,
-  100% {
-    opacity: 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ai-typing-label,
-  .ai-msg-streaming .ai-md > :last-child::after {
-    animation: none;
-  }
-}
-
-/* Message hover actions: borderless 30px icon buttons, radius 8, hover = subtle gray fill */
-.ai-msg-toolbar {
-  display: flex;
-  gap: 4px;
-  margin-top: 8px;
-}
-
-.ai-msg-tool-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  height: 30px;
-  min-width: 30px;
-  padding: 5px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--color-text-secondary);
-  font-size: 13px;
-  cursor: pointer;
-  transition: background-color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-msg-tool-btn svg {
-  width: 20px;
-  height: 20px;
-}
-
-.ai-msg-tool-btn:hover:not(:disabled) {
-  background: var(--color-bg-subtle);
-}
-
-.ai-msg-tool-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-/* Hairline before the roll-back action; hidden unless an icon action precedes it */
-.ai-rollback-sep {
-  display: none;
-  width: 1px;
-  height: 14px;
-  align-self: center;
-  background: var(--border);
-}
-
-.ai-msg-tool-btn ~ .ai-rollback-sep {
-  display: block;
-}
-
-/* Quiet roll-back in the message toolbar (after copy/regenerate): dim at rest, solid on hover */
-.ai-rollback-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-  height: 30px;
-  border: none;
-  background: none;
-  color: var(--text-dim);
-  font-size: 12px;
-  font-family: inherit;
-  padding: 0 8px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.ai-rollback-btn:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--hover);
-}
-
-.ai-rollback-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.ai-msg-tool-btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--slides-focus-ring-blue);
-}
-
-/* Tooltip: dark pill under the button, 0.3s hover delay */
-.ai-msg-tool-btn {
-  position: relative;
-}
-
-/* Global press feedback */
-.ai-msg-tool-btn:active {
-  filter: brightness(0.88);
-  transform: scale(0.98);
-}
-
-.ai-msg-error {
-  margin-top: 6px;
-  color: var(--slides-ai-error);
-  font-size: 13px;
-}
-
-.ai-composer {
-  padding: 8px 12px 12px;
-  background: var(--surface);
-}
-
-.ai-composer-top {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-bottom: 7px;
-}
-
-.ai-scope-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 10px;
-  border-radius: 999px;
-  background: var(--active-bg);
-  font-size: 11.5px;
-  color: var(--accent);
-  font-weight: 500;
-}
-
-.ai-scope-hint::before {
-  content: '';
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-/* composer card — same spec as the Excel panel: 16px radius, default border, float shadow */
-.ai-input-box {
-  border: 1px solid var(--color-border-default);
-  border-radius: var(--radius-16);
-  background: var(--color-bg-page);
-  box-shadow: var(--slides-shadow-composer);
-  transition:
-    border-color var(--transition-fast),
-    box-shadow var(--transition-fast);
-}
-
-/* Focus state: no colored highlight, just a one-step darker border as the cue */
-.ai-input-box:focus-within {
-  border-color: var(--color-border-strong);
-}
-
-/* textarea: 16px / 24px fixed line-height (chat body size); resting height matches the apps/sheets panel */
-.ai-input-box textarea {
-  display: block;
-  width: 100%;
-  resize: none;
-  border: none;
-  background: none;
-  border-radius: var(--radius-16) var(--radius-16) 0 0;
-  /* vertical gaps live on margin, not padding: textarea padding scrolls away
-   * with the content, so clipped lines would sit flush against chips/footer */
-  padding: 0 14px;
-  margin: 12px 0 4px;
-  font-size: 14px;
-  font-family: inherit;
-  line-height: 24px;
-  outline: none;
-  color: var(--color-text-primary);
-  min-height: 48px;
-  max-height: 168px;
-  overflow-y: auto;
-}
-
-.ai-input-box textarea::placeholder {
-  color: var(--color-text-tertiary);
-}
-
-.ai-input-footer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 8px 8px 10px;
-}
-
-.ai-input-footer .ai-send-btn {
-  margin-left: auto;
-}
-
-/* Attach button inside the panel composer: brand paperclip art,
- * 20×20 (5/9 of the 36px enter button). */
-.ai-composer .ai-attach-btn {
-  width: 20px;
-  height: 20px;
-  border: none;
-  border-radius: 0;
-}
-
-.ai-composer .ai-attach-btn img {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.ai-composer .ai-attach-btn:hover {
-  background: transparent;
-  filter: brightness(0.7);
-}
-
-/* attach — thin-stroked circular icon button (composer left-slot idiom) */
-.ai-attach-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  flex-shrink: 0;
-  border: 1px solid var(--color-border-default);
-  background: transparent;
-  border-radius: 999px;
-  color: var(--color-text-secondary);
-  cursor: pointer;
-  padding: 0;
-  transition: all var(--transition-fast);
-}
-
-.ai-attach-btn:hover {
-  background: var(--color-bg-subtle);
-  color: var(--color-text-primary);
-}
-
-/* attachment chips above the composer */
-.ai-attachments {
-  display: flex;
-  gap: 8px;
-  /* single row inside the prompt box, above the textarea (composer style):
-     extra images run past the box edge and scroll horizontally.
-     scroll (not auto) + zero bottom padding: the always-present 4px scrollbar lane
-     doubles as the bottom padding, so overflowing never grows the strip and
-     shifts its content up */
-  overflow-x: scroll;
-  /* side insets are transparent borders, not padding: overflow clips at the
-     padding edge, so side padding would let scrolled items slide flush against
-     the box edges — borders keep the 14px gaps while scrolling */
-  padding: 13px 0 0;
-  border-inline: 14px solid transparent;
-  margin-bottom: -6px;
-}
-
-.ai-attachments > * {
-  flex-shrink: 0;
-}
-
-/* The 4px scrollbar lane is always reserved (no layout jump when it appears);
-   the thumb is painted only while scrolling (.is-scrolling from the strip's onScroll) */
-.ai-attachments::-webkit-scrollbar {
-  height: 4px;
-}
-
-.ai-attachments::-webkit-scrollbar-thumb {
-  border-radius: 2px;
-  background: transparent;
-}
-
-.ai-attachments.is-scrolling::-webkit-scrollbar-thumb {
-  background: var(--slides-scroll-thumb);
-}
-
-/* Image attachments: square thumbnail with a round dark remove button on its corner */
-.ai-attachment-thumb {
-  position: relative;
-}
-
-.ai-attachment-thumb img {
-  display: block;
-  width: 56px;
-  height: 56px;
-  object-fit: cover;
-  border-radius: 12px;
-}
-
-.ai-attachment-thumb-remove {
-  position: absolute;
-  top: -10px;
-  right: -2px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  border: none;
-  border-radius: 50%;
-  background: var(--slides-chip-remove-bg);
-  color: var(--slides-chip-remove-ink);
-  font-size: 15px;
-  font-weight: 700;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.ai-attachment-thumb-remove:hover {
-  background: var(--slides-chip-remove-hover);
-}
-
-/* The card's 1px border shifts its absolutely-positioned button inward by 1px
-   on both axes; land the borderless thumbs' button on the exact same spot */
-.ai-attachment-thumb .ai-attachment-thumb-remove {
-  top: -9px;
-  right: -1px;
-}
-
-/* image thumb before its preview arrives (or when reading fails): neutral tile + type icon */
-.ai-attachment-thumb-pending {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 56px;
-  height: 56px;
-  border-radius: 12px;
-  background: var(--slides-att-bg);
-}
-
-.ai-attachment-thumb .ai-attachment-thumb-pending img {
-  width: 26px;
-  height: 26px;
-}
-
-/* Non-image attachments (pdf, xlsx, …): fixed-width bordered card — brand type
-   icon + truncated name and size, same height and remove button as the thumbs */
-.ai-attachment-card {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 190px;
-  height: 56px;
-  padding: 0 14px 0 8px;
-  border: 1px solid var(--slides-att-border);
-  border-radius: 12px;
-  background: var(--slides-att-bg);
-}
-
-/* the type icon sits in its own bordered white tile */
-.ai-attachment-card-icon {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  border-radius: 10px;
-  background: var(--color-bg-page);
-}
-
-.ai-attachment-card-icon img {
-  display: block;
-  width: 26px;
-  height: 26px;
-}
-
-.ai-attachment-card-meta {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.ai-attachment-card-name {
-  overflow: hidden;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--color-text-primary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ai-attachment-card-size {
-  margin-top: 4px;
-  font-size: 11px;
-  color: var(--color-text-tertiary);
-}
-
-/* attachments echoed on a sent user message (read-only: no remove button, smaller thumbs) */
-.ai-msg-attachments {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-
-.ai-msg-attachments .ai-attachment-thumb img {
-  width: 44px;
-  height: 44px;
-  border-radius: 8px;
-}
-
-.ai-msg-attachments .ai-attachment-card {
-  width: auto;
-  max-width: 190px;
-  height: 44px;
-  background: var(--surface);
-}
-
-.ai-msg-attachments .ai-attachment-card-icon {
-  width: 32px;
-  height: 32px;
-  background: var(--surface-subtle);
-}
-
-.ai-msg-attachments .ai-attachment-card-icon img {
-  width: 22px;
-  height: 22px;
-}
-
-.ai-attachment-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 4px 2px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--slides-chip-bg);
-  font-size: 11.5px;
-  color: var(--text);
-  max-width: 100%;
-}
-
-.ai-attachment-chip svg {
-  flex-shrink: 0;
-  color: var(--accent);
-}
-
-.ai-attachment-remove {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border: none;
-  border-radius: 50%;
-  background: none;
-  color: var(--text-dim);
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-  padding: 0;
-}
-
-.ai-attachment-remove:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.ai-attach-notice {
-  margin-bottom: 7px;
-  font-size: 11.5px;
-  color: var(--slides-ai-error);
-}
-
-/* ── AI template picker: gallery and selection display ─────────────────── */
-/* Chrome only; a card's cover is slide content drawn on its own canvas and keeps its colors */
-
 .ai-tpl-gallery {
   display: flex;
   flex-direction: column;
   gap: 14px;
   text-align: start;
 }
-
 .ai-tpl-gallery-start {
   margin-top: 24px;
 }
-
 .ai-tpl-gallery-title {
   font-size: 13px;
   font-weight: 600;
   color: var(--color-text-primary);
 }
-
 .ai-tpl-group {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-
 .ai-tpl-group-title {
   font-size: 12px;
   font-weight: 600;
   color: var(--color-text-secondary);
 }
-
 .ai-tpl-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
   gap: 10px;
 }
-
 .ai-tpl-saved-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-
 .ai-tpl-card {
   display: flex;
   flex-direction: column;
@@ -2984,26 +926,17 @@ body.vib .slide-list {
     border-color var(--transition-fast),
     background var(--transition-fast);
 }
-
 .ai-tpl-card:hover {
   border-color: var(--color-border-strong);
   background: var(--color-bg-subtle);
 }
-
-.ai-tpl-card:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .ai-tpl-card[aria-pressed='true'] {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
 }
-
 .ai-tpl-card-saved {
   padding: 8px 10px;
 }
-
 .ai-tpl-cover {
   display: block;
   width: 100%;
@@ -3012,20 +945,17 @@ body.vib .slide-list {
   border-radius: var(--radius-6);
   background: var(--color-bg-subtle);
 }
-
 .ai-tpl-card-name {
   font-size: 12.5px;
   font-weight: 600;
   line-height: 1.3;
   overflow-wrap: anywhere;
 }
-
 .ai-tpl-card-desc {
   font-size: 11.5px;
   line-height: 1.4;
   color: var(--color-text-secondary);
 }
-
 .ai-tpl-card-scheme {
   align-self: flex-start;
   padding: 1px 7px;
@@ -3034,12 +964,10 @@ body.vib .slide-list {
   font-size: 10.5px;
   color: var(--color-text-secondary);
 }
-
 .ai-tpl-card-date {
   font-size: 11.5px;
   color: var(--color-text-tertiary);
 }
-
 .ai-tpl-foot {
   display: flex;
   flex-direction: column;
@@ -3048,14 +976,12 @@ body.vib .slide-list {
   padding-top: 10px;
   border-top: 1px solid var(--color-border-default);
 }
-
 .ai-tpl-foot-note {
   margin: 0;
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--color-text-secondary);
 }
-
 .ai-tpl-foot-btn {
   padding: 4px 12px;
   border: 1px solid var(--color-border-default);
@@ -3065,17 +991,10 @@ body.vib .slide-list {
   font-size: 12px;
   cursor: pointer;
 }
-
 .ai-tpl-foot-btn:hover {
   border-color: var(--color-border-strong);
   background: var(--color-bg-subtle);
 }
-
-.ai-tpl-picker {
-  position: relative;
-}
-
-/* The gallery opened from the chip floats over the conversation, above the composer */
 .ai-tpl-popover {
   position: absolute;
   left: 0;
@@ -3090,7 +1009,6 @@ body.vib .slide-list {
   background: var(--surface);
   box-shadow: var(--shadow-menu);
 }
-
 .ai-tpl-bar {
   display: flex;
   align-items: center;
@@ -3098,7 +1016,6 @@ body.vib .slide-list {
   gap: 6px;
   margin-bottom: 7px;
 }
-
 .ai-tpl-chip {
   display: inline-flex;
   align-items: center;
@@ -3107,11 +1024,9 @@ body.vib .slide-list {
   border-radius: 999px;
   background: var(--color-bg-page);
 }
-
 .ai-tpl-chip-selected {
   border-color: var(--color-border-strong);
 }
-
 .ai-tpl-chip-main {
   min-width: 0;
   padding: 3px 10px;
@@ -3126,11 +1041,9 @@ body.vib .slide-list {
   text-overflow: ellipsis;
   cursor: pointer;
 }
-
 .ai-tpl-chip-main:hover {
   background: var(--color-bg-subtle);
 }
-
 .ai-tpl-chip-remove {
   display: inline-flex;
   align-items: center;
@@ -3145,12 +1058,10 @@ body.vib .slide-list {
   color: var(--color-text-tertiary);
   cursor: pointer;
 }
-
 .ai-tpl-chip-remove:hover {
   background: var(--hover);
   color: var(--color-text-primary);
 }
-
 .ai-tpl-adjust-mark {
   display: inline-flex;
   align-items: center;
@@ -3158,7 +1069,6 @@ body.vib .slide-list {
   font-size: 11.5px;
   color: var(--color-text-secondary);
 }
-
 .ai-tpl-adjust-mark::before {
   content: '';
   width: 5px;
@@ -3166,7 +1076,6 @@ body.vib .slide-list {
   border-radius: 50%;
   background: var(--accent);
 }
-
 .ai-tpl-adjust-clear {
   padding: 2px 4px;
   border: none;
@@ -3175,11 +1084,9 @@ body.vib .slide-list {
   font-size: 11.5px;
   cursor: pointer;
 }
-
 .ai-tpl-adjust-clear:hover {
   text-decoration: underline;
 }
-
 .ai-tpl-notice {
   margin-bottom: 7px;
   padding: 6px 10px;
@@ -3189,457 +1096,18 @@ body.vib .slide-list {
   line-height: 1.45;
   color: var(--color-text-secondary);
 }
-
-/* ── AI element edit queue ─────────────────────────────────────────────── */
-
-/* Anchored annotation popover: fixed-size, mounted at the app root so the
- * canvas zoom transform never scales it */
-.ai-ask-trigger {
-  position: fixed;
-  z-index: 59;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 10px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--color-ai-action);
-  font-size: 14px;
-  font-weight: 500;
-  box-shadow: var(--slides-shadow-popup);
-  cursor: pointer;
-}
-
-.ai-ask-trigger:hover {
-  background: var(--hover);
-}
-
-.ai-ask-pop {
-  position: fixed;
-  z-index: 60;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-12);
-  background: var(--surface);
-  box-shadow: var(--slides-shadow-popup);
-}
-
-.ai-ask-pop-close {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-dim);
-  cursor: pointer;
-}
-
-.ai-ask-pop-close:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.ai-ask-pop-title {
-  padding-right: 24px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.ai-ask-pop-sub {
-  margin-top: -4px;
-  font-size: 11.5px;
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ai-ask-pop-input {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 7px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-8);
-  background: var(--color-bg-page);
-  color: var(--text);
-  font-family: inherit;
-  font-size: 13px;
-  outline: none;
-}
-
-.ai-ask-pop-input:focus {
-  border-color: var(--accent);
-}
-
-.ai-ask-pop-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.ai-ask-chip {
-  padding: 3px 9px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.ai-ask-chip:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.ai-ask-pop-foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.ai-ask-cancel,
-.ai-ask-confirm {
-  padding: 5px 12px;
-  border-radius: var(--radius-6);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.ai-ask-cancel {
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text-secondary);
-}
-
-.ai-ask-cancel:hover {
-  background: var(--hover);
-}
-
-.ai-ask-confirm {
-  border: 1px solid transparent;
-  background: var(--color-ai-action);
-  color: var(--color-ai-action-text);
-}
-
-.ai-ask-confirm:hover:not(:disabled) {
-  background: var(--color-ai-action-hover);
-}
-
-.ai-ask-confirm:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-/* Queue card above the composer */
-.ai-queue {
-  margin-bottom: 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-12);
-  background: var(--surface-subtle);
-  overflow: hidden;
-}
-
-.ai-queue-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-}
-
-.ai-queue-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.ai-queue-count {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.ai-queue-fold {
-  margin-left: auto;
-  display: inline-flex;
-  padding: 2px;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: transform var(--transition-fast);
-}
-
-.ai-queue-fold.folded {
-  transform: rotate(-90deg);
-}
-
-.ai-queue-hint {
-  padding: 0 10px 6px;
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.ai-queue-list {
-  margin: 0;
-  padding: 0 6px 4px;
-  list-style: none;
-  max-height: 168px;
-  overflow-y: auto;
-}
-
-.ai-queue-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 4px 4px 6px;
-  border-radius: var(--radius-6);
-  font-size: 12px;
-  color: var(--text);
-  cursor: default;
-}
-
-.ai-queue-row:hover {
-  background: var(--hover);
-}
-
-.ai-queue-row.stale {
-  opacity: 0.5;
-  text-decoration: line-through;
-}
-
-.ai-queue-ord {
-  flex-shrink: 0;
-  width: 14px;
-  text-align: center;
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-
-.ai-queue-page {
-  flex-shrink: 0;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--active-bg);
-  font-size: 10.5px;
-  color: var(--text-secondary);
-}
-
-.ai-queue-text {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ai-queue-target {
-  margin-right: 5px;
-  color: var(--text-muted);
-}
-
-.ai-queue-target::after {
-  content: ' ·';
-}
-
-.ai-queue-edit-input {
-  flex: 1;
-  min-width: 0;
-  padding: 2px 6px;
-  border: 1px solid var(--accent);
-  border-radius: var(--radius-6);
-  background: var(--color-bg-page);
-  color: var(--text);
-  font-family: inherit;
-  font-size: 12px;
-  outline: none;
-}
-
-.ai-queue-row-actions {
-  display: flex;
-  gap: 2px;
-  flex-shrink: 0;
-  opacity: 0;
-}
-
-.ai-queue-row:hover .ai-queue-row-actions {
-  opacity: 1;
-}
-
-.ai-queue-row-btn {
-  display: inline-flex;
-  padding: 2px;
-  border: none;
-  border-radius: var(--radius-6);
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-
-.ai-queue-row-btn:hover {
-  background: var(--active-bg);
-  color: var(--text);
-}
-
-.ai-queue-foot {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px 8px;
-}
-
-.ai-queue-confirm {
-  flex: 1;
-  min-width: 0;
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.ai-queue-discard {
-  padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-6);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.ai-queue-discard:hover {
-  background: var(--hover);
-}
-
-.ai-queue-send {
-  margin-left: auto;
-  padding: 4px 12px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-6);
-  background: var(--accent);
-  color: var(--slides-on-accent);
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.ai-queue-send:disabled,
-.ai-queue-discard:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-/* whole-panel drop target highlight */
-.ai-panel-dragover {
-  outline: 2px dashed var(--accent);
-  outline-offset: -4px;
-}
-
-.ai-input-hint {
-  font-size: 11px;
-  color: var(--text-muted);
-  user-select: none;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* icon-only enter key: transparent button chrome, visuals come from brand-supplied PNGs
- * (gray arrow = disabled, black arrow = enabled), 36×36, same as the apps/sheets panel */
-.ai-send-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  padding: 0;
-  flex-shrink: 0;
-  border: none;
-  border-radius: 35%;
-  background: transparent;
-  cursor: pointer;
-  transition: all var(--transition-fast);
-}
-
 .ai-send-btn img {
   display: block;
   width: 100%;
   height: 100%;
 }
-
-.ai-send-btn:hover:not(:disabled) {
-  filter: brightness(0.92);
-}
-
-.ai-send-btn:active:not(:disabled) {
-  filter: brightness(0.88);
-  transform: scale(0.98);
-}
-
-.ai-send-btn:disabled {
-  cursor: default;
-}
-
-/* Stop button while generating: brand-supplied art (white square on black), transparent button chrome */
+.ribbon-body::-webkit-scrollbar-track,
 .ai-send-btn.ai-stop-btn {
   background: transparent;
 }
-
 .ai-send-btn.ai-stop-btn:hover {
   filter: brightness(0.92);
 }
-
-/* ================= modal (AI settings) ================= */
-
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: var(--slides-mask-bg);
-  backdrop-filter: blur(4px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-}
-
-.modal {
-  width: 440px;
-  background: var(--surface);
-  border-radius: 16px;
-  padding: 22px 24px;
-  box-shadow: var(--slides-shadow-modal);
-}
-
-.modal h2 {
-  margin: 0 0 16px;
-  font-size: 17px;
-}
-
-.modal label {
-  display: block;
-  font-size: 12px;
-  color: var(--text-dim);
-  margin-bottom: 12px;
-}
-
-/* Explanatory sentence under a dialog heading, above its controls */
-.modal-note {
-  margin: -6px 0 12px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-dim);
-}
-
-/* The `{{label}}` the model will read in place of the words, shown as it is typed */
 .redact-preview {
   margin-bottom: 12px;
   padding: 8px 10px;
@@ -3652,142 +1120,23 @@ body.vib .slide-list {
   word-break: break-all;
   user-select: all;
 }
-
-/* A withheld run while editing: the underline the mark stands for, plus a tint so a long
-   withheld span reads as one thing. The canvas draws the underline from the model. */
 .slide-text-editor [data-redact] {
   background: var(--surface-subtle);
   border-bottom: 1px solid var(--border-strong);
 }
-
-.modal input,
-.modal select {
-  display: block;
-  width: 100%;
-  margin-top: 4px;
-  height: 34px;
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-  padding: 0 10px;
-  font-size: 13px;
-  outline: none;
-  background: var(--surface);
-}
-
-.modal input:focus,
-.modal select:focus {
-  border-color: var(--accent);
-}
-
-.modal-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 18px;
-}
-
-/* Modal footer buttons: secondary = bg-subtle, primary = black (#232425) */
-.modal-actions button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 32px;
-  padding: 0 14px;
-  border: 1px solid var(--color-border-default);
-  border-radius: 12px;
-  background: var(--color-bg-page);
-  color: var(--color-text-primary);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: all var(--transition-fast);
-}
-
-.modal-actions button:hover:not(:disabled) {
-  background: var(--color-bg-subtle);
-  color: var(--color-text-primary);
-}
-
-.modal-actions button:active:not(:disabled) {
-  filter: brightness(0.88);
-  transform: scale(0.98);
-}
-
-.modal-actions button:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--slides-focus-ring);
-}
-
-.modal-actions button:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
 .modal-actions button.primary,
 .modal-actions .btn-primary {
   border-color: var(--color-btn-primary);
   background: var(--color-btn-primary);
   color: var(--color-btn-primary-text);
 }
-
 .modal-actions button.primary:hover:not(:disabled),
 .modal-actions .btn-primary:hover:not(:disabled) {
   border-color: var(--color-btn-primary-hover);
   background: var(--color-btn-primary-hover);
   color: var(--color-btn-primary-text);
 }
-
-.modal-actions .dlg-danger {
-  background: none;
-  color: var(--color-error);
-}
-
-.modal-actions .dlg-danger:hover:not(:disabled) {
-  filter: none;
-  background: var(--slides-error-bg);
-  color: var(--color-error);
-}
-
-.provider-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 16px;
-}
-
-.provider-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  border-radius: 999px;
-  padding: 5px 13px;
-  font-size: 12.5px;
-  cursor: pointer;
-  color: inherit;
-}
-
-.provider-tab:hover {
-  border-color: var(--accent);
-}
-
-.provider-tab-active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.provider-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--slides-ok);
-}
-
 /* ================= format pane ================= */
-
 .format-pane {
   width: 260px;
   flex-shrink: 0;
@@ -3797,7 +1146,6 @@ body.vib .slide-list {
   border-left: 1px solid var(--border);
   font-family: 'Segoe UI', var(--ui-cjk), sans-serif;
 }
-
 .fp-empty {
   padding: 24px 16px;
   color: var(--text-dim);
@@ -3805,21 +1153,14 @@ body.vib .slide-list {
   line-height: 1.8;
   text-align: center;
 }
-
 .fp-body {
   padding: 10px 14px;
   overflow-y: auto;
 }
-
-/* First section heading in the body: tightened subtabs → content gap
- * (10px body pad + 5.6px margin ≈ 15.6px instead of 10 + 14 = 24) */
 .fp-body > .fp-sec:first-child,
 .fp-body > .fp-section:first-child {
   margin-top: 5.6px;
 }
-
-/* 形状选项 / 文本选项 primary tabs under the pane header (design-system style:
-   left-aligned text tabs, active = bold + text-colored underline) */
 .fp-tabs {
   display: flex;
   flex-shrink: 0;
@@ -3827,7 +1168,6 @@ body.vib .slide-list {
   padding: 2px 14px 0;
   border-bottom: 1px solid var(--border);
 }
-
 .fp-tab {
   min-width: 0;
   padding: 7px 1px 8px;
@@ -3841,21 +1181,14 @@ body.vib .slide-list {
   font-family: inherit;
   cursor: pointer;
 }
-
 .fp-tab:hover {
   color: var(--text);
 }
-
 .fp-tab.active {
   color: var(--accent);
   font-weight: 700;
   border-bottom-color: var(--accent);
 }
-
-/* Second-level tabs (填充与线条 / 效果 / 大小与属性 …): segmented pill track —
-   pills sit in one rounded gray track; active = accent-filled pill. Long locales
-   (fr/de/es labels exceed the 260px pane) wrap onto a second row instead of
-   clipping at the pane edge; 16px ≈ the stadium radius at single-row height. */
 .fp-subtabs {
   display: flex;
   flex-shrink: 0;
@@ -3868,7 +1201,6 @@ body.vib .slide-list {
   border-radius: 16px;
   background: var(--hover);
 }
-
 .fp-subtab {
   padding: 4px 14px;
   white-space: nowrap;
@@ -3881,16 +1213,13 @@ body.vib .slide-list {
   font-family: inherit;
   cursor: pointer;
 }
-
 .fp-subtab:hover:not(.active) {
   background: var(--active-bg);
 }
-
 .fp-subtab.active {
   background: var(--accent);
   color: var(--slides-on-accent);
 }
-
 .fp-section {
   font-size: 11.5px;
   font-weight: 600;
@@ -3899,8 +1228,6 @@ body.vib .slide-list {
   padding-bottom: 3px;
   border-bottom: 1px solid var(--border);
 }
-
-/* Collapsible PPT-style section header (填充 / 线条): chevron + label over a divider */
 .fp-sec {
   display: flex;
   align-items: center;
@@ -3917,24 +1244,19 @@ body.vib .slide-list {
   text-align: left;
   cursor: pointer;
 }
-
 .fp-sec:hover {
   color: var(--accent);
 }
-
 .fp-sec-caret {
   font-size: 10px;
   color: var(--text-dim);
 }
-
-/* PPT-style fill/line mode radio list */
 .fp-radios {
   display: flex;
   flex-direction: column;
   gap: 7px;
   margin: 6px 0 10px;
 }
-
 .fp-radio {
   display: flex;
   align-items: center;
@@ -3942,20 +1264,11 @@ body.vib .slide-list {
   font-size: 12.5px;
   color: var(--text);
 }
-
-.fp-radio input {
-  margin: 0;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-
-.fp-btnrow {
+.fp-btnrow,
+.csd-list-actions {
   display: flex;
   gap: 6px;
 }
-
-/* PPT-style checkbox option row (锁定纵横比 / 相对于图片原始尺寸 …); one per line,
-   unlike the inline .fp-check used by the background pane */
 .fp-checkrow {
   display: flex;
   align-items: center;
@@ -3965,23 +1278,12 @@ body.vib .slide-list {
   color: var(--text);
   cursor: pointer;
 }
-
+.fp-radio input,
 .fp-checkrow input {
   margin: 0;
   accent-color: var(--accent);
   cursor: pointer;
 }
-
-.fp-checkrow:has(input:disabled) {
-  color: var(--text-dim);
-  cursor: default;
-}
-
-.fp-checkrow input:disabled {
-  cursor: default;
-}
-
-/* 预设渐变 tiles (gradients themselves are document fill previews, painted inline) */
 .fp-gpreset {
   width: 26px;
   height: 26px;
@@ -3990,28 +1292,30 @@ body.vib .slide-list {
   border-radius: 3px;
   cursor: pointer;
 }
-
-.fp-gpreset:hover {
+.ai-tpl-card:focus-visible,
+.fp-gpreset:hover,
+.rb-swatch:hover,
+.ctx-swatch:hover,
+.ctx-style-cell:hover,
+.ink-swatch.active,
+.comment-card-link:focus-visible,
+.rb-color-swatch:hover:not(:disabled),
+.fp-gpreset.sel,
+.fp-gstop.sel {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-
-.fp-gpreset.sel {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-/* 角度 row: rotation dial + −/value°/+ stepper (PPT Mac style) */
-.fp-angle {
+.fp-angle,
+.fp-row,
+.comment-head,
+.rb-menu-wide button {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-
 .fp-angle.off {
   opacity: 0.45;
 }
-
 .fp-dial {
   position: relative;
   width: 26px;
@@ -4022,12 +1326,6 @@ body.vib .slide-list {
   background: var(--surface);
   cursor: pointer;
 }
-
-.fp-dial:disabled {
-  cursor: default;
-}
-
-/* hollow ring indicator orbiting the dial center at the current angle */
 .fp-dial-dot {
   position: absolute;
   top: 50%;
@@ -4040,8 +1338,6 @@ body.vib .slide-list {
   background: none;
   pointer-events: none;
 }
-
-/* one seamless rounded box: − | value° (centered) | + */
 .fp-stepper {
   display: flex;
   align-items: center;
@@ -4051,7 +1347,6 @@ body.vib .slide-list {
   border-radius: 7px;
   background: var(--surface);
 }
-
 .fp-stepper button {
   width: 26px;
   height: 24px;
@@ -4063,19 +1358,16 @@ body.vib .slide-list {
   font-family: inherit;
   cursor: pointer;
 }
-
+.fp-checkrow:has(input:disabled),
 .fp-stepper button:disabled {
   color: var(--text-dim);
   cursor: default;
 }
-
 .fp-stepper button:hover:not(:disabled) {
   background: var(--hover);
 }
-
-/* beat the generic .fp-prow input box (declared later in this file) */
 .fp-prow .fp-stepper input {
-  width: 5ch; /* fallback; the component sets width to fit the value */
+  width: 5ch;
   height: auto;
   margin-left: auto;
   padding: 0;
@@ -4088,13 +1380,13 @@ body.vib .slide-list {
   -moz-appearance: textfield;
   appearance: textfield;
 }
-
 .fp-stepper input::-webkit-outer-spin-button,
-.fp-stepper input::-webkit-inner-spin-button {
+.fp-stepper input::-webkit-inner-spin-button,
+.fp-unitstep input::-webkit-outer-spin-button,
+.fp-unitstep input::-webkit-inner-spin-button {
   -webkit-appearance: none;
   margin: 0;
 }
-
 .fp-stepper-deg {
   margin-right: auto;
   padding: 3px 0 0 2px;
@@ -4102,8 +1394,6 @@ body.vib .slide-list {
   color: var(--text);
   font-size: 10px;
 }
-
-/* Value + trailing unit + stacked ▴▾ spinner (PPT-style "0.75 pt ↕" width box; same size as the % boxes) */
 .fp-prow .fp-unitstep {
   position: relative;
   display: flex;
@@ -4115,27 +1405,20 @@ body.vib .slide-list {
   border-radius: 3px;
   background: var(--surface);
 }
-
-/* beat the generic .fp-prow input box (declared later in this file).
-   The value hugs its content; 1:3 flex spacers around the value+unit group
-   pin it to a fixed 5px left inset. */
 .fp-prow .fp-unitstep::before {
   content: '';
-  /* fixed left inset: the value group pins left, spare space goes right */
+
   flex: none;
   width: 5px;
 }
-
 .fp-prow .fp-unitstep::after {
   content: '';
   flex: 1;
   order: 0;
 }
-
 .fp-prow .fp-unitstep .fp-unitstep-btns {
   order: 1;
 }
-
 .fp-prow .fp-unitstep input {
   flex: 0 1 auto;
   field-sizing: content;
@@ -4149,14 +1432,6 @@ body.vib .slide-list {
   color: var(--text);
   text-align: left;
 }
-
-.fp-unitstep input::-webkit-outer-spin-button,
-.fp-unitstep input::-webkit-inner-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
-}
-
-/* Over-limit balloon above the width box, in the shared ScreenTip visual language */
 .fp-limit-tip {
   position: absolute;
   right: 0;
@@ -4174,9 +1449,6 @@ body.vib .slide-list {
   box-shadow: var(--shadow-modal-strong);
   pointer-events: none;
 }
-
-/* right pad 1.5px: chevron glyph right edge lands 6px from the box's outer
- * edge (1px border + 1.5px + 3.5px glyph inset), on the shared caret line */
 .fp-unitstep-btns {
   display: flex;
   flex-direction: column;
@@ -4185,7 +1457,6 @@ body.vib .slide-list {
   gap: 1px;
   padding: 2px 1.5px 2px 0;
 }
-
 .fp-unitstep-btns button {
   display: flex;
   align-items: center;
@@ -4199,22 +1470,19 @@ body.vib .slide-list {
   color: var(--text-dim);
   cursor: pointer;
 }
-
+.rb-icon:disabled,
 .fp-unitstep-btns button:disabled {
   opacity: 0.35;
   cursor: default;
 }
-
 .fp-unitstep-btns button:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
 }
-
-/* Focus popover, anchored under the 射线/矩形 style tile */
+.ai-tpl-picker,
 .fp-dirwrap {
   position: relative;
 }
-
 .fp-dir-pop {
   position: absolute;
   top: 30px;
@@ -4228,19 +1496,15 @@ body.vib .slide-list {
   background: var(--surface);
   box-shadow: var(--slides-shadow-popup);
 }
-
-/* 渐变光圈 stop strip: gradient bar + selectable stop markers straddling its bottom edge */
 .fp-gstops {
   position: relative;
   margin: 8px 0 16px;
   padding-bottom: 8px;
 }
-
 .fp-gstops-bar {
   height: 22px;
   border: 1px solid var(--border-strong);
 }
-
 .fp-gstop {
   position: absolute;
   top: 15px;
@@ -4251,27 +1515,16 @@ body.vib .slide-list {
   border-radius: 2px;
   transform: translateX(-50%);
   cursor: pointer;
-  /* draggable along the bar: keep pointermove events, don't let the browser pan */
+
   touch-action: none;
 }
-
-.fp-gstop.sel {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-/* Per-stop transparency slider */
 .fp-slider {
   display: flex;
   align-items: center;
   gap: 6px;
-  /* narrower % box with the same track length: the whole control shifts right */
+
   width: 163px;
 }
-
-/* thin custom slider: accent-filled elapsed track (--fp-pct set inline by
-   PctControl), quiet gray remainder and thumb (the generic .fp-prow input box
-   rules would otherwise inflate the native thumb to 26px) */
 .fp-prow .fp-slider input[type='range'] {
   appearance: none;
   flex: 1;
@@ -4287,7 +1540,6 @@ body.vib .slide-list {
     var(--slides-swatch-ring) var(--fp-pct, 0%)
   );
 }
-
 .fp-prow .fp-slider input[type='range']::-webkit-slider-thumb {
   appearance: none;
   width: 14px;
@@ -4295,30 +1547,22 @@ body.vib .slide-list {
   border: none;
   border-radius: 50%;
   background: var(--surface);
-  /* crisp 1px contact ring + short drop so the knob pops off the light pane */
+
   box-shadow: var(--slides-thumb-shadow);
 }
-
-/* Shared dropdown (@seuoffice/ui gs-dd) app sizing: format-pane rows, the
- * ribbon animation-timing group, and modal dialogs */
 .fp-prow .gs-dd {
   width: 120px;
   flex-shrink: 0;
 }
-
-/* position "From" pickers: same width as the value spinners above them (fp-unitstep) */
 .fp-prow .gs-dd.fp-dd-narrow {
   width: 74px;
 }
-
-/* PPT-style shadow preset gallery: thumbnail trigger + grouped grid of live shadow tiles */
 .fp-shadowgal {
   position: relative;
   display: inline-flex;
   anchor-name: --fp-shadowgal;
   anchor-scope: --fp-shadowgal;
 }
-
 .fp-shadowgal-btn {
   display: flex;
   align-items: center;
@@ -4331,14 +1575,10 @@ body.vib .slide-list {
   color: var(--text-dim);
   cursor: pointer;
 }
-
 .fp-shadowgal-btn:focus-visible {
   border-color: var(--accent);
   outline: none;
 }
-
-/* fixed + anchored (same technique as gs-dd-pop) so pane scroll overflow never clips it;
- * right-aligned to the trigger because the pane hugs the window's right edge */
 .fp-shadowgal-pop {
   position: fixed;
   position-anchor: --fp-shadowgal;
@@ -4355,19 +1595,16 @@ body.vib .slide-list {
   border-radius: 4px;
   box-shadow: var(--shadow-menu);
 }
-
 .fp-shadowgal-group {
   margin: 4px 2px 6px;
   font-size: 11px;
   color: var(--text-dim);
 }
-
 .fp-shadowgal-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 6px;
 }
-
 .fp-galopt {
   display: flex;
   align-items: center;
@@ -4378,17 +1615,13 @@ body.vib .slide-list {
   background: none;
   cursor: pointer;
 }
-
 .fp-galopt:hover {
   background: var(--hover);
 }
-
 .fp-galopt.selected {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
-
-/* tile face: a miniature preview of the document effect, deliberately theme-static */
 .fp-galtile {
   --fp-gal-face: #f4f4f4;
   --fp-gal-edge: #b9b9b9;
@@ -4401,7 +1634,6 @@ body.vib .slide-list {
   background: var(--fp-gal-face);
   border: 1px solid var(--fp-gal-edge);
 }
-
 .fp-galtile-cur {
   width: 15px;
   height: 15px;
@@ -4410,19 +1642,15 @@ body.vib .slide-list {
   --fp-gal-face: #ffffff;
   box-shadow: 1.5px 1.5px 2.5px var(--fp-gal-shadow);
 }
-
-/* reflection tiles: face + a fading mirrored bar below it */
 .fp-refltile {
   display: flex;
   flex-direction: column;
   align-items: center;
 }
-
 .fp-refltile .fp-refltile-face {
   width: 22px;
   height: 16px;
 }
-
 .fp-refltile-fade {
   /* preview of a document effect, deliberately theme-static */
   --fp-refl-fade-from: rgba(0, 0, 0, 0.35);
@@ -4431,67 +1659,51 @@ body.vib .slide-list {
   border-radius: 2px;
   background: linear-gradient(var(--fp-refl-fade-from), transparent);
 }
-
 .fp-refltile-cur .fp-refltile-face {
   --fp-gal-face: #ffffff;
   width: 15px;
   height: 10px;
   border-radius: 2px;
 }
-
 .fp-refltile-cur .fp-refltile-fade {
   width: 15px;
 }
-
-/* text-direction options: PPT-style direction glyph + label in the list; the
- * 120px trigger can't fit the glyph next to the long rotate labels, so it
- * stays text-only (matching PowerPoint's pane field) */
+.autosave-toggle input,
+.ai-md p:empty,
 .fp-dd-textdir .gs-dd-value .fp-dirico {
   display: none;
 }
-
 .gs-dd-item .fp-dirico {
   flex-shrink: 0;
   margin-right: 8px;
   color: var(--text-dim);
 }
-
-/* line previews inside dropdown triggers/options (compound + dash pickers) */
 .fp-line-preview {
   width: 100%;
   height: 14px;
   display: block;
 }
-
 .rb-anim-timing .gs-dd {
   width: 110px;
 }
-
 .rb-anim-timing .gs-dd-btn {
   height: 22px;
 }
-
 .modal .gs-dd {
   display: flex;
   width: 100%;
   margin-top: 4px;
 }
-
 .modal .gs-dd-btn {
   height: 34px;
   border-radius: 4px;
   padding: 0 6px 0 10px;
   font-size: 13px;
 }
-
-/* the numeric % box beside a transparency slider (narrower than the width box;
-   44px is the floor that still fits "100 %" plus the chevron column) */
 .fp-prow .fp-slider .fp-unitstep.fp-unitstep-pct {
   width: 74px;
   flex-shrink: 0;
 }
-
-/* PPT-style property row: label on the left, control right-aligned */
 .fp-prow {
   display: flex;
   align-items: center;
@@ -4501,19 +1713,15 @@ body.vib .slide-list {
   font-size: 12px;
   color: var(--text-dim);
 }
-
 .fp-prow > span {
   flex-shrink: 0;
   text-align: left;
   white-space: nowrap;
 }
-
-/* label-less rows (button clusters, gradient directions) hug the right edge */
 .fp-prow-end {
   justify-content: flex-end;
   gap: 6px;
 }
-
 .fp-prow input,
 .fp-prow select {
   box-sizing: border-box;
@@ -4527,33 +1735,23 @@ body.vib .slide-list {
   color: var(--text);
   outline: none;
 }
-
+.thumb.active,
+.ai-tool-output-img-btn:hover,
 .fp-prow input:focus,
 .fp-prow select:focus {
   border-color: var(--accent);
 }
-
-.fp-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-/* breathing room between stacked rows in one section (fill swatches ↔ 透明度, stroke ↔ 虚线样式) */
 .fp-row + .fp-row {
   margin-top: 10px;
 }
-
 .fp-chart-series {
   font-size: 12px;
   font-weight: 600;
   margin-top: 4px;
 }
-
 .fp-chart-point {
   margin-top: 4px;
 }
-
 .fp-chart-point-label {
   min-width: 0;
   overflow: hidden;
@@ -4561,10 +1759,6 @@ body.vib .slide-list {
   white-space: nowrap;
   font-size: 12px;
 }
-
-/* Color well trigger + shared palette popover in the format pane. The popover
-   is fixed + anchored so it escapes the pane's scroll clip; it right-aligns to
-   the well and opens leftwards (the pane hugs the window's right edge). */
 .fp-color-well-wrap {
   position: relative;
   display: inline-flex;
@@ -4572,9 +1766,6 @@ body.vib .slide-list {
   anchor-name: --fp-color-well;
   anchor-scope: --fp-color-well;
 }
-
-/* Framed like the % box beside the transparency slider (74×26, same border):
- * stretched swatch + dropdown caret, PPT color-well style */
 .fp-color-well {
   box-sizing: border-box;
   display: flex;
@@ -4588,23 +1779,20 @@ body.vib .slide-list {
   border-radius: 3px;
   cursor: pointer;
 }
-
 .fp-color-well-swatch {
   display: block;
   flex: 1;
   min-width: 0;
-  /* 18px + 1px borders = 20px box in the 24px inner height → exactly 2px top/bottom */
+
   height: 18px;
   border: 1px solid var(--slides-swatch-ring);
   border-radius: 2px;
 }
-
 .fp-color-well-caret {
   flex-shrink: 0;
   display: flex;
   color: var(--text-dim);
 }
-
 .fp-color-pop {
   position: fixed;
   position-anchor: --fp-color-well;
@@ -4614,8 +1802,6 @@ body.vib .slide-list {
   position-visibility: anchors-visible;
   z-index: 80;
 }
-
-/* Format-background pane: fill-type buttons wrap their two-word labels */
 .fp-btn.fp-btn-wrap {
   flex: 1;
   height: auto;
@@ -4624,8 +1810,6 @@ body.vib .slide-list {
   white-space: normal;
   line-height: 1.3;
 }
-
-/* Format-background pane: hide-background-graphics checkbox + picture preview */
 .fp-check {
   display: inline-flex;
   align-items: center;
@@ -4634,7 +1818,6 @@ body.vib .slide-list {
   color: var(--text);
   cursor: pointer;
 }
-
 .fp-bg-preview {
   max-width: 100%;
   max-height: 90px;
@@ -4642,7 +1825,6 @@ body.vib .slide-list {
   border-radius: 4px;
   object-fit: contain;
 }
-
 .fp-btn {
   height: 26px;
   padding: 0 12px;
@@ -4653,61 +1835,31 @@ body.vib .slide-list {
   color: var(--text);
   cursor: pointer;
 }
-
 .fp-btn:hover {
   border-color: var(--accent);
   color: var(--accent);
 }
-
 .fp-btn.active {
   border-color: var(--accent);
   background: var(--active-bg);
   color: var(--accent);
 }
-
-/* Color strip on ribbon large buttons (colored buttons such as background fill) */
-.rb-big {
-  position: relative;
-}
-
-.rb-big-icon-colored {
-  position: relative;
-  flex-direction: column;
-}
-
-.rb-big-icon-colored .rb-color-bar {
-  position: absolute;
-  left: 1px;
-  right: 1px;
-  bottom: -3px;
-  height: 4px;
-  border-radius: 1px;
-  border: 1px solid var(--slides-swatch-ring);
-}
-
 /* ================= ribbon dropdowns (font color palette / table picker) + transition effects ================= */
-
 .rb-drop-wrap {
   position: relative;
-  /* let the wrapped button stretch to the full group height */
+
   display: flex;
   align-items: stretch;
-  /* Anchor for the .rb-drop panel. Every wrap shares the name, so the scope
-     is essential: without it a fixed-position panel (laid out after all
-     in-flow content) would resolve to the LAST wrap in the document instead
-     of its own parent. */
+
   anchor-name: --rb-drop-wrap;
   anchor-scope: --rb-drop-wrap;
 }
-
-/* Ribbon dropdown menu (translation language etc.) */
 .rb-menu {
   display: flex;
   flex-direction: column;
   min-width: 120px;
   padding: 4px;
 }
-
 .rb-menu button {
   border: none;
   background: none;
@@ -4719,14 +1871,11 @@ body.vib .slide-list {
   color: var(--text);
   white-space: nowrap;
 }
-
 .rb-menu-sep {
   height: 1px;
   margin: 4px 2px;
   background: var(--border);
 }
-
-/* paragraph space before/after entries in the line-spacing menu (#149) */
 .rb-menu-input {
   display: flex;
   align-items: center;
@@ -4736,12 +1885,11 @@ body.vib .slide-list {
   font-size: 12px;
   white-space: nowrap;
 }
-
 .rb-menu-input input {
   box-sizing: border-box;
   width: 52px;
   height: 22px;
-  /* uniform swatch inset on all four sides */
+
   padding: 2px;
   border: 1px solid var(--border-strong);
   border-radius: 4px;
@@ -4750,14 +1898,12 @@ body.vib .slide-list {
   font: inherit;
   font-size: 12px;
 }
-
 .rb-menu-input input::-webkit-color-swatch-wrapper {
   display: block;
   width: 100%;
   height: 100%;
   padding: 0;
 }
-
 .rb-menu-input input::-webkit-color-swatch {
   display: block;
   box-sizing: border-box;
@@ -4766,38 +1912,27 @@ body.vib .slide-list {
   border: 1px solid var(--slides-swatch-ring);
   border-radius: 2px;
 }
-
-.rb-menu button:hover:not(:disabled) {
-  background: var(--hover);
-}
-
 .rb-menu button:disabled {
   color: var(--slides-text-disabled);
   cursor: default;
 }
-
-.rb-menu-div {
+.rb-menu-div,
+.ctx-sep {
   height: 1px;
   margin: 4px 6px;
   background: var(--border);
 }
-
 .rb-drop {
-  /* Fixed + anchored to the parent .rb-drop-wrap (same geometry as the old
-     absolute top:100%/left:0), so the panel escapes the ribbon-body scroll
-     clip while still tracking its trigger through ribbon scrolling. */
   position: fixed;
   position-anchor: --rb-drop-wrap;
   top: calc(anchor(bottom) + 6px);
   left: anchor(left);
-  /* near the right window edge, right-align to the trigger instead of
-     spilling past the (now clipped) viewport; near the bottom edge (e.g. a
-     collapsed-group flyout on a short window), open above the trigger */
+
   position-try-fallbacks:
     flip-inline,
     flip-block,
     flip-block flip-inline;
-  /* trigger scrolled out of the ribbon → hide the panel with it */
+
   position-visibility: anchors-visible;
   z-index: 60;
   background: var(--surface);
@@ -4806,18 +1941,12 @@ body.vib .slide-list {
   box-shadow: var(--slides-shadow-drop);
   padding: 8px;
 }
-
-/* Bubble tail pointing at the trigger button (skipped on
- * scrollable menus, where overflow would clip the pseudo-element).
- * Anchored to the trigger wrap, NOT the panel edge: near the right window
- * edge flip-inline right-aligns the panel, and a panel-relative `left: 18px`
- * tail would point at whatever sits left of the trigger. */
 .rb-drop:not(.rb-menu-scroll)::before {
   content: '';
   position: fixed;
   position-anchor: --rb-drop-wrap;
   position-visibility: anchors-visible;
-  /* panel top (anchor bottom + 6px) minus half the 10px diamond */
+
   top: calc(anchor(bottom) + 0.5px);
   left: calc(anchor(center) - 5px);
   width: 10px;
@@ -4828,7 +1957,6 @@ body.vib .slide-list {
   border-top-left-radius: 2px;
   transform: rotate(45deg);
 }
-
 .rb-font-color {
   position: relative;
   display: inline-block;
@@ -4836,8 +1964,6 @@ body.vib .slide-list {
   line-height: 1;
   padding-bottom: 3px;
 }
-
-/* Font name / font size dropdowns (Home tab font group; applies to the selection while editing, otherwise display-only) */
 .rb-font-btn {
   display: flex;
   align-items: center;
@@ -4852,40 +1978,39 @@ body.vib .slide-list {
   color: var(--text);
   cursor: pointer;
 }
-
+.btn-primary:disabled,
 .rb-font-btn:disabled {
   opacity: 0.5;
   cursor: default;
 }
-
+.paste-floater-btn:hover,
+.section-header:hover,
+.btn-ghost:hover,
+.status-play-btn:hover,
+.rb-menu button:hover:not(:disabled),
 .rb-font-btn.active,
 .rb-font-btn:not(:disabled):hover {
   background: var(--hover);
 }
-
 .rb-font-name {
   width: 178px;
 }
-
 .rb-font-size {
   width: 68px;
 }
-
-/* Font size combobox (editable input + caret): any pt value can be typed, Enter applies */
 .rb-size-combo {
   padding: 0;
 }
-
 .rb-size-combo.rb-combo-disabled {
   opacity: 0.5;
 }
-
+.fp-checkrow input:disabled,
+.fp-dial:disabled,
 .rb-size-combo.rb-combo-disabled,
 .rb-size-combo.rb-combo-disabled .rb-size-input,
 .rb-size-combo.rb-combo-disabled .rb-size-caret {
   cursor: default;
 }
-
 .rb-size-input {
   flex: 1;
   width: 100%;
@@ -4898,7 +2023,6 @@ body.vib .slide-list {
   padding: 0 0 0 8px;
   outline: none;
 }
-
 .rb-size-caret {
   display: flex;
   align-items: center;
@@ -4908,45 +2032,16 @@ body.vib .slide-list {
   padding: 0 6px 0 2px;
   cursor: pointer;
 }
-
-.rb-font-name-label {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: left;
-}
-
 .rb-font-caret {
   font-size: 9px;
   opacity: 0.6;
 }
-
-/* dropdown carets inside toggle buttons (AV / Aa / highlighter / font color) sit 2px off the glyph */
 .rb-icon .rb-font-caret {
   margin-left: 2px;
 }
-
-/* the font-family / font-size dropdowns keep a small gap from their neighbours (MS-style),
-   while plain toggle buttons stay flush against each other */
 .rb-font-btn {
   margin-right: 3px;
 }
-
-/* Office-style accent colors on glyph modifiers (blue carets/arrows/scripts, purple eraser) —
-   colored in the DEFAULT state, matching Microsoft's ribbon */
-:root {
-  --ribbon-accent: #2b7cd3;
-  --ribbon-accent-2: #a33fb5;
-  --ribbon-accent-warm: #ed8733;
-}
-
-[data-theme='dark'] {
-  --ribbon-accent: #5aa0e8;
-  --ribbon-accent-2: #c76ad4;
-  --ribbon-accent-warm: #f0a05c;
-}
-
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']):not([data-theme='dark']) {
     --ribbon-accent: #5aa0e8;
@@ -4954,7 +2049,6 @@ body.vib .slide-list {
     --ribbon-accent-warm: #f0a05c;
   }
 }
-/* collapsed Paragraph group (MS-style): big button opens a two-row tool panel */
 .rb-para-drop {
   padding: 12px 14px;
 }
@@ -4964,7 +2058,6 @@ body.vib .slide-list {
 .rb-para-drop .rb-row {
   gap: 4px;
 }
-/* PowerPoint-size targets inside the paragraph bubble: 20px glyphs in 36x32 hit areas */
 .rb-para-drop .rb-icon {
   min-width: 36px;
   height: 32px;
@@ -4973,29 +2066,20 @@ body.vib .slide-list {
   height: 22px;
   margin: 0 6px;
 }
-
-.rb-font-menu {
-  min-width: 180px;
-}
-
 .rb-size-menu {
   min-width: 64px;
 }
-
 .rb-font-menu button.on,
 .rb-size-menu button.on {
   background: var(--hover);
   font-weight: 600;
 }
-
-/* the font's own Korean name beside the English one the system reports */
 .rb-font-menu .rb-font-ko {
   margin-left: 8px;
   font-size: 12px;
   font-weight: 400;
   color: var(--text-secondary);
 }
-
 .rb-menu-group-label {
   padding: 8px 12px 3px;
   font-size: 11px;
@@ -5004,13 +2088,11 @@ body.vib .slide-list {
   margin-top: 4px;
   cursor: default;
 }
-
 .rb-font-install-local {
   border-top: 1px solid var(--border);
   margin-top: 4px;
   color: var(--accent);
 }
-
 .rb-color-underbar {
   position: absolute;
   left: -1px;
@@ -5019,9 +2101,6 @@ body.vib .slide-list {
   height: 3px;
   border-radius: 1px;
 }
-
-/* Anchor positioning for the shared Word-style color panel (@seuoffice/ui
-   .gcp-palette draws the chrome; this wrapper only places it under the trigger). */
 .rb-color-pop {
   position: fixed;
   position-anchor: --rb-drop-wrap;
@@ -5031,7 +2110,6 @@ body.vib .slide-list {
   position-visibility: anchors-visible;
   z-index: 60;
 }
-
 .rb-swatch {
   width: 20px;
   height: 20px;
@@ -5040,13 +2118,6 @@ body.vib .slide-list {
   cursor: pointer;
   padding: 0;
 }
-
-.rb-swatch:hover {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-/* "More colors…" row at the bottom of the font color palette (native any-color picker) */
 .rb-color-more {
   grid-column: 1 / -1;
   display: flex;
@@ -5060,7 +2131,6 @@ body.vib .slide-list {
   cursor: pointer;
   white-space: nowrap;
 }
-
 .rb-color-more input[type='color'] {
   width: 18px;
   height: 18px;
@@ -5070,7 +2140,6 @@ body.vib .slide-list {
   background: none;
   cursor: pointer;
 }
-
 .rb-table-picker-label {
   font-size: 12px;
   color: var(--text-dim);
@@ -5078,14 +2147,11 @@ body.vib .slide-list {
   text-align: center;
   white-space: nowrap;
 }
-
 .rb-table-grid {
   display: grid;
   grid-template-columns: repeat(10, 18px);
   gap: 3px;
 }
-
-/* "Insert Table…" entry under the hover grid (opens the rows/cols dialog) */
 .rb-table-custom {
   display: block;
   width: 100%;
@@ -5100,11 +2166,6 @@ body.vib .slide-list {
   text-align: left;
   cursor: pointer;
 }
-
-.rb-table-custom:hover {
-  background: var(--hover);
-}
-
 .rb-table-cell {
   width: 18px;
   height: 16px;
@@ -5114,27 +2175,17 @@ body.vib .slide-list {
   cursor: pointer;
   padding: 0;
 }
-
-.rb-table-cell.on {
-  background: var(--active-bg);
-  border-color: var(--accent);
-}
-
 .rb-para-label {
   font-size: 11px;
   color: var(--text-dim);
   margin: 6px 0 2px;
   white-space: nowrap;
 }
-
-/* Bullet character picker: PowerPoint-style preset tiles — each tile previews
- * three "bullet + text bar" lines; the first tile is the None reset */
 .rb-bullet-grid {
   display: grid;
   grid-template-columns: repeat(5, 44px);
   gap: 4px;
 }
-
 .rb-bullet-tile {
   height: 44px;
   display: flex;
@@ -5147,35 +2198,11 @@ body.vib .slide-list {
   background: var(--surface);
   cursor: pointer;
 }
-
-.rb-bullet-tile:hover:not(:disabled) {
-  background: var(--active-bg);
-  border-color: var(--accent);
-}
-
-.rb-bullet-tile:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-/* The tile matching the selection's current bullet (WPS-style filled highlight) */
-.rb-bullet-tile.on {
-  background: var(--active-bg);
-  border-color: var(--accent);
-}
-
 .rb-bullet-tile-none {
   font-size: 11px;
   color: var(--text-dim);
   align-items: center;
 }
-
-.rb-bullet-tile-row {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-}
-
 .rb-bullet-tile-glyph {
   font-size: 10px;
   line-height: 1;
@@ -5183,14 +2210,12 @@ body.vib .slide-list {
   text-align: center;
   flex-shrink: 0;
 }
-
 .rb-bullet-tile-bar {
   flex: 1;
   height: 2px;
   border-radius: 1px;
   background: var(--border-strong);
 }
-
 .rb-bullet-hang {
   padding: 3px 8px;
   font-size: 12px;
@@ -5199,17 +2224,6 @@ body.vib .slide-list {
   background: var(--surface);
   cursor: pointer;
 }
-
-.rb-bullet-hang:hover:not(:disabled) {
-  background: var(--active-bg);
-  border-color: var(--accent);
-}
-
-.rb-bullet-hang:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
 .rb-bullet-hang-input {
   width: 52px;
   cursor: text;
@@ -5217,19 +2231,12 @@ body.vib .slide-list {
   font: inherit;
   font-size: 12px;
 }
-
-.rb-bullet-hang-input:hover:not(:disabled) {
-  background: var(--surface);
-}
-
-/* Extra symbols + custom character + picture bullet */
 .rb-bullet-custom {
   flex-wrap: wrap;
   align-items: center;
   gap: 3px;
   max-width: 236px;
 }
-
 .rb-bullet-sym {
   width: 26px;
   height: 24px;
@@ -5241,19 +2248,6 @@ body.vib .slide-list {
   background: var(--surface);
   cursor: pointer;
 }
-
-.rb-bullet-sym:hover:not(:disabled),
-.rb-bullet-sym.on,
-.rb-bullet-hang.on {
-  background: var(--active-bg);
-  border-color: var(--accent);
-}
-
-.rb-bullet-sym:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
 .rb-bullet-sym-input,
 .rb-bullet-start-input {
   width: 72px;
@@ -5262,40 +2256,27 @@ body.vib .slide-list {
   font: inherit;
   font-size: 12px;
 }
-
 .rb-bullet-sym-input {
   width: 108px;
 }
-
-/* Numbering tiles: "1." / "II." / "iii." samples are wider than a bullet glyph */
 .rb-bullet-tile-num {
   width: auto;
   min-width: 10px;
   font-size: 8px;
   white-space: nowrap;
 }
-
-/* Bullet color row: swatches + "More colors" on its own line */
 .rb-bullet-colors {
   flex-wrap: wrap;
   align-items: center;
   max-width: 226px;
 }
-.rb-bullet-colors .rb-swatch:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
 .rb-bullet-color-more {
   flex-basis: 100%;
 }
-
 .rb-trans-glyph {
   font-size: 18px;
   line-height: 22px;
 }
-
-/* ── Animations tab ──────────────────────────────────────────────────────── */
-
 .rb-anim-glyph {
   font-size: 18px;
   line-height: 22px;
@@ -5303,41 +2284,32 @@ body.vib .slide-list {
   align-items: center;
   justify-content: center;
 }
-
-/* PowerPoint colors: entrance=green / emphasis=yellow / exit=red / motion path=blue */
 .rb-anim-entr {
   color: var(--slides-anim-entr);
 }
-
 .rb-anim-emph {
   color: var(--slides-anim-emph);
 }
-
 .rb-anim-exit {
   color: var(--slides-anim-exit);
 }
-
 .rb-anim-path {
   color: var(--slides-anim-path);
 }
-
 .rb-anim-media {
   color: var(--slides-anim-media);
 }
-
 .rb-anim-menu {
   max-height: 320px;
   overflow-y: auto;
   min-width: 150px;
 }
-
 .rb-anim-menu .rb-anim-glyph {
   display: inline-flex;
   width: 20px;
   font-size: 13px;
   vertical-align: -3px;
 }
-
 .rb-anim-timing {
   display: flex;
   flex-direction: column;
@@ -5347,14 +2319,12 @@ body.vib .slide-list {
   color: var(--text);
   padding: 2px 4px;
 }
-
 .rb-anim-timing label {
   display: flex;
   align-items: center;
   gap: 4px;
   white-space: nowrap;
 }
-
 .rb-anim-timing select,
 .rb-anim-timing input {
   font-size: 12px;
@@ -5364,17 +2334,9 @@ body.vib .slide-list {
   background: var(--surface);
   color: var(--text);
 }
-
 .rb-anim-timing input {
   width: 58px;
 }
-
-/* ── Animation pane (reuses the comments-pane skeleton) ───────────────── */
-
-.anim-pane .comments-list {
-  padding: 8px;
-}
-
 .anim-row {
   display: flex;
   align-items: center;
@@ -5385,35 +2347,21 @@ body.vib .slide-list {
   border-left: 3px solid transparent;
   user-select: none;
 }
-
-.anim-row:hover {
-  background: var(--hover);
-}
-
-.anim-row.selected {
-  background: var(--accent-soft);
-}
-
 .anim-row.anim-entrance {
   border-left-color: var(--slides-anim-entr);
 }
-
 .anim-row.anim-emphasis {
   border-left-color: var(--slides-anim-emph);
 }
-
 .anim-row.anim-exit {
   border-left-color: var(--slides-anim-exit);
 }
-
 .anim-row.anim-path {
   border-left-color: var(--slides-anim-path);
 }
-
 .anim-row.anim-media {
   border-left-color: var(--slides-anim-media);
 }
-
 .anim-row-no {
   width: 16px;
   text-align: right;
@@ -5421,14 +2369,12 @@ body.vib .slide-list {
   color: var(--text-dim);
   flex-shrink: 0;
 }
-
 .anim-row-trigger {
   width: 16px;
   text-align: center;
   font-size: 11px;
   flex-shrink: 0;
 }
-
 .anim-row-main {
   flex: 1;
   min-width: 0;
@@ -5436,11 +2382,9 @@ body.vib .slide-list {
   flex-direction: column;
   line-height: 1.25;
 }
-
 .anim-row-effect {
   font-size: 12.5px;
 }
-
 .anim-row-target {
   font-size: 11px;
   color: var(--text-dim);
@@ -5448,18 +2392,11 @@ body.vib .slide-list {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
 .anim-row-actions {
   display: none;
   gap: 2px;
   flex-shrink: 0;
 }
-
-.anim-row:hover .anim-row-actions,
-.anim-row.selected .anim-row-actions {
-  display: inline-flex;
-}
-
 .anim-row-actions button {
   border: none;
   background: none;
@@ -5469,23 +2406,6 @@ body.vib .slide-list {
   border-radius: 3px;
   color: var(--text-dim);
 }
-
-.anim-row-actions button:hover:not(:disabled) {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.anim-row-actions button:disabled {
-  opacity: 0.3;
-  cursor: default;
-}
-
-/* ── Selection pane (reuses the comments-pane skeleton) ───────────────── */
-
-.sel-pane .comments-list {
-  padding: 8px;
-}
-
 .sel-row {
   display: flex;
   align-items: baseline;
@@ -5495,21 +2415,19 @@ body.vib .slide-list {
   cursor: pointer;
   user-select: none;
 }
-
+.anim-row:hover,
 .sel-row:hover {
   background: var(--hover);
 }
-
+.anim-row.selected,
 .sel-row.selected {
   background: var(--accent-soft);
 }
-
 .sel-row-kind {
   flex-shrink: 0;
   font-size: 11px;
   color: var(--text-dim);
 }
-
 .sel-row-name {
   flex: 1;
   min-width: 0;
@@ -5518,13 +2436,11 @@ body.vib .slide-list {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
 .sel-row.hidden .sel-row-name,
 .sel-row.hidden .sel-row-kind {
   color: var(--text-dim);
   font-style: italic;
 }
-
 .sel-row-input {
   flex: 1;
   min-width: 0;
@@ -5536,7 +2452,6 @@ body.vib .slide-list {
   background: var(--surface);
   color: var(--text);
 }
-
 .sel-row-eye {
   flex-shrink: 0;
   display: inline-flex;
@@ -5549,20 +2464,16 @@ body.vib .slide-list {
   cursor: pointer;
   visibility: hidden;
 }
-
 .sel-row:hover .sel-row-eye,
 .sel-row.selected .sel-row-eye,
 .sel-row.hidden .sel-row-eye {
   visibility: visible;
 }
-
+.anim-row-actions button:hover:not(:disabled),
 .sel-row-eye:hover {
   background: var(--hover);
   color: var(--text);
 }
-
-/* ── Canvas animation preview overlay (covers .stage-rel) ──────────────── */
-
 .anim-preview-overlay {
   position: absolute;
   inset: 0;
@@ -5571,9 +2482,7 @@ body.vib .slide-list {
   line-height: 0;
   background: var(--slides-paper);
 }
-
 /* ================= Context menu ================= */
-
 .ctx-menu {
   position: fixed;
   z-index: 200;
@@ -5583,16 +2492,15 @@ body.vib .slide-list {
   border-radius: 6px;
   box-shadow: var(--slides-shadow-menu);
   padding: 4px;
-  /* Never taller than the viewport: the body scrolls instead (flyouts are fixed-positioned
-     in ContextMenu.tsx so this scroll box cannot clip them) */
+
   max-height: calc(100vh - 8px);
   overflow-y: auto;
 }
-
+.anim-pane .comments-list,
+.sel-pane .comments-list,
 .shape-gallery-pop {
   padding: 8px;
 }
-
 .ctx-item {
   display: flex;
   justify-content: space-between;
@@ -5608,71 +2516,44 @@ body.vib .slide-list {
   color: var(--text);
   white-space: nowrap;
 }
-
 .ctx-item:hover:not(:disabled) {
   background: var(--hover);
 }
-
-.ctx-item:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
 .ctx-item.danger:hover:not(:disabled) {
   background: var(--slides-danger-bg);
   color: var(--slides-ai-error);
 }
-
 .ctx-hint {
   color: var(--text-dim);
   font-size: 12px;
 }
-
-.ctx-sep {
-  height: 1px;
-  background: var(--border);
-  margin: 4px 6px;
-}
-
 .ctx-item.ctx-checked > span:first-child::before {
   content: '✓\00a0';
 }
-
 .ctx-sub-host {
   position: relative;
 }
-
-.ctx-item.ctx-sub-open {
-  background: var(--hover);
-}
-
-/* First-frame placement only; the layout effect re-anchors the flyout as position: fixed */
 .ctx-menu.ctx-submenu {
   position: absolute;
   left: 100%;
   top: -5px;
   margin-left: 2px;
-  /* A wheel over the flyout must not chain into the parent scroll box, whose onScroll
-     would dismiss this flyout while the pointer is still over it */
+
   overscroll-behavior: contain;
 }
-
 .ctx-swatches {
   padding: 6px 10px;
 }
-
 .ctx-swatches-label {
   display: block;
   font-size: 12px;
   color: var(--text-dim);
   margin-bottom: 5px;
 }
-
 .ctx-swatches-row {
   display: flex;
   gap: 4px;
 }
-
 .ctx-swatch {
   width: 18px;
   height: 18px;
@@ -5684,27 +2565,16 @@ body.vib .slide-list {
   line-height: 1;
   color: var(--text-dim);
 }
-
-.ctx-swatch:hover {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
+.rb-bullet-hang-input:hover:not(:disabled),
 .ctx-swatch-none {
   background: var(--surface);
 }
-
-/* Shape style preset grid (fill+stroke combos; colors are document data, set
- * inline) — used by the Shape Tools ribbon gallery. The cell selector carries
- * the button tag to outrank the generic .rb-menu button rule (its padding
- * otherwise stretches the swatches into wide pills). */
 .ctx-style-grid {
   display: grid;
   grid-template-columns: repeat(8, 22px);
-  /* hover outline (2px + 1px offset) extends 3px per side — keep clearance */
+
   gap: 10px;
 }
-
 .rb-menu button.ctx-style-cell,
 .ctx-style-cell {
   box-sizing: border-box;
@@ -5715,27 +2585,14 @@ body.vib .slide-list {
   cursor: pointer;
   padding: 0;
 }
-
-.ctx-style-cell:hover {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-/* PowerPoint-style shape fill popup (Shape Tools > Fill): color sections reuse
-   the shared gcp-* picker styles (the root carries .gcp-palette) at their
-   default compact scale; the action rows below (more colors / picture /
-   texture) are full-bleed menu rows. */
 .gcp-palette.rb-fill-menu {
   max-height: calc(100vh - 140px);
   overflow-y: auto;
 }
-
 .rb-fill-menu .rbf-actions {
   margin: 10px -12px 0;
   padding: 3px 0;
 }
-
-/* inset separator above each action block (same look as .rb-menu-sep, not full-bleed) */
 .rb-fill-menu .rbf-actions::before {
   content: '';
   display: block;
@@ -5743,11 +2600,9 @@ body.vib .slide-list {
   margin: 0 12px 3px;
   background: var(--border);
 }
-
 .rb-fill-menu .rbf-actions + .gcp-section-title {
   margin-top: 8px;
 }
-
 .rb-fill-menu.rb-fill-menu .rbf-row {
   position: relative;
   display: flex;
@@ -5767,11 +2622,9 @@ body.vib .slide-list {
   text-align: left;
   cursor: pointer;
 }
-
 .rb-fill-menu.rb-fill-menu .rbf-row:hover {
   background: var(--hover);
 }
-
 .rb-fill-menu .rbf-row input[type='color'] {
   position: absolute;
   inset: 0;
@@ -5780,39 +2633,13 @@ body.vib .slide-list {
   opacity: 0;
   cursor: pointer;
 }
-
-/* Gradient 变体 tiles (light/dark rows × 3 directions + radial); the gradients
-   themselves are document fill previews, painted inline. */
-.rb-fill-menu .rbf-gradients {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
-}
-
-.rb-fill-menu.rb-fill-menu .rbf-gradient-tile {
-  box-sizing: border-box;
-  min-width: 0;
-  height: 26px;
-  padding: 0;
-  border: 1px solid color-mix(in srgb, var(--text) 18%, transparent);
-  border-radius: 0;
-  cursor: pointer;
-}
-
-.rb-fill-menu.rb-fill-menu .rbf-gradient-tile:hover {
-  position: relative;
-  z-index: 1;
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-/* Bundled texture preset tiles (the texture bitmaps are document fill data, referenced inline) */
+.rb-fill-menu .rbf-gradients,
 .rb-fill-menu .rbf-textures {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 6px;
 }
-
+.rb-fill-menu.rb-fill-menu .rbf-gradient-tile,
 .rb-fill-menu.rb-fill-menu .rbf-texture-tile {
   box-sizing: border-box;
   min-width: 0;
@@ -5822,31 +2649,25 @@ body.vib .slide-list {
   border-radius: 0;
   cursor: pointer;
 }
-
+.rb-fill-menu.rb-fill-menu .rbf-gradient-tile:hover,
 .rb-fill-menu.rb-fill-menu .rbf-texture-tile:hover {
   position: relative;
   z-index: 1;
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-
-/* the menu's bottom action block bleeds into the panel's rounded bottom */
 .rb-fill-menu > .rbf-actions {
   margin-bottom: -10px;
   padding-bottom: 6px;
   border-radius: 0 0 8px 8px;
   overflow: hidden;
 }
-
 .rb-fill-menu.rb-fill-menu .rbf-row-sub {
   justify-content: space-between;
 }
-
 .rbf-sub-caret {
   color: var(--text-dim);
 }
-
-/* Gradient/texture hover flyout: fixed so it escapes the menu's overflow clip */
 .rb-fill-menu .rbf-flyout {
   position: fixed;
   z-index: 70;
@@ -5856,88 +2677,59 @@ body.vib .slide-list {
   border-radius: 8px;
   box-shadow: var(--slides-shadow-popup);
 }
-
 .rb-fill-menu .rbf-flyout .rbf-textures {
   grid-template-columns: repeat(4, 56px);
 }
-
-/* PowerPoint's variant gallery uses square tiles */
 .rb-fill-menu .rbf-flyout .rbf-gradients {
   grid-template-columns: repeat(4, 32px);
 }
-
 .rb-fill-menu .rbf-flyout .rbf-gradient-tile {
   height: 32px;
 }
-
 .rb-fill-menu .rbf-flyout .rbf-actions {
   margin: 8px -10px -10px;
   padding: 3px 0 4px;
 }
-
 .rb-fill-menu .rbf-flyout .rbf-actions::before {
   margin: 0 10px 3px;
 }
-
-/* flyout's leading row (无渐变): bleeds to the top rounding, no separator line */
 .rb-fill-menu .rbf-flyout .rbf-actions-top {
   margin: -10px -10px 0;
   padding: 4px 0 3px;
   border-radius: 8px 8px 0 0;
   overflow: hidden;
 }
-
-.rb-fill-menu .rbf-flyout .rbf-actions-top::before {
-  display: none;
-}
-
 .rb-fill-menu.rb-fill-menu .rbf-flyout .rbf-row {
   padding: 6px 12px;
 }
-
 /* ---- Draw (freehand ink) ---- */
-
 .ink-overlay {
   position: absolute;
   inset: 0;
   z-index: 5;
   pointer-events: none;
 }
-
 .ink-overlay.ink-active {
   pointer-events: auto;
   touch-action: none;
   user-select: none;
 }
-
-.ink-tool-pen,
-.ink-tool-pencil,
-.ink-tool-highlighter {
-  cursor: crosshair;
-}
-
 .ink-tool-eraser {
-  /* Custom eraser-shaped cursor (the cell crosshair leaves users unsure which tool is active);
-     white fill with dark stroke stays visible on light and dark backgrounds, hotspot at center (= erase test point) */
   cursor:
     url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><g fill="none" stroke="%23333" stroke-width="1.375" stroke-linejoin="round" stroke-linecap="round"><path fill="white" d="M13 3.9 18.1 9a1.8 1.8 0 0 1 0 2.5l-5.4 5.4H8.9L3.9 11.8a1.8 1.8 0 0 1 0-2.5l6.6-6.6a1.8 1.8 0 0 1 2.5 0Z"/><path d="M7.2 8.5 13.5 14.8"/><path d="M9 18.4h9.5"/></g></svg>')
       11 11,
     cell;
 }
-
 .ink-svg {
   width: 100%;
   height: 100%;
   display: block;
   overflow: visible;
 }
-
 /* ===== Draw tab: pen gallery (one slot per remembered pen, PowerPoint style) ===== */
-
 .ink-pens {
   gap: 2px;
 }
-
 .ink-pen-slot {
   position: relative;
   display: inline-flex;
@@ -5954,41 +2746,31 @@ body.vib .slide-list {
   cursor: pointer;
   color: var(--text-dim);
 }
-
 .ink-pen-slot:not(:disabled):hover {
   background: var(--hover);
 }
-
 .ink-pen-slot.active {
   background: var(--hover);
   border-color: var(--accent);
 }
-
-.ink-pen-slot:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
+.anim-row:hover .anim-row-actions,
+.anim-row.selected .anim-row-actions,
 .ink-pen-glyph {
   display: inline-flex;
 }
-
 .ink-pen-bar {
   width: 28px;
   border-radius: 2px;
 }
-
 .ink-pen-slot > .rb-caret {
   position: absolute;
   right: 2px;
   bottom: 2px;
 }
-
 .ink-pen-pop {
   min-width: 190px;
   padding: 8px;
 }
-
 .ink-pen-preview {
   display: flex;
   align-items: center;
@@ -5997,31 +2779,26 @@ body.vib .slide-list {
   border-bottom: 1px solid var(--border);
   margin-bottom: 6px;
 }
-
 .ink-pen-preview > span {
   display: block;
   width: 100%;
   border-radius: 2px;
 }
-
 .ink-pen-section {
   font-size: 12px;
   color: var(--text-dim);
   margin: 6px 0 4px;
 }
-
 .ink-pen-grid {
   display: grid;
   grid-template-columns: repeat(4, 20px);
   gap: 6px;
   padding: 2px;
 }
-
 .ink-pen-grid .ink-swatch {
   width: 20px;
   height: 20px;
 }
-
 .ink-pen-item {
   display: flex;
   flex-direction: row;
@@ -6038,22 +2815,20 @@ body.vib .slide-list {
   text-align: left;
   position: relative;
 }
-
-.ink-pen-item:not(:disabled):hover {
-  background: var(--hover);
-}
-
+.rb-bullet-tile:disabled,
+.rb-bullet-colors .rb-swatch:disabled,
+.rb-bullet-hang:disabled,
+.rb-bullet-sym:disabled,
+.ink-pen-slot:disabled,
 .ink-pen-item:disabled {
   opacity: 0.45;
   cursor: default;
 }
-
 .ink-pen-more {
   margin-top: 8px;
   border-top: 1px solid var(--border);
   border-radius: 0 0 4px 4px;
 }
-
 .ink-pen-color-input {
   position: absolute;
   width: 1px;
@@ -6061,13 +2836,6 @@ body.vib .slide-list {
   opacity: 0;
   pointer-events: none;
 }
-
-/* 6px so the active swatch's outline (2px + 1px offset) keeps clear air */
-.ink-swatches {
-  display: flex;
-  gap: 6px;
-}
-
 .ink-swatch {
   width: 16px;
   height: 16px;
@@ -6076,17 +2844,12 @@ body.vib .slide-list {
   cursor: pointer;
   padding: 0;
 }
-
-.ink-swatch.active {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-.ink-widths {
+.ink-widths,
+.theme-card-dots,
+.csd-order-btns {
   display: flex;
   gap: 3px;
 }
-
 .ink-width {
   width: 24px;
   height: 22px;
@@ -6099,24 +2862,17 @@ body.vib .slide-list {
   cursor: pointer;
   padding: 0;
 }
-
 .ink-width:hover {
   background: var(--hover);
 }
-
 .ink-width.active {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
-
 .ink-width-dot {
   border-radius: 50%;
   display: inline-block;
 }
-
-/* ── View tab: view modes / ruler / grid / guides / notes / comments ─── */
-
-/* Canvas column: stage + bottom notes pane */
 .stage-col {
   flex: 1;
   min-width: 0;
@@ -6124,19 +2880,6 @@ body.vib .slide-list {
   flex-direction: column;
   overflow: hidden;
 }
-
-.stage-col .stage-wrap {
-  flex: 1;
-}
-
-/* AI quick actions anchored right above the slide card (mirrors the Home-tab
-   AI group); absolute so it doesn't distort the zoom-box extent.
-   z-index lifts it over the Konva stage's transparent 160px bleed, which
-   otherwise swallows the clicks */
-/* Floating stage toolbar, matched to the reference stage-toolbar:
-   white bar (padding 3px 5px, ~35px tall); 24px borderless tool buttons
-   with 12px #374151 labels; thin span dividers separate the groups; the
-   assistant toggle shows a gray selected state while the panel is open */
 .stage-ai-bar {
   position: absolute;
   bottom: 100%;
@@ -6144,13 +2887,11 @@ body.vib .slide-list {
   z-index: 5;
   display: inline-flex;
   align-items: center;
-  /* Deck-wide presets and the selection-scoped entry sit in separate pills, so
-   * the gap itself tells them apart — they act on different things */
+
   gap: 8px;
   margin-bottom: 6px;
   white-space: nowrap;
 }
-
 .stage-ai-group {
   display: inline-flex;
   align-items: center;
@@ -6160,7 +2901,6 @@ body.vib .slide-list {
   border-radius: 8px;
   box-shadow: var(--slides-shadow-toolbar);
 }
-
 .stage-ai-btn {
   display: inline-flex;
   align-items: center;
@@ -6176,20 +2916,13 @@ body.vib .slide-list {
   cursor: pointer;
   transition: background 0.1s;
 }
-
 .stage-ai-btn:hover {
   background: var(--hover);
 }
-
 .stage-ai-btn:active {
   background: var(--pressed);
   transform: translateY(0.5px) scale(0.98);
 }
-
-.stage-ai-btn.active {
-  background: var(--hover);
-}
-
 .stage-ai-divider {
   flex-shrink: 0;
   width: 1px;
@@ -6197,31 +2930,24 @@ body.vib .slide-list {
   margin: 0 6px;
   background: var(--border);
 }
-
 .stage-ai-btn svg {
   flex-shrink: 0;
-  /* AI feature glyphs match the ribbon's blue */
+
   color: var(--color-brand-secondary);
 }
-
-/* the AI mark uses currentColor and keeps the button's ink, not the blue */
 .stage-ai-btn svg.ai-mark {
   color: var(--slides-stagebar-ink);
 }
-
-/* Notes pane (bottom, PowerPoint style) */
 .notes-pane {
   flex-shrink: 0;
   height: 118px;
-  /* stage gray, not card white: the bar reads as part of the work area;
-   * the divider needs --border-strong to stay visible on that gray */
+
   background: var(--canvas);
   border-top: 1px solid var(--border-strong);
   display: flex;
   flex-direction: column;
   padding: 0 14px 10px;
 }
-
 .notes-resize-handle {
   height: 6px;
   flex-shrink: 0;
@@ -6229,7 +2955,6 @@ body.vib .slide-list {
   background: transparent;
   margin: 0 -14px 4px;
 }
-
 .notes-pane textarea {
   flex: 1;
   border: none;
@@ -6242,63 +2967,39 @@ body.vib .slide-list {
   color: var(--text);
   background: transparent;
 }
-
 .notes-pane textarea::placeholder {
   color: var(--text-tertiary);
 }
-
-/* Long notes must stay readable at any pane height: native wheel scrolling
- * plus a slim scrollbar (PowerPoint/WPS keep the notes pane scrollable even
- * when it's dragged down to a single line) */
 .notes-pane textarea::-webkit-scrollbar {
   width: 5px;
 }
-
 .notes-pane textarea::-webkit-scrollbar-track {
   background: transparent;
 }
-
 .notes-pane textarea::-webkit-scrollbar-thumb {
   border-radius: 2.5px;
   background: var(--slides-scroll-thumb);
 }
-
-/* Hidden pane: an invisible strip stays along the bottom edge so the splitter
- * remains grabbable — drag up to pull the notes pane back out (PPT behavior) */
 .notes-pull-zone {
   flex-shrink: 0;
   height: 6px;
   cursor: ns-resize;
 }
-
-/* Thin state (PowerPoint-style): dragged down to a one-line bar that stays
- * directly editable — click and type in place, or drag the handle back up.
- * The handle overlays the top edge (absolute) so the textarea gets the full
- * bar height and its line-height centers the single line vertically.
- * Scrolling stays enabled (textarea default overflow) so multi-line notes
- * remain reachable with the wheel even in the one-line bar. */
 .notes-pane.notes-thin {
   position: relative;
   padding-bottom: 0;
 }
-
 .notes-pane.notes-thin .notes-resize-handle {
   position: absolute;
   inset: 0 0 auto;
   z-index: 1;
 }
-
 .notes-pane.notes-thin textarea {
   line-height: 30px;
 }
-
-/* ── Transitions tab: one-shot canvas preview played when an effect is clicked.
-   push/cover enter from top/left only — down/right transforms extend the
-   scroll area and can flash scrollbars / retrigger the fit logic. ── */
 .stage-rel[class*=' tp-'] {
   pointer-events: none;
 }
-
 .tp-morph {
   animation: tp-morph 400ms ease-out;
 }
@@ -6308,7 +3009,6 @@ body.vib .slide-list {
     transform: scale(0.96);
   }
 }
-
 .tp-fade {
   animation: tp-fade 500ms ease-out;
 }
@@ -6317,7 +3017,6 @@ body.vib .slide-list {
     opacity: 0;
   }
 }
-
 .tp-push {
   animation: tp-push 500ms cubic-bezier(0.4, 0, 0.2, 1);
 }
@@ -6326,7 +3025,6 @@ body.vib .slide-list {
     transform: translateY(-100%);
   }
 }
-
 .tp-wipe {
   animation: tp-wipe 500ms ease-out;
 }
@@ -6338,7 +3036,6 @@ body.vib .slide-list {
     clip-path: inset(0 0 0 0);
   }
 }
-
 .tp-split {
   animation: tp-split 500ms ease-out;
 }
@@ -6350,7 +3047,6 @@ body.vib .slide-list {
     clip-path: inset(0 0);
   }
 }
-
 .tp-circle {
   animation: tp-circle 550ms ease-out;
 }
@@ -6362,7 +3058,6 @@ body.vib .slide-list {
     clip-path: circle(75% at 50% 50%);
   }
 }
-
 .tp-cover {
   animation: tp-cover 500ms cubic-bezier(0.4, 0, 0.2, 1);
 }
@@ -6371,7 +3066,6 @@ body.vib .slide-list {
     transform: translateX(-100%);
   }
 }
-
 .tp-pull {
   animation: tp-pull 500ms ease-out;
 }
@@ -6383,7 +3077,6 @@ body.vib .slide-list {
     clip-path: inset(0 0 0 0);
   }
 }
-
 .tp-dissolve {
   animation: tp-dissolve 600ms steps(9);
 }
@@ -6392,7 +3085,6 @@ body.vib .slide-list {
     opacity: 0;
   }
 }
-
 .tp-zoom {
   animation: tp-zoom 450ms cubic-bezier(0.34, 1.2, 0.64, 1);
 }
@@ -6402,23 +3094,16 @@ body.vib .slide-list {
     transform: scale(0.5);
   }
 }
-
-/* Ruler: inside .stage-scale, scales with zoom and stays aligned with the slide */
-/* Stage rulers are fixed chrome OUTSIDE the zoomed canvas (PowerPoint-style):
- * constant type size at any zoom, 0 at the slide center, ticks across the
- * whole work area. Press-drag on a strip pulls out a guide. */
 .ruler-row {
   display: flex;
   flex-shrink: 0;
 }
-
 .ruler-track {
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
 }
-
 .ruler-corner {
   width: 20px;
   height: 20px;
@@ -6427,7 +3112,6 @@ body.vib .slide-list {
   border-right: 1px solid var(--border-strong);
   border-bottom: 1px solid var(--border-strong);
 }
-
 .ruler {
   position: relative;
   background: var(--surface);
@@ -6435,77 +3119,60 @@ body.vib .slide-list {
   user-select: none;
   touch-action: none;
 }
-
-/* Guides pull out PARALLEL to their ruler (Photoshop/Keynote convention):
- * drag down from the top strip → horizontal guide, right from the left
- * strip → vertical guide; cursors point along the pull direction */
 .ruler-h {
   flex: 1;
   height: 20px;
   border-bottom: 1px solid var(--border-strong);
   cursor: row-resize;
 }
-
 .ruler-v {
   width: 20px;
   flex-shrink: 0;
   border-right: 1px solid var(--border-strong);
   cursor: col-resize;
 }
-
 .ruler-num {
   position: absolute;
   font-size: 9px;
   color: var(--text-dim);
   line-height: 1;
 }
-
 .ruler-h .ruler-num {
   top: 5px;
   transform: translateX(-50%);
 }
-
 .ruler-v .ruler-num {
   left: 50%;
   transform: translate(-50%, -50%);
 }
-
 .ruler-tick {
   position: absolute;
   background: var(--border-strong);
 }
-
 .ruler-h .ruler-tick {
   bottom: 0;
   width: 1px;
   height: 5px;
 }
-
 .ruler-v .ruler-tick {
   right: 0;
   height: 1px;
   width: 5px;
 }
-
-/* Pointer-position hairline while dragging on the stage */
 .ruler-indicator {
   position: absolute;
   display: none;
   pointer-events: none;
   background: var(--accent);
 }
-
 .ruler-h .ruler-indicator {
   inset: 0 auto 0 0;
   width: 1px;
 }
-
 .ruler-v .ruler-indicator {
   inset: 0 0 auto;
   height: 1px;
 }
-
-/* Coordinate readout while dragging a guide (distance from slide center) */
 .ruler-bubble {
   position: fixed;
   z-index: 1000;
@@ -6520,8 +3187,6 @@ body.vib .slide-list {
   pointer-events: none;
   white-space: nowrap;
 }
-
-/* Grid line / guide overlay (doesn't intercept the mouse) */
 .grid-overlay {
   position: absolute;
   inset: 0;
@@ -6531,28 +3196,23 @@ body.vib .slide-list {
     repeating-linear-gradient(to right, var(--slides-grid-line) 0 1px, transparent 1px 48px),
     repeating-linear-gradient(to bottom, var(--slides-grid-line) 0 1px, transparent 1px 48px);
 }
-
 .guide-line {
   position: absolute;
   pointer-events: none;
   z-index: 6;
 }
-
 .guide-v {
   left: 50%;
   top: 0;
   bottom: 0;
   border-left: 1px dashed var(--slides-guide);
 }
-
 .guide-h {
   top: 50%;
   left: 0;
   right: 0;
   border-top: 1px dashed var(--slides-guide);
 }
-
-/* Draggable guides: widened hit area (border is still a 1px visual line); double-click or drag off canvas to delete */
 .guide-draggable {
   pointer-events: auto;
 }
@@ -6566,8 +3226,6 @@ body.vib .slide-list {
   margin-top: -4px;
   cursor: row-resize;
 }
-
-/* Outline view (replaces the left thumbnail bar) */
 .outline-pane {
   width: 280px;
   flex-shrink: 0;
@@ -6576,7 +3234,6 @@ body.vib .slide-list {
   overflow-y: auto;
   padding: 8px;
 }
-
 .outline-item {
   display: flex;
   gap: 8px;
@@ -6585,34 +3242,39 @@ body.vib .slide-list {
   cursor: pointer;
   border: 1px solid transparent;
 }
-
+.rb-table-custom:hover,
+.ctx-item.ctx-sub-open,
+.ink-pen-item:not(:disabled):hover,
+.stage-ai-btn.active,
 .outline-item:hover {
   background: var(--hover);
 }
-
+.rb-table-cell.on,
+.rb-bullet-tile:hover:not(:disabled),
+.rb-bullet-tile.on,
+.rb-bullet-hang:hover:not(:disabled),
+.rb-bullet-sym:hover:not(:disabled),
+.rb-bullet-sym.on,
+.rb-bullet-hang.on,
 .outline-item.active {
   background: var(--active-bg);
   border-color: var(--accent);
 }
-
 .outline-num {
   font-size: 11px;
   color: var(--text-dim);
   min-width: 16px;
   padding-top: 2px;
 }
-
 .outline-body {
   min-width: 0;
 }
-
 .outline-title {
   font-size: 13px;
   font-weight: 600;
   margin-bottom: 2px;
   word-break: break-word;
 }
-
 .outline-line {
   font-size: 12px;
   color: var(--text-dim);
@@ -6623,12 +3285,9 @@ body.vib .slide-list {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
-
 .outline-more {
   color: var(--border-strong);
 }
-
-/* Slide sorter (grid overview) */
 .sorter-view {
   flex: 1;
   overflow-y: auto;
@@ -6639,7 +3298,6 @@ body.vib .slide-list {
   align-content: flex-start;
   background: var(--canvas);
 }
-
 .sorter-item {
   position: relative;
   background: var(--slides-paper);
@@ -6650,33 +3308,19 @@ body.vib .slide-list {
   line-height: 0;
   height: fit-content;
 }
-
-.sorter-item.dragging {
-  opacity: 0.4;
-}
-
 .sorter-item.drop-before {
   box-shadow: -12px 0 0 -3px var(--accent);
 }
-
 .sorter-item.drop-after {
   box-shadow: 12px 0 0 -3px var(--accent);
 }
-
 .sorter-item:hover {
   border-color: var(--text-dim);
 }
-
 .sorter-item.selected {
   border-color: var(--accent);
   border-style: dashed;
 }
-
-.sorter-item.active {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
-}
-
 .sorter-num {
   position: absolute;
   left: 5px;
@@ -6688,8 +3332,6 @@ body.vib .slide-list {
   border-radius: 3px;
   padding: 2px 5px;
 }
-
-/* Reading view (full-area page-by-page browsing) */
 .reading-view {
   flex: 1;
   display: flex;
@@ -6701,20 +3343,17 @@ body.vib .slide-list {
   padding: 20px;
   min-width: 0;
 }
-
 .reading-slide {
   position: relative;
   line-height: 0;
   box-shadow: var(--slides-shadow-reading);
   cursor: pointer;
 }
-
 .reading-bar {
   display: flex;
   align-items: center;
   gap: 12px;
 }
-
 .reading-bar button {
   background: var(--slides-show-fill-12);
   color: var(--slides-reading-ink);
@@ -6724,28 +3363,18 @@ body.vib .slide-list {
   padding: 5px 12px;
   cursor: pointer;
 }
-
 .reading-bar button:hover:not(:disabled) {
   background: var(--slides-show-fill-22);
 }
-
-.reading-bar button:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
 .reading-page {
   color: var(--slides-reading-ink-dim);
   font-size: 12.5px;
   min-width: 56px;
   text-align: center;
 }
-
 .reading-exit {
   margin-left: 16px;
 }
-
-/* ── Review tab: comments pane ──────────────────────────────────────── */
 .comments-pane {
   width: 300px;
   flex-shrink: 0;
@@ -6755,29 +3384,24 @@ body.vib .slide-list {
   border-left: 1px solid var(--border);
   font-family: 'Segoe UI', var(--ui-cjk), sans-serif;
 }
-
 .comments-list {
   flex: 1;
   overflow-y: auto;
   padding: 12px;
 }
-
 .comments-empty {
   text-align: center;
   color: var(--text-dim);
   padding: 40px 18px;
 }
-
 .comments-empty p {
   margin: 10px 0 0;
   font-size: 13px;
 }
-
 .comments-empty-sub {
   font-size: 11.5px !important;
   color: var(--border-strong);
 }
-
 .comment-card {
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -6785,13 +3409,6 @@ body.vib .slide-list {
   margin-bottom: 10px;
   background: var(--slides-comment-bg);
 }
-
-.comment-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .comment-avatar {
   width: 24px;
   height: 24px;
@@ -6805,14 +3422,6 @@ body.vib .slide-list {
   flex-shrink: 0;
   user-select: none;
 }
-
-.comment-meta {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
 .comment-author {
   font-size: 12.5px;
   font-weight: 600;
@@ -6820,12 +3429,10 @@ body.vib .slide-list {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
 .comment-time {
   font-size: 10.5px;
   color: var(--text-dim);
 }
-
 .comment-del {
   border: none;
   background: none;
@@ -6835,12 +3442,10 @@ body.vib .slide-list {
   padding: 2px 5px;
   border-radius: 4px;
 }
-
 .comment-del:hover {
   background: var(--hover);
   color: var(--accent);
 }
-
 .comment-text {
   font-size: 13px;
   line-height: 1.5;
@@ -6848,7 +3453,6 @@ body.vib .slide-list {
   white-space: pre-wrap;
   word-break: break-word;
 }
-
 .comment-new {
   border-top: 1px solid var(--border);
   padding: 10px 12px;
@@ -6856,7 +3460,6 @@ body.vib .slide-list {
   flex-direction: column;
   gap: 8px;
 }
-
 .comment-new textarea {
   resize: none;
   border: 1px solid var(--border-strong);
@@ -6868,16 +3471,9 @@ body.vib .slide-list {
     sans-serif;
   outline: none;
 }
-
-.comment-new textarea:focus {
-  border-color: var(--accent);
-}
-
 .comment-new .btn-primary {
   align-self: flex-end;
 }
-
-/* Page / all-pages switch at the top of the comments pane */
 .comments-scope {
   display: flex;
   gap: 2px;
@@ -6886,7 +3482,6 @@ body.vib .slide-list {
   border-radius: 999px;
   background: var(--hover);
 }
-
 .comments-scope-btn {
   flex: 1;
   min-width: 0;
@@ -6903,21 +3498,16 @@ body.vib .slide-list {
   text-overflow: ellipsis;
   cursor: pointer;
 }
-
 .comments-scope-btn:hover:not(.active) {
   background: var(--active-bg);
 }
-
 .comments-scope-btn.active {
   background: var(--accent);
   color: var(--slides-on-accent);
 }
-
-/* All-pages list: one group per page that carries comments */
 .comments-all-list .comment-group + .comment-group {
   margin-top: 16px;
 }
-
 .comment-group-head {
   display: flex;
   align-items: baseline;
@@ -6936,35 +3526,20 @@ body.vib .slide-list {
   text-align: start;
   cursor: pointer;
 }
-
 .comment-group-head:hover {
   color: var(--accent);
   border-bottom-color: var(--accent);
 }
-
 .comment-group-count {
   flex-shrink: 0;
   color: var(--text-dim);
   font-size: 11px;
   font-weight: 400;
 }
-
-/* All-pages cards are navigation targets (delete is hidden in that view) */
 .comment-card-link {
   cursor: pointer;
 }
-
-.comment-card-link:hover {
-  border-color: var(--accent);
-}
-
-.comment-card-link:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 /* ---- Design tab: theme gallery ---- */
-
 .theme-gallery {
   display: flex;
   gap: 6px;
@@ -6973,7 +3548,6 @@ body.vib .slide-list {
   overflow-x: auto;
   padding: 2px;
 }
-
 .theme-card {
   flex: 0 0 auto;
   width: 74px;
@@ -6991,35 +3565,25 @@ body.vib .slide-list {
     border-color 0.1s,
     box-shadow 0.1s;
 }
-
 .theme-card:hover:not(:disabled) {
   border-color: var(--accent);
   box-shadow: var(--slides-shadow-float);
 }
-
 .theme-card:disabled {
   opacity: 0.5;
   cursor: default;
 }
-
 .theme-card-aa {
   font-size: 17px;
   line-height: 1;
   font-weight: 600;
 }
-
-.theme-card-dots {
-  display: flex;
-  gap: 3px;
-}
-
 .theme-card-dot {
   width: 9px;
   height: 9px;
   border-radius: 2px;
   border: 1px solid var(--slides-swatch-ring);
 }
-
 .theme-card-name {
   font-size: 10px;
   line-height: 1;
@@ -7027,12 +3591,6 @@ body.vib .slide-list {
   color: inherit;
   mix-blend-mode: normal;
 }
-
-/* ── Slide show (full-screen black playback) ──────────────────────── */
-
-/* Click-time curtain: dropped synchronously when a show is requested so the very
-   next frame is already black; the mount + window snap happen behind it. Sits
-   just under .slideshow, which takes over once revealed. */
 body.show-curtain::after {
   content: '';
   position: fixed;
@@ -7040,7 +3598,6 @@ body.show-curtain::after {
   z-index: 399;
   background: var(--slides-show-black);
 }
-
 .slideshow {
   position: fixed;
   inset: 0;
@@ -7052,32 +3609,24 @@ body.show-curtain::after {
   cursor: default;
   user-select: none;
 }
-
 .slideshow .ss-frame {
   line-height: 0;
 }
-
-/* Page transition animations: CSS approximations of the Transitions-tab PowerPoint effects (applied to the entering page) */
 .slideshow .ss-anim-fade {
   animation: ss-fade 0.5s ease both;
 }
-
 .slideshow .ss-anim-push {
   animation: ss-push 0.5s ease-out both;
 }
-
 .slideshow .ss-anim-wipe {
   animation: ss-wipe 0.6s ease-out both;
 }
-
 .slideshow .ss-anim-split {
   animation: ss-split 0.55s ease-out both;
 }
-
 .slideshow .ss-anim-circle {
   animation: ss-circle 0.6s ease-out both;
 }
-
 @keyframes ss-fade {
   from {
     opacity: 0;
@@ -7086,7 +3635,6 @@ body.show-curtain::after {
     opacity: 1;
   }
 }
-
 @keyframes ss-push {
   from {
     transform: translateY(100%);
@@ -7095,7 +3643,6 @@ body.show-curtain::after {
     transform: translateY(0);
   }
 }
-
 @keyframes ss-wipe {
   from {
     clip-path: inset(0 100% 0 0);
@@ -7104,7 +3651,6 @@ body.show-curtain::after {
     clip-path: inset(0 0 0 0);
   }
 }
-
 @keyframes ss-split {
   from {
     clip-path: inset(50% 0 50% 0);
@@ -7113,7 +3659,6 @@ body.show-curtain::after {
     clip-path: inset(0 0 0 0);
   }
 }
-
 @keyframes ss-circle {
   from {
     clip-path: circle(0% at 50% 50%);
@@ -7122,7 +3667,6 @@ body.show-curtain::after {
     clip-path: circle(75% at 50% 50%);
   }
 }
-
 .slideshow .ss-counter {
   position: absolute;
   right: 14px;
@@ -7135,19 +3679,15 @@ body.show-curtain::after {
   line-height: 1;
   pointer-events: none;
 }
-
 .slideshow .ss-end {
   color: var(--slides-show-ink-75);
   font-size: 15px;
   letter-spacing: 0.05em;
 }
-
-/* Audience show window (presenter view external screen): frame positioning box + presenter blackout */
 .slideshow .ss-stagebox {
   position: relative;
   line-height: 0;
 }
-
 .slideshow .ss-black,
 .slideshow .ss-white {
   position: fixed;
@@ -7155,12 +3695,9 @@ body.show-curtain::after {
   background: var(--slides-show-black);
   z-index: 10;
 }
-
 .slideshow .ss-white {
   background: var(--slides-show-white);
 }
-
-/* "See All Slides" overlay: numbered thumbnails of the play order, click to jump */
 .slideshow .ss-grid {
   position: fixed;
   inset: 0;
@@ -7173,7 +3710,6 @@ body.show-curtain::after {
   padding: 28px;
   background: var(--slides-show-black);
 }
-
 .slideshow .ss-grid-item {
   position: relative;
   flex: none;
@@ -7186,13 +3722,11 @@ body.show-curtain::after {
   cursor: pointer;
   opacity: 0.8;
 }
-
 .slideshow .ss-grid-item:hover,
 .slideshow .ss-grid-item.ss-grid-cur {
   opacity: 1;
   border-color: var(--slides-show-ink-75);
 }
-
 .slideshow .ss-grid-num {
   position: absolute;
   left: 6px;
@@ -7204,8 +3738,6 @@ body.show-curtain::after {
   border-radius: 4px;
   padding: 3px 7px;
 }
-
-/* Show ink overlay (presenter pen/laser pointer, mirrored for the audience) */
 .ink-layer {
   position: absolute;
   left: 0;
@@ -7213,7 +3745,6 @@ body.show-curtain::after {
   pointer-events: none;
   z-index: 5;
 }
-
 .ink-laser {
   position: absolute;
   width: 14px;
@@ -7229,9 +3760,6 @@ body.show-curtain::after {
   box-shadow: var(--slides-laser-glow);
   pointer-events: none;
 }
-
-/* ── Rehearsal timer bar (top of the show: current page dwell + total time) ── */
-
 .slideshow .ss-rehearse {
   position: absolute;
   top: 10px;
@@ -7247,30 +3775,23 @@ body.show-curtain::after {
   pointer-events: none;
   font-variant-numeric: tabular-nums;
 }
-
 .slideshow .ss-rehearse-cur {
   color: var(--slides-show-ink);
   font-size: 16px;
   font-weight: 600;
 }
-
 .slideshow .ss-rehearse-total {
   color: var(--slides-show-ink-60);
   font-size: 12px;
 }
-
-/* ── Custom show management dialog ──────────────────────────────── */
-
 .modal.csd {
   width: 580px;
 }
-
 .csd-body {
   display: flex;
   gap: 14px;
   min-height: 260px;
 }
-
 .csd-shows {
   width: 170px;
   flex-shrink: 0;
@@ -7278,12 +3799,11 @@ body.show-curtain::after {
   flex-direction: column;
   gap: 8px;
 }
-
-.csd-detail {
+.csd-detail,
+.dlg-two-col > label {
   flex: 1;
   min-width: 0;
 }
-
 .csd-list {
   flex: 1;
   overflow-y: auto;
@@ -7294,7 +3814,6 @@ body.show-curtain::after {
   flex-direction: column;
   gap: 2px;
 }
-
 .csd-item {
   display: flex;
   justify-content: space-between;
@@ -7309,55 +3828,31 @@ body.show-curtain::after {
   cursor: pointer;
   color: inherit;
 }
-
 .csd-item:hover {
   background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
-
 .csd-item.active {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--accent);
   font-weight: 600;
 }
-
 .csd-item-count {
   font-size: 11px;
   color: var(--text-dim);
   font-weight: 400;
 }
-
-.csd-list-actions {
-  display: flex;
-  gap: 6px;
-}
-
-.csd-list-actions button {
-  flex: 1;
-}
-
 .csd-columns {
   display: flex;
   gap: 10px;
 }
-
-.csd-col {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
 .csd-col-title {
   font-size: 12px;
   color: var(--text-dim);
   margin-bottom: 4px;
 }
-
 .csd-pages {
   height: 180px;
 }
-
-/* Override .modal input's full-row style: keep checkboxes inline */
 .csd-page {
   display: flex !important;
   align-items: center;
@@ -7367,14 +3862,12 @@ body.show-curtain::after {
   font-size: 12.5px;
   color: inherit !important;
 }
-
 .csd-page input[type='checkbox'] {
   display: inline-block;
   width: auto;
   height: auto;
   margin: 0;
 }
-
 .csd-order-item {
   display: flex;
   justify-content: space-between;
@@ -7382,12 +3875,6 @@ body.show-curtain::after {
   padding: 3px 4px;
   font-size: 12.5px;
 }
-
-.csd-order-btns {
-  display: flex;
-  gap: 3px;
-}
-
 .csd-order-btns button {
   border: 1px solid var(--border-strong);
   background: var(--surface);
@@ -7399,40 +3886,26 @@ body.show-curtain::after {
   cursor: pointer;
   padding: 0;
 }
-
-.csd-order-btns button:disabled {
-  opacity: 0.35;
-  cursor: default;
-}
-
 .csd-empty {
   color: var(--text-dim);
   font-size: 12px;
   padding: 10px 8px;
 }
-
-/* Rehearsal-timing save confirmation body text */
 .rehearse-summary {
   margin: 0 0 6px;
   font-size: 13px;
   line-height: 1.6;
 }
-
-/* ── Hidden slides (marked in thumbnails/slide sorter) ────────────── */
-
+.sorter-item.dragging,
 .thumb.thumb-hidden canvas,
 .sorter-item.thumb-hidden canvas {
   opacity: 0.4;
 }
-
 .thumb.thumb-hidden .thumb-num,
 .sorter-item.thumb-hidden .sorter-num {
   text-decoration: line-through;
   opacity: 0.85;
 }
-
-/* ── Presenter view (PowerPoint style: top bar / large frame + tools / right column / bottom thumbnail strip) ── */
-
 .presenter {
   position: fixed;
   inset: 0;
@@ -7442,13 +3915,9 @@ body.show-curtain::after {
   flex-direction: column;
   user-select: none;
 }
-
-/* Until the fullscreen snap settles only the black root shows — the windowed
-   layout still computes, but never paints (same guard as the show's covered gate) */
 .presenter.pv-uncovered > * {
   visibility: hidden;
 }
-
 .presenter .pv-top {
   height: 44px;
   flex: none;
@@ -7459,7 +3928,6 @@ body.show-curtain::after {
   padding: 0 10px;
   border-bottom: 1px solid var(--slides-show-line-10);
 }
-
 .presenter .pv-top-btn {
   background: none;
   color: var(--slides-show-ink-85);
@@ -7469,42 +3937,39 @@ body.show-curtain::after {
   padding: 6px 12px;
   cursor: pointer;
 }
-
 .presenter .pv-top-btn:hover:not(:disabled) {
   background: var(--slides-show-fill-12);
 }
-
 .presenter .pv-top-btn:disabled {
   opacity: 0.35;
   cursor: default;
 }
-
 .presenter .pv-top-exit:hover {
   background: var(--slides-pv-exit-hover);
 }
-
+.stage-col .stage-wrap,
+.csd-list-actions button,
 .presenter .pv-top-spacer {
   flex: 1;
 }
-
 .presenter .pv-top-hint {
   font-size: 12px;
   color: var(--slides-show-ink-40);
 }
-
-.presenter .pv-body {
+.presenter .pv-body,
+.app-main {
   flex: 1;
   display: flex;
   min-height: 0;
 }
-
+.comment-meta,
+.csd-col,
 .presenter .pv-left {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
 }
-
 .presenter .pv-timer-row {
   height: 40px;
   flex: none;
@@ -7513,21 +3978,18 @@ body.show-curtain::after {
   gap: 8px;
   padding: 0 24px;
 }
-
 .presenter .pv-timer {
   font-size: 22px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--slides-show-ink);
 }
-
 .presenter .pv-clock {
   font-size: 22px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--slides-show-ink-85);
 }
-
 .presenter .pv-mini-btn {
   background: none;
   color: var(--slides-show-ink-75);
@@ -7539,11 +4001,9 @@ body.show-curtain::after {
   cursor: pointer;
   line-height: 1;
 }
-
 .presenter .pv-mini-btn:hover {
   background: var(--slides-show-fill-14);
 }
-
 .presenter .pv-stage {
   flex: 1;
   display: flex;
@@ -7552,38 +4012,34 @@ body.show-curtain::after {
   min-height: 0;
   cursor: default;
 }
-
 .presenter .pv-stagebox {
   position: relative;
   line-height: 0;
 }
-
+.ink-tool-pen,
+.ink-tool-pencil,
+.ink-tool-highlighter,
 .presenter .pv-stagebox.pv-tool-pen {
   cursor: crosshair;
 }
-
 .presenter .pv-stagebox.pv-tool-laser {
   cursor: none;
 }
-
 .presenter .pv-black,
 .presenter .pv-white {
   position: absolute;
   inset: 0;
   background: var(--slides-show-black);
 }
-
 .presenter .pv-white {
   background: var(--slides-show-white);
 }
-
 .presenter .pv-end {
   color: var(--slides-show-ink-75);
   font-size: 15px;
   letter-spacing: 0.05em;
   line-height: 1.5;
 }
-
 .presenter .pv-bottomrow {
   height: 56px;
   flex: none;
@@ -7592,13 +4048,11 @@ body.show-curtain::after {
   justify-content: space-between;
   padding: 0 24px;
 }
-
 .presenter .pv-tools {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-
 .presenter .pv-tool-btn {
   width: 34px;
   height: 34px;
@@ -7613,28 +4067,23 @@ body.show-curtain::after {
   align-items: center;
   justify-content: center;
 }
-
 .presenter .pv-tool-btn:hover:not(:disabled) {
   background: var(--slides-show-fill-18);
 }
-
 .presenter .pv-tool-btn:disabled {
   opacity: 0.35;
   cursor: default;
 }
-
 .presenter .pv-tool-btn.pv-tool-on {
   background: var(--slides-pv-accent);
   border-color: var(--slides-pv-accent);
   color: var(--slides-show-ink);
 }
-
 .presenter .pv-nav {
   display: flex;
   align-items: center;
   gap: 14px;
 }
-
 .presenter .pv-round {
   width: 36px;
   height: 36px;
@@ -7650,16 +4099,14 @@ body.show-curtain::after {
   justify-content: center;
   padding-bottom: 3px;
 }
-
 .presenter .pv-round:hover:not(:disabled) {
   background: var(--slides-show-fill-20);
 }
-
+.csd-order-btns button:disabled,
 .presenter .pv-round:disabled {
   opacity: 0.35;
   cursor: default;
 }
-
 .presenter .pv-nav-mid {
   display: flex;
   flex-direction: column;
@@ -7667,13 +4114,11 @@ body.show-curtain::after {
   gap: 5px;
   min-width: 130px;
 }
-
 .presenter .pv-nav-label {
   font-size: 13px;
   color: var(--slides-show-ink-85);
   font-variant-numeric: tabular-nums;
 }
-
 .presenter .pv-progress {
   width: 130px;
   height: 3px;
@@ -7681,16 +4126,11 @@ body.show-curtain::after {
   background: var(--slides-show-fill-18);
   overflow: hidden;
 }
-
 .presenter .pv-progress > div {
   height: 100%;
   background: var(--slides-pv-accent);
   border-radius: 2px;
 }
-
-/* drag handle between the frame and the side column (PresenterView's splitter):
- * overlaps the column's border and takes no width of its own; cursor-only
- * affordance, with a ring while it has keyboard focus */
 .presenter .pv-splitter {
   flex: none;
   width: 8px;
@@ -7700,17 +4140,13 @@ body.show-curtain::after {
   cursor: col-resize;
   background: transparent;
 }
-
 .presenter .pv-splitter:focus {
   outline: none;
 }
-
 .presenter .pv-splitter:focus-visible {
   outline: 2px solid var(--slides-pv-accent);
   outline-offset: -2px;
 }
-
-/* width comes from PresenterView (presenter-layout.ts); 340px is the default */
 .presenter .pv-side {
   width: 340px;
   flex: none;
@@ -7722,14 +4158,12 @@ body.show-curtain::after {
   min-height: 0;
   color: var(--slides-pv-ink);
 }
-
 .presenter .pv-section-label {
   font-size: 12px;
   font-weight: 600;
   color: var(--slides-show-ink-55);
   margin: 6px 0 6px;
 }
-
 .presenter .pv-next {
   line-height: 0;
   border: 1px solid var(--slides-show-line-18);
@@ -7737,14 +4171,12 @@ body.show-curtain::after {
   overflow: hidden;
   align-self: flex-start;
 }
-
 .presenter .pv-next-none {
   line-height: 1.4;
   font-size: 12px;
   color: var(--slides-show-ink-45);
   padding: 18px 12px;
 }
-
 .presenter .pv-notes {
   flex: 1;
   min-height: 0;
@@ -7755,7 +4187,6 @@ body.show-curtain::after {
   white-space: pre-wrap;
   word-break: break-word;
 }
-
 .presenter .pv-notes-size {
   flex: none;
   display: flex;
@@ -7765,7 +4196,6 @@ body.show-curtain::after {
   border-top: 1px solid var(--slides-show-line-10);
   margin-top: 8px;
 }
-
 .presenter .pv-film {
   height: 118px;
   flex: none;
@@ -7778,7 +4208,6 @@ body.show-curtain::after {
   overflow-y: hidden;
   border-top: 1px solid var(--slides-show-line-10);
 }
-
 .presenter .pv-film-item {
   flex: none;
   line-height: 0;
@@ -7788,38 +4217,30 @@ body.show-curtain::after {
   cursor: pointer;
   opacity: 0.75;
 }
-
 .presenter .pv-film-item:hover {
   opacity: 1;
 }
-
 .presenter .pv-film-item.pv-film-cur {
   border-color: var(--slides-pv-accent);
   opacity: 1;
 }
-
-/* ── Insert tab: shape gallery / icon gallery / WordArt / SmartArt / chart dropdown ── */
-
 .rb-drop-title {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-dim);
   padding: 4px 2px 3px;
 }
-
 .rb-shape-gallery {
   width: 264px;
   max-height: 320px;
   overflow-y: auto;
 }
-
 .rb-shape-grid {
   display: grid;
   grid-template-columns: repeat(8, 28px);
   gap: 3px;
   margin-bottom: 4px;
 }
-
 .rb-shape-cell {
   width: 28px;
   height: 28px;
@@ -7834,33 +4255,22 @@ body.show-curtain::after {
   align-items: center;
   justify-content: center;
 }
-
-.rb-shape-cell:hover {
-  border-color: var(--accent);
-  background: var(--hover);
-}
-
 .rb-icon-gallery {
   width: 236px;
 }
-
 .rb-icon-colors {
   display: flex;
   gap: 5px;
-  /* 3px headroom: the panel's bubble-tail diamond (.rb-drop::before) dips
-     ~7px into the panel and would otherwise cover the first swatch's
-     selection outline (2px + 1px offset above the 8px panel padding) */
+
   padding-top: 3px;
   padding-bottom: 6px;
   margin-bottom: 6px;
   border-bottom: 1px solid var(--border);
 }
-
 .rb-swatch.on {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-
 .rb-icon-grid {
   display: grid;
   grid-template-columns: repeat(6, 34px);
@@ -7868,7 +4278,6 @@ body.show-curtain::after {
   max-height: 240px;
   overflow-y: auto;
 }
-
 .rb-icon-cell {
   width: 34px;
   height: 34px;
@@ -7880,18 +4289,16 @@ body.show-curtain::after {
   align-items: center;
   justify-content: center;
 }
-
+.rb-shape-cell:hover,
 .rb-icon-cell:hover {
   border-color: var(--accent);
   background: var(--hover);
 }
-
 .rb-wordart-grid {
   display: grid;
   grid-template-columns: repeat(4, 44px);
   gap: 5px;
 }
-
 .rb-wordart-cell {
   width: 44px;
   height: 44px;
@@ -7905,60 +4312,36 @@ body.show-curtain::after {
   align-items: center;
   justify-content: center;
 }
-
-.rb-wordart-cell:hover {
-  border-color: var(--accent);
-}
-
+.rb-font-menu,
 .rb-menu-wide {
   min-width: 180px;
 }
-
-.rb-menu-wide button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .rb-menu-glyph {
   display: inline-flex;
   width: 30px;
   justify-content: center;
   align-items: center;
-  /* inline-flex sits on the text baseline, riding the icon high — middle-align it to the label,
-     then nudge 1px up for optical centering against the label's cap height */
+
   vertical-align: middle;
   position: relative;
   top: -1px;
   font-size: 14px;
-  /* neutral glyphs — no accent tint in menus */
+
   color: var(--text);
 }
-
-/* SmartArt / chart menu entries carry an SVG thumbnail instead of a text glyph */
 .rb-menu-thumb {
   width: 44px;
   align-items: center;
   flex-shrink: 0;
 }
-
 .rb-menu-scroll {
   max-height: 260px;
   overflow-y: auto;
 }
-
-/* ── Insert dialogs: hyperlink / header & footer / equation ────────────── */
-
-.modal.modal-wide {
-  width: 460px;
-  max-width: 90vw;
-}
-
 .modal.zoom-dlg {
   width: 720px;
   max-width: 90vw;
 }
-
 .zoom-dlg-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, 164px);
@@ -7968,7 +4351,6 @@ body.show-curtain::after {
   overflow-y: auto;
   padding: 4px;
 }
-
 .zoom-dlg-item {
   padding: 0;
   border: 2px solid var(--border-strong);
@@ -7979,21 +4361,20 @@ body.show-curtain::after {
   text-align: left;
   cursor: pointer;
 }
-
 .zoom-dlg-item:hover:not(:disabled) {
   border-color: var(--text-dim);
 }
-
+.sorter-item.active,
 .zoom-dlg-item.selected {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
-
+.ctx-item:disabled,
+.reading-bar button:disabled,
 .zoom-dlg-item:disabled {
   opacity: 0.4;
   cursor: default;
 }
-
 .zoom-dlg-caption {
   display: block;
   padding: 4px 6px;
@@ -8005,47 +4386,33 @@ body.show-curtain::after {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-
 .zoom-dlg-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
   margin-top: 14px;
 }
-
 .zoom-dlg-footer .modal-actions {
   margin-top: 0;
 }
-
 .zoom-dlg-count {
   font-size: 12.5px;
   color: var(--text-dim);
 }
-
 .dlg-radio-row {
   display: flex;
   gap: 18px;
   margin-bottom: 12px;
 }
-
 .dlg-two-col {
   display: flex;
   gap: 12px;
 }
-
-.dlg-two-col > label {
-  flex: 1;
-  min-width: 0;
-}
-
-/* a validation hint under a dialog's fields (Custom Slide Size) */
 .modal .dlg-note {
   margin: 4px 0 0;
   font-size: 12px;
   color: var(--danger);
 }
-
-/* Override .modal label / .modal input full-row styles: checkbox/radio rows lay out inline */
 .modal label.dlg-radio,
 .modal label.dlg-check {
   display: flex;
@@ -8056,11 +4423,9 @@ body.show-curtain::after {
   cursor: pointer;
   margin: 0;
 }
-
 .modal label.dlg-check {
   margin: 10px 0;
 }
-
 .modal .dlg-radio input[type='radio'],
 .modal .dlg-check input[type='checkbox'] {
   display: inline-block;
@@ -8071,26 +4436,21 @@ body.show-curtain::after {
   flex: none;
   accent-color: var(--accent);
 }
-
 .dlg-indent {
   margin: 6px 0 10px 21px;
 }
-
 .modal .dlg-indent input[type='text'] {
   margin-top: 6px;
 }
-
 .dlg-danger {
   color: var(--slides-error);
 }
-
 .eq-gallery {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 6px;
   margin: 10px 0;
 }
-
 .eq-item {
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -8099,41 +4459,33 @@ body.show-curtain::after {
   text-align: left;
   cursor: pointer;
 }
-
+.comment-new textarea:focus,
+.comment-card-link:hover,
+.rb-wordart-cell:hover,
 .eq-item:hover {
   border-color: var(--accent);
 }
-
 .eq-preview {
   font-family: 'Cambria Math', 'STIX Two Math', Georgia, serif;
   font-style: italic;
   font-size: 16px;
   display: block;
 }
-
 .eq-label {
   font-size: 11px;
   color: var(--text-dim);
 }
-
-/* Starting up (while pending file parsing): lightweight placeholder, don't flash the start screen */
 .start-booting {
   justify-content: center;
   color: var(--text-dim);
   font-size: 13px;
 }
-
-/* AI survey card */
-/* Clarify card docked in the composer slot */
 .ai-clarify-card {
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
   width: 100%;
-  /* The card sits outside the chat scroll area, so without a height clamp a
-     long option list pushes the Skip/next/submit row below the window edge
-     on short windows — leaving no reachable way to advance the wizard (r58).
-     Clamp the card and let the question block scroll instead. */
+
   max-height: min(560px, 62vh);
   padding: 12px 16px;
   font-size: 16px;
@@ -8143,7 +4495,6 @@ body.show-curtain::after {
   border-radius: 12px;
   animation: ai-clarify-rise 220ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 @keyframes ai-clarify-rise {
   from {
     opacity: 0;
@@ -8154,8 +4505,6 @@ body.show-curtain::after {
     transform: translateY(0);
   }
 }
-
-/* Header band bleeding to the card edges */
 .ai-clarify-head {
   display: flex;
   align-items: center;
@@ -8167,7 +4516,6 @@ body.show-curtain::after {
   border-bottom: 1px solid var(--color-border-default);
   border-radius: 12px 12px 0 0;
 }
-
 .ai-clarify-head-label {
   flex: 1;
   font-size: 16px;
@@ -8176,8 +4524,6 @@ body.show-curtain::after {
   line-height: 1.35;
   word-break: break-word;
 }
-
-/* "N / M" progress + 22px pager arrows */
 .ai-clarify-head-progress {
   font-size: 14px;
   font-weight: 500;
@@ -8187,12 +4533,10 @@ body.show-curtain::after {
   min-width: 4em;
   text-align: center;
 }
-
 .ai-clarify-head-arrows {
   display: inline-flex;
   gap: 4px;
 }
-
 .ai-clarify-head-arrow {
   width: 22px;
   height: 22px;
@@ -8211,40 +4555,32 @@ body.show-curtain::after {
     background 150ms cubic-bezier(0.4, 0, 0.2, 1),
     color 150ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 .ai-clarify-head-arrow:hover:not(:disabled) {
   background: var(--color-bg-page);
   color: var(--color-text-primary);
 }
-
 .ai-clarify-head-arrow:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--slides-focus-ring-soft);
 }
-
+.anim-row-actions button:disabled,
 .ai-clarify-head-arrow:disabled {
   opacity: 0.3;
   cursor: default;
 }
-
-/* One question at a time; directional slide (240ms / cubic-bezier(.16,1,.3,1)) */
 .ai-clarify-q {
   min-height: 140px;
-  /* scroll region when the clamped card cannot fit the whole option list;
-     head and actions stay pinned either side of it */
+
   flex: 1 1 auto;
   overflow-y: auto;
   margin-bottom: 16px;
 }
-
 .ai-clarify-q.slide-next {
   animation: ai-clarify-slide-next 240ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-
 .ai-clarify-q.slide-prev {
   animation: ai-clarify-slide-prev 240ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-
 @keyframes ai-clarify-slide-next {
   from {
     opacity: 0;
@@ -8255,7 +4591,6 @@ body.show-curtain::after {
     transform: translateX(0);
   }
 }
-
 @keyframes ai-clarify-slide-prev {
   from {
     opacity: 0;
@@ -8266,14 +4601,12 @@ body.show-curtain::after {
     transform: translateX(0);
   }
 }
-
 .ai-clarify-question-head {
   display: flex;
   align-items: flex-start;
   gap: 8px;
   margin: 0 0 8px;
 }
-
 .ai-clarify-label {
   flex: 1;
   min-width: 0;
@@ -8283,7 +4616,6 @@ body.show-curtain::after {
   margin: 0;
   line-height: 1.4;
 }
-
 .ai-clarify-multi-badge {
   flex-shrink: 0;
   margin-top: 2px;
@@ -8298,22 +4630,18 @@ body.show-curtain::after {
   letter-spacing: 0.03em;
   white-space: nowrap;
 }
-
 .ai-clarify-desc {
   font-size: 14px;
   color: var(--color-text-secondary);
   margin: 0 0 8px;
   line-height: 1.5;
 }
-
-/* Options: column of DS choice rows, never wrapping */
 .ai-clarify-opts {
   display: flex;
   flex-direction: column;
   gap: 6px;
   margin-bottom: 8px;
 }
-
 .ai-clarify-opt {
   display: flex;
   align-items: center;
@@ -8329,20 +4657,16 @@ body.show-curtain::after {
     background 150ms cubic-bezier(0.4, 0, 0.2, 1),
     box-shadow 150ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 .ai-clarify-opt:hover {
   background: var(--color-bg-subtle);
 }
-
 .ai-clarify-opt:active {
   filter: brightness(0.96);
 }
-
 .ai-clarify-opt:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 2px var(--slides-focus-ring-strong);
 }
-
 .ai-clarify-opt-label {
   flex: 1;
   min-width: 0;
@@ -8351,8 +4675,6 @@ body.show-curtain::after {
   line-height: 1.4;
   color: var(--color-text-primary);
 }
-
-/* 16px radio/checkbox glyph; selection is neutral black */
 .ai-clarify-opt-box {
   flex-shrink: 0;
   box-sizing: border-box;
@@ -8363,17 +4685,13 @@ body.show-curtain::after {
   background: var(--color-bg-page);
   transition: all 150ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 .ai-clarify-opt.multi .ai-clarify-opt-box {
   border-radius: 4px;
 }
-
-/* Composer variant: single-select radios are visually removed — selection reads
-   from the row fill; a hover-revealed advance arrow appears on the right */
+.rb-fill-menu .rbf-flyout .rbf-actions-top::before,
 .ai-clarify-opt:not(.multi) .ai-clarify-opt-box {
   display: none;
 }
-
 .ai-clarify-opt-arrow {
   margin-left: auto;
   align-self: center;
@@ -8381,25 +4699,20 @@ body.show-curtain::after {
   opacity: 0;
   transition: opacity 150ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 .ai-clarify-opt:hover .ai-clarify-opt-arrow {
   opacity: 1;
 }
-
 .ai-clarify-opt-on {
   background: var(--color-bg-subtle);
   border-color: var(--color-border-default);
 }
-
 .ai-clarify-opt-on .ai-clarify-opt-box {
   border-color: var(--color-btn-primary);
 }
-
 .ai-clarify-opt-on:not(.multi) .ai-clarify-opt-box {
   background: var(--color-btn-primary);
   box-shadow: inset 0 0 0 3px var(--color-bg-page);
 }
-
 .ai-clarify-opt-on.multi .ai-clarify-opt-box {
   background-color: var(--color-btn-primary);
   background-image: var(--slides-choice-check);
@@ -8407,8 +4720,6 @@ body.show-curtain::after {
   background-position: center;
   background-repeat: no-repeat;
 }
-
-/* Free-text answer input */
 .ai-clarify-other {
   width: 100%;
   min-height: 38px;
@@ -8423,18 +4734,14 @@ body.show-curtain::after {
   box-sizing: border-box;
   transition: border-color 150ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 .ai-clarify-other::placeholder {
   color: var(--color-text-tertiary);
 }
-
 .ai-clarify-other:focus {
   outline: none;
   border-color: var(--color-btn-primary);
   box-shadow: 0 0 0 3px var(--slides-focus-ring);
 }
-
-/* Footer actions */
 .ai-clarify-actions {
   display: flex;
   justify-content: flex-end;
@@ -8443,28 +4750,22 @@ body.show-curtain::after {
   margin-top: 8px;
   flex-wrap: wrap;
 }
-
-/* Multi-select foot: "{n} selected" left, actions right */
 .ai-clarify-actions.multi {
   justify-content: space-between;
   flex-wrap: nowrap;
   margin-top: 12px;
 }
-
 .ai-clarify-count {
   font-size: 14px;
   color: var(--color-text-tertiary);
   font-variant-numeric: tabular-nums;
 }
-
 .ai-clarify-actions-btns {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   margin-left: auto;
 }
-
-/* Explicit multi-select advance action: text avoids looking like an unlabeled pager. */
 .ai-clarify-next {
   min-width: 82px;
   height: 36px;
@@ -8484,27 +4785,18 @@ body.show-curtain::after {
   cursor: pointer;
   transition: opacity 150ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 .ai-clarify-next-arrow {
   font-size: 16px;
   font-weight: 400;
   line-height: 1;
 }
-
 .ai-clarify-next:hover:not(:disabled) {
   opacity: 0.85;
 }
-
 .ai-clarify-next:focus-visible {
   outline: none;
   box-shadow: 0 0 0 3px var(--slides-focus-ring-soft);
 }
-
-.ai-clarify-next:disabled {
-  opacity: 0.38;
-  cursor: default;
-}
-
 .ai-clarify-skip {
   height: 36px;
   padding: 0 14px;
@@ -8521,12 +4813,10 @@ body.show-curtain::after {
     border-color 150ms cubic-bezier(0.4, 0, 0.2, 1),
     color 150ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 .ai-clarify-skip:hover {
   border-color: var(--color-border-strong);
   color: var(--color-text-primary);
 }
-
 .ai-clarify-submit {
   height: 36px;
   padding: 0 16px;
@@ -8541,29 +4831,23 @@ body.show-curtain::after {
   cursor: pointer;
   transition: filter 150ms cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 .ai-clarify-submit:hover:not(:disabled) {
   filter: brightness(0.92);
 }
-
 .ai-clarify-submit:active:not(:disabled) {
   filter: brightness(0.88);
   transform: scale(0.98);
 }
-
+.ai-clarify-next:disabled,
 .ai-clarify-submit:disabled {
   opacity: 0.38;
   cursor: default;
 }
-
 .ai-clarify-skip:focus-visible,
 .ai-clarify-submit:focus-visible {
   outline: none;
   box-shadow: 0 0 0 3px var(--slides-focus-ring);
 }
-
-/* Answered receipt: the submitted Q/A shown as a right-aligned user-reply card
-   (answered state) */
 .ai-clarify-answered {
   align-self: flex-end;
   margin: 8px 0 0 auto;
@@ -8573,30 +4857,24 @@ body.show-curtain::after {
   border: none;
   border-radius: 12px;
 }
-
 .ai-clarify-answered-row {
   margin: 0 0 8px;
 }
-
 .ai-clarify-answered-row:last-child {
   margin-bottom: 0;
 }
-
 .ai-clarify-answered-q {
   font-size: 16px;
   font-weight: 600;
   color: var(--color-text-primary);
   margin: 0 0 2px;
 }
-
 .ai-clarify-answered-a {
   font-size: 16px;
   font-weight: 400;
   color: var(--color-text-secondary);
   margin: 0;
 }
-
-/* Pending marker chip left in the stream while the card is docked */
 .ai-clarify-chip {
   align-self: flex-start;
   display: inline-flex;
@@ -8610,18 +4888,15 @@ body.show-curtain::after {
   color: var(--color-text-secondary);
   max-width: 100%;
 }
-
 .ai-clarify-chip-eyebrow {
   font-weight: 500;
   color: var(--color-text-primary);
 }
-
 .ai-clarify-chip-arrow {
   font-weight: 700;
   color: var(--color-text-secondary);
   animation: ai-clarify-chip-bounce 1.6s ease-in-out infinite;
 }
-
 @keyframes ai-clarify-chip-bounce {
   0%,
   100% {
@@ -8631,7 +4906,6 @@ body.show-curtain::after {
     transform: translateY(1.5px);
   }
 }
-
 @media (prefers-reduced-motion: reduce) {
   .ai-clarify-card,
   .ai-clarify-chip-arrow,
@@ -8640,10 +4914,6 @@ body.show-curtain::after {
     animation: none;
   }
 }
-
-/* ================= Generation progress card (deck-progress-card) ================= */
-
-/* Interactive card framing: white card, quiet border, soft shadow */
 .deck-progress-card {
   margin: 6px 0 4px;
   padding: 12px 16px;
@@ -8654,8 +4924,6 @@ body.show-curtain::after {
   font-size: 14px;
   color: var(--color-text-secondary);
 }
-
-/* Collapsible head: one-line status + caret; the only loader while collapsed */
 .deck-progress-head {
   display: flex;
   align-items: center;
@@ -8672,62 +4940,51 @@ body.show-curtain::after {
   text-align: left;
   color: inherit;
 }
-
 .deck-progress-head:focus-visible {
   outline: none;
   box-shadow: 0 0 0 3px var(--slides-focus-ring);
   border-radius: 4px;
 }
-
 .deck-progress-body {
   display: grid;
   grid-template-rows: 0fr;
   transition: grid-template-rows 0.25s cubic-bezier(0.4, 0, 0.2, 1);
 }
-
 .deck-progress-body.open {
   grid-template-rows: 1fr;
 }
-
 .deck-progress-body-inner {
   overflow: hidden;
   min-height: 0;
 }
-
 .deck-progress-body.open .deck-progress-body-inner {
   padding-top: 8px;
 }
-
 .deck-progress-title {
   font-size: 14px;
   font-weight: 400;
   color: var(--color-text-secondary);
 }
-
 .deck-progress-title.is-error {
   color: var(--slides-ai-step-error);
   animation: none;
 }
-
 .deck-progress-done {
   font-size: 14px;
   font-weight: 500;
   color: var(--color-text-primary);
 }
-
 .deck-progress-steps {
   display: flex;
   flex-direction: column;
   gap: 5px;
   margin-bottom: 2px;
 }
-
 .deck-progress-step {
   display: flex;
   align-items: center;
   gap: 7px;
 }
-
 .deck-progress-icon {
   width: 16px;
   height: 16px;
@@ -8737,7 +4994,6 @@ body.show-curtain::after {
   font-size: 11px;
   flex-shrink: 0;
 }
-
 .deck-progress-icon.done,
 .deck-progress-icon.stopped {
   color: var(--color-text-secondary);
@@ -8748,7 +5004,6 @@ body.show-curtain::after {
 .deck-progress-icon.running {
   color: var(--color-brand-secondary);
 }
-
 .deck-progress-spinner {
   display: inline-block;
   width: 6px;
@@ -8757,7 +5012,6 @@ body.show-curtain::after {
   border-radius: 50%;
   animation: deck-dot-pulse 1.4s ease-in-out infinite;
 }
-
 @keyframes deck-dot-pulse {
   0%,
   100% {
@@ -8769,18 +5023,15 @@ body.show-curtain::after {
     transform: scale(1.3);
   }
 }
-
 @media (prefers-reduced-motion: reduce) {
   .deck-progress-spinner {
     animation: none;
   }
 }
-
 .deck-progress-step-label {
   color: var(--color-text-secondary);
   font-size: 14px;
 }
-
 .deck-progress-pages {
   margin-top: 8px;
   display: flex;
@@ -8790,21 +5041,18 @@ body.show-curtain::after {
   overflow-y: auto;
   padding-right: 2px;
 }
-
 .deck-progress-page-item {
   display: flex;
   align-items: center;
   gap: 5px;
   padding: 2px 0;
 }
-
 .deck-progress-page-icon {
   font-size: 10px;
   width: 14px;
   flex-shrink: 0;
   text-align: center;
 }
-
 .deck-progress-page-title {
   font-size: 12px;
   color: var(--color-text-tertiary);
@@ -8812,7 +5060,6 @@ body.show-curtain::after {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-
 .deck-progress-page-error-text {
   font-size: 10.5px;
   color: var(--slides-ai-step-error);
@@ -8823,19 +5070,16 @@ body.show-curtain::after {
   flex-shrink: 1;
   min-width: 0;
 }
-
 .deck-progress-page-done .deck-progress-page-icon {
   color: var(--color-text-secondary);
 }
 .deck-progress-page-running .deck-progress-page-icon {
   color: var(--color-brand-secondary);
 }
-.deck-progress-page-error .deck-progress-page-icon {
-  color: var(--slides-ai-step-error);
-}
 .deck-progress-page-done .deck-progress-page-title {
   color: var(--color-text-tertiary);
 }
+.deck-progress-page-error .deck-progress-page-icon,
 .deck-progress-page-error .deck-progress-page-title {
   color: var(--slides-ai-step-error);
 }
@@ -8843,12 +5087,6 @@ body.show-curtain::after {
   color: var(--color-text-primary);
   font-weight: 500;
 }
-
-/* ── Contextual tabs (picture/table/chart design) ───────────────────
- * Same look as the regular tabs (.ribbon-tab covers hover/active/underline);
- * no separate styling. */
-
-/* Table style cards */
 .rb-table-style-card {
   display: inline-flex;
   flex-direction: column;
@@ -8868,10 +5106,6 @@ body.show-curtain::after {
   border-color: var(--accent);
   background: var(--hover);
 }
-.rb-table-style-card:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
 .rb-table-style-preview {
   display: flex;
   align-items: center;
@@ -8888,8 +5122,6 @@ body.show-curtain::after {
   text-overflow: ellipsis;
   max-width: 56px;
 }
-
-/* Shading palette */
 .rb-table-shading {
   display: flex;
   flex-wrap: wrap;
@@ -8905,14 +5137,6 @@ body.show-curtain::after {
   cursor: pointer;
   padding: 0;
 }
-.rb-color-swatch:hover:not(:disabled) {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-.rb-color-swatch:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
 .rb-color-none {
   background: var(--slides-paper) !important;
   font-size: 10px;
@@ -8921,18 +5145,11 @@ body.show-curtain::after {
   justify-content: center;
   color: var(--slides-swatch-none-ink);
 }
-
-/* Border controls */
 .rb-table-border-row {
   display: flex;
   align-items: center;
   gap: 4px;
   margin-top: 4px;
-}
-.rb-label {
-  font-size: 11px;
-  color: var(--text-dim);
-  white-space: nowrap;
 }
 .rb-color-input {
   width: 28px;
@@ -8942,17 +5159,13 @@ body.show-curtain::after {
   padding: 1px;
   cursor: pointer;
 }
-/* Table border-weight dropdown: compact trigger, sized to "2.25pt" */
 .rb-border-weight-dd {
   width: 74px;
 }
-
 .rb-border-weight-dd .gs-dd-btn {
   height: 22px;
   font-size: 11px;
 }
-
-/* Chart color scheme cards */
 .rb-chart-scheme-card {
   display: inline-flex;
   flex-direction: column;
@@ -8968,14 +5181,6 @@ body.show-curtain::after {
   color: var(--text);
   transition: border-color 0.12s;
 }
-.rb-chart-scheme-card:hover:not(:disabled) {
-  border-color: var(--slides-select-border);
-  background: var(--slides-select-hover-bg);
-}
-.rb-chart-scheme-card:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
 .rb-chart-scheme-swatches {
   display: flex;
   gap: 2px;
@@ -8989,7 +5194,6 @@ body.show-curtain::after {
 .rb-chart-scheme-label {
   font-size: 10px;
 }
-
 .rb-input-sm {
   font-size: 11px;
   padding: 2px 6px;
@@ -8999,7 +5203,6 @@ body.show-curtain::after {
   color: var(--text);
   width: 120px;
 }
-/* Add-chart-element dropdown (title/axis titles/legend/toggles) */
 .rb-chart-elem-drop {
   display: flex;
   flex-direction: column;
@@ -9010,7 +5213,6 @@ body.show-curtain::after {
 .rb-chart-elem-drop .rb-drop-title {
   margin: 2px 0 0;
 }
-/* Change-colors dropdown (color card grid) */
 .rb-chart-colors-drop {
   display: flex;
   flex-wrap: wrap;
@@ -9022,8 +5224,6 @@ body.show-curtain::after {
   background: var(--slides-select-active-bg);
   font-weight: 600;
 }
-
-/* Change chart type dialog */
 .chart-type-modal {
   width: min(460px, 92vw);
 }
@@ -9047,19 +5247,9 @@ body.show-curtain::after {
     border-color 0.12s,
     background 0.12s;
 }
-.chart-type-card:hover {
-  border-color: var(--slides-select-border);
-  background: var(--slides-select-hover-bg);
-}
-.chart-type-card.active {
-  border-color: var(--slides-select-border);
-  background: var(--slides-select-active-bg);
-}
 .chart-type-label {
   font-size: 12px;
 }
-
-/* Chart data edit dialog */
 .chart-data-modal {
   width: min(760px, 92vw);
 }
@@ -9086,9 +5276,7 @@ body.show-curtain::after {
   background: transparent;
   outline: none;
 }
-.chart-data-grid thead input {
-  font-weight: 600;
-}
+.chart-data-grid thead input,
 .chart-data-grid tbody th input {
   font-weight: 600;
 }
@@ -9134,8 +5322,6 @@ body.show-curtain::after {
   color: var(--accent);
   border-color: var(--accent);
 }
-
-/* Chart style gallery */
 .rb-chart-style-row {
   display: flex;
   gap: 4px;
@@ -9157,40 +5343,42 @@ body.show-curtain::after {
   flex: 0 0 auto;
   transition: border-color 0.12s;
 }
+.chart-type-card:hover,
+.rb-chart-scheme-card:hover:not(:disabled),
 .rb-chart-style-card:hover:not(:disabled) {
   border-color: var(--slides-select-border);
   background: var(--slides-select-hover-bg);
 }
+.chart-type-card.active,
 .rb-chart-style-card.active {
   border-color: var(--slides-select-border);
   background: var(--slides-select-active-bg);
 }
+.rb-table-style-card:disabled,
+.rb-color-swatch:disabled,
+.rb-chart-scheme-card:disabled,
 .rb-chart-style-card:disabled {
   opacity: 0.4;
   cursor: default;
 }
-
 /* ---- Picture crop overlay ---- */
-
 .crop-overlay {
   position: absolute;
   inset: 0;
   z-index: 20;
   user-select: none;
 }
-
 .crop-mask {
   position: absolute;
   background: var(--slides-crop-mask);
   pointer-events: none;
 }
-
 .crop-frame {
   position: absolute;
   border: 2px solid var(--slides-crop-ink);
   box-shadow: 0 0 0 1px var(--slides-crop-ring);
   pointer-events: none;
-  /* Rule-of-thirds guides */
+
   background:
     linear-gradient(
       to right,
@@ -9211,7 +5399,6 @@ body.show-curtain::after {
       transparent calc(66.66% + 0.5px)
     );
 }
-
 .crop-handle {
   position: absolute;
   background: var(--slides-crop-ink);
@@ -9219,19 +5406,6 @@ body.show-curtain::after {
   border-radius: 1px;
   z-index: 21;
 }
-
-.crop-hint {
-  position: absolute;
-  background: var(--slides-crop-hint-bg);
-  color: var(--slides-crop-ink);
-  font-size: 11px;
-  padding: 3px 8px;
-  border-radius: 3px;
-  pointer-events: none;
-  white-space: nowrap;
-}
-
-/* ── Format painter mode: canvas cursor becomes a brush ───────────────── */
 .format-brush-mode .konvajs-content canvas,
 .format-brush-mode .konvajs-content {
   cursor:
@@ -9239,18 +5413,10 @@ body.show-curtain::after {
       4 14,
     crosshair !important;
 }
-
-/* ── Split button (main action + caret dropdown) ─────────────────────── */
-/* Two hit zones tiling one big button (PowerPoint split button, measured
- * from PPT: non-hovered half light, hovered half a step darker, the halves
- * seamlessly forming one rounded block) — the zones replace the icon-row
- * wash instead of floating inside it */
 .rb-split .rb-big-icon {
   gap: 0;
   padding: 0;
 }
-/* 3px vertical padding lives in the zones (not the row) so the pill height
-   matches the plain buttons' icon-row wash exactly */
 .rb-split .rb-split-main {
   display: inline-flex;
   align-items: center;
@@ -9265,7 +5431,6 @@ body.show-curtain::after {
   padding: 3px 5px 3px 2px;
   border-radius: 0 4px 4px 0;
 }
-/* the two zones paint the hover themselves, edge to edge */
 .rb-split:hover:not(:disabled) .rb-big-icon {
   background: none;
 }
@@ -9273,28 +5438,21 @@ body.show-curtain::after {
 .rb-split:hover:not(:disabled) .rb-caret-hit {
   background: var(--hover);
 }
-/* the half under the pointer (or with its dropdown open) darkens a step */
 .rb-split:not(:disabled) .rb-split-main:hover,
 .rb-split:not(:disabled) .rb-caret-hit:hover,
 .rb-split .rb-caret-hit.active {
   background: var(--active-bg);
 }
-
-/* collapsed-group flyout: the group's original controls in a floating row
- * (PowerPoint's responsive ribbon) */
 .rb-collapse-panel {
   display: flex;
   align-items: center;
   gap: 4px;
   padding: 6px 8px;
 }
-
-/* ── Layout picker panel ──────────────────────────────────────────────── */
 .rb-layout-panel {
   width: 320px;
   max-height: 360px;
 }
-
 .rb-layout-list {
   display: flex;
   flex-wrap: wrap;
@@ -9303,7 +5461,6 @@ body.show-curtain::after {
   max-height: 300px;
   padding: 2px;
 }
-
 .rb-layout-item {
   display: flex;
   flex-direction: column;
@@ -9319,12 +5476,10 @@ body.show-curtain::after {
     background 0.12s;
   width: 136px;
 }
-
 .rb-layout-item:hover {
   border-color: var(--accent);
   background: var(--slides-hover-wash-soft);
 }
-
 .rb-layout-preview {
   position: relative;
   width: 120px;
@@ -9335,7 +5490,6 @@ body.show-curtain::after {
   overflow: hidden;
   flex-shrink: 0;
 }
-
 .rb-layout-ph {
   position: absolute;
   border: 1px dashed var(--slides-ph-border);
@@ -9348,7 +5502,6 @@ body.show-curtain::after {
   color: var(--slides-ph-ink);
   overflow: hidden;
 }
-
 .rb-layout-name {
   font-size: 11px;
   color: var(--text);
@@ -9358,22 +5511,17 @@ body.show-curtain::after {
   white-space: nowrap;
   text-align: center;
 }
-
 .rb-layout-empty {
   font-size: 12px;
   color: var(--text-dim);
   padding: 8px;
 }
-
-/* ── Find/replace floating panel ─────────────────────────────────── */
 .find-panel {
   position: absolute;
   top: 8px;
   right: 16px;
   z-index: 40;
-  /* the panel overlaps the ribbon-tabs row, which is a window drag region;
-   * drag regions hit-test by rectangle regardless of z-order and would
-   * swallow every click (notably the × close button) */
+
   -webkit-app-region: no-drag;
   width: 280px;
   background: var(--surface);
@@ -9448,8 +5596,6 @@ body.show-curtain::after {
   opacity: 0.5;
   cursor: default;
 }
-
-/* ── Slide master editing view (full-screen overlay) ── */
 .master-view {
   position: fixed;
   inset: 0;
@@ -9466,9 +5612,7 @@ body.show-curtain::after {
   background: var(--accent);
   color: var(--slides-on-accent);
   flex-shrink: 0;
-  /* The overlay covers the .ribbon-tabs window drag region; drag regions
-   * hit-test by rectangle regardless of z-order and would swallow every
-   * real click on this bar (notably the Close Master View button) */
+
   -webkit-app-region: no-drag;
 }
 .master-bar-title {
@@ -9485,11 +5629,6 @@ body.show-curtain::after {
   font-size: 12px;
   cursor: pointer;
 }
-.master-close-btn:hover {
-  background: var(--slides-on-accent-hover);
-}
-/* Insert controls (text box / shapes gallery) in the master bar; the accent
- * background needs its own on-accent tokens, same as the close button */
 .master-tools {
   display: flex;
   align-items: center;
@@ -9508,6 +5647,7 @@ body.show-curtain::after {
   color: var(--slides-on-accent);
   cursor: pointer;
 }
+.master-close-btn:hover,
 .master-tool:hover,
 .master-tool.active {
   background: var(--slides-on-accent-hover);
@@ -9538,7 +5678,7 @@ body.show-curtain::after {
 }
 .master-thumb {
   margin-bottom: 22px;
-  overflow: visible; /* Label hangs below the thumbnail's bottom edge */
+  overflow: visible;
 }
 .master-thumb-layout {
   margin-left: 18px;
@@ -9567,8 +5707,6 @@ body.show-curtain::after {
   background: var(--slides-paper);
   box-shadow: var(--slides-shadow-stage);
 }
-
-/* CSS approximations of the newly added transition effects */
 .slideshow .ss-anim-cover {
   animation: ss-cover 0.5s ease both;
 }
@@ -9607,8 +5745,6 @@ body.show-curtain::after {
     opacity: 1;
   }
 }
-
-/* Print dialog (PowerPoint-style: preview pane + options column) */
 .modal.print-dialog {
   width: min(880px, calc(100vw - 64px));
 }
@@ -9736,39 +5872,13 @@ body.show-curtain::after {
   color: var(--text-dim);
   text-align: right;
 }
-
-/* Sliding AI dock: one persistent wrapper animates between the panel width and
- * the 34px collapsed rail (Excel-parity 180ms ease); --ai-panel-width tracks
- * the panel's drag-resizer */
-.ai-dock {
-  display: flex;
-  flex-shrink: 0;
-  min-height: 0;
-  width: var(--ai-panel-width, 360px);
-  overflow: hidden;
-  transition: width 180ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-dock.collapsed {
-  width: 34px;
-}
-
-/* "show the AI sidebar" off and panel closed: no rail, no sliver */
 .ai-dock.collapsed.ai-dock-off {
   width: 0;
 }
-
-/* while dragging the resizer, follow the pointer without easing */
-.ai-dock:has(.ai-panel-resizing) {
-  transition: none;
-}
-
-/* the rail stretches to fill the dock while the width animates */
 .ai-dock .ai-rail {
   flex: 1;
   width: auto;
 }
-
 @media (prefers-reduced-motion: reduce) {
   .ai-dock {
     transition: none;
@@ -9779,62 +5889,6 @@ body.show-curtain::after {
     animation-duration: 0.01ms !important;
   }
 }
-
-/* ================= transient toast (save feedback) ================= */
-
-.app-toast {
-  position: fixed;
-  top: 64px;
-  left: 50%;
-  transform: translate(-50%, -8px);
-  z-index: 2000;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
-  border-radius: 8px;
-  background: var(--slides-toast-bg);
-  color: var(--slides-toast-ink);
-  font-size: 13px;
-  box-shadow: var(--slides-shadow-toast);
-  opacity: 0;
-  pointer-events: none;
-  transition:
-    opacity 0.18s ease,
-    transform 0.18s ease;
-  max-width: 60vw;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.app-toast.show {
-  opacity: 1;
-  transform: translate(-50%, 0);
-}
-
-.app-toast.error {
-  background: var(--slides-toast-error-bg);
-}
-
-.app-toast-icon {
-  width: 16px;
-  height: 16px;
-  flex: none;
-}
-
-.app-toast.success .app-toast-icon {
-  color: var(--slides-toast-ok);
-}
-
-/* body row (AI dock + content column) — the status bar spans only the content
-   column so the dock runs the full height of the window */
-.app-main {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-}
-
 .app-content {
   position: relative;
   display: flex;
@@ -9842,17 +5896,14 @@ body.show-curtain::after {
   flex: 1;
   min-width: 0;
 }
-
-/* Editing overlay bullets: the canvas hides the edited node's text, so each paragraph div
- * draws its bullet as a ::before filling the hanging indent (set by TextEditOverlay) */
 .slide-text-editor > div[data-bullet-text]::before,
 .slide-presence-text > div[data-bullet-text]::before {
   content: attr(data-bullet-text);
   display: inline-block;
-  /* hangs into the left margin like the canvas bullet; the width past the hang pushes the text */
+
   margin-left: calc(-1 * var(--bullet-hang));
   width: var(--bullet-w);
-  /* zero line box: a glyph larger than the text keeps the baseline without growing the line */
+
   line-height: 0;
   font-family: var(--bullet-font, inherit);
   font-size: var(--bullet-size, inherit);
@@ -9866,7 +5917,6 @@ body.show-curtain::after {
 .slide-presence-text > div[data-bullet-img] {
   position: relative;
 }
-/* Picture bullet: the ::before (an invisible glyph) reserves the hanging indent, the ::after paints the image */
 .slide-text-editor > div[data-bullet-img]::after,
 .slide-presence-text > div[data-bullet-img]::after {
   content: '';
@@ -9879,8 +5929,6 @@ body.show-curtain::after {
   user-select: none;
   pointer-events: none;
 }
-
-/* The reading canvas supplies the ink. This layer supplies native, read-only selection. */
 .slide-reader-text,
 .slide-reader-text * {
   user-select: text;
@@ -9892,8 +5940,6 @@ body.show-curtain::after {
 .slide-reader-text > div[data-bullet-img]::after {
   visibility: hidden;
 }
-
-/* The default fonts line under the template cards (Settings › General, decision 0115) */
 .ai-tpl-fonts-row {
   display: flex;
   align-items: center;
@@ -9902,7 +5948,6 @@ body.show-curtain::after {
   padding-top: 10px;
   border-top: 1px solid var(--color-border-default);
 }
-
 .ai-tpl-fonts-text {
   min-width: 0;
   overflow: hidden;
@@ -9911,14 +5956,10 @@ body.show-curtain::after {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
 .ai-tpl-fonts-row + .ai-tpl-foot {
   border-top: none;
   padding-top: 4px;
 }
-
-/* ── Slide Show > Record: the recording bar ─────────────────────── */
-
 .slideshow .ss-record {
   position: absolute;
   top: 10px;
@@ -9935,36 +5976,29 @@ body.show-curtain::after {
   color: var(--slides-show-ink);
   z-index: 2;
 }
-
 .slideshow .ss-record-failed {
   pointer-events: none;
 }
-
 .slideshow .ss-record-dot {
   width: 10px;
   height: 10px;
   border-radius: 50%;
   background: var(--slides-show-ink-60);
 }
-
 .slideshow .ss-record-dot.on {
   background: var(--danger);
 }
-
 .slideshow .ss-record-state {
   font-size: 13px;
 }
-
 .slideshow .ss-record-cur {
   font-size: 16px;
   font-weight: 600;
 }
-
 .slideshow .ss-record-total {
   color: var(--slides-show-ink-60);
   font-size: 12px;
 }
-
 .slideshow .ss-record-btn {
   font: inherit;
   font-size: 12px;
@@ -9975,25 +6009,19 @@ body.show-curtain::after {
   padding: 2px 10px;
   cursor: pointer;
 }
-
-/* ── 3D models: the rotation handle and the live model while it turns ── */
-
 .m3d-turn {
   position: absolute;
   z-index: 20;
   pointer-events: none;
 }
-
 .m3d-turn canvas {
   width: 100%;
   height: 100%;
   visibility: hidden;
 }
-
 .m3d-turn.turning canvas {
   visibility: visible;
 }
-
 .m3d-turn-handle {
   position: absolute;
   top: 50%;
@@ -10014,7 +6042,75 @@ body.show-curtain::after {
   pointer-events: auto;
   touch-action: none;
 }
-
 .m3d-turn.turning .m3d-turn-handle {
   cursor: grabbing;
+}
+.ribbon-body {
+  padding: 6px 12px 1px;
+  overflow-x: scroll;
+}
+.ribbon-compact .ribbon-body {
+  height: 45px;
+  padding-top: 5px;
+  padding-bottom: 1px;
+}
+.ribbon-compact .rb-big > span:not(.rb-big-icon) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.ribbon-compact .rb-col {
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+}
+.ribbon-group {
+  justify-content: center;
+  padding: 2px 4px;
+}
+.ribbon-group-label {
+  display: none;
+}
+.rb-big {
+  height: auto;
+  min-width: 0;
+  padding: 4px 7px 6px;
+  gap: 4px;
+  font-size: 12px;
+  border-radius: 4px;
+}
+.rb-big:hover:not(:disabled) {
+  background: none;
+}
+.rb-big-icon {
+  min-height: 28px;
+  flex: 1;
+  color: var(--text-primary);
+}
+.ai-panel,
+.ai-rail {
+  border-inline-start: 0;
+  border-left: var(--ai-panel-border-left, 0px) solid var(--border);
+  border-right: var(--ai-panel-border-right, 1px) solid var(--border);
+}
+.ai-panel {
+  width: 360px;
+  flex-shrink: 0;
+}
+.ai-rail {
+  width: 34px;
+  padding: 12px 2px;
+  border-top: 0;
+  border-bottom: 0;
+  cursor: pointer;
+}
+.ai-panel-resizer {
+  right: 0;
+  inset-inline-start: auto;
 }

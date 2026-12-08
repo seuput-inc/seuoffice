@@ -1,15 +1,8 @@
 import type { en } from './en'
 
 export const ko = {
-  redactMenuLabel: '선택한 부분을 AI에서 숨기기',
   redactDialogDesc:
     '선택한 내용은 그대로 두고 AI에게는 아래 자리표시자만 보냅니다. 이름을 붙이면 AI가 무엇을 뜻하는지 알 수 있습니다.',
-  redactDialogScope:
-    '이 앱의 AI에만 적용됩니다. CLI, MCP 도구, 창 없는 내보내기는 파일을 직접 읽으므로 이 단어들은 여전히 보입니다.',
-  redactDialogPlaceholder: '자리표시자 이름, 예: 고객 전화',
-  redactCancel: '취소',
-  redactInsert: '숨기기',
-  redactEnable: '선택한 부분을 오른쪽 클릭해 AI에서 숨깁니다.',
 
   appPhPromptTitle: '제목을 추가하려면 클릭',
   appPhPromptSubtitle: '부제목을 추가하려면 클릭',
@@ -252,7 +245,6 @@ export const ko = {
   appNotesShow: '노트 표시',
   appNotesHide: '노트 숨기기',
   appAiRailExpand: 'AI 도우미 펼치기',
-  appAiRailText: 'AI',
   appStatusBarSlide: '슬라이드 {current}/{total}',
   appStatusBarReady: '준비',
   appMediaCloseTitle: '닫기(Esc)',
@@ -268,11 +260,7 @@ export const ko = {
   appStatusRecordSaved: '슬라이드 {count}개에 내레이션을 저장했습니다(PowerPoint에서도 재생됨)',
   appStatusRecordFailed: '녹음을 저장할 수 없습니다',
   appStatusNarrationCleared: '내레이션을 지웠습니다',
-  appSettingsTitle: 'AI 설정',
-  appSettingsModel: '모델',
   appSettingsCancel: '취소',
-  appSettingsSave: '저장',
-  appCropHint: 'Enter 확인 · Esc 취소 · 바깥쪽 클릭으로 확인',
   appStatusZoomsInserted:
     '확대/축소 {count}개 삽입됨: 슬라이드 쇼 중 클릭하면 해당 슬라이드로 이동',
   appStatusSummaryZoomInserted: '타일 {count}개가 있는 요약 확대/축소 슬라이드 삽입됨',
