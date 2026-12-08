@@ -85,6 +85,11 @@ export async function mountSheetsApp(turns: ScriptedTurn[]): Promise<MountedApp>
   })) as unknown as typeof window.matchMedia
 
   const { App } = await import('../../src/renderer/App')
+  // Pre-load lazy AI chunks so on-demand TS transforms finish before tests assert on post-send state.
+  await Promise.all([
+    import('../../src/renderer/ai/AiChatPanel'),
+    import('../../src/renderer/ai/agent-runtime'),
+  ])
   const host = document.createElement('div')
   document.body.append(host)
   const root: Root = createRoot(host)
@@ -99,6 +104,9 @@ export async function mountSheetsApp(turns: ScriptedTurn[]): Promise<MountedApp>
     root.render(createElement(LocaleProvider, { initial: 'en', children: createElement(App, {}) }))
   })
   await settle()
+  for (let i = 0; i < 20 && !host.querySelector('.ai-composer textarea'); i += 1) {
+    await settle()
+  }
   if (!mounted.runtime) throw new Error('the app never created its Univer runtime')
   return {
     host,

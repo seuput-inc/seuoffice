@@ -20,6 +20,7 @@ for (const app of ['docs', 'sheets', 'slides', 'pdf', 'markdown', 'html']) {
       )
       for (const path of [
         'packages/ui/src/tokens.css',
+        'packages/ui/src/ai-panel.css',
         'packages/ui/src/ai-panel-prefs.css',
         `apps/${app}/src/renderer/styles.css`,
       ]) {
