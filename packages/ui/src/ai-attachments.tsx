@@ -141,7 +141,7 @@ export function ComposerAttachments({
             </button>
           </span>
         ) : (
-          <span key={a.path} className="ai-attachment-card" title={a.name}>
+          <span key={a.path} className="ai-attachment-card" title={a.path}>
             <span className="ai-attachment-card-icon">
               <AttachmentCardIcon ext={a.ext} />
             </span>
@@ -187,7 +187,7 @@ export function SentAttachments({
             )}
           </span>
         ) : (
-          <span key={a.path} className="ai-attachment-card" title={a.name}>
+          <span key={a.path} className="ai-attachment-card" title={a.path}>
             <span className="ai-attachment-card-icon">
               <AttachmentCardIcon ext={a.ext} />
             </span>
