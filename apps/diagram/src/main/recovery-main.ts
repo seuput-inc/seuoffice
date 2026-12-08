@@ -39,7 +39,7 @@ const recovery = createBinaryViewRecovery({
   kind: KIND,
   untitledExt: '.drawio',
   userDataDir: () => app.getPath('userData'),
-  dialog,
+  dialog: () => dialog,
   lang: getUiLang,
 })
 
