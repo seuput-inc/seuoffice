@@ -274,6 +274,7 @@ export {
 export { COLOR_SWATCH_NAMES, colorSwatchName } from './strings-color-names'
 export { installScreenTips } from './screentip'
 export {
+  ComposerAttachments,
   SentAttachments,
   truncateCardName,
   formatAttachmentSize,
@@ -325,19 +326,49 @@ export {
 export { RibbonTabStrip } from './ribbon-tab-strip'
 export { AiReplyProgress, AiTypingIndicator } from './AiTypingIndicator'
 export {
+  IconAlert,
   IconArrowDown,
   IconArrowLeft,
   IconArrowUp,
+  IconBroom,
+  IconCaret,
   IconCheck,
+  IconChevronDown,
   IconChevronLeft,
   IconChevronRight,
+  IconClock,
   IconClose,
+  IconCopy,
+  IconDocInsert,
+  IconDownload,
+  IconEnter,
+  IconExternalLink,
+  IconEye,
+  IconEyeOff,
+  IconMindMapLeftRight,
+  IconMindMapTopDown,
+  IconNewChat,
+  IconPause,
+  IconPencil,
   IconPicture,
+  IconPlay,
+  IconPlus,
+  IconRegenerate,
+  IconRollback,
+  IconSearch,
   IconSend,
+  IconSidebarCollapse,
+  IconSparkle,
+  IconStepDone,
+  IconStepError,
+  IconStepRunning,
   IconStop,
   IconTable,
+  IconTrash,
+  IconVectorExport,
   type IconProps,
 } from './icons'
+export * from './ribbon-icons'
 export { AiMark, type AiMarkProps } from './AiMark'
 export { Markdown, type MarkdownNav } from './Markdown'
 export { FILE_NAV_SCHEME, createFileNav, fileNavHref, parseFileNavHref } from './file-nav'
@@ -662,3 +693,43 @@ export {
   useNameFromTitle,
   type SuggestSkillName,
 } from './skill-name-from-title'
+export {
+  useAiPanelResize,
+  type AiPanelResizeState,
+  type UseAiPanelResizeOptions,
+} from './use-ai-panel-resize'
+export {
+  AI_TOOL_STEP_LABELS,
+  AiStepIcon,
+  AiToolStepList,
+  type AiToolStepItem,
+  type AiToolStepLabels,
+  type AiToolStepListProps,
+} from './AiToolStepList'
+export {
+  AiEmptyState,
+  AiReplyToolbar,
+  AiScopeBar,
+  AiVersionsBar,
+  OfficeAiPanel,
+  type AiEmptyStateProps,
+  type AiReplyToolbarProps,
+  type AiScopeBarProps,
+  type AiStarterPrompt,
+  type AiVersionEntry,
+  type AiVersionsBarProps,
+  type OfficeAiPanelProps,
+} from './OfficeAiPanel'
+export {
+  AiAskPopover,
+  AiAskTrigger,
+  computeAskPopoverPosition,
+  type AiAskAnchorRect,
+  type AiAskChip,
+  type AiAskPopoverProps,
+  type AiAskTriggerProps,
+} from './AiAskPopover'
+export { createEditQueueLabels, type EditQueueCardLabels } from './strings-edit-queue'
+export { EditQueueCard, type EditQueueCardProps, type EditQueueRow } from './EditQueueCard'
+export { MIND_MAP_CARD_LABELS, type MindMapCardLabels } from './strings-mind-map'
+export { MindMapCard, serializeMindMapExportSvg, type MindMapCardProps } from './MindMapCard'

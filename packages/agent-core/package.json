@@ -15,7 +15,13 @@
     "./user-mcp/result": "./src/user-mcp/result.ts",
     "./skill-mcp-refs": "./src/skill-mcp-refs.ts",
     "./mind-map": "./src/mind-map.ts",
-    "./doubled-escapes": "./src/doubled-escapes.ts"
+    "./doubled-escapes": "./src/doubled-escapes.ts",
+    "./define-tool": "./src/define-tool.ts",
+    "./files-skill": "./src/files-skill.ts",
+    "./search-skill": "./src/search-skill.ts",
+    "./edit-queue": "./src/edit-queue.ts",
+    "./turn-proposal": "./src/turn-proposal.ts",
+    "./redact-projection": "./src/redact-projection.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

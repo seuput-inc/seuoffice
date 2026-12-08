@@ -28,7 +28,11 @@
     "./image-dialogs.css": "./src/image-dialogs.css",
     "./image-viewer.css": "./src/image-viewer.css",
     "./fonts/*": "./src/fonts/*",
-    "./ai-model-picker.css": "./src/ai-model-picker.css"
+    "./ai-model-picker.css": "./src/ai-model-picker.css",
+    "./ai-panel.css": "./src/ai-panel.css",
+    "./ribbon-base.css": "./src/ribbon-base.css",
+    "./dialogs.css": "./src/dialogs.css",
+    "./ribbon-icons": "./src/ribbon-icons.tsx"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

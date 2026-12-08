@@ -73,7 +73,7 @@ export interface MindMapTreeNode {
 export interface ToolDisplay {
   kind: 'images' | 'links' | 'text' | 'mindmap'
   /** entry list for images / links modes */
-  items?: Array<{ url: string; title?: string; thumb?: string }>
+  items?: Array<{ url: string; title?: string | undefined; thumb?: string | undefined }>
   /** extra text for text mode */
   text?: string
   /** mind map root for the mindmap kind */
