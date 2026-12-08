@@ -220,7 +220,15 @@ const hostState = (page: Page): Promise<HostState> =>
 async function askDocs(frame: FrameLocator, prompt: string): Promise<void> {
   await expect(frame.locator('.ProseMirror')).toBeVisible({ timeout: 30_000 })
   const input = frame.locator('.ai-input-box textarea')
-  if (!(await input.isVisible())) await frame.locator('.ai-entry').click()
+  const toggle = frame.locator('button.rb-big.ai-entry').first()
+  // AiPanel is lazy-loaded inside Suspense; only click the toggle when the panel is collapsed.
+  if (
+    (await toggle.isVisible()) &&
+    !(await toggle.evaluate((el) => el.classList.contains('active')))
+  ) {
+    await toggle.click()
+  }
+  await expect(input).toBeVisible({ timeout: 30_000 })
   await input.fill(prompt)
   await input.press('Enter')
 }
@@ -487,7 +495,12 @@ test('hwp: the AI edit is held as a proposal until it is accepted', async ({ pag
   })
   await expect(frame.locator('.hwp-app[data-phase="ready"]')).toHaveCount(1, { timeout: 60_000 })
   const input = frame.locator('.ai-input-box textarea')
-  if (!(await input.isVisible())) await frame.locator('.ai-entry').click()
+  // HwpAiDock is lazy-loaded inside Suspense; wait for either the open composer or collapsed rail.
+  await expect(frame.locator('.ai-input-box textarea, .ai-rail.ai-entry').first()).toBeVisible({
+    timeout: 30_000,
+  })
+  if (!(await input.isVisible())) await frame.locator('.ai-rail.ai-entry').click()
+  await expect(input).toBeVisible({ timeout: 30_000 })
   await input.fill('첫 문장을 바꿔 줘')
   await input.press('Enter')
 
