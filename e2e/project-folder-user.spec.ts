@@ -170,6 +170,9 @@ test.describe('project folder, as a first-time user', () => {
         expect(streams[before]).toContain('상담 주간이 언제인지')
         await expect(html.getByText('안내문에 맞춰 개조식으로 정리하겠습니다.')).toBeVisible()
         // the markdown tab shows the same chat: the message sent from the html tab appears there too
+        await page
+          .locator('.tab-bar .tab-item:not(.tab-home)', { hasText: '운영 보고서 초안' })
+          .click()
         await expect(md.getByText('안내문에 맞춰 개조식으로 정리하겠습니다.')).toBeVisible({
           timeout: 10_000,
         })
