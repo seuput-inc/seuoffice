@@ -14,11 +14,9 @@ use jscompat::{JsRegex, js_regex};
 use serde::Serialize;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// `TextMark`: a run of the text and whether it is a hit.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct TextMark {
-    pub text: String,
-    pub hit: bool,
+dto! {
+    /// `TextMark`: a run of the text and whether it is a hit.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct TextMark { pub text: String, pub hit: bool }
 }
 
 /// `[start, end)` in UTF-16 code units.

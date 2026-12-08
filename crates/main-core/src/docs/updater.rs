@@ -12,12 +12,12 @@
 //! [`DocsUpdater::on_update_downloaded`], and the timers to
 //! [`DocsUpdater::check`]. `console.log('[docs-updater]', ...)` is `log`.
 
-use jscompat::{JsObject, JsonValue};
+use jscompat::JsonValue;
 
 use crate::packages::electron_utils::message_box::{
     MessageBox, MessageBoxOptions, ParentWindow, show_over_open_parent,
 };
-use crate::packages::i18n::{I18n, Lang, create_i18n};
+use crate::packages::i18n::{I18n, Lang};
 
 /// `FIRST_CHECK_DELAY_MS`
 pub const FIRST_CHECK_DELAY_MS: f64 = 15_000.0;
@@ -57,21 +57,13 @@ const UPDATER_STRINGS: [(&str, &str, &str); 5] = [
 ];
 
 fn translator() -> I18n {
-    let mut en = JsObject::new();
-    let mut ko = JsObject::new();
-    for (key, en_text, ko_text) in UPDATER_STRINGS {
-        en.set(key, en_text.to_owned());
-        ko.set(key, ko_text.to_owned());
-    }
-    create_i18n(en, ko)
+    crate::common::i18n_from_triples(&UPDATER_STRINGS)
 }
 
-/// What a call of `electron-updater` threw or rejected with: an `Error`
-/// (logged by its message) or any other value (logged as it is).
-#[derive(Debug, Clone, PartialEq)]
-pub enum Thrown {
-    Error(String),
-    Value(JsonValue),
+dto! {
+    /// What a call of `electron-updater` threw or rejected with: an `Error`
+    /// (logged by its message) or any other value (logged as it is).
+    #[derive(Debug, Clone, PartialEq)] pub enum Thrown { Error(String), Value(JsonValue), }
 }
 
 impl Thrown {

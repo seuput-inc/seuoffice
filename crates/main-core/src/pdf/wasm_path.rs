@@ -21,10 +21,10 @@ pub struct WasmEnv<'a> {
 fn packaged_path(env: &WasmEnv<'_>, file_name: &str) -> Result<String, NodeError> {
     match env.resources_path {
         Some(resources) => Ok(host::join(&[resources, "wasm", file_name])),
-        None => Err(NodeError {
-            code: Some("ERR_INVALID_ARG_TYPE"),
-            message: "The \"path\" argument must be of type string. Received undefined".to_owned(),
-        }),
+        None => Err(NodeError::with_code(
+            "ERR_INVALID_ARG_TYPE",
+            "The \"path\" argument must be of type string. Received undefined",
+        )),
     }
 }
 

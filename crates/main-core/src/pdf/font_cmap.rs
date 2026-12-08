@@ -65,10 +65,7 @@ fn table_offset(font: &[u8], tag: &str) -> Read<i64> {
     Ok(-1)
 }
 
-struct Subtable {
-    offset: i64,
-    format: i64,
-}
+dto! { struct Subtable { offset: i64, format: i64 } }
 
 fn cmap_subtable(font: &[u8]) -> Read<Option<Subtable>> {
     let cmap = table_offset(font, "cmap")?;

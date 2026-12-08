@@ -75,7 +75,7 @@ use super::oauth::{
     serialize_stored_oauth,
 };
 use super::oauth_loopback::LoopbackPages;
-use crate::packages::ai_provider::jsval::{as_str, object, prop, text};
+use crate::packages::ai_provider::jsval::{as_str, prop, text};
 use crate::packages::google_drive::oauth::SignInPage;
 use crate::packages::i18n::PRODUCT_NAME;
 use crate::packages::mcp_sdk::auth::extract_www_authenticate_params;
@@ -95,24 +95,16 @@ use crate::shell::mcp_servers_api::{McpFailReason, McpTransport};
 /// courtesy; it may not hold up closing
 pub const TERMINATE_TIMEOUT_MS: f64 = 5_000.0;
 
-/// `RemoteMcpErrorReason`: unreachable: no answer, or an answer that is not
-/// MCP; timeout: the time limit passed; aborted: the person stopped it;
-/// refused-redirect: the server sent the request to another origin;
-/// insecure-address: plain http to an address outside this PC and the private
-/// ranges; login-required: the server wants a sign-in (or a new key);
-/// server-error: the server answered the request with an MCP error;
-/// http-error: the server answered, but with an HTTP error status and no MCP
-/// (often a wrong address).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoteMcpErrorReason {
-    Unreachable,
-    HttpError,
-    Timeout,
-    Aborted,
-    RefusedRedirect,
-    InsecureAddress,
-    LoginRequired,
-    ServerError,
+plain_enum! {
+    /// `RemoteMcpErrorReason`: unreachable: no answer, or an answer that is not
+    /// MCP; timeout: the time limit passed; aborted: the person stopped it;
+    /// refused-redirect: the server sent the request to another origin;
+    /// insecure-address: plain http to an address outside this PC and the private
+    /// ranges; login-required: the server wants a sign-in (or a new key);
+    /// server-error: the server answered the request with an MCP error;
+    /// http-error: the server answered, but with an HTTP error status and no MCP
+    /// (often a wrong address).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum RemoteMcpErrorReason { Unreachable, HttpError, Timeout, Aborted, RefusedRedirect, InsecureAddress, LoginRequired, ServerError, }
 }
 
 impl RemoteMcpErrorReason {
@@ -145,11 +137,9 @@ impl RemoteMcpErrorReason {
     }
 }
 
-/// `RemoteMcpError`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteMcpError {
-    pub server_name: String,
-    pub reason: RemoteMcpErrorReason,
+dto! {
+    /// `RemoteMcpError`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct RemoteMcpError { pub server_name: String, pub reason: RemoteMcpErrorReason }
 }
 
 impl RemoteMcpError {
@@ -159,11 +149,9 @@ impl RemoteMcpError {
     }
 }
 
-/// What a server card shows after a failure: a fail reason or `login-required`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusFailure {
-    Fail(McpFailReason),
-    LoginRequired,
+dto! {
+    /// What a server card shows after a failure: a fail reason or `login-required`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum StatusFailure { Fail(McpFailReason), LoginRequired, }
 }
 
 impl StatusFailure {
@@ -219,12 +207,10 @@ pub struct RemoteMcpConnectionOptions {
     pub call_timeout_ms: Option<f64>,
 }
 
-/// An `AbortSignal` of an operation: `id` names it, `aborted` is its reason
-/// when it is aborted already
-#[derive(Debug, Clone, PartialEq)]
-pub struct SignalRef {
-    pub id: u64,
-    pub aborted: Option<AbortReason>,
+dto! {
+    /// An `AbortSignal` of an operation: `id` names it, `aborted` is its reason
+    /// when it is aborted already
+    #[derive(Debug, Clone, PartialEq)] pub struct SignalRef { pub id: u64, pub aborted: Option<AbortReason> }
 }
 
 /// What an operation answers
@@ -297,17 +283,10 @@ fn remote_reason(error: &ClientError) -> Option<RemoteMcpErrorReason> {
 
 type ClientId = u64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Streamable,
-    Sse,
-}
-
-/// one `Client` and what it was attached with
-struct Slot {
-    id: ClientId,
-    client: Client,
-    kind: Kind,
+dto! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum Kind { Streamable, Sse, }
+    /// one `Client` and what it was attached with
+    struct Slot { id: ClientId, client: Client, kind: Kind }
 }
 
 /// who an operation of a `Client` belongs to
@@ -326,11 +305,9 @@ enum TimerOwner {
     Race,
 }
 
-/// `challenge`: what the server's last 401 said about where to sign in
-#[derive(Debug, Clone, Default)]
-struct Challenge {
-    resource_metadata_url: Option<String>,
-    scope: Option<String>,
+dto! {
+    /// `challenge`: what the server's last 401 said about where to sign in
+    #[derive(Debug, Clone, Default)] struct Challenge { resource_metadata_url: Option<String>, scope: Option<String> }
 }
 
 /// the `attach` in flight
@@ -578,12 +555,10 @@ fn server_fetch(
     Err(st.record(RemoteMcpErrorReason::LoginRequired))
 }
 
-/// What a `Client` calls on its host: the fetch of this connection, its
-/// timers, and the answers of its operations
-struct Ctx<'a> {
-    host: &'a mut dyn RemoteHost,
-    shared: &'a mut Shared,
-    client: ClientId,
+dto! {
+    /// What a `Client` calls on its host: the fetch of this connection, its
+    /// timers, and the answers of its operations
+    struct Ctx<'a> { host: &'a mut dyn RemoteHost, shared: &'a mut Shared, client: ClientId }
 }
 
 impl FetchHost for Ctx<'_> {
@@ -654,51 +629,17 @@ impl ClientHost for Ctx<'_> {
     }
 }
 
-/// what an operation does once there is a client
-enum After {
-    Connect,
-    List,
-    Call { name: String, arguments: JsonValue },
-}
-
-/// an operation waiting for `connecting` (`untilAborted(connecting, signal)`)
-struct Waiter {
-    op: u64,
-    signal: Option<u64>,
-    then: After,
-}
-
-struct ListRun {
-    op: u64,
-    signal: Option<u64>,
-    client: ClientId,
-    tools: Vec<ListedTool>,
-    seen: Vec<String>,
-}
-
-struct CallRun {
-    op: u64,
-    signal: Option<u64>,
-}
-
-/// what aborts with a signal, in the order it was registered
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reg {
-    Waiter(u64),
-    Cop { client: ClientId, cop: u64 },
-    SignIn(u64),
-}
-
-struct SignalState {
-    id: u64,
-    aborted: Option<AbortReason>,
-    regs: Vec<Reg>,
-}
-
-struct SignInRun {
-    id: u64,
-    op: u64,
-    machine: SignIn,
+dto! {
+    /// what an operation does once there is a client
+    enum After { Connect, List, Call { name: String, arguments: JsonValue }, }
+    /// an operation waiting for `connecting` (`untilAborted(connecting, signal)`)
+    struct Waiter { op: u64, signal: Option<u64>, then: After }
+    struct ListRun { op: u64, signal: Option<u64>, client: ClientId, tools: Vec<ListedTool>, seen: Vec<String> }
+    struct CallRun { op: u64, signal: Option<u64> }
+    /// what aborts with a signal, in the order it was registered
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum Reg { Waiter(u64), Cop { client: ClientId, cop: u64 }, SignIn(u64), }
+    struct SignalState { id: u64, aborted: Option<AbortReason>, regs: Vec<Reg> }
+    struct SignInRun { id: u64, op: u64, machine: SignIn }
 }
 
 /// `createRemoteMcpConnection(options)`'s closure; see the module doc
@@ -741,10 +682,7 @@ impl RemoteConnection {
                 headers: server.headers,
                 key_configured,
                 transport: server.transport,
-                client_info: object(vec![
-                    ("name", text(client_name.as_str())),
-                    ("version", text(options.client_version)),
-                ]),
+                client_info: jobj! { "name" => text(client_name.as_str()), "version" => text(options.client_version) },
                 client_name,
                 timeout: options.call_timeout_ms.unwrap_or(MCP_CALL_TIMEOUT_MS),
                 active: None,
@@ -1302,10 +1240,9 @@ impl RemoteConnection {
                 }
                 let reason = match remote_reason(&error) {
                     Some(reason) => reason,
-                    None => match self.shared.seen_failure {
-                        Some(seen) => seen,
-                        None => self.classify(&error, false),
-                    },
+                    None => {
+                        (self.shared.seen_failure).unwrap_or_else(|| self.classify(&error, false))
+                    }
                 };
                 let error = self.shared.fail(reason);
                 self.shared.queue.push_back(Event::Opened(Err(error)));
@@ -1374,7 +1311,7 @@ impl RemoteConnection {
                     signal: self.signal_option(signal),
                 };
                 self.register(signal, Reg::Cop { client, cop });
-                let params = object(vec![("name", text(name)), ("arguments", arguments)]);
+                let params = jobj! { "name" => text(name), "arguments" => arguments };
                 let started = self.call_client(host, client, |c, ctx| {
                     c.call_tool(ctx, cop, params, &options);
                 });
@@ -1406,7 +1343,7 @@ impl RemoteConnection {
             signal: self.signal_option(signal),
         };
         self.register(signal, Reg::Cop { client, cop });
-        let params = cursor.map(|cursor| object(vec![("cursor", text(cursor))]));
+        let params = cursor.map(|cursor| jobj! { "cursor" => text(cursor) });
         let started = self.call_client(host, client, |c, ctx| {
             c.list_tools(ctx, cop, params, &options);
         });
@@ -1641,14 +1578,7 @@ fn conn_error(error: RemoteError) -> ConnError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpKind {
-    List,
-    Call,
-    SignIn,
-    Revoke,
-    Close,
-}
+plain_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum OpKind { List, Call, SignIn, Revoke, Close, } }
 
 fn conn_outcome(kind: OpKind, outcome: RemoteOutcome) -> ConnOutcome {
     match (kind, outcome) {
@@ -1671,13 +1601,7 @@ fn conn_outcome(kind: OpKind, outcome: RemoteOutcome) -> ConnOutcome {
     }
 }
 
-struct HubRemoteInner<'h> {
-    core: RemoteConnection,
-    host: Box<dyn RemoteHost + 'h>,
-    kinds: HashMap<u64, OpKind>,
-    settled: Vec<(u64, ConnOutcome)>,
-    tools_changed: bool,
-}
+dto! { struct HubRemoteInner<'h> { core: RemoteConnection, host: Box<dyn RemoteHost + 'h>, kinds: HashMap<u64, OpKind>, settled: Vec<(u64, ConnOutcome)>, tools_changed: bool } }
 
 impl HubRemoteInner<'_> {
     /// moves what the connection answered into what the hub is told
@@ -1694,16 +1618,16 @@ impl HubRemoteInner<'_> {
     }
 }
 
-/// A [`RemoteConnection`] with its host, as hub.rs's `RemoteConnection` trait
-/// asks for it. The handle is cheap to clone: the host of the hub hands one
-/// clone to the hub (boxed) and keeps another to deliver what the world tells
-/// it (`on_timeout`, the stream events, `on_loopback_request`), then asks
-/// `take_settled` / `take_tools_changed` after each of them, and drives
-/// `McpHub::on_settled` and `McpHub::on_tools_changed` with the answers.
-/// The signal of an operation is its number; its signal is released when the
-/// operation answers.
-pub struct HubRemote<'h> {
-    inner: Rc<RefCell<HubRemoteInner<'h>>>,
+dto! {
+    /// A [`RemoteConnection`] with its host, as hub.rs's `RemoteConnection` trait
+    /// asks for it. The handle is cheap to clone: the host of the hub hands one
+    /// clone to the hub (boxed) and keeps another to deliver what the world tells
+    /// it (`on_timeout`, the stream events, `on_loopback_request`), then asks
+    /// `take_settled` / `take_tools_changed` after each of them, and drives
+    /// `McpHub::on_settled` and `McpHub::on_tools_changed` with the answers.
+    /// The signal of an operation is its number; its signal is released when the
+    /// operation answers.
+    pub struct HubRemote<'h> { inner: Rc<RefCell<HubRemoteInner<'h>>> }
 }
 
 impl Clone for HubRemote<'_> {

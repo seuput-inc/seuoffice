@@ -5,6 +5,7 @@
 //! info or by any one message). Nothing here decides; the guide records the
 //! answer.
 
+use crate::common::JsonExt;
 use jscompat::{JsonValue, json_parse, trim};
 
 use super::folder_files::{
@@ -81,13 +82,10 @@ fn shown(text: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `ChatInfoLike`; `origin` is `None` for anything but a string, which never
-/// equals an install id
-struct ChatInfoLike {
-    project_id: String,
-    title: String,
-    updated_at: String,
-    origin: Option<String>,
+dto! {
+    /// `ChatInfoLike`; `origin` is `None` for anything but a string, which never
+    /// equals an install id
+    struct ChatInfoLike { project_id: String, title: String, updated_at: String, origin: Option<String> }
 }
 
 /// `parseChatInfo(text, id)`
@@ -114,10 +112,7 @@ fn parse_chat_info(text: Option<&str>, id: &str) -> Option<ChatInfoLike> {
         project_id: project_id.clone(),
         title: string_or_empty("title"),
         updated_at: string_or_empty("updatedAt"),
-        origin: match raw.get("origin") {
-            Some(JsonValue::String(origin)) => Some(origin.clone()),
-            _ => None,
-        },
+        origin: raw.str_field("origin").map(str::to_owned),
     })
 }
 
@@ -241,13 +236,9 @@ pub fn list_foreign_chats(
     out
 }
 
-/// `TrustScanInput`
-#[derive(Debug, Clone, PartialEq)]
-pub struct TrustScanInput {
-    pub root: String,
-    pub project_id: ProjectId,
-    pub name: String,
-    pub install_id: String,
+dto! {
+    /// `TrustScanInput`
+    #[derive(Debug, Clone, PartialEq)] pub struct TrustScanInput { pub root: String, pub project_id: ProjectId, pub name: String, pub install_id: String }
 }
 
 /// `TrustScan`

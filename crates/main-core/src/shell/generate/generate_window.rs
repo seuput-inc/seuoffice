@@ -51,31 +51,20 @@ use crate::packages::i18n::{Lang, product_name};
 use crate::shell::renderer_disposal::Failure;
 use crate::shell::title_bar_overlay::TitleBarOverlay;
 
-/// `NewDocumentOpener` of `apps/shell/src/main/projects/new-documents.ts`:
-/// where the window was opened from (home or an editor window)
-#[derive(Debug, Clone, PartialEq)]
-pub enum NewDocumentOpener {
-    Home,
-    Window { web_contents_id: f64 },
+plain_enum! {
+    /// `NewDocumentOpener` of `apps/shell/src/main/projects/new-documents.ts`:
+    /// where the window was opened from (home or an editor window)
+    #[derive(Debug, Clone, PartialEq)] pub enum NewDocumentOpener { Home, Window { web_contents_id: f64 }, }
 }
 
 /// a window the host made, named by the host
 pub type WindowId = i64;
 
-/// the renderer strings (`generateText(lang, key)`) this module asks for
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GenerateText {
-    WindowTitle,
-    DialogAddTitle,
-    FilterSupported,
-    Untitled,
-}
-
-/// what `dialog.showOpenDialog` answers
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpenDialogResult {
-    pub canceled: bool,
-    pub file_paths: Vec<Value>,
+dto! {
+    /// the renderer strings (`generateText(lang, key)`) this module asks for
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum GenerateText { WindowTitle, DialogAddTitle, FilterSupported, Untitled, }
+    /// what `dialog.showOpenDialog` answers
+    #[derive(Debug, Clone, PartialEq)] pub struct OpenDialogResult { pub canceled: bool, pub file_paths: Vec<Value> }
 }
 
 /// `GenerateWindowDeps` and the Electron objects the module calls. Every
@@ -139,44 +128,12 @@ pub trait GenerateWindowHost: OpenMaterialsDeps {
     fn open_external(&mut self, url: &str) -> Result<(), Failure>;
 }
 
-/// `webPreferences` of the window, without the `preload` path the host adds
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct GenerateWebPreferences {
-    #[serde(rename = "contextIsolation")]
-    pub context_isolation: bool,
-    #[serde(rename = "nodeIntegration")]
-    pub node_integration: bool,
-    pub sandbox: bool,
-}
-
-/// the options of `new BrowserWindow({...})`, in the order of the literal,
-/// without the `preload` path of `webPreferences` (the host adds it)
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct GenerateWindowOptions {
-    pub width: f64,
-    pub height: f64,
-    #[serde(rename = "minWidth")]
-    pub min_width: f64,
-    #[serde(rename = "minHeight")]
-    pub min_height: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent: Option<WindowId>,
-    pub show: bool,
-    pub center: bool,
-    pub minimizable: bool,
-    pub maximizable: bool,
-    pub fullscreenable: bool,
-    #[serde(rename = "autoHideMenuBar")]
-    pub auto_hide_menu_bar: bool,
-    #[serde(rename = "backgroundColor")]
-    pub background_color: &'static str,
-    pub title: String,
-    #[serde(rename = "titleBarStyle", skip_serializing_if = "Option::is_none")]
-    pub title_bar_style: Option<&'static str>,
-    #[serde(rename = "titleBarOverlay", skip_serializing_if = "Option::is_none")]
-    pub title_bar_overlay: Option<TitleBarOverlay>,
-    #[serde(rename = "webPreferences")]
-    pub web_preferences: GenerateWebPreferences,
+dto! {
+    /// `webPreferences` of the window, without the `preload` path the host adds
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct GenerateWebPreferences { #[serde(rename = "contextIsolation")] pub context_isolation: bool, #[serde(rename = "nodeIntegration")] pub node_integration: bool, pub sandbox: bool }
+    /// the options of `new BrowserWindow({...})`, in the order of the literal,
+    /// without the `preload` path of `webPreferences` (the host adds it)
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct GenerateWindowOptions { pub width: f64, pub height: f64, #[serde(rename = "minWidth")] pub min_width: f64, #[serde(rename = "minHeight")] pub min_height: f64, #[serde(skip_serializing_if = "Option::is_none")] pub parent: Option<WindowId>, pub show: bool, pub center: bool, pub minimizable: bool, pub maximizable: bool, pub fullscreenable: bool, #[serde(rename = "autoHideMenuBar")] pub auto_hide_menu_bar: bool, #[serde(rename = "backgroundColor")] pub background_color: &'static str, pub title: String, #[serde(rename = "titleBarStyle", skip_serializing_if = "Option::is_none")] pub title_bar_style: Option<&'static str>, #[serde(rename = "titleBarOverlay", skip_serializing_if = "Option::is_none")] pub title_bar_overlay: Option<TitleBarOverlay>, #[serde(rename = "webPreferences")] pub web_preferences: GenerateWebPreferences }
 }
 
 /// The options of the window: windows other than macOS draw the title band
@@ -248,55 +205,11 @@ pub const IPC_HANDLE_CHANNELS: [&str; 12] = [
     channels::HOME_OPEN_WITH_GROUP,
 ];
 
-#[derive(Debug)]
-pub struct WindowRun {
-    stage: WindowRunStage,
-}
-
-#[derive(Debug)]
-enum WindowRunStage {
-    Session {
-        session_id: u64,
-        run: SessionRun,
-    },
-    Opening {
-        session_id: u64,
-        run: SessionRun,
-        window: WindowId,
-    },
-    AddMaterials,
-}
-
-#[derive(Debug)]
-pub enum WindowNeed {
-    Save(super::open_materials::SaveNeed),
-    Reveal(String),
-    Sleep(f64),
-    Inspect(MaterialInspectJob),
-    Notice(MarkdownNoticeJob),
-    Convert(ConversionJob),
-    OpenDialog {
-        window: WindowId,
-        options: Value,
-    },
-    OpenTarget {
-        handoff: GenerateHandoff,
-        opener: Option<NewDocumentOpener>,
-        token: OpenCommitToken,
-        window: WindowId,
-    },
-    OpenConverted {
-        document: ConvertedDocument,
-        opener: Option<NewDocumentOpener>,
-        token: OpenCommitToken,
-        window: WindowId,
-    },
-}
-
-#[derive(Debug)]
-pub enum WindowStep {
-    Done(Result<WindowOutcome, Failure>),
-    Need(WindowNeed, Box<WindowRun>),
+dto! {
+    #[derive(Debug)] pub struct WindowRun { stage: WindowRunStage }
+    #[derive(Debug)] enum WindowRunStage { Session { session_id: u64, run: SessionRun, }, Opening { session_id: u64, run: SessionRun, window: WindowId, }, AddMaterials, }
+    #[derive(Debug)] pub enum WindowNeed { Save(super::open_materials::SaveNeed), Reveal(String), Sleep(f64), Inspect(MaterialInspectJob), Notice(MarkdownNoticeJob), Convert(ConversionJob), OpenDialog { window: WindowId, options: Value, }, OpenTarget { handoff: GenerateHandoff, opener: Option<NewDocumentOpener>, token: OpenCommitToken, window: WindowId, }, OpenConverted { document: ConvertedDocument, opener: Option<NewDocumentOpener>, token: OpenCommitToken, window: WindowId, }, }
+    #[derive(Debug)] pub enum WindowStep { Done(Result<WindowOutcome, Failure>), Need(WindowNeed, Box<WindowRun>), }
 }
 
 impl WindowStep {
@@ -309,28 +222,14 @@ impl WindowStep {
     }
 }
 
-/// Native window setup completes independently of its floating inspection.
-#[derive(Debug)]
-pub struct WindowOpen {
-    pub result: Result<(), Failure>,
-    pub background: WindowStep,
-}
-
-/// Terminal state completion. This window ID selects an already captured,
-/// exact native cleanup handle; it does not grant permission to close a view.
-#[derive(Debug)]
-pub struct WindowCommitted {
-    pub outcome: WindowOutcome,
-    pub cleanup_window: WindowId,
-}
-
-/// the `init` of `openGenerateWindow`
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpenInit {
-    pub refs: Vec<MaterialRef>,
-    pub kind: Option<AiTargetKind>,
-    pub parent: Option<WindowId>,
-    pub opener: Option<NewDocumentOpener>,
+dto! {
+    /// Native window setup completes independently of its floating inspection.
+    #[derive(Debug)] pub struct WindowOpen { pub result: Result<(), Failure>, pub background: WindowStep }
+    /// Terminal state completion. This window ID selects an already captured,
+    /// exact native cleanup handle; it does not grant permission to close a view.
+    #[derive(Debug)] pub struct WindowCommitted { pub outcome: WindowOutcome, pub cleanup_window: WindowId }
+    /// the `init` of `openGenerateWindow`
+    #[derive(Debug, Clone, PartialEq)] pub struct OpenInit { pub refs: Vec<MaterialRef>, pub kind: Option<AiTargetKind>, pub parent: Option<WindowId>, pub opener: Option<NewDocumentOpener> }
 }
 
 /// the module state of generate-window.ts
@@ -360,10 +259,9 @@ struct SessionEntry {
     pending: usize,
 }
 
-/// the deps of a session, over the host and the window state
-struct SessionBridge<'a, H: GenerateWindowHost> {
-    host: &'a mut H,
-    win: &'a Option<WindowId>,
+dto! {
+    /// the deps of a session, over the host and the window state
+    struct SessionBridge<'a, H: GenerateWindowHost> { host: &'a mut H, win: &'a Option<WindowId> }
 }
 
 /// `closeGenerateWindow`'s window part

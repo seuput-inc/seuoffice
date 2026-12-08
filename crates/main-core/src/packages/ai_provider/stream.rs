@@ -25,25 +25,14 @@ use super::protocols_shared::StreamCallbacks;
 use super::registry::{ResolvedEndpoint, resolve_endpoint};
 use super::task::{JsError, Rt};
 
-/// What the routed protocols keep between turns: the module variables of
-/// fetch.ts, openai-compatible.ts, gateway-complete.ts and output-cap.ts, the
-/// Codex pool, and the seams of the two subscription bridges.
-#[derive(Clone)]
-pub struct Providers {
-    pub fx: AiFetch,
-    pub openai: Rc<RefCell<OpenAiCompatibleState>>,
-    pub gateway: Rc<RefCell<GatewayState>>,
-    pub caps: Rc<RefCell<OutputCaps>>,
-    pub codex: CodexApp,
-    pub claude: ClaudeCodeCliDeps,
-    pub chatgpt: ChatGptBridgeDeps,
-}
-
-/// `StreamForProviderOptions`: a first-response limit for this request, in
-/// milliseconds (`None`: not given).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StreamForProviderOptions {
-    pub timeout_ms: Option<f64>,
+dto! {
+    /// What the routed protocols keep between turns: the module variables of
+    /// fetch.ts, openai-compatible.ts, gateway-complete.ts and output-cap.ts, the
+    /// Codex pool, and the seams of the two subscription bridges.
+    #[derive(Clone)] pub struct Providers { pub fx: AiFetch, pub openai: Rc<RefCell<OpenAiCompatibleState>>, pub gateway: Rc<RefCell<GatewayState>>, pub caps: Rc<RefCell<OutputCaps>>, pub codex: CodexApp, pub claude: ClaudeCodeCliDeps, pub chatgpt: ChatGptBridgeDeps }
+    /// `StreamForProviderOptions`: a first-response limit for this request, in
+    /// milliseconds (`None`: not given).
+    #[derive(Debug, Clone, Copy, Default)] pub struct StreamForProviderOptions { pub timeout_ms: Option<f64> }
 }
 
 /// `{ ...config, model: endpoint.model }` when the endpoint names a wire id;

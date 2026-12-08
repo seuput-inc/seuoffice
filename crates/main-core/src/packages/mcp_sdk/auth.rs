@@ -31,14 +31,10 @@ pub trait AuthHost: FetchHost {
     fn random_bytes(&mut self, len: usize) -> Vec<u8>;
 }
 
-/// An error of `server/auth/errors.js`: the class (`name`), its
-/// `errorCode`, the message and the `errorUri`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct OAuthError {
-    pub name: &'static str,
-    pub error_code: &'static str,
-    pub message: String,
-    pub error_uri: Option<String>,
+dto! {
+    /// An error of `server/auth/errors.js`: the class (`name`), its
+    /// `errorCode`, the message and the `errorUri`.
+    #[derive(Debug, Clone, PartialEq)] pub struct OAuthError { pub name: &'static str, pub error_code: &'static str, pub message: String, pub error_uri: Option<String> }
 }
 
 /// `OAUTH_ERRORS`: class name and error code
@@ -75,13 +71,7 @@ impl OAuthError {
 
     /// `error.toResponseObject()`
     pub fn to_response_object(&self) -> JsonValue {
-        let mut out = JsObject::new();
-        out.set("error", JsonValue::String(self.error_code.to_owned()));
-        out.set("error_description", JsonValue::String(self.message.clone()));
-        if let Some(uri) = self.error_uri.as_deref().filter(|uri| !uri.is_empty()) {
-            out.set("error_uri", JsonValue::String(uri.to_owned()));
-        }
-        JsonValue::Object(out)
+        jobj! { "error" => JsonValue::String(self.error_code.to_owned()), "error_description" => &self.message, ?"error_uri" => self.error_uri.as_deref().filter(|uri| !uri.is_empty()) }
     }
 }
 
@@ -455,10 +445,9 @@ fn parse_error(status: Option<u16>, redirect: Option<String>, body: &str) -> Aut
 
 // ---- urls ----
 
-/// `URLSearchParams`: the pairs of a query in order
-#[derive(Debug, Clone, Default)]
-struct SearchParams {
-    pairs: Vec<(String, String)>,
+dto! {
+    /// `URLSearchParams`: the pairs of a query in order
+    #[derive(Debug, Clone, Default)] struct SearchParams { pairs: Vec<(String, String)> }
 }
 
 impl SearchParams {
@@ -709,11 +698,9 @@ fn json_error(error: super::client::net::JsonReadError) -> AuthError {
     }
 }
 
-/// which metadata document a discovery URL asks for
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetadataKind {
-    Oauth,
-    Oidc,
+dto! {
+    /// which metadata document a discovery URL asks for
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum MetadataKind { Oauth, Oidc, }
 }
 
 /// `buildDiscoveryUrls(authorizationServerUrl)`
@@ -796,12 +783,9 @@ pub fn discover_authorization_server_metadata(
     Ok(None)
 }
 
-/// What `discoverOAuthServerInfo` finds.
-#[derive(Debug, Clone, PartialEq)]
-pub struct OAuthServerInfo {
-    pub authorization_server_url: String,
-    pub authorization_server_metadata: Option<JsonValue>,
-    pub resource_metadata: Option<JsonValue>,
+dto! {
+    /// What `discoverOAuthServerInfo` finds.
+    #[derive(Debug, Clone, PartialEq)] pub struct OAuthServerInfo { pub authorization_server_url: String, pub authorization_server_metadata: Option<JsonValue>, pub resource_metadata: Option<JsonValue> }
 }
 
 /// `discoverOAuthServerInfo(serverUrl, { resourceMetadataUrl, fetchFn })`
@@ -1107,15 +1091,9 @@ fn execute_token_request(
     schema::safe_parse(&token_response_schema(), &value).map_err(AuthError::Zod)
 }
 
-/// the options of `exchangeAuthorization`
-#[derive(Debug, Clone)]
-pub struct ExchangeAuthorizationOptions<'a> {
-    pub metadata: Option<&'a JsonValue>,
-    pub client_information: &'a JsonValue,
-    pub authorization_code: &'a str,
-    pub code_verifier: &'a str,
-    pub redirect_uri: &'a str,
-    pub resource: Option<&'a str>,
+dto! {
+    /// the options of `exchangeAuthorization`
+    #[derive(Debug, Clone)] pub struct ExchangeAuthorizationOptions<'a> { pub metadata: Option<&'a JsonValue>, pub client_information: &'a JsonValue, pub authorization_code: &'a str, pub code_verifier: &'a str, pub redirect_uri: &'a str, pub resource: Option<&'a str> }
 }
 
 /// `exchangeAuthorization(authorizationServerUrl, options)`
@@ -1140,13 +1118,9 @@ pub fn exchange_authorization(
     )
 }
 
-/// the options of `refreshAuthorization`
-#[derive(Debug, Clone)]
-pub struct RefreshAuthorizationOptions<'a> {
-    pub metadata: Option<&'a JsonValue>,
-    pub client_information: &'a JsonValue,
-    pub refresh_token: &'a str,
-    pub resource: Option<&'a str>,
+dto! {
+    /// the options of `refreshAuthorization`
+    #[derive(Debug, Clone)] pub struct RefreshAuthorizationOptions<'a> { pub metadata: Option<&'a JsonValue>, pub client_information: &'a JsonValue, pub refresh_token: &'a str, pub resource: Option<&'a str> }
 }
 
 /// `refreshAuthorization(authorizationServerUrl, options)`: the tokens, the
@@ -1209,9 +1183,7 @@ pub fn register_client(
             body.set(key, value.clone());
         }
     }
-    if let Some(scope) = scope {
-        body.set("scope", text(scope));
-    }
+    jset!(body, ?"scope" => scope);
     let init = FetchInit {
         method: Some("POST".to_owned()),
         headers: Some(Headers::from_pairs(&[("Content-Type", "application/json")])),

@@ -52,15 +52,7 @@ pub struct HwpTextWindow {
 impl HwpTextWindow {
     /// the window as the JSON object the TypeScript's literal writes
     pub fn to_json(&self) -> JsonValue {
-        let mut out = JsObject::new();
-        out.set("text", JsonValue::String(self.text.clone()));
-        out.set("totalChars", JsonValue::Number(self.total_chars));
-        out.set("offset", JsonValue::Number(self.offset));
-        out.set("truncated", JsonValue::Bool(self.truncated));
-        if let Some(next) = self.next_offset {
-            out.set("nextOffset", JsonValue::Number(next));
-        }
-        JsonValue::Object(out)
+        jobj! { "text" => &self.text, "totalChars" => self.total_chars, "offset" => self.offset, "truncated" => self.truncated, ?"nextOffset" => self.next_offset }
     }
 }
 
@@ -87,12 +79,10 @@ pub fn hwp_text_window(text: &str, offset: f64) -> HwpTextWindow {
     }
 }
 
-/// What [`read_hwp_file`] fails with: the file could not be read (Node's
-/// error, with its `code`), or the engine refused it (what `hwpToText` threw).
-#[derive(Debug, Clone, PartialEq)]
-pub enum HwpReadError {
-    File(NodeError),
-    Engine(String),
+dto! {
+    /// What [`read_hwp_file`] fails with: the file could not be read (Node's
+    /// error, with its `code`), or the engine refused it (what `hwpToText` threw).
+    #[derive(Debug, Clone, PartialEq)] pub enum HwpReadError { File(NodeError), Engine(String), }
 }
 
 impl HwpReadError {
@@ -124,20 +114,13 @@ pub fn create_hwp_tools<'h>(reader: Rc<dyn HwpTextReader + 'h>) -> Vec<McpToolDe
              cannot be read.",
             number_to_string(HWP_MAX_CHARS)
         ),
-        input_schema: Some(z::shape(vec![
-            (
-                "path",
-                z::string().describe("absolute path to a .hwp or .hwpx file"),
-            ),
-            (
-                "offset",
-                z::number()
-                    .int()
-                    .min(0.0)
-                    .optional()
-                    .describe("character to start from; default 0"),
-            ),
-        ])),
+        input_schema: Some(
+            zshape! { "path" => z::string().describe("absolute path to a .hwp or .hwpx file"), "offset" => z::number()
+            .int()
+            .min(0.0)
+            .optional()
+            .describe("character to start from; default 0") },
+        ),
         handler: sync_handler(move |args: JsonValue| {
             let file_path = string_or_empty(&args, "path")?;
             if !is_absolute(&file_path) {
@@ -155,8 +138,7 @@ pub fn create_hwp_tools<'h>(reader: Rc<dyn HwpTextReader + 'h>) -> Vec<McpToolDe
                 _ => 0.0,
             };
             let mut out = JsObject::new();
-            out.set("path", JsonValue::String(file_path.clone()));
-            out.set("name", JsonValue::String(basename(&file_path, None)));
+            jset!(out, "path" => &file_path, "name" => JsonValue::String(basename(&file_path, None)));
             if let JsonValue::Object(window) = hwp_text_window(&text, offset).to_json() {
                 out.assign(&window);
             }

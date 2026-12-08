@@ -1,9 +1,8 @@
 //! `apps/shell/src/main/update-restart.ts`.
 
-/// The module-level `restartRequested` of the TypeScript, held by the caller.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct UpdateRestart {
-    restart_requested: bool,
+dto! {
+    /// The module-level `restartRequested` of the TypeScript, held by the caller.
+    #[derive(Debug, Default, Clone, PartialEq)] pub struct UpdateRestart { restart_requested: bool }
 }
 
 impl UpdateRestart {

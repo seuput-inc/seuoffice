@@ -11,12 +11,9 @@ use std::fs;
 /// Oldest entries are evicted beyond this; keeps the userData JSON bounded
 pub const MAX_SAVED_SIGNATURES: usize = 10;
 
-/// `SavedSignature`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SavedSignature {
-    pub id: String,
-    pub created_at: f64,
-    pub data: JsonValue,
+dto! {
+    /// `SavedSignature`
+    #[derive(Debug, Clone, PartialEq)] pub struct SavedSignature { pub id: String, pub created_at: f64, pub data: JsonValue }
 }
 
 fn is_finite_dim(value: Option<&JsonValue>) -> bool {
@@ -190,11 +187,7 @@ fn list_json(list: &[SavedSignature]) -> String {
     let items = list
         .iter()
         .map(|s| {
-            let mut object = jscompat::JsObject::new();
-            object.set("id", JsonValue::String(s.id.clone()));
-            object.set("createdAt", JsonValue::Number(s.created_at));
-            object.set("data", s.data.clone());
-            JsonValue::Object(object)
+            jobj! { "id" => s.id.clone(), "createdAt" => s.created_at, "data" => s.data.clone() }
         })
         .collect();
     json_stringify(&JsonValue::Array(items))

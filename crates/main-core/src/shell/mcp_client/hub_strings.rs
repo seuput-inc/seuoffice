@@ -7,9 +7,7 @@
 //! The string table is `(key, en, ko)`; `en` defines the key set. Non-ASCII
 //! text is written as escapes.
 
-use jscompat::JsObject;
-
-use crate::packages::i18n::{I18n, Lang, create_i18n};
+use crate::packages::i18n::{I18n, Lang};
 
 /// `MCP_HUB_STRINGS` as `(key, en, ko)`.
 pub const MCP_HUB_STRINGS: [(&str, &str, &str); 9] = [
@@ -62,13 +60,7 @@ pub const MCP_HUB_STRINGS: [(&str, &str, &str); 9] = [
 
 /// `createI18n(MCP_HUB_STRINGS)`
 fn translator() -> I18n {
-    let mut en = JsObject::new();
-    let mut ko = JsObject::new();
-    for (key, en_text, ko_text) in MCP_HUB_STRINGS {
-        en.set(key, en_text.to_owned());
-        ko.set(key, ko_text.to_owned());
-    }
-    create_i18n(en, ko)
+    crate::common::i18n_from_triples(&MCP_HUB_STRINGS)
 }
 
 /// `mcpHubText(lang, key)`: the text of `lang`, else English, else the key itself
@@ -76,20 +68,12 @@ pub fn mcp_hub_text(lang: Lang, key: &str) -> String {
     translator().t(lang, key, None)
 }
 
-/// `SignInPage` of `@seuoffice/google-drive`: what the browser shows once it
-/// is back on this PC
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpSignInPage {
-    pub lang: String,
-    pub title: String,
-    pub body: String,
-}
-
-/// `LoopbackPages`
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpSignInPages {
-    pub done: McpSignInPage,
-    pub failed: McpSignInPage,
+dto! {
+    /// `SignInPage` of `@seuoffice/google-drive`: what the browser shows once it
+    /// is back on this PC
+    #[derive(Debug, Clone, PartialEq)] pub struct McpSignInPage { pub lang: String, pub title: String, pub body: String }
+    /// `LoopbackPages`
+    #[derive(Debug, Clone, PartialEq)] pub struct McpSignInPages { pub done: McpSignInPage, pub failed: McpSignInPage }
 }
 
 /// The pages the browser shows after a server's sign-in, in the person's language
@@ -105,14 +89,9 @@ pub fn mcp_sign_in_pages(lang: Lang) -> McpSignInPages {
     }
 }
 
-/// `McpLaunchProblemKey`: why a "my PC" server could not start
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpLaunchProblemKey {
-    NeedsCommandWindow,
-    EmptyCommand,
-    NotAProgram,
-    RuntimeMissing,
-    DidNotStart,
+dto! {
+    /// `McpLaunchProblemKey`: why a "my PC" server could not start
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum McpLaunchProblemKey { NeedsCommandWindow, EmptyCommand, NotAProgram, RuntimeMissing, DidNotStart, }
 }
 
 impl McpLaunchProblemKey {

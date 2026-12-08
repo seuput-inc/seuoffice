@@ -19,7 +19,7 @@ use jscompat::{JsMap, JsObject, JsonValue, json_parse, json_stringify, number_to
 use super::fetch::{AiFetch, Init, KeyedFetchBase, keyed_fetch};
 use super::http_error::http_body_detail;
 use super::jsval::{
-    Obj, as_str, coalesce, js_string, js_string_or_empty, number, prop, prop2, text, value_key,
+    Obj, as_str, coalesce, js_string, js_string_or_empty, prop, prop2, text, value_key,
 };
 use super::protocols_openai_compatible::{
     http_failure, is_str, is_truthy, iterate_or_empty, iterate_or_throw, length_truthy, put,
@@ -40,8 +40,7 @@ const REASONING_SIGNATURE_PREFIX: &str = "oai-rs:";
 /// `reasoningSignature(id, encrypted)`
 fn reasoning_signature(id: &JsonValue, encrypted: &JsonValue) -> String {
     let mut parsed = Obj::new();
-    parsed.set("id", id.clone());
-    parsed.set("encrypted", encrypted.clone());
+    jset!(parsed, "id" => id.clone(), "encrypted" => encrypted.clone());
     format!(
         "{REASONING_SIGNATURE_PREFIX}{}",
         json_stringify(&JsonValue::Object(parsed))
@@ -79,16 +78,7 @@ fn responses_input(messages: &JsonValue) -> Result<JsonValue, JsError> {
                 Some(JsonValue::Array(images)) => {
                     for img in images {
                         let mut part = Obj::new();
-                        part.set("type", text("input_image"));
-                        part.set(
-                            "image_url",
-                            text(format!(
-                                "data:{};base64,{}",
-                                value_key(prop(img, "mime")),
-                                value_key(prop(img, "base64"))
-                            )),
-                        );
-                        part.set("detail", text("auto"));
+                        jset!(part, "type" => "input_image", "image_url" => text(format!( "data:{};base64,{}", value_key(prop(img, "mime")), value_key(prop(img, "base64")) )), "detail" => "auto");
                         content.push(JsonValue::Object(part));
                     }
                 }
@@ -99,8 +89,7 @@ fn responses_input(messages: &JsonValue) -> Result<JsonValue, JsError> {
                 }
             }
             let mut user = Obj::new();
-            user.set("role", text("user"));
-            user.set("content", JsonValue::Array(content));
+            jset!(user, "role" => "user", "content" => JsonValue::Array(content));
             out.push(JsonValue::Object(user));
         } else if is_str(role, "assistant") {
             let calls: &[JsonValue] = match prop(m, "toolCalls") {
@@ -114,10 +103,7 @@ fn responses_input(messages: &JsonValue) -> Result<JsonValue, JsError> {
                 .and_then(|s| as_str(Some(s)));
             if let Some((id, encrypted)) = parse_reasoning_signature(signature) {
                 let mut item = Obj::new();
-                item.set("type", text("reasoning"));
-                item.set("id", text(id));
-                item.set("encrypted_content", text(encrypted));
-                item.set("summary", JsonValue::Array(Vec::new()));
+                jset!(item, "type" => "reasoning", "id" => text(id), "encrypted_content" => text(encrypted), "summary" => JsonValue::Array(Vec::new()));
                 out.push(JsonValue::Object(item));
             }
             // an assistant item with no text and no calls is an empty turn the API
@@ -131,8 +117,7 @@ fn responses_input(messages: &JsonValue) -> Result<JsonValue, JsError> {
                     part.set("text", text("(no content)"));
                 }
                 let mut item = Obj::new();
-                item.set("role", text("assistant"));
-                item.set("content", JsonValue::Array(vec![JsonValue::Object(part)]));
+                jset!(item, "role" => "assistant", "content" => JsonValue::Array(vec![JsonValue::Object(part)]));
                 out.push(JsonValue::Object(item));
             }
             for call in calls {
@@ -189,8 +174,7 @@ fn request_body(
 ) -> String {
     let mut body = Obj::new();
     put(&mut body, "model", prop(config, "model"));
-    body.set("instructions", text(system));
-    body.set("input", input);
+    jset!(body, "instructions" => text(system), "input" => input);
     if let JsonValue::Array(defs) = tools
         && !defs.is_empty()
     {
@@ -206,12 +190,7 @@ fn request_body(
         }
         body.set("tools", JsonValue::Array(mapped));
     }
-    body.set("max_output_tokens", number(max_tokens));
-    body.set("store", JsonValue::Bool(false));
-    body.set(
-        "include",
-        JsonValue::Array(vec![text("reasoning.encrypted_content")]),
-    );
+    jset!(body, "max_output_tokens" => max_tokens, "store" => false, "include" => JsonValue::Array(vec![text("reasoning.encrypted_content")]));
     let mut reasoning = Obj::new();
     reasoning.set("summary", text("auto"));
     if let Some(effort) = options.reasoning_effort.as_ref().filter(|e| !e.is_empty()) {
@@ -233,14 +212,7 @@ fn usage_of(raw: Option<&JsonValue>) -> Option<JsonValue> {
     if input.is_none() && output.is_none() {
         return None;
     }
-    let mut usage = Obj::new();
-    if let Some(input) = input {
-        usage.set("inputTokens", number(input));
-    }
-    if let Some(output) = output {
-        usage.set("outputTokens", number(output));
-    }
-    Some(JsonValue::Object(usage))
+    Some(jobj! { ?"inputTokens" => input, ?"outputTokens" => output })
 }
 
 /// `item.type` of an item; a `null` item throws as the read does.
@@ -308,10 +280,7 @@ fn emit_finished_items(
                 None => call.set("id", text(rt.random_uuid())),
             }
             put(&mut call, "name", prop(item, "name"));
-            call.set("input", JsonValue::Object(input));
-            if let Some(error) = error {
-                call.set("inputError", text(error));
-            }
+            jset!(call, "input" => JsonValue::Object(input), ?"inputError" => error);
             tool_calls.push(call);
         }
     }
@@ -642,8 +611,7 @@ pub async fn chat_open_ai_responses(
     let url = endpoint_url(base_url, "responses", None)?;
     let headers = headers_of(config, options);
     let mut message = Obj::new();
-    message.set("role", text("user"));
-    message.set("text", text(user));
+    jset!(message, "role" => "user", "text" => text(user));
     let body = request_body(
         config,
         system,

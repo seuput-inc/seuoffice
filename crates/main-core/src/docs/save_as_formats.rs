@@ -5,65 +5,20 @@ use jscompat::js_regex;
 
 use super::doc_format::{DocFormat, doc_format_of_path, with_doc_extension};
 
+str_enum!(
 /// `SaveAsKind`: the document's own formats, or a copy written by an export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SaveAsKind {
-    Docx,
-    Odt,
-    Pdf,
-    Hwp,
-    Hwpx,
-    Html,
-    Md,
-    Png,
+    pub enum SaveAsKind (as_str) { Docx => "docx", Odt => "odt", Pdf => "pdf", Hwp => "hwp", Hwpx => "hwpx", Html => "html", Md => "md", Png => "png" });
+
+impl_from_err!(DocFormat => SaveAsKind : |format| match format { DocFormat::Docx => SaveAsKind::Docx, DocFormat::Odt => SaveAsKind::Odt, });
+
+dto! {
+    /// `SaveAsFilter`
+    #[derive(Debug, Clone, PartialEq)] pub struct SaveAsFilter { pub name: String, pub extensions: Vec<&'static str> }
 }
 
-impl SaveAsKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SaveAsKind::Docx => "docx",
-            SaveAsKind::Odt => "odt",
-            SaveAsKind::Pdf => "pdf",
-            SaveAsKind::Hwp => "hwp",
-            SaveAsKind::Hwpx => "hwpx",
-            SaveAsKind::Html => "html",
-            SaveAsKind::Md => "md",
-            SaveAsKind::Png => "png",
-        }
-    }
-}
-
-impl From<DocFormat> for SaveAsKind {
-    fn from(format: DocFormat) -> Self {
-        match format {
-            DocFormat::Docx => SaveAsKind::Docx,
-            DocFormat::Odt => SaveAsKind::Odt,
-        }
-    }
-}
-
-/// `SaveAsFilter`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SaveAsFilter {
-    pub name: String,
-    pub extensions: Vec<&'static str>,
-}
-
+str_enum!(
 /// `HwpExportFormat`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HwpExportFormat {
-    Hwp,
-    Hwpx,
-}
-
-impl HwpExportFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HwpExportFormat::Hwp => "hwp",
-            HwpExportFormat::Hwpx => "hwpx",
-        }
-    }
-}
+    pub enum HwpExportFormat (as_str) { Hwp => "hwp", Hwpx => "hwpx" });
 
 /// `EXPORT_KINDS`: export kinds in the order the dialog lists them, with the
 /// label key and the extensions each accepts.

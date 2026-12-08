@@ -29,7 +29,7 @@ use jscompat::{JsObject, JsonValue, json_stringify, trim};
 use super::document_tools::{DefaultSaveDir, OutputPathOptions, resolve_output_path};
 use super::formats::SessionFamily;
 use super::session_tools::{
-    FamilyDriver, ObjectDraft, ResolveOptions, SharedSessionHost, await_host, is_true, js_object,
+    FamilyDriver, ObjectDraft, ResolveOptions, SharedSessionHost, await_host, is_true,
     resolve_target_call, string_arg, string_of, string_or_empty,
 };
 use crate::packages::zod::{ZodType, z};
@@ -40,24 +40,9 @@ use crate::shell::mcp::headless_cli::{
 };
 use crate::shell::mcp::mcp_server::{HostCall, McpToolDefinition, Settled, ToolStep};
 
+str_enum!(
 /// the commands of `SheetsControl.runCommand`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SheetsCommandName {
-    ApplyOps,
-    ReadSheet,
-    SaveSheet,
-}
-
-impl SheetsCommandName {
-    /// the TypeScript's string
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SheetsCommandName::ApplyOps => "apply_ops",
-            SheetsCommandName::ReadSheet => "read_sheet",
-            SheetsCommandName::SaveSheet => "save_sheet",
-        }
-    }
-}
+    pub enum SheetsCommandName (as_str) { ApplyOps => "apply_ops", ReadSheet => "read_sheet", SaveSheet => "save_sheet" });
 
 /// `sheetsDriver(sheets)`: the session lifecycle of the family as the shared
 /// create_session / save_session tools see it. The calls it names are
@@ -71,11 +56,7 @@ impl FamilyDriver for SheetsDriver {
     }
 
     fn open_blank_tab(&self) -> HostCall {
-        HostCall {
-            control: "SheetsControl",
-            method: "openBlankTab",
-            args: Vec::new(),
-        }
+        HostCall::new("SheetsControl", "openBlankTab", Vec::new())
     }
 
     fn save(&self, wc_id: i64, path: &str, overwrite: bool) -> HostCall {
@@ -85,10 +66,7 @@ impl FamilyDriver for SheetsDriver {
             args: vec![
                 JsonValue::Number(wc_id as f64),
                 JsonValue::String(SheetsCommandName::SaveSheet.as_str().to_owned()),
-                js_object(vec![
-                    ("path", JsonValue::String(path.to_owned())),
-                    ("overwrite", JsonValue::Bool(overwrite)),
-                ]),
+                jobj! { "path" => JsonValue::String(path.to_owned()), "overwrite" => overwrite },
             ],
         }
     }
@@ -189,115 +167,85 @@ pub fn target_step<'h>(
 
 /// the headless tool: a row matrix -> xlsx through the bundled CLI
 fn create_headless_xlsx_tool<'h>(deps: Rc<SheetsToolDeps<'h>>) -> McpToolDefinition<'h> {
-    McpToolDefinition {
-        name: "create_xlsx".to_owned(),
-        description: concat!(
-            "Create an Excel .xlsx file and save it to disk without opening the app UI. `data` is a 2D ",
-            "array of rows; numbers become numeric cells, and a string starting with \"=\" becomes a ",
-            "formula (the seuoffice CLI evaluates it and stores the cached value). Returns the absolute ",
-            "path of the written file."
-        )
-        .to_owned(),
-        input_schema: Some(z::shape(vec![
-            ("title", z::string().describe("workbook title, used as the file name")),
-            (
-                "data",
-                z::array(z::array(z::union(vec![
-                    z::string(),
-                    z::number(),
-                    z::boolean(),
-                    z::null(),
-                ])))
-                .describe("rows of cell values; row 0 becomes spreadsheet row 1"),
-            ),
-            (
-                "sheetName",
-                z::string().optional().describe("name of the single sheet; default Sheet1"),
-            ),
-            (
-                "path",
-                z::string()
-                    .optional()
-                    .describe("absolute output path; default is a new file in the default save folder"),
-            ),
-            (
-                "overwrite",
-                z::boolean()
-                    .optional()
-                    .describe("allow replacing an existing file at `path`; default false"),
-            ),
-        ])),
-        handler: Box::new(move |args: JsonValue| {
-            ToolStep::Done((|| -> Result<Option<JsonValue>, String> {
-                let title = string_or_empty(&args, "title")?;
-                let title = trim(&title);
-                if title.is_empty() {
-                    return Err("title must not be empty".to_owned());
-                }
-                let Some(data) = items_of(args.get("data").map(|data| data.into_owned())) else {
-                    return Err("data must be a 2D array of rows".to_owned());
-                };
-                if data.iter().any(|row| !matches!(row, JsonValue::Array(_))) {
-                    return Err("data must be a 2D array of rows".to_owned());
-                }
-                let Some(cli) = &deps.cli else {
-                    return Err(HEADLESS_UNAVAILABLE.to_owned());
-                };
-                let sheet_name = match string_arg(&args, "sheetName") {
-                    Some(name) if !trim(&name).is_empty() => trim(&name).to_owned(),
-                    _ => "Sheet1".to_owned(),
-                };
+    mcp_tool!("create_xlsx", concat!(
+        "Create an Excel .xlsx file and save it to disk without opening the app UI. `data` is a 2D ",
+        "array of rows; numbers become numeric cells, and a string starting with \"=\" becomes a ",
+        "formula (the seuoffice CLI evaluates it and stores the cached value). Returns the absolute ",
+        "path of the written file."
+    ), ["title" => z::string().describe("workbook title, used as the file name"), "data" => z::array(z::array(z::union(vec![
+                z::string(),
+                z::number(),
+                z::boolean(),
+                z::null(),
+            ])))
+            .describe("rows of cell values; row 0 becomes spreadsheet row 1"), "sheetName" => z::string().optional().describe("name of the single sheet; default Sheet1"), "path" => z::string()
+                .optional()
+                .describe("absolute output path; default is a new file in the default save folder"), "overwrite" => z::boolean()
+                .optional()
+                .describe("allow replacing an existing file at `path`; default false")], move |args: JsonValue| {
+        ToolStep::Done((|| -> Result<Option<JsonValue>, String> {
+            let title = string_or_empty(&args, "title")?;
+            let title = trim(&title);
+            if title.is_empty() {
+                return Err("title must not be empty".to_owned());
+            }
+            let Some(data) = items_of(args.get("data").map(|data| data.into_owned())) else {
+                return Err("data must be a 2D array of rows".to_owned());
+            };
+            if data.iter().any(|row| !matches!(row, JsonValue::Array(_))) {
+                return Err("data must be a 2D array of rows".to_owned());
+            }
+            let Some(cli) = &deps.cli else {
+                return Err(HEADLESS_UNAVAILABLE.to_owned());
+            };
+            let sheet_name = match string_arg(&args, "sheetName") {
+                Some(name) if !trim(&name).is_empty() => trim(&name).to_owned(),
+                _ => "Sheet1".to_owned(),
+            };
 
-                let target_path = resolve_output_path(&OutputPathOptions {
-                    default_save_dir: &*deps.default_save_dir,
-                    ext: XLSX_EXT,
-                    title,
-                    requested_path: string_arg(&args, "path").as_deref(),
+            let target_path = resolve_output_path(&OutputPathOptions {
+                default_save_dir: &*deps.default_save_dir,
+                ext: XLSX_EXT,
+                title,
+                requested_path: string_arg(&args, "path").as_deref(),
+                overwrite: is_true(&args, "overwrite"),
+            })?;
+
+            let mut rows = Vec::new();
+            for row in &data {
+                let JsonValue::Array(cells) = row else {
+                    continue;
+                };
+                let mut out = Vec::new();
+                for cell in cells {
+                    out.push(match cell {
+                        JsonValue::Null => JsonValue::String(String::new()),
+                        JsonValue::Number(number) if number.is_finite() => {
+                            JsonValue::Number(*number)
+                        }
+                        JsonValue::Number(_) => JsonValue::String(String::new()),
+                        other => JsonValue::String(string_of(Some(other))?),
+                    });
+                }
+                rows.push(JsonValue::Array(out));
+            }
+            let table = jobj! { "sheets" => JsonValue::Array(vec![jobj! { "name" => sheet_name, "rows" => JsonValue::Array(rows) }]) };
+            let created = create_file_via_cli(
+                &**cli,
+                &CreateFileOptions {
+                    file_type: "xlsx",
+                    input_name: "table.json",
+                    input_content: &json_stringify(&table),
+                    out: &target_path,
                     overwrite: is_true(&args, "overwrite"),
-                })?;
-
-                let mut rows = Vec::new();
-                for row in &data {
-                    let JsonValue::Array(cells) = row else {
-                        continue;
-                    };
-                    let mut out = Vec::new();
-                    for cell in cells {
-                        out.push(match cell {
-                            JsonValue::Null => JsonValue::String(String::new()),
-                            JsonValue::Number(number) if number.is_finite() => {
-                                JsonValue::Number(*number)
-                            }
-                            JsonValue::Number(_) => JsonValue::String(String::new()),
-                            other => JsonValue::String(string_of(Some(other))?),
-                        });
-                    }
-                    rows.push(JsonValue::Array(out));
-                }
-                let table = js_object(vec![(
-                    "sheets",
-                    JsonValue::Array(vec![js_object(vec![
-                        ("name", JsonValue::String(sheet_name)),
-                        ("rows", JsonValue::Array(rows)),
-                    ])]),
-                )]);
-                let created = create_file_via_cli(
-                    &**cli,
-                    &CreateFileOptions {
-                        file_type: "xlsx",
-                        input_name: "table.json",
-                        input_content: &json_stringify(&table),
-                        out: &target_path,
-                        overwrite: is_true(&args, "overwrite"),
-                    },
-                )?;
-                let mut out = ObjectDraft::new();
-                out.set("path", Some(created.output_path));
-                out.set("summary", created.summary);
-                Ok(Some(out.finish()))
-            })())
-        }),
-    }
+                },
+            )?;
+            let mut out = ObjectDraft::new();
+            out.set("path", Some(created.output_path));
+            out.set("summary", created.summary);
+            Ok(Some(out.finish()))
+        })())
+    })
 }
 
 /// Headless external-link maintenance through the bundled CLI (`sheet links`):
@@ -321,33 +269,15 @@ fn create_sheet_links_tool<'h>(deps: Rc<SheetsToolDeps<'h>>) -> McpToolDefinitio
             "links renumber."
         )
         .to_owned(),
-        input_schema: Some(z::shape(vec![
-            ("path", z::string().describe("absolute path to the .xlsx file")),
-            (
-                "update",
-                z::boolean()
+        input_schema: Some(zshape! { "path" => z::string().describe("absolute path to the .xlsx file"), "update" => z::boolean()
                     .optional()
-                    .describe("refresh the formulas\u{2019} cached values from the reachable sources"),
-            ),
-            (
-                "break",
-                z::array(z::number().int().min(1.0)).optional().describe(
+                    .describe("refresh the formulas\u{2019} cached values from the reachable sources"), "break" => z::array(z::number().int().min(1.0)).optional().describe(
                     "1-based link indices (from this tool\u{2019}s list) to break; formulas become literals",
-                ),
-            ),
-            (
-                "out",
-                z::string()
+                ), "out" => z::string()
                     .optional()
-                    .describe("absolute .xlsx path to write the refreshed/broken copy to instead of in place"),
-            ),
-            (
-                "overwrite",
-                z::boolean()
+                    .describe("absolute .xlsx path to write the refreshed/broken copy to instead of in place"), "overwrite" => z::boolean()
                     .optional()
-                    .describe("allow replacing an existing file at `out`"),
-            ),
-        ])),
+                    .describe("allow replacing an existing file at `out`") }),
         handler: Box::new(move |args: JsonValue| {
             ToolStep::Done((|| -> Result<Option<JsonValue>, String> {
                 let file_path = string_or_empty(&args, "path")?;
@@ -491,80 +421,55 @@ fn create_grid_content_tools<'h>(
 
     let read_sheet = {
         let host = Rc::clone(&host);
-        McpToolDefinition {
-            name: "read_sheet".to_owned(),
-            description: concat!(
-                "Read the visible workbook: sheet names with data extents, and optionally the current ",
-                "values/formulas of specific cells. Address a worksheet by NAME (the CLI convention, and ",
-                "stable across sessions) or by the sheetId the overview reports."
-            )
-            .to_owned(),
-            input_schema: Some(z::shape(vec![
-                (
-                    "addresses",
-                    z::array(z::string()).optional().describe(
-                        "A1 addresses to read (values + formulas, at most 100 per call); omit to get the workbook overview only",
-                    ),
-                ),
-                (
-                    "sheet",
-                    z::string()
-                        .optional()
-                        .describe("worksheet name to read from; default is the active sheet"),
-                ),
-                (
-                    "sheetId",
-                    z::string().optional().describe(
-                        "worksheet id (from a previous overview) as an alternative to `sheet`; a name is preferred",
-                    ),
-                ),
-                ("document", document_field()),
-            ])),
-            handler: Box::new(move |args: JsonValue| {
-                let document = args.get("document").map(|d| d.into_owned());
-                target_step(
-                    &host,
-                    resolver,
-                    SessionFamily::Xlsx,
-                    document.as_ref(),
-                    false,
-                    move |wc| {
-                        let addresses =
-                            items_of(args.get("addresses").map(|items| items.into_owned()));
-                        if let Some(addresses) = &addresses
-                            && addresses.len() > MAX_READ_ADDRESSES
-                        {
-                            return ToolStep::Done(Err(format!(
-                                "read at most {MAX_READ_ADDRESSES} addresses per call"
-                            )));
-                        }
-                        let mut payload = JsObject::new();
-                        if let Some(addresses) = &addresses {
-                            let mut strings = Vec::new();
-                            for address in addresses {
-                                match string_of(Some(address)) {
-                                    Ok(text) => strings.push(JsonValue::String(text)),
-                                    Err(message) => return ToolStep::Done(Err(message)),
-                                }
+        mcp_tool!("read_sheet", concat!(
+            "Read the visible workbook: sheet names with data extents, and optionally the current ",
+            "values/formulas of specific cells. Address a worksheet by NAME (the CLI convention, and ",
+            "stable across sessions) or by the sheetId the overview reports."
+        ), ["addresses" => z::array(z::string()).optional().describe(
+                    "A1 addresses to read (values + formulas, at most 100 per call); omit to get the workbook overview only",
+                ), "sheet" => z::string()
+                    .optional()
+                    .describe("worksheet name to read from; default is the active sheet"), "sheetId" => z::string().optional().describe(
+                    "worksheet id (from a previous overview) as an alternative to `sheet`; a name is preferred",
+                ), "document" => document_field()], move |args: JsonValue| {
+            let document = args.get("document").map(|d| d.into_owned());
+            target_step(
+                &host,
+                resolver,
+                SessionFamily::Xlsx,
+                document.as_ref(),
+                false,
+                move |wc| {
+                    let addresses =
+                        items_of(args.get("addresses").map(|items| items.into_owned()));
+                    if let Some(addresses) = &addresses
+                        && addresses.len() > MAX_READ_ADDRESSES
+                    {
+                        return ToolStep::Done(Err(format!(
+                            "read at most {MAX_READ_ADDRESSES} addresses per call"
+                        )));
+                    }
+                    let mut payload = JsObject::new();
+                    if let Some(addresses) = &addresses {
+                        let mut strings = Vec::new();
+                        for address in addresses {
+                            match string_of(Some(address)) {
+                                Ok(text) => strings.push(JsonValue::String(text)),
+                                Err(message) => return ToolStep::Done(Err(message)),
                             }
-                            payload.set("addresses", JsonValue::Array(strings));
                         }
-                        if let Some(sheet) = string_arg(&args, "sheet") {
-                            payload.set("sheet", JsonValue::String(sheet));
-                        }
-                        if let Some(sheet_id) = string_arg(&args, "sheetId") {
-                            payload.set("sheetId", JsonValue::String(sheet_id));
-                        }
-                        run_command(
-                            wc,
-                            SheetsCommandName::ReadSheet,
-                            JsonValue::Object(payload),
-                            ToolStep::Done,
-                        )
-                    },
-                )
-            }),
-        }
+                        payload.set("addresses", JsonValue::Array(strings));
+                    }
+                    jset!(payload, ?"sheet" => string_arg(&args, "sheet"), ?"sheetId" => string_arg(&args, "sheetId"));
+                    run_command(
+                        wc,
+                        SheetsCommandName::ReadSheet,
+                        JsonValue::Object(payload),
+                        ToolStep::Done,
+                    )
+                },
+            )
+        })
     };
 
     let apply_sheet_ops = {
@@ -583,21 +488,11 @@ fn create_grid_content_tools<'h>(
                 "Addresses are A1. One batch applies as one undo step; a failed batch changes nothing."
             )
             .to_owned(),
-            input_schema: Some(z::shape(vec![
-                (
-                    "ops",
-                    z::array(z::any()).describe(
+            input_schema: Some(zshape! { "ops" => z::array(z::any()).describe(
                         "array of workbook DSL op objects; each op addresses its worksheet with sheet (a name) or sheetId",
-                    ),
-                ),
-                (
-                    "dryRun",
-                    z::boolean()
+                    ), "dryRun" => z::boolean()
                         .optional()
-                        .describe("plan the batch and report what would change, without modifying the grid"),
-                ),
-                ("document", document_field()),
-            ])),
+                        .describe("plan the batch and report what would change, without modifying the grid"), "document" => document_field() }),
             handler: Box::new(move |args: JsonValue| {
                 let document = args.get("document").map(|d| d.into_owned());
                 target_step(
@@ -611,10 +506,7 @@ fn create_grid_content_tools<'h>(
                         else {
                             return ToolStep::Done(Err("ops must be an array".to_owned()));
                         };
-                        let payload = js_object(vec![
-                            ("ops", JsonValue::Array(ops)),
-                            ("dryRun", JsonValue::Bool(is_true(&args, "dryRun"))),
-                        ]);
+                        let payload = jobj! { "ops" => JsonValue::Array(ops), "dryRun" => JsonValue::Bool(is_true(&args, "dryRun")) };
                         run_command(wc, SheetsCommandName::ApplyOps, payload, |settled| {
                             let result = match settled {
                                 Ok(result) => result,

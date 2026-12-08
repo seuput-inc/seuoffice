@@ -151,10 +151,7 @@ mod admission_tests {
         let error = atomic_write_file_authorized(&target, b"after", &mut |_| {
             assert_eq!(fs::read(&target).unwrap(), b"before");
             assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
-            Err(NodeError {
-                code: None,
-                message: "owner was revoked".into(),
-            })
+            Err(NodeError::plain("owner was revoked"))
         })
         .unwrap_err();
         assert!(error.message.contains("owner was revoked"));
@@ -191,10 +188,7 @@ mod admission_tests {
             if attempts == 1 {
                 Ok(Err(io::Error::from_raw_os_error(libc::EACCES)))
             } else {
-                Err(NodeError {
-                    code: None,
-                    message: "owner was revoked before retry".into(),
-                })
+                Err(NodeError::plain("owner was revoked before retry"))
             }
         })
         .unwrap_err();

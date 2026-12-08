@@ -3,101 +3,43 @@
 use jscompat::{js_regex, replace_first};
 use serde::Serialize;
 
-/// `PdfSaveAsFormat`: what a Save As pick writes
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PdfSaveAsFormat {
-    Pdf,
-    Md,
-    Docx,
-    Pptx,
-    Xlsx,
-    Epub,
-    Png,
+plain_enum! {
+    /// `PdfSaveAsFormat`: what a Save As pick writes
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum PdfSaveAsFormat { Pdf, Md, Docx, Pptx, Xlsx, Epub, Png, }
 }
 
+str_enum!(
 /// `PdfSaveAsLabelKey`: shell main-process string keys used as dialog filter names
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PdfSaveAsLabelKey {
-    FilterPdf,
-    FilterWord,
-    FilterPpt,
-    FilterExcel,
-    FilterEpub,
-    FilterPdfPageImages,
-}
+    pub enum PdfSaveAsLabelKey (as_str) { FilterPdf => "filterPdf", FilterWord => "filterWord", FilterPpt => "filterPpt", FilterExcel => "filterExcel", FilterEpub => "filterEpub", FilterPdfPageImages => "filterPdfPageImages" });
 
-impl PdfSaveAsLabelKey {
-    /// the key as the TypeScript spells it
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PdfSaveAsLabelKey::FilterPdf => "filterPdf",
-            PdfSaveAsLabelKey::FilterWord => "filterWord",
-            PdfSaveAsLabelKey::FilterPpt => "filterPpt",
-            PdfSaveAsLabelKey::FilterExcel => "filterExcel",
-            PdfSaveAsLabelKey::FilterEpub => "filterEpub",
-            PdfSaveAsLabelKey::FilterPdfPageImages => "filterPdfPageImages",
-        }
-    }
-}
-
-/// `PdfSaveAsEntry.label`: a string key, or a format name shown as is
-enum Label {
-    Key(PdfSaveAsLabelKey),
-    Literal(&'static str),
-}
-
-struct PdfSaveAsEntry {
-    format: PdfSaveAsFormat,
-    extension: &'static str,
-    label: Label,
+dto! {
+    /// `PdfSaveAsEntry.label`: a string key, or a format name shown as is
+    enum Label { Key(PdfSaveAsLabelKey), Literal(&'static str), }
+    struct PdfSaveAsEntry { format: PdfSaveAsFormat, extension: &'static str, label: Label }
 }
 
 /// The dialog's list in order: the PDF itself first, then every conversion
-const PDF_SAVE_AS_ENTRIES: [PdfSaveAsEntry; 7] = [
-    PdfSaveAsEntry {
-        format: PdfSaveAsFormat::Pdf,
-        extension: "pdf",
-        label: Label::Key(PdfSaveAsLabelKey::FilterPdf),
-    },
-    PdfSaveAsEntry {
-        format: PdfSaveAsFormat::Md,
-        extension: "md",
-        label: Label::Literal("Markdown"),
-    },
-    PdfSaveAsEntry {
-        format: PdfSaveAsFormat::Docx,
-        extension: "docx",
-        label: Label::Key(PdfSaveAsLabelKey::FilterWord),
-    },
-    PdfSaveAsEntry {
-        format: PdfSaveAsFormat::Pptx,
-        extension: "pptx",
-        label: Label::Key(PdfSaveAsLabelKey::FilterPpt),
-    },
-    PdfSaveAsEntry {
-        format: PdfSaveAsFormat::Xlsx,
-        extension: "xlsx",
-        label: Label::Key(PdfSaveAsLabelKey::FilterExcel),
-    },
-    PdfSaveAsEntry {
-        format: PdfSaveAsFormat::Epub,
-        extension: "epub",
-        label: Label::Key(PdfSaveAsLabelKey::FilterEpub),
-    },
-    // one name typed, one file per page beside it (numberedExportPaths)
-    PdfSaveAsEntry {
-        format: PdfSaveAsFormat::Png,
-        extension: "png",
-        label: Label::Key(PdfSaveAsLabelKey::FilterPdfPageImages),
-    },
-];
+/// (png: one name typed, one file per page beside it via numberedExportPaths).
+const PDF_SAVE_AS_ENTRIES: [PdfSaveAsEntry; 7] = {
+    macro_rules! rows {
+        ($($fmt:ident, $ext:literal, $label:expr;)*) => {
+            [$(PdfSaveAsEntry { format: PdfSaveAsFormat::$fmt, extension: $ext, label: $label }),*]
+        };
+    }
+    rows! {
+        Pdf, "pdf", Label::Key(PdfSaveAsLabelKey::FilterPdf);
+        Md, "md", Label::Literal("Markdown");
+        Docx, "docx", Label::Key(PdfSaveAsLabelKey::FilterWord);
+        Pptx, "pptx", Label::Key(PdfSaveAsLabelKey::FilterPpt);
+        Xlsx, "xlsx", Label::Key(PdfSaveAsLabelKey::FilterExcel);
+        Epub, "epub", Label::Key(PdfSaveAsLabelKey::FilterEpub);
+        Png, "png", Label::Key(PdfSaveAsLabelKey::FilterPdfPageImages);
+    }
+};
 
-/// `PdfSaveAsFilter`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PdfSaveAsFilter {
-    pub name: String,
-    pub extensions: Vec<String>,
+dto! {
+    /// `PdfSaveAsFilter`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct PdfSaveAsFilter { pub name: String, pub extensions: Vec<String> }
 }
 
 /// `pdfSaveAsFilters(label)`: dialog filters, each name translated by `label`

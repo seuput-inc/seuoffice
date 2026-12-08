@@ -29,26 +29,14 @@ use super::tools::formats::EditorFamily;
 use super::tools::open_documents_tools::{
     Unsaved, close_save_path, resolve_open_document_of_family, tab_json,
 };
-use super::tools::session_tools::js_object;
 use super::tools::sheets_tools::ask;
 use crate::packages::i18n::PRODUCT_NAME;
 use crate::shell::mcp::mcp_server::{Settled, ToolStep};
 use crate::shell::tab_manager::{OpenDocumentTab, TabKind};
 
-/// the optional deps of `OpenDocumentsBridgeDeps`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dep {
-    Docs,
-    Sheets,
-    Slides,
-    SlidesDiscard,
-    RecoveryDiscard,
-    Markdown,
-    Html,
-    Mindmap,
-    Hwp,
-    Epub,
-    Diagram,
+plain_enum! {
+    /// the optional deps of `OpenDocumentsBridgeDeps`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum Dep { Docs, Sheets, Slides, SlidesDiscard, RecoveryDiscard, Markdown, Html, Mindmap, Hwp, Epub, Diagram, }
 }
 
 /// What the bridges ask of the shell synchronously.
@@ -178,9 +166,9 @@ fn editor_control(kind: TabKind) -> Option<(&'static str, Dep, &'static str)> {
     })
 }
 
-/// `createOpenDocumentsControl(deps)`
-pub struct OpenDocumentsBridge<'h> {
-    sync: Rc<dyn OpenBridgeSync + 'h>,
+dto! {
+    /// `createOpenDocumentsControl(deps)`
+    pub struct OpenDocumentsBridge<'h> { sync: Rc<dyn OpenBridgeSync + 'h> }
 }
 
 /// `createOpenDocumentsControl(deps)`
@@ -195,10 +183,7 @@ impl<'h> OpenDocumentsBridge<'h> {
     fn save_to(&self, tab: &OpenDocumentTab, file_path: &str) -> ToolStep<'h> {
         let sync = Rc::clone(&self.sync);
         let path = JsonValue::String(file_path.to_owned());
-        let payload = js_object(vec![
-            ("path", path.clone()),
-            ("overwrite", JsonValue::Bool(true)),
-        ]);
+        let payload = jobj! { "path" => path.clone(), "overwrite" => true };
         let tab = tab.clone();
         match tab.kind {
             TabKind::Docs => {
@@ -291,7 +276,7 @@ impl<'h> OpenDocumentsBridge<'h> {
                         vec![
                             wc_json(wc),
                             JsonValue::String("read_document".to_owned()),
-                            js_object(vec![]),
+                            jobj! {},
                         ],
                         ToolStep::Done,
                     )
@@ -308,7 +293,7 @@ impl<'h> OpenDocumentsBridge<'h> {
                         vec![
                             wc_json(wc),
                             JsonValue::String("read_sheet".to_owned()),
-                            js_object(vec![]),
+                            jobj! {},
                         ],
                         ToolStep::Done,
                     )
@@ -440,7 +425,7 @@ impl<'h> OpenDocumentsBridge<'h> {
             };
             let shown = JsonValue::String(saved_path.clone());
             bind(me.save_to(&live, &saved_path), move |settled| {
-                ToolStep::Done(settled.map(|_| Some(js_object(vec![("savedPath", shown)]))))
+                ToolStep::Done(settled.map(|_| Some(jobj! { "savedPath" => shown })))
             })
         })
     }
@@ -464,8 +449,8 @@ impl<'h> OpenDocumentsBridge<'h> {
                     }
                     // `savedPath ? { savedPath } : {}`
                     ToolStep::Done(Ok(Some(match saved_path.filter(|p| !p.is_empty()) {
-                        Some(path) => js_object(vec![("savedPath", JsonValue::String(path))]),
-                        None => js_object(vec![]),
+                        Some(path) => jobj! { "savedPath" => path },
+                        None => jobj! {},
                     })))
                 }
             };

@@ -13,7 +13,7 @@
 //! Engine-waiting: `generateImageTool` and `analyzeMediaTool` (the vendors and
 //! the Codex generator), which the caller runs between a begin and its finish.
 
-use crate::packages::ai_provider::jsval::{js_string_checked, object, prop, text};
+use crate::packages::ai_provider::jsval::{js_string_checked, prop};
 use crate::packages::ai_search::media_call_abort::{MediaCallRun, MediaCalls};
 use crate::packages::ai_search::media_tools::document_media_roots;
 use jscompat::node_path::host::join;
@@ -27,37 +27,17 @@ pub struct GenerateImageOp {
     pub aspect_ratio: Option<String>,
 }
 
-/// the options of `analyzeMediaTool(settingsPath, op, options)`
-#[derive(Debug, Clone, PartialEq)]
-pub struct AnalyzeMediaOp {
-    pub media_urls: Vec<String>,
-    pub requirements: String,
-}
-
-/// `generateImageTool(settingsPath, op, { mediaRoots, context, signal })`:
-/// `context` is `{ path: 'screen', statuses }`
-#[derive(Debug, Clone, PartialEq)]
-pub struct GenerateImageRequest {
-    pub settings_path: String,
-    pub op: GenerateImageOp,
-    pub media_roots: Vec<String>,
-    pub statuses: JsonValue,
-}
-
-/// a generation that has begun: the call to finish and what the engine is
-/// asked
-#[derive(Debug, Clone, PartialEq)]
-pub struct GenerateImageStart {
-    pub run: MediaCallRun,
-    pub request: GenerateImageRequest,
-}
-
-/// `analyzeMediaTool(settingsPath, op, { context, signal })`
-#[derive(Debug, Clone, PartialEq)]
-pub struct AnalyzeMediaRequest {
-    pub settings_path: String,
-    pub op: AnalyzeMediaOp,
-    pub statuses: JsonValue,
+dto! {
+    /// the options of `analyzeMediaTool(settingsPath, op, options)`
+    #[derive(Debug, Clone, PartialEq)] pub struct AnalyzeMediaOp { pub media_urls: Vec<String>, pub requirements: String }
+    /// `generateImageTool(settingsPath, op, { mediaRoots, context, signal })`:
+    /// `context` is `{ path: 'screen', statuses }`
+    #[derive(Debug, Clone, PartialEq)] pub struct GenerateImageRequest { pub settings_path: String, pub op: GenerateImageOp, pub media_roots: Vec<String>, pub statuses: JsonValue }
+    /// a generation that has begun: the call to finish and what the engine is
+    /// asked
+    #[derive(Debug, Clone, PartialEq)] pub struct GenerateImageStart { pub run: MediaCallRun, pub request: GenerateImageRequest }
+    /// `analyzeMediaTool(settingsPath, op, { context, signal })`
+    #[derive(Debug, Clone, PartialEq)] pub struct AnalyzeMediaRequest { pub settings_path: String, pub op: AnalyzeMediaOp, pub statuses: JsonValue }
 }
 
 /// Where [`begin_analyze_media`] stands.
@@ -99,16 +79,38 @@ fn settings_path(host: &mut dyn HwpImageHost) -> String {
 /// between this and [`finish_generate_image`], with the signal of
 /// [`MediaCalls::aborted`] (`run.call`). `Err` is the `TypeError` of a
 /// `String()` the handler rejects with; the call is forgotten by then.
-pub fn begin_generate_image(
-    host: &mut dyn HwpImageHost,
+pub(crate) fn begin_generate_image_with(
+    user_data_dir: impl FnOnce() -> String,
+    media_roots: impl FnOnce() -> Vec<String>,
+    subscription_statuses: impl FnOnce() -> JsonValue,
     calls: &mut MediaCalls,
     sender_id: f64,
     sender_destroyed: bool,
     op: Option<&JsonValue>,
 ) -> Result<GenerateImageStart, JsTypeError> {
     let call = calls.begin(sender_id, sender_destroyed);
-    let request = generate_request(host, sender_id, op);
-    // the `finally` of `withMediaCallSignal` when its callback throws
+    let request = (|| -> Result<GenerateImageRequest, JsTypeError> {
+        let settings_path = join(&[&user_data_dir(), "ai-settings.json"]);
+        let prompt = match op.and_then(|o| prop(o, "prompt")) {
+            None | Some(JsonValue::Null) => String::new(),
+            Some(value) => js_string_checked(value)?,
+        };
+        let aspect_ratio = op
+            .and_then(|o| prop(o, "aspectRatio"))
+            .filter(|a| a.truthy())
+            .map(js_string_checked)
+            .transpose()?;
+        let roots = media_roots();
+        Ok(GenerateImageRequest {
+            settings_path,
+            op: GenerateImageOp {
+                prompt,
+                aspect_ratio,
+            },
+            media_roots: roots,
+            statuses: subscription_statuses(),
+        })
+    })();
     if request.is_err() {
         calls.end(sender_id, call);
     }
@@ -118,39 +120,28 @@ pub fn begin_generate_image(
     })
 }
 
-/// the arguments of `generateImageTool` in the order JavaScript evaluates
-/// them: the settings path, the op (whose `String()` may throw), the options
-fn generate_request(
+pub fn begin_generate_image(
     host: &mut dyn HwpImageHost,
+    calls: &mut MediaCalls,
     sender_id: f64,
+    sender_destroyed: bool,
     op: Option<&JsonValue>,
-) -> Result<GenerateImageRequest, JsTypeError> {
-    let path = settings_path(host);
-    let prompt = match op.and_then(|o| prop(o, "prompt")) {
-        None | Some(JsonValue::Null) => String::new(),
-        Some(value) => js_string_checked(value)?,
-    };
-    let aspect_ratio = op
-        .and_then(|o| prop(o, "aspectRatio"))
-        .filter(|a| a.truthy())
-        .map(js_string_checked)
-        .transpose()?;
-    let op = GenerateImageOp {
-        prompt,
-        aspect_ratio,
-    };
-    let file = host.file_path_of(sender_id);
-    let temp = host.temp_dir();
-    let roots = document_media_roots(file.as_deref(), Some(&join(&[&temp, "seuoffice-pasted"])));
-    // screen path: the statuses of the process-wide subscription service
-    // decide the route
-    let statuses = host.subscription_statuses();
-    Ok(GenerateImageRequest {
-        settings_path: path,
+) -> Result<GenerateImageStart, JsTypeError> {
+    let host_cell = std::cell::RefCell::new(host);
+    begin_generate_image_with(
+        || host_cell.borrow_mut().user_data_dir(),
+        || {
+            let mut h = host_cell.borrow_mut();
+            let file = h.file_path_of(sender_id);
+            let temp = h.temp_dir();
+            document_media_roots(file.as_deref(), Some(&join(&[&temp, "seuoffice-pasted"])))
+        },
+        || host_cell.borrow_mut().subscription_statuses(),
+        calls,
+        sender_id,
+        sender_destroyed,
         op,
-        media_roots: roots,
-        statuses,
-    })
+    )
 }
 
 /// the `finally` of the generate handler: the engine answered (or was
@@ -188,10 +179,9 @@ pub fn begin_analyze_media(
         Ok(Some(request)) => Ok(AnalyzeMediaStep::Tool { run, request }),
         Ok(None) => {
             calls.end(sender_id, call);
-            Ok(AnalyzeMediaStep::Done(object(vec![(
-                "error",
-                text("no picture was given to look at"),
-            )])))
+            Ok(AnalyzeMediaStep::Done(
+                jobj! { "error" => "no picture was given to look at" },
+            ))
         }
         // the `finally` of `withMediaCallSignal` when its callback throws
         Err(e) => {

@@ -189,11 +189,9 @@ pub fn printable_html(pages: &[PrintPage], picture: &mut dyn FnMut(f64) -> Strin
     lines.join("\n")
 }
 
-/// `PrintJob` without its mode, which these functions do not read.
-#[derive(Debug, Clone)]
-pub struct PrintJob {
-    pub pages: Vec<PrintPage>,
-    pub images: Vec<String>,
+dto! {
+    /// `PrintJob` without its mode, which these functions do not read.
+    #[derive(Debug, Clone)] pub struct PrintJob { pub pages: Vec<PrintPage>, pub images: Vec<String> }
 }
 
 /// The start of `withPrintWindow`: put the job in a folder of its own (the
@@ -245,11 +243,7 @@ fn pdf_options() -> Value {
     for side in ["top", "bottom", "left", "right"] {
         margins.insert(side.to_owned(), Value::from(0));
     }
-    let mut options = Map::new();
-    options.insert("preferCSSPageSize".to_owned(), Value::Bool(true));
-    options.insert("printBackground".to_owned(), Value::Bool(true));
-    options.insert("margins".to_owned(), Value::Object(margins));
-    Value::Object(options)
+    sobj! { "preferCSSPageSize" => true, "printBackground" => true, "margins" => Value::Object(margins) }
 }
 
 /// `printJobToPdf(job)` up to its first await; its [`WindowStep::Done`] holds
@@ -265,12 +259,9 @@ pub fn begin_print_job_to_pdf<W: PrintWindow>(
     }
 }
 
-/// `printJobToPrinter` between its awaits.
-#[derive(Debug)]
-pub struct PrinterJob<W> {
-    win: W,
-    dir: String,
-    loaded: bool,
+dto! {
+    /// `printJobToPrinter` between its awaits.
+    #[derive(Debug)] pub struct PrinterJob<W> { win: W, dir: String, loaded: bool }
 }
 
 /// A step of `printJobToPrinter`; [`WindowStep::Done`] answers when the
@@ -302,11 +293,7 @@ pub fn begin_print_job_to_printer<W: PrintWindow>(
 fn printer_options() -> Value {
     let mut margins = Map::new();
     margins.insert("marginType".to_owned(), Value::from("none"));
-    let mut options = Map::new();
-    options.insert("silent".to_owned(), Value::Bool(false));
-    options.insert("printBackground".to_owned(), Value::Bool(true));
-    options.insert("margins".to_owned(), Value::Object(margins));
-    Value::Object(options)
+    sobj! { "silent" => false, "printBackground" => true, "margins" => Value::Object(margins) }
 }
 
 /// what the `print` callback came to: sent, canceled, or the failure thrown

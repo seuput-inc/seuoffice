@@ -4,10 +4,7 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 
-enum Parent<'a> {
-    Owned(fs::File),
-    Borrowed(&'a fs::File),
-}
+plain_enum! { enum Parent<'a> { Owned(fs::File), Borrowed(&'a fs::File), } }
 
 impl std::ops::Deref for Parent<'_> {
     type Target = fs::File;
@@ -19,16 +16,7 @@ impl std::ops::Deref for Parent<'_> {
     }
 }
 
-pub(super) struct Snapshot<'a> {
-    root: Parent<'a>,
-    root_path: String,
-    data_name: CString,
-    data_path: String,
-    file_name: CString,
-    target_path: String,
-    directory: Option<Metadata>,
-    target: Option<Metadata>,
-}
+dto! { pub(super) struct Snapshot<'a> { root: Parent<'a>, root_path: String, data_name: CString, data_path: String, file_name: CString, target_path: String, directory: Option<Metadata>, target: Option<Metadata> } }
 
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
@@ -163,11 +151,7 @@ impl<'a> Snapshot<'a> {
             .metadata()
             .map_err(|error| node_error(&error, "fstat", &self.data_path))?;
         if held_dir.dev() != stat_dev(&dir_info) || held_dir.ino() != dir_info.st_ino {
-            return Err(NodeError {
-                code: Some("EBUSY"),
-                message: "project data folder changed".into(),
-            }
-            .into());
+            return Err(NodeError::with_code("EBUSY", "project data folder changed").into());
         }
         let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: the descriptor/name are live and fstatat initializes info on success.
@@ -218,11 +202,7 @@ impl<'a> Snapshot<'a> {
             .metadata()
             .map_err(|error| node_error(&error, "fstat", &self.target_path))?;
         if !held.is_file() || held.dev() != stat_dev(&info) || held.ino() != info.st_ino {
-            return Err(NodeError {
-                code: Some("EBUSY"),
-                message: "project data target changed".into(),
-            }
-            .into());
+            return Err(NodeError::with_code("EBUSY", "project data target changed").into());
         }
         Ok((Some(directory), Some(target)))
     }

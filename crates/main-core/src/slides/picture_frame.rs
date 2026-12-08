@@ -18,11 +18,9 @@ const EMU_PER_PT: f64 = 12700.0;
 /// Measured cap: every oversize landscape picture came in exactly 8.5 in wide.
 const OVERSIZE_FIT_WIDTH_EMU: f64 = 612.0 * EMU_PER_PT;
 
-/// `ImageDpi`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ImageDpi {
-    pub x: f64,
-    pub y: f64,
+dto! {
+    /// `ImageDpi`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct ImageDpi { pub x: f64, pub y: f64 }
 }
 
 /// `PictureFrameOptions`

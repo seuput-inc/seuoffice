@@ -29,14 +29,10 @@ pub enum StoreError {
     Other(String),
 }
 
-/// `StoredTranslation`, as the handler reads it: the blocks are the values of
-/// the store's `Map`, in order.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StoredTranslation {
-    pub lang: String,
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub blocks: Vec<Value>,
+dto! {
+    /// `StoredTranslation`, as the handler reads it: the blocks are the values of
+    /// the store's `Map`, in order.
+    #[derive(Debug, Clone, PartialEq)] pub struct StoredTranslation { pub lang: String, pub provider: Option<String>, pub model: Option<String>, pub blocks: Vec<Value> }
 }
 
 /// `EpubStore`: the part of the result store the handlers call.
@@ -105,13 +101,7 @@ const MAX_BLOCKS: usize = 10_000;
 /// `fail(error, message)`: a failure; an empty message is left out, as
 /// `message ? { message } : {}`.
 fn fail(error: &str, message: Option<&str>) -> Value {
-    let mut out = Map::new();
-    out.insert("ok".into(), Value::Bool(false));
-    out.insert("error".into(), Value::from(error));
-    if let Some(message) = message.filter(|message| !message.is_empty()) {
-        out.insert("message".into(), Value::from(message));
-    }
-    Value::Object(out)
+    sobj! { "ok" => false, "error" => error, ?"message" => message.filter(|message| !message.is_empty()) }
 }
 
 /// `{ ok: true }` with more keys after it
@@ -224,18 +214,7 @@ pub fn translation(
             let translation = match stored {
                 None => Value::Null,
                 Some(stored) => {
-                    let mut out = Map::new();
-                    out.insert("lang".into(), Value::String(stored.lang));
-                    out.insert(
-                        "provider".into(),
-                        stored.provider.map_or(Value::Null, Value::String),
-                    );
-                    out.insert(
-                        "model".into(),
-                        stored.model.map_or(Value::Null, Value::String),
-                    );
-                    out.insert("blocks".into(), Value::Array(stored.blocks));
-                    Value::Object(out)
+                    sobj! { "lang" => stored.lang, "provider" => stored.provider.map_or(Value::Null, Value::String), "model" => stored.model.map_or(Value::Null, Value::String), "blocks" => Value::Array(stored.blocks) }
                 }
             };
             ok_with(vec![("translation", translation)])

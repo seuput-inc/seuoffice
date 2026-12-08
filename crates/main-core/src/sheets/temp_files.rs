@@ -30,10 +30,9 @@ fn owned_pasted_file() -> &'static JsRegex {
     )
 }
 
-/// `SessionTemporaryResources`
-pub struct SessionTemporaryResources<'a> {
-    pub snapshot_path: &'a str,
-    pub import_temp_dir: Option<&'a str>,
+dto! {
+    /// `SessionTemporaryResources`
+    pub struct SessionTemporaryResources<'a> { pub snapshot_path: &'a str, pub import_temp_dir: Option<&'a str> }
 }
 
 fn is_direct_owned_child(path: &str, parent: &str, name_pattern: &JsRegex) -> bool {

@@ -29,11 +29,9 @@ const MAX_HEADING_CHARS: usize = 200;
 const MAX_TITLE_CHARS: f64 = 300.0;
 const MAX_PAGE: f64 = 1_000_000.0;
 
-/// `pathApi(platform)`: `win32` or `posix` of `node:path`
-#[derive(Clone, Copy)]
-enum Api {
-    Posix,
-    Win32,
+plain_enum! {
+    /// `pathApi(platform)`: `win32` or `posix` of `node:path`
+    #[derive(Clone, Copy)] enum Api { Posix, Win32, }
 }
 
 impl Api {
@@ -343,10 +341,9 @@ pub fn parse_note_insert_request(raw: Option<&JsonValue>) -> Option<NoteInsertRe
     }
 }
 
-/// `PdfNoteOpenRequest`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoteOpenRequest {
-    pub title: Option<String>,
+dto! {
+    /// `PdfNoteOpenRequest`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct NoteOpenRequest { pub title: Option<String> }
 }
 
 pub fn parse_note_open_request(raw: Option<&JsonValue>) -> NoteOpenRequest {
@@ -397,36 +394,16 @@ fn is_markdown_path(path: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thrown(pub String);
 
-impl From<NodeError> for Thrown {
-    fn from(e: NodeError) -> Self {
-        Thrown(e.message)
-    }
-}
+impl_from_err!(NodeError => Thrown : |e| Thrown(e.message));
 
-/// `NoteLink` of the store, as far as this module reads it
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoteLink {
-    pub note_path: String,
-    pub doc_hash: String,
-}
-
-/// `NoteLinks`: keyed by `noteLinkKey(pdf path)`
-#[derive(Debug, Clone)]
-pub struct NoteLinks {
-    pub links: JsMap<NoteLink>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchedBy {
-    Path,
-    DocHash,
-}
-
-/// `FoundNoteLink`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FoundNoteLink {
-    pub note_path: String,
-    pub matched_by: MatchedBy,
+dto! {
+    /// `NoteLink` of the store, as far as this module reads it
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct NoteLink { pub note_path: String, pub doc_hash: String }
+    /// `NoteLinks`: keyed by `noteLinkKey(pdf path)`
+    #[derive(Debug, Clone)] pub struct NoteLinks { pub links: JsMap<NoteLink> }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum MatchedBy { Path, DocHash, }
+    /// `FoundNoteLink`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct FoundNoteLink { pub note_path: String, pub matched_by: MatchedBy }
 }
 
 /// the store calls this module makes (`ResultStore`)
@@ -471,14 +448,9 @@ pub trait NoteLinkDeps {
     }
 }
 
-/// `PdfNoteResult`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NoteResult {
-    Ok,
-    Refused {
-        reason: &'static str,
-        message: Option<String>,
-    },
+dto! {
+    /// `PdfNoteResult`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub enum NoteResult { Ok, Refused { reason: &'static str, message: Option<String>, }, }
 }
 
 impl NoteResult {
@@ -501,14 +473,9 @@ pub fn note_link_key(pdf_path: &str, platform: Platform) -> String {
     }
 }
 
-pub enum PreparedNote {
-    Ready { path: String, text: Option<String> },
-    Finished(NoteResult),
-}
-
-pub struct PendingNote {
-    busy: std::rc::Rc<RefCell<Vec<f64>>>,
-    owner: f64,
+dto! {
+    pub enum PreparedNote { Ready { path: String, text: Option<String> }, Finished(NoteResult), }
+    pub struct PendingNote { busy: std::rc::Rc<RefCell<Vec<f64>>>, owner: f64 }
 }
 
 impl Drop for PendingNote {
@@ -542,10 +509,7 @@ pub struct NoteLinkService {
     busy: std::rc::Rc<RefCell<Vec<f64>>>,
 }
 
-enum Resolved {
-    Note(String),
-    Result(NoteResult),
-}
+plain_enum! { enum Resolved { Note(String), Result(NoteResult), } }
 
 impl NoteLinkService {
     pub fn new(platform: Platform) -> Self {

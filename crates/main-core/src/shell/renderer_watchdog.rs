@@ -27,52 +27,19 @@ use crate::node_fs::{NodeError, node_error};
 use crate::packages::electron_utils::message_box::{MessageBoxOptions, ParentWindow};
 use crate::shell::renderer_disposal::Failure;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WatchdogDocumentInfo {
-    pub kind: String,
-    pub title: String,
-    pub file_path: Option<String>,
-}
+dto! { #[derive(Debug, Clone, PartialEq)] pub struct WatchdogDocumentInfo { pub kind: String, pub title: String, pub file_path: Option<String> } }
 
 impl WatchdogDocumentInfo {
     fn json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        object.set("kind", JsonValue::String(self.kind.clone()));
-        object.set("title", JsonValue::String(self.title.clone()));
-        if let Some(path) = &self.file_path {
-            object.set("filePath", JsonValue::String(path.clone()));
-        }
-        JsonValue::Object(object)
+        jobj! { "kind" => &self.kind, "title" => &self.title, ?"filePath" => &self.file_path }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WatchdogStringKey {
-    WatchdogTitle,
-    WatchdogBody,
-    WatchdogWait,
-    WatchdogClose,
-    WatchdogIgnore,
-}
+str_enum!(pub enum WatchdogStringKey (as_str) { WatchdogTitle => "watchdogTitle", WatchdogBody => "watchdogBody", WatchdogWait => "watchdogWait", WatchdogClose => "watchdogClose", WatchdogIgnore => "watchdogIgnore" });
 
-impl WatchdogStringKey {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            WatchdogStringKey::WatchdogTitle => "watchdogTitle",
-            WatchdogStringKey::WatchdogBody => "watchdogBody",
-            WatchdogStringKey::WatchdogWait => "watchdogWait",
-            WatchdogStringKey::WatchdogClose => "watchdogClose",
-            WatchdogStringKey::WatchdogIgnore => "watchdogIgnore",
-        }
-    }
-}
-
-/// the `{ title, memory, cpu }` params of `watchdogBody`
-#[derive(Debug, Clone, PartialEq)]
-pub struct BodyParams {
-    pub title: String,
-    pub memory: f64,
-    pub cpu: f64,
+dto! {
+    /// the `{ title, memory, cpu }` params of `watchdogBody`
+    #[derive(Debug, Clone, PartialEq)] pub struct BodyParams { pub title: String, pub memory: f64, pub cpu: f64 }
 }
 
 /// the part of a `WebContents` the watchdog reads
@@ -225,13 +192,9 @@ struct RendererState {
     sampled_at: Option<f64>,
 }
 
-/// a renderer `sample` decided to report
-pub struct Report<C> {
-    wc: C,
-    metric: Value,
-    all: Vec<Value>,
-    memory_mb: f64,
-    cpu: f64,
+dto! {
+    /// a renderer `sample` decided to report
+    pub struct Report<C> { wc: C, metric: Value, all: Vec<Value>, memory_mb: f64, cpu: f64 }
 }
 
 /// the box of a report, and what it was built from
@@ -244,15 +207,9 @@ pub struct WatchdogPrompt {
     state: Rc<RefCell<RendererState>>,
 }
 
-/// `startRendererWatchdog`: its merged options and `states`
-pub struct RendererWatchdog {
-    sample_ms: f64,
-    memory_limit_mb: f64,
-    cpu_limit_percent: f64,
-    hot_samples_before_report: f64,
-    report_cooldown_ms: f64,
-    profile_ms: f64,
-    states: HashMap<i64, Rc<RefCell<RendererState>>>,
+dto! {
+    /// `startRendererWatchdog`: its merged options and `states`
+    pub struct RendererWatchdog { sample_ms: f64, memory_limit_mb: f64, cpu_limit_percent: f64, hot_samples_before_report: f64, report_cooldown_ms: f64, profile_ms: f64, states: HashMap<i64, Rc<RefCell<RendererState>>> }
 }
 
 /// What [`RendererWatchdog::start_report`] answers: the run and its first step.
@@ -407,27 +364,7 @@ impl RendererWatchdog {
         let wc = &report.wc;
         let at = to_iso_string(stamp).ok_or_else(|| "Invalid time value".to_owned())?;
         let mut object = JsObject::new();
-        object.set("at", JsonValue::String(at));
-        object.set("webContentsId", JsonValue::Number(wc.id() as f64));
-        object.set(
-            "pid",
-            report
-                .metric
-                .get("pid")
-                .map_or(JsonValue::Null, json_value_from_serde),
-        );
-        object.set(
-            "document",
-            info.map_or(JsonValue::Null, WatchdogDocumentInfo::json),
-        );
-        object.set("url", JsonValue::String(wc.get_url()));
-        object.set("memoryMB", JsonValue::Number(math_round(report.memory_mb)));
-        object.set("cpuPercent", JsonValue::Number(math_round(report.cpu)));
-        object.set("metric", json_value_from_serde(&report.metric));
-        object.set(
-            "appMetrics",
-            JsonValue::Array(report.all.iter().map(json_value_from_serde).collect()),
-        );
+        jset!(object, "at" => at, "webContentsId" => JsonValue::Number(wc.id() as f64), "pid" => report .metric .get("pid") .map_or(JsonValue::Null, json_value_from_serde), "document" => info.map_or(JsonValue::Null, WatchdogDocumentInfo::json), "url" => JsonValue::String(wc.get_url()), "memoryMB" => JsonValue::Number(math_round(report.memory_mb)), "cpuPercent" => JsonValue::Number(math_round(report.cpu)), "metric" => json_value_from_serde(&report.metric), "appMetrics" => JsonValue::Array(report.all.iter().map(json_value_from_serde).collect()));
         let text = json_stringify_pretty(&JsonValue::Object(object), 2);
         let json_path = format!("{base}.json");
         fs::write(&json_path, text).map_err(|e| node_error(&e, "open", &json_path).message)
@@ -584,14 +521,9 @@ enum Phase {
     Finished,
 }
 
-/// which `await` of `captureCpuProfile` is pending
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProfileAt {
-    Enable,
-    Interval,
-    Start,
-    Sleep,
-    Stop,
+dto! {
+    /// which `await` of `captureCpuProfile` is pending
+    #[derive(Clone, Copy, PartialEq, Eq)] enum ProfileAt { Enable, Interval, Start, Sleep, Stop, }
 }
 
 /// What the caller does next for a report.
@@ -626,15 +558,9 @@ pub enum ReportAnswer {
     Closed(Result<(), Failure>),
 }
 
-/// One `report` of the TypeScript, between its `await`s.
-pub struct ReportRun<C> {
-    wc: C,
-    info: Option<WatchdogDocumentInfo>,
-    dir: String,
-    base: String,
-    memory_mb: f64,
-    cpu: f64,
-    phase: Phase,
+dto! {
+    /// One `report` of the TypeScript, between its `await`s.
+    pub struct ReportRun<C> { wc: C, info: Option<WatchdogDocumentInfo>, dir: String, base: String, memory_mb: f64, cpu: f64, phase: Phase }
 }
 
 impl<C: WatchdogContents + Clone> ReportRun<C> {

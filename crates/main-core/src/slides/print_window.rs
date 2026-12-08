@@ -12,12 +12,9 @@ use crate::packages::electron_utils::print_window::{
     JsError, PrintDialogOutcome, PrintDocumentOptions, PrintStep, begin_print,
 };
 
-/// What `printSlidesHtml` answers: `{ ok, error? }`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SlidesPrintResult {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+dto! {
+    /// What `printSlidesHtml` answers: `{ ok, error? }`.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct SlidesPrintResult { pub ok: bool, #[serde(skip_serializing_if = "Option::is_none")] pub error: Option<String> }
 }
 
 /// `printSlidesHtml(html, win, platform)` up to its first await.

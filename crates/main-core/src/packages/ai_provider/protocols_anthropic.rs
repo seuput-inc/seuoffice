@@ -16,8 +16,8 @@ use jscompat::{JsMap, JsonValue, json_parse, json_stringify, number_to_string};
 use super::fetch::{AiFetch, Init, KeyedFetchBase, keyed_fetch};
 use super::http_error::http_body_detail;
 use super::jsval::{
-    Obj, as_str, coalesce, js_string, js_string_or_empty, length16, number, object, prop, prop2,
-    text, value_key,
+    Obj, as_str, coalesce, js_string, js_string_or_empty, length16, number, prop, prop2, text,
+    value_key,
 };
 use super::protocols_shared::{
     CappedReadOptions, SseDataEvents, StreamCallbacks, endpoint_url, json_body_instead_of_sse,
@@ -134,10 +134,7 @@ fn anthropic_messages(messages: &JsonValue) -> Result<Vec<JsonValue>, JsError> {
             }
             let mut content = Vec::new();
             if truthy(prop(m, "text")) {
-                content.push(object(vec![
-                    ("type", text("text")),
-                    ("text", prop(m, "text").cloned().unwrap_or(JsonValue::Null)),
-                ]));
+                content.push(jobj! { "type" => "text", "text" => prop(m, "text").cloned().unwrap_or(JsonValue::Null) });
             }
             for img in array_to_map(
                 images,
@@ -147,24 +144,15 @@ fn anthropic_messages(messages: &JsonValue) -> Result<Vec<JsonValue>, JsError> {
                 source.set("type", text("base64"));
                 set_some(&mut source, "media_type", read(img, "mime")?);
                 set_some(&mut source, "data", read(img, "base64")?);
-                content.push(object(vec![
-                    ("type", text("image")),
-                    ("source", JsonValue::Object(source)),
-                ]));
+                content.push(jobj! { "type" => "image", "source" => JsonValue::Object(source) });
             }
-            out.push(object(vec![
-                ("role", text("user")),
-                ("content", JsonValue::Array(content)),
-            ]));
+            out.push(jobj! { "role" => "user", "content" => JsonValue::Array(content) });
             continue;
         }
         if as_str(role) == Some("assistant") {
             let mut content = Vec::new();
             if truthy(prop(m, "text")) {
-                content.push(object(vec![
-                    ("type", text("text")),
-                    ("text", prop(m, "text").cloned().unwrap_or(JsonValue::Null)),
-                ]));
+                content.push(jobj! { "type" => "text", "text" => prop(m, "text").cloned().unwrap_or(JsonValue::Null) });
             }
             for call in items_or_empty(prop(m, "toolCalls"))? {
                 let mut block = Obj::new();
@@ -177,15 +165,9 @@ fn anthropic_messages(messages: &JsonValue) -> Result<Vec<JsonValue>, JsError> {
             // Anthropic rejects empty content arrays; a prior empty terminal turn
             // (tool work with no prose) would otherwise poison every follow-up.
             if content.is_empty() {
-                content.push(object(vec![
-                    ("type", text("text")),
-                    ("text", text("(no content)")),
-                ]));
+                content.push(jobj! { "type" => "text", "text" => "(no content)" });
             }
-            out.push(object(vec![
-                ("role", text("assistant")),
-                ("content", JsonValue::Array(content)),
-            ]));
+            out.push(jobj! { "role" => "assistant", "content" => JsonValue::Array(content) });
             continue;
         }
         // tool results travel back as a user message of tool_result blocks
@@ -200,10 +182,7 @@ fn anthropic_messages(messages: &JsonValue) -> Result<Vec<JsonValue>, JsError> {
             }
             content.push(JsonValue::Object(block));
         }
-        out.push(object(vec![
-            ("role", text("user")),
-            ("content", JsonValue::Array(content)),
-        ]));
+        out.push(jobj! { "role" => "user", "content" => JsonValue::Array(content) });
     }
     Ok(out)
 }
@@ -211,12 +190,7 @@ fn anthropic_messages(messages: &JsonValue) -> Result<Vec<JsonValue>, JsError> {
 /// An `AgentToolCall`: `{ id, name, input, inputError?, truncated? }`.
 fn tool_call(id: JsonValue, name: JsonValue, input: JsonValue, input_error: Option<String>) -> Obj {
     let mut call = Obj::new();
-    call.set("id", id);
-    call.set("name", name);
-    call.set("input", input);
-    if let Some(error) = input_error {
-        call.set("inputError", text(error));
-    }
+    jset!(call, "id" => id, "name" => name, "input" => input, ?"inputError" => input_error);
     call
 }
 
@@ -307,12 +281,7 @@ fn merge_anthropic_usage(target: &mut Obj, usage: Option<&JsonValue>) {
         Some(fresh) => Some(fresh + cached),
     };
     let output = usage_count(prop(usage, "output_tokens"));
-    if let Some(input) = input {
-        target.set("inputTokens", number(input));
-    }
-    if let Some(output) = output {
-        target.set("outputTokens", number(output));
-    }
+    jset!(*target, ?"inputTokens" => input, ?"outputTokens" => output);
 }
 
 /// `tools` as a list: `tools.length > 0` and `tools.map`.
@@ -372,12 +341,7 @@ fn map_key(index: &JsonValue, identity: &mut u64) -> String {
     }
 }
 
-#[derive(Clone)]
-struct PendingTool {
-    id: JsonValue,
-    name: JsonValue,
-    json: String,
-}
+dto! { #[derive(Clone)] struct PendingTool { id: JsonValue, name: JsonValue, json: String } }
 
 /// `new Error(message, { cause })` of a failed fetch: the message and the
 /// cause the failure names, which is where Node keeps the real reason.
@@ -443,9 +407,7 @@ async fn anthropic_turn(
         ));
         let mut body = Obj::new();
         set_some(&mut body, "model", prop(config, "model"));
-        body.set("max_tokens", number(max_tokens));
-        body.set("system", text(system));
-        body.set("messages", JsonValue::Array(anthropic_messages(messages)?));
+        jset!(body, "max_tokens" => max_tokens, "system" => text(system), "messages" => JsonValue::Array(anthropic_messages(messages)?));
         if !tool_list.is_empty() {
             let mut declared = Vec::new();
             for t in tool_list {
@@ -687,15 +649,7 @@ pub async fn chat_anthropic(
     headers.extend(opencode_session_headers(rt, Some(base_url), None));
     let mut body = Obj::new();
     set_some(&mut body, "model", prop(config, "model"));
-    body.set("max_tokens", number(8192.0));
-    body.set("system", text(system));
-    body.set(
-        "messages",
-        JsonValue::Array(vec![object(vec![
-            ("role", text("user")),
-            ("content", text(user)),
-        ])]),
-    );
+    jset!(body, "max_tokens" => 8192.0, "system" => text(system), "messages" => JsonValue::Array(vec![jobj! { "role" => "user", "content" => text(user) }]));
     if let Some(extras) = body_extras {
         for (key, value) in extras.entries() {
             body.set(key, value.clone());

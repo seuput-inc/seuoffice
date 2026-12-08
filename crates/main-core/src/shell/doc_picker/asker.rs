@@ -35,11 +35,9 @@ impl DocAsker {
     }
 }
 
-/// A tab or detached window hosting a webContents: its id and saved path
-#[derive(Debug, Clone, PartialEq)]
-pub struct HostedDocument {
-    pub id: String,
-    pub file_path: Option<String>,
+dto! {
+    /// A tab or detached window hosting a webContents: its id and saved path
+    #[derive(Debug, Clone, PartialEq)] pub struct HostedDocument { pub id: String, pub file_path: Option<String> }
 }
 
 /// `DocAskerSources`

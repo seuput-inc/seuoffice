@@ -20,11 +20,7 @@ pub type CrashEntry = JsObject<JsonValue>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidTimeValue;
 
-impl std::fmt::Display for InvalidTimeValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Invalid time value")
-    }
-}
+impl_display!(InvalidTimeValue : |s, f| f.write_str("Invalid time value"));
 
 // short identifier-like words only: anything else (a message, a path) is dropped
 fn safe_word(value: Option<&JsonValue>) -> Option<&str> {
@@ -62,12 +58,7 @@ pub fn crash_line(entry: &CrashEntry, now_ms: f64) -> Result<String, InvalidTime
     let mut line: JsObject<JsonValue> = JsObject::new();
     line.set("at", JsonValue::String(at));
     // `kind: entry.kind`: undefined leaves no key in the written line
-    if let Some(kind) = entry.get("kind") {
-        line.set("kind", kind.clone());
-    }
-    if let Some(word) = safe_word(entry.get("reason")) {
-        line.set("reason", JsonValue::String(word.to_owned()));
-    }
+    jset!(line, ?"kind" => entry.get("kind"), ?"reason" => safe_word(entry.get("reason")));
     if let Some(JsonValue::Number(code)) = entry.get("exitCode")
         && is_integer(*code)
     {
@@ -89,15 +80,10 @@ pub fn crash_line(entry: &CrashEntry, now_ms: f64) -> Result<String, InvalidTime
     Ok(format!("{}\n", json_stringify(&JsonValue::Object(line))))
 }
 
-/// What `errorReason` is given: an `Error` with the `name` and `code` it
-/// holds (`None` is `undefined`), or another value, by its `typeof`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Thrown {
-    Error {
-        name: Option<JsonValue>,
-        code: Option<JsonValue>,
-    },
-    Other(&'static str),
+dto! {
+    /// What `errorReason` is given: an `Error` with the `name` and `code` it
+    /// holds (`None` is `undefined`), or another value, by its `typeof`.
+    #[derive(Debug, Clone, PartialEq)] pub enum Thrown { Error { name: Option<JsonValue>, code: Option<JsonValue>, }, Other(&'static str), }
 }
 
 /// the error's class name and code (`TypeError`, `Error:ENOENT`), never its message

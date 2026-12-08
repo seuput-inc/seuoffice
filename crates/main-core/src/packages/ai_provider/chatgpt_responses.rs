@@ -25,7 +25,7 @@ use super::claude_code_cli::{
     parse_claude_code_turn,
 };
 use super::fetch::{AiFetch, Init, keyed_fetch};
-use super::jsval::{Obj, as_str, number, object, prop, slice_to, str_trim, text};
+use super::jsval::{Obj, as_str, prop, slice_to, str_trim, text};
 use super::protocols_shared::{SseDataEvents, StreamCallbacks, is_plain_object, usage_count};
 use super::run_error::ai_run_error;
 use super::subscription_models::{
@@ -76,24 +76,20 @@ impl ChatGptBridgeDeps {
     }
 }
 
-/// `ResponsesInputPart`
-#[derive(Debug, Clone, PartialEq)]
-pub enum ResponsesInputPart {
-    InputText(String),
-    InputImage(String),
+dto! {
+    /// `ResponsesInputPart`
+    #[derive(Debug, Clone, PartialEq)] pub enum ResponsesInputPart { InputText(String), InputImage(String), }
 }
 
 impl ResponsesInputPart {
     pub fn to_json(&self) -> JsonValue {
         match self {
-            ResponsesInputPart::InputText(t) => object(vec![
-                ("type", text("input_text")),
-                ("text", text(t.clone())),
-            ]),
-            ResponsesInputPart::InputImage(url) => object(vec![
-                ("type", text("input_image")),
-                ("image_url", text(url.clone())),
-            ]),
+            ResponsesInputPart::InputText(t) => {
+                jobj! { "type" => "input_text", "text" => text(t.clone()) }
+            }
+            ResponsesInputPart::InputImage(url) => {
+                jobj! { "type" => "input_image", "image_url" => text(url.clone()) }
+            }
         }
     }
 }
@@ -131,21 +127,9 @@ pub fn chatgpt_input_parts(
 
 /// `chatGptRequestBody(model, parts)`
 pub fn chatgpt_request_body(model: &str, parts: &[ResponsesInputPart]) -> String {
-    json_stringify(&object(vec![
-        ("model", text(model)),
-        (
-            "input",
-            JsonValue::Array(vec![object(vec![
-                ("role", text("user")),
-                (
-                    "content",
-                    JsonValue::Array(parts.iter().map(ResponsesInputPart::to_json).collect()),
-                ),
-            ])]),
-        ),
-        ("store", JsonValue::Bool(false)),
-        ("stream", JsonValue::Bool(true)),
-    ]))
+    json_stringify(
+        &jobj! { "model" => text(model), "input" => JsonValue::Array(vec![jobj! { "role" => "user", "content" => JsonValue::Array(parts.iter().map(ResponsesInputPart::to_json).collect()) }]), "store" => false, "stream" => true },
+    )
 }
 
 /// `errorFields(body)`: `(code, message, param)`, each cut at 500 units
@@ -261,10 +245,9 @@ async fn model_for(
     }
 }
 
-/// `TurnOutcome`
-struct TurnOutcome {
-    raw: String,
-    stop_reason: &'static str,
+dto! {
+    /// `TurnOutcome`
+    struct TurnOutcome { raw: String, stop_reason: &'static str }
 }
 
 /// `readTurn(response, onText, cb)`: read one response stream to its end: the
@@ -304,13 +287,7 @@ async fn read_turn(
             if let Some(usage) = usage
                 && let Some(on_usage) = &cb.on_usage
             {
-                let mut fields = Obj::new();
-                if let Some(input_tokens) = usage_count(prop(usage, "input_tokens")) {
-                    fields.set("inputTokens", number(input_tokens));
-                }
-                if let Some(output_tokens) = usage_count(prop(usage, "output_tokens")) {
-                    fields.set("outputTokens", number(output_tokens));
-                }
+                let fields = jobj! { #obj ?"inputTokens" => usage_count(prop(usage, "input_tokens")), ?"outputTokens" => usage_count(prop(usage, "output_tokens")) };
                 on_usage(JsonValue::Object(fields));
             }
             if kind == "response.incomplete" {
@@ -334,7 +311,7 @@ async fn read_turn(
                     Some(e) if is_plain_object(Some(e)) => e.clone(),
                     _ => data.clone(),
                 };
-                Some(object(vec![("error", inner)]))
+                Some(jobj! { "error" => inner })
             } else {
                 prop(&data, "response").cloned()
             };
@@ -578,7 +555,7 @@ pub fn chatgpt_models_of(body: &JsonValue) -> Vec<JsonValue> {
             Some(name) if !name.is_empty() => name,
             _ => id,
         };
-        models.push(object(vec![("id", text(id)), ("label", text(label))]));
+        models.push(jobj! { "id" => text(id), "label" => text(label) });
     }
     models
 }

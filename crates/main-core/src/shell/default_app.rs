@@ -31,73 +31,33 @@ pub struct OfficeType {
 }
 
 /// `OFFICE_TYPES`
-pub const OFFICE_TYPES: [OfficeType; 7] = [
-    OfficeType {
-        ext: "docx",
-        uti: "org.openxmlformats.wordprocessingml.document",
-        mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        prog_id: "seuoffice.WordDocument",
-    },
-    OfficeType {
-        ext: "xlsx",
-        uti: "org.openxmlformats.spreadsheetml.sheet",
-        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        prog_id: "seuoffice.ExcelWorkbook",
-    },
-    OfficeType {
-        ext: "xlsm",
-        uti: "org.openxmlformats.spreadsheetml.sheet.macroenabled",
-        mime: "application/vnd.ms-excel.sheet.macroEnabled.12",
-        prog_id: "seuoffice.ExcelMacroEnabledWorkbook",
-    },
-    OfficeType {
-        ext: "xls",
-        uti: "com.microsoft.excel.xls",
-        mime: "application/vnd.ms-excel",
-        prog_id: "seuoffice.Excel972003Workbook",
-    },
-    OfficeType {
-        ext: "pptx",
-        uti: "org.openxmlformats.presentationml.presentation",
-        mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        prog_id: "seuoffice.PowerPointPresentation",
-    },
-    OfficeType {
-        ext: "drawio",
-        uti: "com.jgraph.drawio",
-        mime: "application/vnd.jgraph.mxfile",
-        prog_id: "seuoffice.Diagram",
-    },
-    OfficeType {
-        ext: "dio",
-        uti: "com.jgraph.drawio",
-        mime: "application/vnd.jgraph.mxfile",
-        prog_id: "seuoffice.Diagram",
-    },
-];
+pub const OFFICE_TYPES: [OfficeType; 7] = {
+    macro_rules! rows {
+        ($($ext:literal, $uti:literal, $mime:literal, $prog_id:literal;)*) => {
+            [$(OfficeType { ext: $ext, uti: $uti, mime: $mime, prog_id: $prog_id }),*]
+        };
+    }
+    rows! {
+        "docx", "org.openxmlformats.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "seuoffice.WordDocument";
+        "xlsx", "org.openxmlformats.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "seuoffice.ExcelWorkbook";
+        "xlsm", "org.openxmlformats.spreadsheetml.sheet.macroenabled", "application/vnd.ms-excel.sheet.macroEnabled.12", "seuoffice.ExcelMacroEnabledWorkbook";
+        "xls", "com.microsoft.excel.xls", "application/vnd.ms-excel", "seuoffice.Excel972003Workbook";
+        "pptx", "org.openxmlformats.presentationml.presentation", "application/vnd.openxmlformats-officedocument.presentationml.presentation", "seuoffice.PowerPointPresentation";
+        "drawio", "com.jgraph.drawio", "application/vnd.jgraph.mxfile", "seuoffice.Diagram";
+        "dio", "com.jgraph.drawio", "application/vnd.jgraph.mxfile", "seuoffice.Diagram";
+    }
+};
 
 const LINUX_DESKTOP_ID: &str = "seuoffice.desktop";
 const WINDOWS_DEFAULT_APPS_URL: &str = "ms-settings:defaultapps";
 
-/// `DefaultAppStatus['state']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DefaultAppState {
-    Unsupported,
-    Unknown,
-    Default,
-    Other,
-}
-
-/// `DefaultAppStatus`. `others` holds strings; a macOS reply of an odd shape
-/// (see [`parse_mac_status`]) can put another JSON value there, and
-/// `undefined` is written `null` as `JSON.stringify` writes it in an array.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DefaultAppStatus {
-    pub state: DefaultAppState,
-    pub others: Vec<JsonValue>,
-    #[serde(rename = "manualOnly")]
-    pub manual_only: bool,
+dto! {
+    /// `DefaultAppStatus['state']`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum DefaultAppState { Unsupported, Unknown, Default, Other, }
+    /// `DefaultAppStatus`. `others` holds strings; a macOS reply of an odd shape
+    /// (see [`parse_mac_status`]) can put another JSON value there, and
+    /// `undefined` is written `null` as `JSON.stringify` writes it in an array.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct DefaultAppStatus { pub state: DefaultAppState, pub others: Vec<JsonValue>, #[serde(rename = "manualOnly")] pub manual_only: bool }
 }
 
 /// the `UNSUPPORTED` status
@@ -141,12 +101,10 @@ pub fn read_file_utf8(path: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// What `execFile` rejects with: the `code` a string error carries
-/// (`ENOENT`) and its message.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExecError {
-    pub code: Option<String>,
-    pub message: String,
+dto! {
+    /// What `execFile` rejects with: the `code` a string error carries
+    /// (`ENOENT`) and its message.
+    #[derive(Debug, Clone, PartialEq)] pub struct ExecError { pub code: Option<String>, pub message: String }
 }
 
 const EXEC_TIMEOUT: Duration = Duration::from_millis(15_000);
@@ -444,11 +402,9 @@ fn linux_desktop_name(
     replace_first(js_regex!(r"\.desktop$"), 0, id, "")
 }
 
-/// the object `createDefaultAppService(deps)` returns
-pub struct DefaultAppService<H: DefaultAppHost> {
-    deps: DefaultAppDeps,
-    host: H,
-    mac_bundle: Option<String>,
+dto! {
+    /// the object `createDefaultAppService(deps)` returns
+    pub struct DefaultAppService<H: DefaultAppHost> { deps: DefaultAppDeps, host: H, mac_bundle: Option<String> }
 }
 
 /// `createDefaultAppService(deps)`

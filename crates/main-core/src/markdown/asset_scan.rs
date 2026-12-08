@@ -5,7 +5,9 @@
 //! The TypeScript walks UTF-16 code units (`markdown[index]`, `indexOf`,
 //! `slice`), so every position here is an index into the text's units.
 
-use jscompat::{Radix, inherited_string, is_js_space, js_regex, parse_int, try_js_regex};
+use jscompat::{
+    Radix, RegexLimit, inherited_string, is_js_space, js_regex, parse_int, try_js_regex,
+};
 
 use super::fs_util::plain_error;
 use crate::node_fs::NodeError;
@@ -22,26 +24,12 @@ pub enum HtmlQuote {
     Single,
 }
 
-/// `DestinationRange`
-#[derive(Debug, Clone, PartialEq)]
-pub struct DestinationRange {
-    pub start: usize,
-    pub end: usize,
-    pub source: String,
-    pub html_quote: HtmlQuote,
-}
-
-/// `ImageSourceScan`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImageSourceScan {
-    pub ranges: Vec<DestinationRange>,
-    pub ambiguous_html: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TextRange {
-    start: usize,
-    end: usize,
+dto! {
+    /// `DestinationRange`
+    #[derive(Debug, Clone, PartialEq)] pub struct DestinationRange { pub start: usize, pub end: usize, pub source: String, pub html_quote: HtmlQuote }
+    /// `ImageSourceScan`
+    #[derive(Debug, Clone, PartialEq)] pub struct ImageSourceScan { pub ranges: Vec<DestinationRange>, pub ambiguous_html: bool }
+    #[derive(Debug, Clone, Copy)] struct TextRange { start: usize, end: usize }
 }
 
 const fn u(c: char) -> u16 {
@@ -98,7 +86,7 @@ fn limit_error() -> NodeError {
 }
 
 /// `imageDestinationRanges(markdown)`
-fn image_destination_ranges(markdown: &[u16]) -> Result<Vec<DestinationRange>, NodeError> {
+fn image_destination_ranges(markdown: &[u16]) -> Result<Vec<DestinationRange>, RegexLimit> {
     let title_re =
         try_js_regex!(r#"\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))\s*$"#);
     let unescape_re = js_regex!(r"\\([\\()[\]<> ])", "g");
@@ -199,7 +187,7 @@ fn image_destination_ranges(markdown: &[u16]) -> Result<Vec<DestinationRange>, N
             }
         } else {
             let raw = string_of(&markdown[start..end]);
-            let title = title_re.try_exec(&raw).map_err(|_| limit_error())?;
+            let title = title_re.try_exec(&raw)?;
             if let Some(title) = title {
                 // `title.index` counts UTF-16 units
                 end = start + raw[..title.start()].encode_utf16().count();
@@ -286,11 +274,7 @@ fn decode_html_image_source(value: &str) -> (String, bool) {
     (source, ambiguous)
 }
 
-struct ParsedTag {
-    next_index: usize,
-    range: Option<DestinationRange>,
-    ambiguous: bool,
-}
+dto! { struct ParsedTag { next_index: usize, range: Option<DestinationRange>, ambiguous: bool } }
 
 /// `parseHtmlImageTag(text, tagStart)`
 fn parse_html_image_tag(text: &[u16], tag_start: usize) -> ParsedTag {
@@ -640,12 +624,20 @@ fn html_image_source_ranges(
     (ranges, ambiguous_html)
 }
 
-/// `scanImageSources(markdown)`
-pub fn scan_image_sources(markdown: &str) -> Result<ImageSourceScan, NodeError> {
-    let units: Vec<u16> = markdown.encode_utf16().collect();
-    let code_ranges = markdown_code_ranges(&units);
-    let (html_ranges, mut ambiguous_html) = html_image_source_ranges(&units, &code_ranges);
-    let markdown_ranges: Vec<DestinationRange> = image_destination_ranges(&units)?
+/// Scan HTML `<img>` sources without Markdown code-block filtering.
+pub(crate) fn html_image_source_ranges_only(units: &[u16]) -> ImageSourceScan {
+    let (ranges, ambiguous_html) = html_image_source_ranges(units, &[]);
+    ImageSourceScan {
+        ranges,
+        ambiguous_html,
+    }
+}
+
+/// Core UTF-16 image-source scanner shared by `markdown` and `html` asset lifecycles.
+pub(crate) fn scan_image_sources_units(units: &[u16]) -> Result<ImageSourceScan, RegexLimit> {
+    let code_ranges = markdown_code_ranges(units);
+    let (html_ranges, mut ambiguous_html) = html_image_source_ranges(units, &code_ranges);
+    let markdown_ranges: Vec<DestinationRange> = image_destination_ranges(units)?
         .into_iter()
         .filter(|range| position_in_ranges(&code_ranges, range.start).is_none())
         .collect();
@@ -668,6 +660,12 @@ pub fn scan_image_sources(markdown: &str) -> Result<ImageSourceScan, NodeError> 
     })
 }
 
+/// `scanImageSources(markdown)`
+pub fn scan_image_sources(markdown: &str) -> Result<ImageSourceScan, NodeError> {
+    let units: Vec<u16> = markdown.encode_utf16().collect();
+    scan_image_sources_units(&units).map_err(|_| limit_error())
+}
+
 /// `extractMarkdownImageSources(markdown)`
 pub fn extract_markdown_image_sources(markdown: &str) -> Result<Vec<String>, NodeError> {
     Ok(scan_image_sources(markdown)?
@@ -678,7 +676,7 @@ pub fn extract_markdown_image_sources(markdown: &str) -> Result<Vec<String>, Nod
 }
 
 /// `encodeHtmlAttributeReplacement(value, quote)`
-fn encode_html_attribute_replacement(value: &str, quote: HtmlQuote) -> String {
+pub(crate) fn encode_html_attribute_replacement(value: &str, quote: HtmlQuote) -> String {
     let mut encoded = String::new();
     for character in value.chars() {
         if character == '&' {

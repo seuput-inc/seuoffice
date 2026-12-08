@@ -7,18 +7,10 @@ use super::{
     RecoveryCopyInfo, RecoveryIdentity, RecoveryPinnedRead, RecoveryPinnedSnapshot, pair_queue,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CapturedPairKind {
-    Published,
-    LegacyObserved,
-}
-
-/// This is data evidence, not permission to perform a document or filesystem effect.
-#[derive(Clone)]
-pub struct CapturedPair {
-    kind: CapturedPairKind,
-    snapshot: Arc<RecoveryPinnedSnapshot>,
-    queue: Arc<pair_queue::RecoveryPairQueue>,
+dto! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CapturedPairKind { Published, LegacyObserved, }
+    /// This is data evidence, not permission to perform a document or filesystem effect.
+    #[derive(Clone)] pub struct CapturedPair { kind: CapturedPairKind, snapshot: Arc<RecoveryPinnedSnapshot>, queue: Arc<pair_queue::RecoveryPairQueue> }
 }
 
 impl CapturedPair {

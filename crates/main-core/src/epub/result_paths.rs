@@ -18,31 +18,13 @@ pub struct ResultPathContext<'a> {
     pub case_insensitive: Option<bool>,
 }
 
+str_enum!(
 /// `EpubResultPathRefusal`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResultPathRefusal {
-    Invalid,
-    NotEpub,
-    Source,
-    OpenInTab,
-}
+    pub enum ResultPathRefusal (as_str) { Invalid => "invalid", NotEpub => "not-epub", Source => "source", OpenInTab => "open-in-tab" });
 
-impl ResultPathRefusal {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ResultPathRefusal::Invalid => "invalid",
-            ResultPathRefusal::NotEpub => "not-epub",
-            ResultPathRefusal::Source => "source",
-            ResultPathRefusal::OpenInTab => "open-in-tab",
-        }
-    }
-}
-
-/// `EpubResultPathCheck`: `{ ok: true }` or `{ ok: false, reason }`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResultPathCheck {
-    Ok,
-    Refused(ResultPathRefusal),
+plain_enum! {
+    /// `EpubResultPathCheck`: `{ ok: true }` or `{ ok: false, reason }`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ResultPathCheck { Ok, Refused(ResultPathRefusal), }
 }
 
 impl ResultPathCheck {

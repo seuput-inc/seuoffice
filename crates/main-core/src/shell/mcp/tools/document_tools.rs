@@ -35,31 +35,10 @@ use crate::shell::mcp::headless_cli::{
 };
 use crate::shell::mcp::mcp_server::{HostCall, McpToolDefinition, ToolStep};
 
+str_enum!(
 /// `McpEditorCommandName`: editor commands the docs renderer bridge
 /// understands (see docs shared/ipc.ts)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpEditorCommandName {
-    InsertContent,
-    ReplaceBlocks,
-    ApplyOps,
-    InsertPicture,
-    ReadDocument,
-    SaveDocument,
-}
-
-impl McpEditorCommandName {
-    /// the TypeScript's string
-    pub fn as_str(self) -> &'static str {
-        match self {
-            McpEditorCommandName::InsertContent => "insert_content",
-            McpEditorCommandName::ReplaceBlocks => "replace_blocks",
-            McpEditorCommandName::ApplyOps => "apply_ops",
-            McpEditorCommandName::InsertPicture => "insert_picture",
-            McpEditorCommandName::ReadDocument => "read_document",
-            McpEditorCommandName::SaveDocument => "save_document",
-        }
-    }
-}
+    pub enum McpEditorCommandName (as_str) { InsertContent => "insert_content", ReplaceBlocks => "replace_blocks", ApplyOps => "apply_ops", InsertPicture => "insert_picture", ReadDocument => "read_document", SaveDocument => "save_document" });
 
 /// `DocsControl`: visible-editor control. Opens a docs tab and pushes editor
 /// commands into it, so an external agent builds and edits a document the user
@@ -73,11 +52,7 @@ impl McpEditorCommandName {
 /// `DocsControl.openBlankTab()`: open a fresh blank docs tab; answered with
 /// its webContents id as a number.
 pub fn docs_open_blank_call() -> HostCall {
-    HostCall {
-        control: "DocsControl",
-        method: "openBlankTab",
-        args: Vec::new(),
-    }
+    HostCall::new("DocsControl", "openBlankTab", Vec::new())
 }
 
 /// `DocsControl.runCommand(wcId, command, payload)`: run one editor command in
@@ -162,13 +137,9 @@ pub fn unique_path_in(dir: &str, file_name: &str) -> String {
     candidate
 }
 
-/// `opts` of `resolveOutputPath`
-pub struct OutputPathOptions<'a> {
-    pub default_save_dir: &'a dyn Fn() -> String,
-    pub ext: &'a str,
-    pub title: &'a str,
-    pub requested_path: Option<&'a str>,
-    pub overwrite: bool,
+dto! {
+    /// `opts` of `resolveOutputPath`
+    pub struct OutputPathOptions<'a> { pub default_save_dir: &'a dyn Fn() -> String, pub ext: &'a str, pub title: &'a str, pub requested_path: Option<&'a str>, pub overwrite: bool }
 }
 
 /// `resolveOutputPath(opts)`: the shared output-path policy for every
@@ -266,31 +237,13 @@ fn create_headless_docx_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinition
             "the seuoffice CLI use. Returns the absolute path of the written file."
         )
         .to_owned(),
-        input_schema: Some(z::shape(vec![
-            ("title", z::string().describe("document title, used as the file name")),
-            (
-                "content",
-                z::string().describe("Markdown source (default) or a restricted-HTML fragment"),
-            ),
-            (
-                "format",
-                z::enum_(&["markdown", "html"])
+        input_schema: Some(zshape! { "title" => z::string().describe("document title, used as the file name"), "content" => z::string().describe("Markdown source (default) or a restricted-HTML fragment"), "format" => z::enum_(&["markdown", "html"])
                     .optional()
-                    .describe("content format; default markdown"),
-            ),
-            (
-                "path",
-                z::string()
+                    .describe("content format; default markdown"), "path" => z::string()
                     .optional()
-                    .describe("absolute output path; default is a new file in the default save folder"),
-            ),
-            (
-                "overwrite",
-                z::boolean()
+                    .describe("absolute output path; default is a new file in the default save folder"), "overwrite" => z::boolean()
                     .optional()
-                    .describe("allow replacing an existing file at `path`; default false"),
-            ),
-        ])),
+                    .describe("allow replacing an existing file at `path`; default false") }),
         handler: sync_handler(move |args: JsonValue| {
             let title = string_or_empty(&args, "title")?;
             let title = trim(&title);
@@ -341,35 +294,14 @@ fn create_fill_template_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinition
             "went unused."
         )
         .to_owned(),
-        input_schema: Some(z::shape(vec![
-            (
-                "template",
-                z::string().describe("absolute path to the .docx, .pptx or .xlsx template"),
-            ),
-            (
-                "data",
-                z::record(z::string(), z::unknown())
-                    .describe("the values: an object whose keys are the {{key}} names"),
-            ),
-            (
-                "path",
-                z::string().optional().describe(
+        input_schema: Some(zshape! { "template" => z::string().describe("absolute path to the .docx, .pptx or .xlsx template"), "data" => z::record(z::string(), z::unknown())
+                    .describe("the values: an object whose keys are the {{key}} names"), "path" => z::string().optional().describe(
                     "absolute output path; default is a new file named after the template in the default save folder",
-                ),
-            ),
-            (
-                "overwrite",
-                z::boolean()
+                ), "overwrite" => z::boolean()
                     .optional()
-                    .describe("allow replacing an existing file at `path`; default false"),
-            ),
-            (
-                "strict",
-                z::boolean()
+                    .describe("allow replacing an existing file at `path`; default false"), "strict" => z::boolean()
                     .optional()
-                    .describe("fail instead of writing when a placeholder has no value; default false"),
-            ),
-        ])),
+                    .describe("fail instead of writing when a placeholder has no value; default false") }),
         handler: sync_handler(move |args: JsonValue| {
             let template_path = string_or_empty(&args, "template")?;
             if !is_absolute(&template_path) {
@@ -427,39 +359,17 @@ fn create_convert_document_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinit
             "Returns the absolute path of the written file and which engine ran."
         )
         .to_owned(),
-        input_schema: Some(z::shape(vec![
-            ("path", z::string().describe("absolute path to the source document")),
-            (
-                "to",
-                z::string().describe(
+        input_schema: Some(zshape! { "path" => z::string().describe("absolute path to the source document"), "to" => z::string().describe(
                     "target format extension, e.g. \"docx\", \"pptx\", \"xlsx\", \"md\", \"html\", \"csv\", \"odt\", \"hwpx\" or \"pdf\"",
-                ),
-            ),
-            (
-                "out",
-                z::string().optional().describe(
+                ), "out" => z::string().optional().describe(
                     "absolute output path; default is a new file named after the source in the default save folder",
-                ),
-            ),
-            (
-                "overwrite",
-                z::boolean()
+                ), "overwrite" => z::boolean()
                     .optional()
-                    .describe("allow replacing an existing file; default false"),
-            ),
-            (
-                "password",
-                z::string()
+                    .describe("allow replacing an existing file; default false"), "password" => z::string()
                     .optional()
-                    .describe("password when the source is an encrypted PDF"),
-            ),
-            (
-                "sheet",
-                z::string()
+                    .describe("password when the source is an encrypted PDF"), "sheet" => z::string()
                     .optional()
-                    .describe("xlsx → csv: the worksheet to export (default: the active one)"),
-            ),
-        ])),
+                    .describe("xlsx → csv: the worksheet to export (default: the active one)") }),
         handler: sync_handler(move |args: JsonValue| {
             let source_path = string_or_empty(&args, "path")?;
             if !is_absolute(&source_path) {
@@ -521,10 +431,7 @@ fn create_check_document_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinitio
             "location; an issue-free document says so explicitly."
         )
         .to_owned(),
-        input_schema: Some(z::shape(vec![(
-            "path",
-            z::string().describe("absolute path to a .docx or .odt file"),
-        )])),
+        input_schema: Some(zshape! { "path" => z::string().describe("absolute path to a .docx or .odt file") }),
         handler: sync_handler(move |args: JsonValue| {
             let file_path = string_or_empty(&args, "path")?;
             if !is_absolute(&file_path) {
@@ -556,10 +463,7 @@ fn read_docx_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinition<'h> {
         description:
             "Read a Word .docx or OpenDocument .odt file and return its visible text (one paragraph per line)."
                 .to_owned(),
-        input_schema: Some(z::shape(vec![(
-            "path",
-            z::string().describe("absolute path to a .docx or .odt file"),
-        )])),
+        input_schema: Some(zshape! { "path" => z::string().describe("absolute path to a .docx or .odt file") }),
         handler: sync_handler(move |args: JsonValue| {
             let file_path = string_or_empty(&args, "path")?;
             if !is_absolute(&file_path) {
@@ -575,11 +479,7 @@ fn read_docx_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinition<'h> {
                 return Err("reading .docx is not available in this build".to_owned());
             };
             let text = read_docx_text_via_cli(&**cli, &file_path)?;
-            Ok(Some(js_object(vec![
-                ("path", JsonValue::String(file_path.clone())),
-                ("name", JsonValue::String(basename(&file_path, None))),
-                ("text", JsonValue::String(text)),
-            ])))
+            Ok(Some(jobj! { "path" => &file_path, "name" => JsonValue::String(basename(&file_path, None)), "text" => text }))
         }),
     }
 }
@@ -592,10 +492,9 @@ fn read_docx_properties_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinition
             "custom properties, as stored in the file."
         )
         .to_owned(),
-        input_schema: Some(z::shape(vec![(
-            "path",
-            z::string().describe("absolute path to a .docx file"),
-        )])),
+        input_schema: Some(
+            zshape! { "path" => z::string().describe("absolute path to a .docx file") },
+        ),
         handler: sync_handler(move |args: JsonValue| {
             let file_path = string_or_empty(&args, "path")?;
             if !is_absolute(&file_path) {
@@ -611,57 +510,39 @@ fn read_docx_properties_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinition
                 return Err("reading .docx is not available in this build".to_owned());
             };
             let properties = read_docx_properties_via_cli(&**cli, &file_path)?;
-            Ok(Some(js_object(vec![
-                ("path", JsonValue::String(file_path.clone())),
-                ("name", JsonValue::String(basename(&file_path, None))),
-                ("properties", properties),
-            ])))
+            Ok(Some(
+                jobj! { "path" => &file_path, "name" => JsonValue::String(basename(&file_path, None)), "properties" => properties },
+            ))
         }),
     }
 }
 
 fn open_in_seuoffice_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinition<'h> {
-    McpToolDefinition {
-        name: "open_in_seuoffice".to_owned(),
-        description: "Open an existing file in the running SeuOffice app, focusing its tab."
-            .to_owned(),
-        input_schema: Some(z::shape(vec![(
-            "path",
-            z::string().describe("absolute path to the file to open"),
-        )])),
-        handler: Box::new(move |args: JsonValue| {
-            let file_path = match string_or_empty(&args, "path") {
-                Ok(path) => path,
-                Err(error) => return ToolStep::Done(Err(error)),
-            };
-            if !is_absolute(&file_path) {
-                return ToolStep::Done(Err("path must be absolute".to_owned()));
+    mcp_tool!("open_in_seuoffice", "Open an existing file in the running SeuOffice app, focusing its tab.", ["path" => z::string().describe("absolute path to the file to open")], move |args: JsonValue| {
+        let file_path = match string_or_empty(&args, "path") {
+            Ok(path) => path,
+            Err(error) => return ToolStep::Done(Err(error)),
+        };
+        if !is_absolute(&file_path) {
+            return ToolStep::Done(Err("path must be absolute".to_owned()));
+        }
+        if !exists_sync(&file_path) {
+            return ToolStep::Done(Err(format!("file not found: {file_path}")));
+        }
+        if !deps.open_in_tab {
+            return ToolStep::Done(Err(
+                "opening files is not available in this build".to_owned()
+            ));
+        }
+        let call = HostCall::new("NativeOpen", "openPath", vec![JsonValue::String(file_path.clone())]);
+        await_host(call, move |result| match result {
+            Ok(Some(JsonValue::Bool(true))) => ToolStep::Done(Ok(Some(jobj! { "ok" => true, "path" => file_path }))),
+            Ok(_) => {
+                ToolStep::Done(Err(format!("could not open {file_path} in {PRODUCT_NAME}")))
             }
-            if !exists_sync(&file_path) {
-                return ToolStep::Done(Err(format!("file not found: {file_path}")));
-            }
-            if !deps.open_in_tab {
-                return ToolStep::Done(Err(
-                    "opening files is not available in this build".to_owned()
-                ));
-            }
-            let call = HostCall {
-                control: "NativeOpen",
-                method: "openPath",
-                args: vec![JsonValue::String(file_path.clone())],
-            };
-            await_host(call, move |result| match result {
-                Ok(Some(JsonValue::Bool(true))) => ToolStep::Done(Ok(Some(js_object(vec![
-                    ("ok", JsonValue::Bool(true)),
-                    ("path", JsonValue::String(file_path)),
-                ])))),
-                Ok(_) => {
-                    ToolStep::Done(Err(format!("could not open {file_path} in {PRODUCT_NAME}")))
-                }
-                Err(error) => ToolStep::Done(Err(error)),
-            })
-        }),
-    }
+            Err(error) => ToolStep::Done(Err(error)),
+        })
+    })
 }
 
 fn get_app_info_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinition<'h> {
@@ -672,7 +553,7 @@ fn get_app_info_tool<'h>(deps: Rc<DocToolDeps<'h>>) -> McpToolDefinition<'h> {
             "generate, and the editor's full open/save/export format matrix per family."
         )
         .to_owned(),
-        input_schema: Some(z::shape(vec![])),
+        input_schema: Some(zshape! {}),
         handler: sync_handler(move |_args: JsonValue| {
             // Every format listed here is written by a headless create/read tool, and
             // all of them are opt-in: with background generation off there is no
@@ -745,10 +626,7 @@ impl FamilyDriver for DocumentDriver {
         docs_run_call(
             wc_id,
             McpEditorCommandName::SaveDocument,
-            js_object(vec![
-                ("path", JsonValue::String(path.to_owned())),
-                ("overwrite", JsonValue::Bool(overwrite)),
-            ]),
+            jobj! { "path" => JsonValue::String(path.to_owned()), "overwrite" => overwrite },
         )
     }
 }
@@ -797,199 +675,101 @@ fn create_docx_content_tools<'h>(
 
     let insert_content = {
         let target = Rc::clone(&target);
-        McpToolDefinition {
-            name: "insert_content".to_owned(),
-            description: concat!(
-                "Insert content into the visible document as HTML (headings, paragraphs, bold/italic, lists, ",
-                "tables, links). Appends at the end unless afterBlockIndex is given."
-            )
-            .to_owned(),
-            input_schema: Some(z::shape(vec![
-                ("html", z::string().describe("restricted HTML fragment to insert")),
-                (
-                    "afterBlockIndex",
-                    z::number()
-                        .int()
-                        .optional()
-                        .describe("insert after this block index; default appends at the end"),
-                ),
-                ("document", document_field()),
-            ])),
-            handler: Box::new(move |args: JsonValue| {
-                with_target(&target, args, focus(), |wc, args| {
-                    run_command(wc, McpEditorCommandName::InsertContent, args)
-                })
-            }),
-        }
+        mcp_tool!("insert_content", concat!(
+            "Insert content into the visible document as HTML (headings, paragraphs, bold/italic, lists, ",
+            "tables, links). Appends at the end unless afterBlockIndex is given."
+        ), ["html" => z::string().describe("restricted HTML fragment to insert"), "afterBlockIndex" => z::number()
+                    .int()
+                    .optional()
+                    .describe("insert after this block index; default appends at the end"), "document" => document_field()], move |args: JsonValue| {
+            with_target(&target, args, focus(), |wc, args| {
+                run_command(wc, McpEditorCommandName::InsertContent, args)
+            })
+        })
     };
 
     let replace_blocks = {
         let target = Rc::clone(&target);
-        McpToolDefinition {
-            name: "replace_blocks".to_owned(),
-            description: concat!(
-                "Replace a range of blocks in the visible document with new HTML content. ",
-                "Use read_document to learn block indexes."
-            )
-            .to_owned(),
-            input_schema: Some(z::shape(vec![
-                (
-                    "startBlockIndex",
-                    z::number()
-                        .int()
-                        .describe("first block index to replace (inclusive)"),
-                ),
-                (
-                    "endBlockIndex",
-                    z::number()
-                        .int()
-                        .describe("last block index to replace (inclusive)"),
-                ),
-                (
-                    "html",
-                    z::string().describe("restricted HTML fragment the range is replaced with"),
-                ),
-                ("document", document_field()),
-            ])),
-            handler: Box::new(move |args: JsonValue| {
-                with_target(&target, args, focus(), |wc, args| {
-                    run_command(wc, McpEditorCommandName::ReplaceBlocks, args)
-                })
-            }),
-        }
+        mcp_tool!("replace_blocks", concat!(
+            "Replace a range of blocks in the visible document with new HTML content. ",
+            "Use read_document to learn block indexes."
+        ), ["startBlockIndex" => z::number()
+                    .int()
+                    .describe("first block index to replace (inclusive)"), "endBlockIndex" => z::number()
+                    .int()
+                    .describe("last block index to replace (inclusive)"), "html" => z::string().describe("restricted HTML fragment the range is replaced with"), "document" => document_field()], move |args: JsonValue| {
+            with_target(&target, args, focus(), |wc, args| {
+                run_command(wc, McpEditorCommandName::ReplaceBlocks, args)
+            })
+        })
     };
 
     let apply_ops = {
         let target = Rc::clone(&target);
-        McpToolDefinition {
-            name: "apply_ops".to_owned(),
-            description: concat!(
-                "Apply formatting commands to the visible document (font, paragraph format, heading level, ",
-                "find/replace, list/indent, etc.). `ops` is the same batch format the built-in AI editor accepts; ",
-                "the whole batch is atomic. Use read_document for block indexes."
-            )
-            .to_owned(),
-            input_schema: Some(z::shape(vec![
-                ("ops", z::array(z::any()).describe("array of op objects")),
-                (
-                    "dryRun",
-                    z::boolean()
-                        .optional()
-                        .describe("validate and plan the batch without changing the document"),
-                ),
-                ("document", document_field()),
-            ])),
-            handler: Box::new(move |args: JsonValue| {
-                with_target(&target, args, focus(), |wc, args| {
-                    let mut payload = ObjectDraft::new();
-                    payload.set("ops", args.get("ops").map(|ops| ops.into_owned()));
-                    payload.set("dryRun", Some(JsonValue::Bool(is_true(&args, "dryRun"))));
-                    run_command(wc, McpEditorCommandName::ApplyOps, payload.finish())
-                })
-            }),
-        }
+        mcp_tool!("apply_ops", concat!(
+            "Apply formatting commands to the visible document (font, paragraph format, heading level, ",
+            "find/replace, list/indent, etc.). `ops` is the same batch format the built-in AI editor accepts; ",
+            "the whole batch is atomic. Use read_document for block indexes."
+        ), ["ops" => z::array(z::any()).describe("array of op objects"), "dryRun" => z::boolean()
+                    .optional()
+                    .describe("validate and plan the batch without changing the document"), "document" => document_field()], move |args: JsonValue| {
+            with_target(&target, args, focus(), |wc, args| {
+                let mut payload = ObjectDraft::new();
+                payload.set("ops", args.get("ops").map(|ops| ops.into_owned()));
+                payload.set("dryRun", Some(JsonValue::Bool(is_true(&args, "dryRun"))));
+                run_command(wc, McpEditorCommandName::ApplyOps, payload.finish())
+            })
+        })
     };
 
     let insert_picture = {
         let target = Rc::clone(&target);
         let length = || z::union(vec![z::number(), z::string()]);
-        McpToolDefinition {
-            name: "insert_picture".to_owned(),
-            description: concat!(
-                "Insert a picture into the visible document from a direct image link (png/jpg/gif), ",
-                "at a given size, inline after a block or floating at a position with text wrap. ",
-                "Use read_document for block indexes."
-            )
-            .to_owned(),
-            input_schema: Some(z::shape(vec![
-                ("url", z::string().describe("direct image link (png/jpg/gif)")),
-                (
-                    "afterBlockIndex",
-                    z::number().int().optional().describe(
-                        "insert after this block (-1 = start of document); default: end of document",
-                    ),
-                ),
-                (
-                    "width",
-                    length().optional().describe(concat!(
-                        "display width, \"2.54cm\", \"1in\", \"72pt\", \"96px\" or a bare number of points; ",
-                        "default natural size capped at 480px"
-                    )),
-                ),
-                (
-                    "height",
-                    length()
-                        .optional()
-                        .describe("display height; omit to keep the aspect ratio"),
-                ),
-                (
-                    "float",
-                    z::object(z::shape(vec![
-                        (
-                            "anchor",
-                            z::enum_(&["paragraph", "page", "margin"])
-                                .optional()
-                                .describe(concat!(
-                                    "what x/y measure from: the anchor paragraph (default), the page corner, ",
-                                    "or the margin box corner"
-                                )),
-                        ),
-                        (
-                            "x",
-                            length().optional().describe(
-                                "horizontal offset, \"2.54cm\", \"1in\", \"72pt\", \"96px\" or a bare number of points",
-                            ),
-                        ),
-                        (
-                            "y",
-                            length().optional().describe(
-                                "vertical offset, \"2.54cm\", \"1in\", \"72pt\", \"96px\" or a bare number of points",
-                            ),
-                        ),
-                        (
-                            "wrap",
-                            z::enum_(&["square", "tight", "topAndBottom", "behind", "inFront"])
-                                .optional()
-                                .describe("how text wraps around the floating picture (default square)"),
-                        ),
-                    ]))
+        mcp_tool!("insert_picture", concat!(
+            "Insert a picture into the visible document from a direct image link (png/jpg/gif), ",
+            "at a given size, inline after a block or floating at a position with text wrap. ",
+            "Use read_document for block indexes."
+        ), ["url" => z::string().describe("direct image link (png/jpg/gif)"), "afterBlockIndex" => z::number().int().optional().describe(
+                    "insert after this block (-1 = start of document); default: end of document",
+                ), "width" => length().optional().describe(concat!(
+                    "display width, \"2.54cm\", \"1in\", \"72pt\", \"96px\" or a bare number of points; ",
+                    "default natural size capped at 480px"
+                )), "height" => length()
                     .optional()
-                    .describe(concat!(
-                        "omit for an inline picture in its own paragraph; give it to float the picture ",
-                        "at a position"
-                    )),
-                ),
-                (
-                    "altText",
-                    z::string().optional().describe("alternative text (accessibility)"),
-                ),
-                ("document", document_field()),
-            ])),
-            handler: Box::new(move |args: JsonValue| {
-                with_target(&target, args, focus(), |wc, args| {
-                    run_command(wc, McpEditorCommandName::InsertPicture, args)
-                })
-            }),
-        }
+                    .describe("display height; omit to keep the aspect ratio"), "float" => z::object(zshape! { "anchor" => z::enum_(&["paragraph", "page", "margin"])
+                            .optional()
+                            .describe(concat!(
+                                "what x/y measure from: the anchor paragraph (default), the page corner, ",
+                                "or the margin box corner"
+                            )), "x" => length().optional().describe(
+                            "horizontal offset, \"2.54cm\", \"1in\", \"72pt\", \"96px\" or a bare number of points",
+                        ), "y" => length().optional().describe(
+                            "vertical offset, \"2.54cm\", \"1in\", \"72pt\", \"96px\" or a bare number of points",
+                        ), "wrap" => z::enum_(&["square", "tight", "topAndBottom", "behind", "inFront"])
+                            .optional()
+                            .describe("how text wraps around the floating picture (default square)") })
+                .optional()
+                .describe(concat!(
+                    "omit for an inline picture in its own paragraph; give it to float the picture ",
+                    "at a position"
+                )), "altText" => z::string().optional().describe("alternative text (accessibility)"), "document" => document_field()], move |args: JsonValue| {
+            with_target(&target, args, focus(), |wc, args| {
+                run_command(wc, McpEditorCommandName::InsertPicture, args)
+            })
+        })
     };
 
     let read_document = {
         let target = Rc::clone(&target);
-        McpToolDefinition {
-            name: "read_document".to_owned(),
-            description: concat!(
-                "Read the visible document as a block list: one \"index|type|text\" line per block, where the ",
-                "index is what apply_ops and insert_content address. Long blocks are clipped for reading; ",
-                "the list is an overview, not a lossless copy (use read_docx for full text)."
-            )
-            .to_owned(),
-            input_schema: Some(z::shape(vec![("document", document_field())])),
-            handler: Box::new(move |args: JsonValue| {
-                with_target(&target, args, None, |wc, _args| {
-                    run_command(wc, McpEditorCommandName::ReadDocument, js_object(vec![]))
-                })
-            }),
-        }
+        mcp_tool!("read_document", concat!(
+            "Read the visible document as a block list: one \"index|type|text\" line per block, where the ",
+            "index is what apply_ops and insert_content address. Long blocks are clipped for reading; ",
+            "the list is an overview, not a lossless copy (use read_docx for full text)."
+        ), ["document" => document_field()], move |args: JsonValue| {
+            with_target(&target, args, None, |wc, _args| {
+                run_command(wc, McpEditorCommandName::ReadDocument, jobj! {})
+            })
+        })
     };
 
     vec![
@@ -1028,10 +808,7 @@ mod tests {
             resolve_target: false,
         });
         let mut tool = open_in_seuoffice_tool(deps);
-        let step = (tool.handler)(js_object(vec![(
-            "path",
-            JsonValue::String(path_text.clone()),
-        )]));
+        let step = (tool.handler)(jobj! { "path" => &path_text });
         let ToolStep::Await { call, then } = step else {
             panic!("open must await the host")
         };
@@ -1041,10 +818,9 @@ mod tests {
             then(Ok(Some(JsonValue::Bool(true)))),
             ToolStep::Done(Ok(Some(_)))
         ));
-        let step = (tool.handler)(js_object(vec![(
-            "path",
-            JsonValue::String(path.to_string_lossy().into_owned()),
-        )]));
+        let step = (tool.handler)(
+            jobj! { "path" => JsonValue::String(path.to_string_lossy().into_owned()) },
+        );
         let ToolStep::Await { then, .. } = step else {
             panic!("open must await the host")
         };

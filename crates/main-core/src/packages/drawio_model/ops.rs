@@ -46,28 +46,13 @@ pub const DIAGRAM_OP_NAMES: [&str; 9] = [
     "insert_mermaid",
 ];
 
-/// `OpPropertySchema['type']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OpPropertyType {
-    String,
-    Number,
-    Array,
-}
-
-/// `OpPropertySchema['default']`: `number | string`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum OpDefault {
-    Number(f64),
-    Text(String),
-}
-
-/// `OpPropertySchema['items']`: `{ type: 'string' }`
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct OpItems {
-    #[serde(rename = "type")]
-    pub kind: &'static str,
+dto! {
+    /// `OpPropertySchema['type']`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")] pub enum OpPropertyType { String, Number, Array, }
+    /// `OpPropertySchema['default']`: `number | string`
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(untagged)] pub enum OpDefault { Number(f64), Text(String), }
+    /// `OpPropertySchema['items']`: `{ type: 'string' }`
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct OpItems { #[serde(rename = "type")] pub kind: &'static str }
 }
 
 /// `OpPropertySchema`
@@ -108,12 +93,10 @@ impl OpPropertySchema {
     }
 }
 
-/// `OpInputSchema`: `properties` is a record whose keys keep the order the
-/// literal gives them.
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpInputSchema {
-    pub properties: Vec<(&'static str, OpPropertySchema)>,
-    pub required: Vec<&'static str>,
+dto! {
+    /// `OpInputSchema`: `properties` is a record whose keys keep the order the
+    /// literal gives them.
+    #[derive(Debug, Clone, PartialEq)] pub struct OpInputSchema { pub properties: Vec<(&'static str, OpPropertySchema)>, pub required: Vec<&'static str> }
 }
 
 impl OpInputSchema {
@@ -162,13 +145,9 @@ pub struct DiagramOpDefinition {
     pub input: OpInputSchema,
 }
 
-/// `DiagramPageListItem` of `table.ts`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DiagramPageListItem {
-    pub id: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current: Option<bool>,
+dto! {
+    /// `DiagramPageListItem` of `table.ts`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct DiagramPageListItem { pub id: String, pub name: String, #[serde(skip_serializing_if = "Option::is_none")] pub current: Option<bool> }
 }
 
 /// `DiagramShapeRow` of `table.ts`
@@ -190,16 +169,10 @@ pub struct DiagramShapeRow {
     pub stroke: Option<String>,
 }
 
-/// `DiagramEdgeRow` of `table.ts`; `source` and `target` are `null` for a
-/// loose end
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DiagramEdgeRow {
-    pub id: String,
-    pub label: String,
-    pub source: Option<String>,
-    pub target: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
+dto! {
+    /// `DiagramEdgeRow` of `table.ts`; `source` and `target` are `null` for a
+    /// loose end
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct DiagramEdgeRow { pub id: String, pub label: String, pub source: Option<String>, pub target: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub parent: Option<String> }
 }
 
 /// `DiagramPageTable` of `table.ts`
@@ -214,11 +187,9 @@ pub struct DiagramPageTable {
     pub selected: Option<Vec<String>>,
 }
 
-/// `DiagramReadResult` of `table.ts`: one page read, with the page list.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DiagramReadResult {
-    pub pages: Vec<DiagramPageListItem>,
-    pub page: DiagramPageTable,
+dto! {
+    /// `DiagramReadResult` of `table.ts`: one page read, with the page list.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct DiagramReadResult { pub pages: Vec<DiagramPageListItem>, pub page: DiagramPageTable }
 }
 
 // ---- the property builders of the file ----

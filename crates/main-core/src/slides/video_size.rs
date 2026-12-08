@@ -17,20 +17,11 @@ pub fn video_size(bytes: &[u8], ext: &str) -> Option<Size> {
 
 const EMU_PER_PX: f64 = 12700.0;
 
-/// `Point`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Point {
-    pub x: f64,
-    pub y: f64,
-}
-
-/// `{ x, y, cx, cy }`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Frame {
-    pub x: f64,
-    pub y: f64,
-    pub cx: f64,
-    pub cy: f64,
+dto! {
+    /// `Point`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct Point { pub x: f64, pub y: f64 }
+    /// `{ x, y, cx, cy }`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct Frame { pub x: f64, pub y: f64, pub cx: f64, pub cy: f64 }
 }
 
 /// `videoFrame(slide, natural, center)`
@@ -87,10 +78,7 @@ fn byte(bytes: &[u8], off: u64) -> Option<u8> {
         .copied()
 }
 
-struct Vint {
-    value: f64,
-    len: u64,
-}
+dto! { struct Vint { value: f64, len: u64 } }
 
 /// Reads a vint; ids keep the length marker, sizes strip it. All-ones size = unknown (-1).
 fn vint(bytes: &[u8], off: u64, end: u64, keep_marker: bool) -> Option<Vint> {
@@ -137,13 +125,7 @@ fn read_uint(bytes: &[u8], off: u64, len: u64) -> f64 {
     v
 }
 
-#[derive(Default)]
-struct Found {
-    pw: Option<f64>,
-    ph: Option<f64>,
-    dw: Option<f64>,
-    dh: Option<f64>,
-}
+dto! { #[derive(Default)] struct Found { pw: Option<f64>, ph: Option<f64>, dw: Option<f64>, dh: Option<f64> } }
 
 /// `if (x)` of a `number | undefined`
 fn truthy(x: Option<f64>) -> bool {

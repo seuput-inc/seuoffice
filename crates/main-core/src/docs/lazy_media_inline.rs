@@ -9,11 +9,9 @@ use jscompat::{base64, js_regex};
 /// `packages/docx-engine/src/lazy-media.ts`, a constant copied here.
 pub const LAZY_MEDIA_SCHEME: &str = "seuoffice-docx-media";
 
-/// What the source serves for one URL: `{ body, mime }`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LazyMedia {
-    pub body: Vec<u8>,
-    pub mime: String,
+dto! {
+    /// What the source serves for one URL: `{ body, mime }`.
+    #[derive(Debug, Clone, PartialEq)] pub struct LazyMedia { pub body: Vec<u8>, pub mime: String }
 }
 
 /// `inlineLazyMediaInHtml(html, read)`: distinct URLs are read once, in order

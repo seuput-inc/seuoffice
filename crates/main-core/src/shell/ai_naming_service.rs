@@ -11,7 +11,7 @@
 
 use super::ai_naming::{build_naming_instruction, excerpt_for_naming, sanitize_file_stem};
 use super::ai_naming_provider::{NamingTarget, resolve_naming_provider};
-use crate::packages::ai_provider::jsval::{object, prop, text};
+use crate::packages::ai_provider::jsval::{prop, text};
 use crate::packages::ai_provider::settings_secrets::AiSecretCodec;
 use jscompat::{JsObject, JsonValue, json_parse, trim};
 
@@ -66,10 +66,7 @@ pub trait NamingHost {
 
 /// `{ ok: false, reason }`
 fn refusal(reason: &str) -> JsonValue {
-    object(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("reason", text(reason)),
-    ])
+    jobj! { "ok" => false, "reason" => text(reason) }
 }
 
 /// `askModel(target, content, lang)`: ask the model for a name: a bare file
@@ -115,7 +112,7 @@ fn ask_model(
     if name.is_empty() {
         refusal("empty-name")
     } else {
-        object(vec![("ok", JsonValue::Bool(true)), ("name", text(name))])
+        jobj! { "ok" => true, "name" => text(name) }
     }
 }
 

@@ -6,22 +6,11 @@ use serde_json::{Map, Value};
 
 use super::printer_options::{is_valid_option_name, is_valid_option_value};
 
-/// `PrintDuplex`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum PrintDuplex {
-    #[serde(rename = "simplex")]
-    Simplex,
-    #[serde(rename = "longEdge")]
-    LongEdge,
-    #[serde(rename = "shortEdge")]
-    ShortEdge,
-}
-
-/// `{ width, height }`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PageSize {
-    pub width: f64,
-    pub height: f64,
+dto! {
+    /// `PrintDuplex`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] pub enum PrintDuplex { #[serde(rename = "simplex")] Simplex, #[serde(rename = "longEdge")] LongEdge, #[serde(rename = "shortEdge")] ShortEdge, }
+    /// `{ width, height }`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct PageSize { pub width: f64, pub height: f64 }
 }
 
 /// Electron's print() takes a custom paper in microns (an inch is 25400 of them).
@@ -145,12 +134,9 @@ fn cancel_re() -> &'static JsRegex {
     js_regex!(r"cancel", "i")
 }
 
-/// `{ ok, error? }`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PrintOutcome {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+dto! {
+    /// `{ ok, error? }`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct PrintOutcome { pub ok: bool, #[serde(skip_serializing_if = "Option::is_none")] pub error: Option<String> }
 }
 
 /// The IPC answer for one `webContents.print` callback: success passes, and a

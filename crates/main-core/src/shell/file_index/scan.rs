@@ -13,14 +13,9 @@ use crate::shell::folder_tree::{
 use crate::shell::recent_files::StatInfo;
 use jscompat::node_path::host::join;
 
-/// `ScannedFile`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ScannedFile {
-    pub path: String,
-    #[serde(rename = "mtimeMs")]
-    pub mtime_ms: f64,
-    #[serde(rename = "sizeBytes")]
-    pub size_bytes: f64,
+dto! {
+    /// `ScannedFile`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct ScannedFile { pub path: String, #[serde(rename = "mtimeMs")] pub mtime_ms: f64, #[serde(rename = "sizeBytes")] pub size_bytes: f64 }
 }
 
 /// `ScanResult`
@@ -34,18 +29,10 @@ pub struct ScanResult {
 pub const SCAN_MAX_DEPTH: f64 = 32.0;
 pub const SCAN_MAX_FILES: f64 = 200_000.0;
 
-/// `limits` of `scanFiles`: a limit left out (`undefined`) is its default.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct ScanLimits {
-    pub max_depth: Option<f64>,
-    pub max_files: Option<f64>,
-}
-
-struct Walk {
-    max_depth: f64,
-    max_files: f64,
-    out: Vec<ScannedFile>,
-    truncated: bool,
+dto! {
+    /// `limits` of `scanFiles`: a limit left out (`undefined`) is its default.
+    #[derive(Debug, Clone, Copy, PartialEq, Default)] pub struct ScanLimits { pub max_depth: Option<f64>, pub max_files: Option<f64> }
+    struct Walk { max_depth: f64, max_files: f64, out: Vec<ScannedFile>, truncated: bool }
 }
 
 impl Walk {

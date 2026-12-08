@@ -7,6 +7,7 @@
 //! `readdir` answers in the order libuv sorts it (by name, byte order); a
 //! folder is read that way here too.
 
+use crate::common::JsonExt;
 use std::cmp::Ordering;
 use std::fs;
 
@@ -43,27 +44,12 @@ pub struct SkillFolderFile {
     pub size: u64,
 }
 
-/// `SkillFolderLimits`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SkillFolderLimits {
-    pub files: usize,
-    pub bytes: u64,
-}
-
-/// What `listSkillFolderFiles` finds
-#[derive(Debug, Clone, PartialEq)]
-pub struct SkillFolderListing {
-    pub files: Vec<SkillFolderFile>,
-    pub bytes: u64,
-    pub too_large: bool,
-}
-
-struct Walk<'a> {
-    root: &'a str,
-    limits: Option<&'a SkillFolderLimits>,
-    files: Vec<SkillFolderFile>,
-    bytes: u64,
-    too_large: bool,
+dto! {
+    /// `SkillFolderLimits`
+    #[derive(Debug, Clone, PartialEq)] pub struct SkillFolderLimits { pub files: usize, pub bytes: u64 }
+    /// What `listSkillFolderFiles` finds
+    #[derive(Debug, Clone, PartialEq)] pub struct SkillFolderListing { pub files: Vec<SkillFolderFile>, pub bytes: u64, pub too_large: bool }
+    struct Walk<'a> { root: &'a str, limits: Option<&'a SkillFolderLimits>, files: Vec<SkillFolderFile>, bytes: u64, too_large: bool }
 }
 
 impl Walk<'_> {
@@ -419,10 +405,7 @@ fn plugin_sources(home_dir: &str) -> Vec<UserSkillSourceDir> {
         for (plugin, installs) in plugins.entries() {
             let install_path = match installs {
                 JsonValue::Array(list) => match list.last() {
-                    Some(JsonValue::Object(last)) => match last.get("installPath") {
-                        Some(JsonValue::String(path)) => Some(path.as_str()),
-                        _ => None,
-                    },
+                    Some(JsonValue::Object(last)) => last.str_field("installPath"),
                     _ => None,
                 },
                 _ => None,

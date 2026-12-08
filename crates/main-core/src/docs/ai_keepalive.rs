@@ -19,11 +19,9 @@ pub trait Interval {
     fn clear_interval(&mut self, handle: u64);
 }
 
-/// The stop function `startAiKeepalive` returns.
-#[derive(Debug)]
-pub struct AiKeepalive {
-    handle: u64,
-    stopped: bool,
+dto! {
+    /// The stop function `startAiKeepalive` returns.
+    #[derive(Debug)] pub struct AiKeepalive { handle: u64, stopped: bool }
 }
 
 /// `startAiKeepalive(send, intervalMs)`: `send` once per interval until
@@ -48,11 +46,9 @@ impl AiKeepalive {
     }
 }
 
-/// What `startFirstChunkKeepalive` returns: `{ firstChunk, stop }`.
-#[derive(Debug)]
-pub struct FirstChunkKeepalive {
-    keepalive: AiKeepalive,
-    done: bool,
+dto! {
+    /// What `startFirstChunkKeepalive` returns: `{ firstChunk, stop }`.
+    #[derive(Debug)] pub struct FirstChunkKeepalive { keepalive: AiKeepalive, done: bool }
 }
 
 /// `startFirstChunkKeepalive(send, intervalMs)`: a keepalive that lasts until

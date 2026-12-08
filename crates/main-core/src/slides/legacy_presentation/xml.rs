@@ -83,12 +83,7 @@ pub(super) fn text_of(node: &XElement) -> String {
     out
 }
 
-#[derive(Default)]
-struct Entities {
-    input: HashMap<String, String>,
-    expanded: usize,
-    xml11: bool,
-}
+dto! { #[derive(Default)] struct Entities { input: HashMap<String, String>, expanded: usize, xml11: bool } }
 impl Entities {
     fn decode<'a>(&mut self, value: &'a str, stop: &Stop<'_>) -> Result<Cow<'a, str>, ()> {
         if !value.contains('&') {

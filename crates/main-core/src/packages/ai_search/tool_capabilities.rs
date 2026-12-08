@@ -15,31 +15,17 @@ use jscompat::JsonValue;
 
 /// `unavailable(message)`
 fn unavailable(message: &str) -> JsonValue {
-    object(vec![
-        ("available", JsonValue::Bool(false)),
-        ("route", JsonValue::Null),
-        ("provider", JsonValue::Null),
-        ("message", text(message)),
-    ])
+    jobj! { "available" => false, "route" => JsonValue::Null, "provider" => JsonValue::Null, "message" => text(message) }
 }
 
 /// `via(route, provider)`: `route` is `free`, `key` or `subscription`
 fn via(route: &str, provider: &str) -> JsonValue {
-    object(vec![
-        ("available", JsonValue::Bool(true)),
-        ("route", text(route)),
-        ("provider", text(provider)),
-    ])
+    jobj! { "available" => true, "route" => text(route), "provider" => text(provider) }
 }
 
 /// `{ ...via('key', provider), metered: true }`
 fn via_metered(provider: &str) -> JsonValue {
-    object(vec![
-        ("available", JsonValue::Bool(true)),
-        ("route", text("key")),
-        ("provider", text(provider)),
-        ("metered", JsonValue::Bool(true)),
-    ])
+    jobj! { "available" => true, "route" => "key", "provider" => text(provider), "metered" => true }
 }
 
 /// `aiToolCapabilities(settings, context)`: `settings` may be anything a

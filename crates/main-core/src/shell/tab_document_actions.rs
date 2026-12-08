@@ -5,11 +5,9 @@
 
 use super::tab_menu::TabSummary;
 
-/// `TabDocumentTarget`
-pub struct TabDocumentTarget<C> {
-    pub id: String,
-    pub web_contents: C,
-    pub file_path: Option<String>,
+dto! {
+    /// `TabDocumentTarget`
+    pub struct TabDocumentTarget<C> { pub id: String, pub web_contents: C, pub file_path: Option<String> }
 }
 
 /// `TabDocumentActionDeps`. `mode` of the save methods is the TypeScript's

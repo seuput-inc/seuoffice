@@ -11,7 +11,7 @@
 use std::fs::Metadata;
 
 use jscompat::node_path::host::{basename, join};
-use jscompat::{JsObject, JsonValue, js_regex, json_parse, json_stringify_pretty, trim};
+use jscompat::{JsonValue, js_regex, json_parse, json_stringify_pretty, trim};
 use sha2::{Digest, Sha256};
 
 use super::paths::relative_inside;
@@ -117,12 +117,10 @@ pub fn plain_file_in<S: AsRef<str>>(root: &str, segments: &[S]) -> Option<String
     Some(path)
 }
 
-/// `RealFolderFile`: a file reached by `realPlainFileIn`: where it is on disk
-/// and its segments below the root
-#[derive(Debug, Clone, PartialEq)]
-pub struct RealFolderFile {
-    pub path: String,
-    pub segments: Vec<String>,
+dto! {
+    /// `RealFolderFile`: a file reached by `realPlainFileIn`: where it is on disk
+    /// and its segments below the root
+    #[derive(Debug, Clone, PartialEq)] pub struct RealFolderFile { pub path: String, pub segments: Vec<String> }
 }
 
 /// `realPlainFileIn(root, segments, platform)`: `plainFileIn` for a path
@@ -265,13 +263,6 @@ pub fn read_project_file(root: &str, data_dir: Option<&str>) -> Option<ProjectFo
 
 /// `projectFileText(file)`: `project.json` text as the app writes it
 pub fn project_file_text(file: &ProjectFolderFile) -> String {
-    let mut object = JsObject::new();
-    object.set(
-        "version",
-        JsonValue::Number(f64::from(PROJECT_FORMAT_VERSION)),
-    );
-    object.set("id", JsonValue::String(file.id.clone()));
-    object.set("name", JsonValue::String(file.name.clone()));
-    object.set("createdAt", JsonValue::String(file.created_at.clone()));
+    let object = jobj! { #obj "version" => f64::from(PROJECT_FORMAT_VERSION), "id" => &file.id, "name" => &file.name, "createdAt" => &file.created_at };
     format!("{}\n", json_stringify_pretty(&JsonValue::Object(object), 2))
 }

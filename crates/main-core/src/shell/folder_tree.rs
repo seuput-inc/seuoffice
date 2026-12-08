@@ -105,20 +105,12 @@ pub fn is_hidden_entry(dir: &str, name: &str, is_dir: bool) -> bool {
     HIDDEN_FILE_NAMES.contains(&lower.as_str())
 }
 
-/// What a `Dirent` of `readdirSync(dir, { withFileTypes: true })` says it is,
-/// without following a link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DirentKind {
-    Directory,
-    File,
-    Other,
-}
-
-/// `Dirent`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dirent {
-    pub name: String,
-    pub kind: DirentKind,
+dto! {
+    /// What a `Dirent` of `readdirSync(dir, { withFileTypes: true })` says it is,
+    /// without following a link.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum DirentKind { Directory, File, Other, }
+    /// `Dirent`
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct Dirent { pub name: String, pub kind: DirentKind }
 }
 
 /// `readdirSync(dir, { withFileTypes: true })`, `None` where it throws.
@@ -230,25 +222,11 @@ fn has_visible_subfolder(dir: &str) -> bool {
     })
 }
 
-/// `FolderEntry`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct FolderEntry {
-    pub path: String,
-    pub name: String,
-    #[serde(rename = "mtimeMs")]
-    pub mtime_ms: f64,
-    #[serde(rename = "hasSubfolders")]
-    pub has_subfolders: bool,
-}
-
-/// `FolderListing`; `missing` is left out unless the directory could not be read.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct FolderListing {
-    pub dir: String,
-    pub folders: Vec<FolderEntry>,
-    pub files: Vec<RecentEntry>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub missing: Option<bool>,
+dto! {
+    /// `FolderEntry`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct FolderEntry { pub path: String, pub name: String, #[serde(rename = "mtimeMs")] pub mtime_ms: f64, #[serde(rename = "hasSubfolders")] pub has_subfolders: bool }
+    /// `FolderListing`; `missing` is left out unless the directory could not be read.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct FolderListing { pub dir: String, pub folders: Vec<FolderEntry>, pub files: Vec<RecentEntry>, #[serde(skip_serializing_if = "Option::is_none")] pub missing: Option<bool> }
 }
 
 /// `a.name.localeCompare(b.name, undefined, { numeric: true })`
@@ -321,25 +299,12 @@ pub fn paths_under(dir: &str, candidates: &[String]) -> Vec<String> {
     out
 }
 
-/// `FolderErrors`
-#[derive(Debug, Clone, PartialEq)]
-pub struct FolderErrors {
-    pub bad_args: String,
-    pub bad_name: String,
-    pub missing: String,
-    pub exists: String,
-    pub failed: String,
-}
-
-/// `RenameResult` of `home-api.ts`: `ok`, then the path of a success or the
-/// error of a failure.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RenameResult {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+dto! {
+    /// `FolderErrors`
+    #[derive(Debug, Clone, PartialEq)] pub struct FolderErrors { pub bad_args: String, pub bad_name: String, pub missing: String, pub exists: String, pub failed: String }
+    /// `RenameResult` of `home-api.ts`: `ok`, then the path of a success or the
+    /// error of a failure.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct RenameResult { pub ok: bool, #[serde(skip_serializing_if = "Option::is_none")] pub path: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub error: Option<String> }
 }
 
 impl RenameResult {
@@ -439,19 +404,19 @@ fn cp_item(from: &str, to: &str, nested: bool) -> Result<(), NodeError> {
         && let Some(dest) = &dest
         && dest.is_dir()
     {
-        return Err(NodeError {
-            code: Some("ERR_FS_CP_NON_DIR_TO_DIR"),
-            message: format!("Cannot overwrite directory {to} with non-directory {from}"),
-        });
+        return Err(NodeError::with_code(
+            "ERR_FS_CP_NON_DIR_TO_DIR",
+            format!("Cannot overwrite directory {to} with non-directory {from}"),
+        ));
     }
     if kind.is_dir() {
         if let Some(dest) = &dest
             && !dest.is_dir()
         {
-            return Err(NodeError {
-                code: Some("ERR_FS_CP_DIR_TO_NON_DIR"),
-                message: format!("Cannot overwrite non-directory {to} with directory {from}"),
-            });
+            return Err(NodeError::with_code(
+                "ERR_FS_CP_DIR_TO_NON_DIR",
+                format!("Cannot overwrite non-directory {to} with directory {from}"),
+            ));
         }
         let parent = dirname(to);
         if !exists_sync(&parent) {
@@ -461,10 +426,9 @@ fn cp_item(from: &str, to: &str, nested: bool) -> Result<(), NodeError> {
         if dest.is_none() {
             mkdir(to)?;
         }
-        for entry in read_dirents_unsorted(from).ok_or_else(|| NodeError {
-            code: None,
-            message: format!("cannot read {from}"),
-        })? {
+        for entry in read_dirents_unsorted(from)
+            .ok_or_else(|| NodeError::plain(format!("cannot read {from}")))?
+        {
             cp_item(&join(&[from, &entry.name]), &join(&[to, &entry.name]), true)?;
         }
         return Ok(());
@@ -540,13 +504,9 @@ pub trait MoveOptions {
     fn replace_existing(&mut self, path: &str) -> Result<Box<dyn ReplacedItem>, Thrown>;
 }
 
-/// `MoveConflictPolicy`: what to do when a moved item's name already exists in the target
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MoveConflictPolicy {
-    Ask,
-    Replace,
-    KeepBoth,
-    Skip,
+dto! {
+    /// `MoveConflictPolicy`: what to do when a moved item's name already exists in the target
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum MoveConflictPolicy { Ask, Replace, KeepBoth, Skip, }
 }
 
 impl MoveConflictPolicy {
@@ -562,26 +522,13 @@ impl MoveConflictPolicy {
     }
 }
 
-/// `{ from, to }` of `MoveResult.moved`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Moved {
-    pub from: String,
-    pub to: String,
-}
-
-/// `{ path, error }` of `MoveResult.failed`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct MoveFailure {
-    pub path: String,
-    pub error: String,
-}
-
-/// `MoveResult`
-#[derive(Debug, Clone, PartialEq, Default, Serialize)]
-pub struct MoveResult {
-    pub moved: Vec<Moved>,
-    pub conflicts: Vec<String>,
-    pub failed: Vec<MoveFailure>,
+dto! {
+    /// `{ from, to }` of `MoveResult.moved`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct Moved { pub from: String, pub to: String }
+    /// `{ path, error }` of `MoveResult.failed`
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct MoveFailure { pub path: String, pub error: String }
+    /// `MoveResult`
+    #[derive(Debug, Clone, PartialEq, Default, Serialize)] pub struct MoveResult { pub moved: Vec<Moved>, pub conflicts: Vec<String>, pub failed: Vec<MoveFailure> }
 }
 
 /// True when `dir` is `path` itself or somewhere below it (a folder cannot move into itself).
@@ -723,15 +670,11 @@ pub fn rebase_path(path: &str, old_dir: &str, new_dir: &str) -> String {
 /// `WATCH_DEBOUNCE_MS`
 pub const WATCH_DEBOUNCE_MS: u64 = 250;
 
-/// Watches the root recursively and reports the folders whose direct
-/// contents changed, debounced. Changes from Finder / Explorer / other apps
-/// show up in the tree the same way as our own edits.
-#[derive(Debug)]
-pub struct FolderWatcher {
-    root: String,
-    active: bool,
-    pending: Vec<String>,
-    timer_armed: bool,
+dto! {
+    /// Watches the root recursively and reports the folders whose direct
+    /// contents changed, debounced. Changes from Finder / Explorer / other apps
+    /// show up in the tree the same way as our own edits.
+    #[derive(Debug)] pub struct FolderWatcher { root: String, active: bool, pending: Vec<String>, timer_armed: bool }
 }
 
 impl FolderWatcher {

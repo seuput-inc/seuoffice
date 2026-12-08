@@ -128,11 +128,10 @@ pub fn is_free_tier_model_refusal(err: &JsonValue) -> bool {
         .any(|text| free_tier.test(text) && zero_quota.test(text))
 }
 
-/// What `freeLimitOf` answers when the failure is a used-up free allowance:
-/// `{}` or `{ resetsAt }`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FreeLimit {
-    pub resets_at: Option<f64>,
+dto! {
+    /// What `freeLimitOf` answers when the failure is a used-up free allowance:
+    /// `{}` or `{ resetsAt }`.
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct FreeLimit { pub resets_at: Option<f64> }
 }
 
 /// `freeLimitOf(err, now)`: a run that failed because today's free allowance

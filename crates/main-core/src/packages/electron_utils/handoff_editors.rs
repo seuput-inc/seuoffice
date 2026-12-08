@@ -2,18 +2,9 @@
 //!
 //! The editors that can take a hand-off.
 
-/// every editor that can take a hand-off; each opens it in a new untitled tab
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandoffEditor {
-    Docs,
-    Sheets,
-    Slides,
-    Pdf,
-    Markdown,
-    Html,
-    Mindmap,
-    Hwp,
-    Epub,
+plain_enum! {
+    /// every editor that can take a hand-off; each opens it in a new untitled tab
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum HandoffEditor { Docs, Sheets, Slides, Pdf, Markdown, Html, Mindmap, Hwp, Epub, }
 }
 
 impl HandoffEditor {

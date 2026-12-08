@@ -12,11 +12,9 @@ const CHROMIUM_UNPLAYABLE_AUDIO: [&str; 12] = [
     "ac-3", "ec-3", "ac-4", "dtsc", "dtse", "dtsh", "dtsl", "dtsx", "alac", "mlpa", "samr", "sawb",
 ];
 
-/// `{ width, height }` of a frame
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VideoSize {
-    pub width: f64,
-    pub height: f64,
+dto! {
+    /// `{ width, height }` of a frame
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct VideoSize { pub width: f64, pub height: f64 }
 }
 
 fn byte(bytes: &[u8], off: u64) -> u64 {
@@ -40,12 +38,7 @@ fn read_u32(bytes: &[u8], off: u64) -> u64 {
         | byte(bytes, off + 3)
 }
 
-#[derive(Default)]
-struct TrackState {
-    handler: Option<String>,
-    formats: Vec<String>,
-    size: Option<VideoSize>,
-}
+dto! { #[derive(Default)] struct TrackState { handler: Option<String>, formats: Vec<String>, size: Option<VideoSize> } }
 
 /// tkhd: width/height are 16.16 fixed; a 90°/270° matrix means the displayed frame is transposed.
 fn read_tkhd(bytes: &[u8], payload: u64, end: u64) -> Option<VideoSize> {

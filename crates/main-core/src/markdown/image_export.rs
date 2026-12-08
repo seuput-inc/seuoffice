@@ -29,24 +29,11 @@ fn page_file_name(page: u64) -> String {
 
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
-struct Session {
-    owner: f64,
-    dir: String,
-    pages: u64,
-    target: Option<String>,
-    owned: Option<OwnedPages>,
-}
-
-struct OwnedPages {
-    output: CapturedAssetOutput,
-    payloads: Vec<PrivateAssetPayload>,
-}
-
-/// What `finishExport` answers: the folder holding the pages and the first page.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FinishedExport {
-    pub dir: String,
-    pub first: String,
+dto! {
+    struct Session { owner: f64, dir: String, pages: u64, target: Option<String>, owned: Option<OwnedPages> }
+    struct OwnedPages { output: CapturedAssetOutput, payloads: Vec<PrivateAssetPayload> }
+    /// What `finishExport` answers: the folder holding the pages and the first page.
+    #[derive(Debug, Clone, PartialEq)] pub struct FinishedExport { pub dir: String, pub first: String }
 }
 
 /// The two random sources of the TypeScript.
@@ -57,10 +44,9 @@ pub struct ImageExportEnv<'a> {
     pub mkdtemp_suffix: &'a dyn Fn() -> String,
 }
 
-/// `ImageExportSessions`: only dialog-approved folders are registered.
-#[derive(Default)]
-pub struct ImageExportSessions {
-    sessions: JsMap<Session>,
+dto! {
+    /// `ImageExportSessions`: only dialog-approved folders are registered.
+    #[derive(Default)] pub struct ImageExportSessions { sessions: JsMap<Session> }
 }
 
 impl ImageExportSessions {

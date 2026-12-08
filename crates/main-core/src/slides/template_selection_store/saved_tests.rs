@@ -127,10 +127,7 @@ fn denied_staged_write_is_an_error_without_replaying_the_original_transfer() {
         .move_plan()
         .apply(&old, &new, None, &mut |_, _| {
             calls.set(calls.get() + 1);
-            Err(NodeError {
-                code: None,
-                message: "synthetic lost authority".into(),
-            })
+            Err(NodeError::plain("synthetic lost authority"))
         });
     assert!(result.is_err());
     assert_eq!(calls.get(), 1);

@@ -5,27 +5,9 @@ use jscompat::js_regex;
 
 pub use crate::docs::save_as_formats::SaveAsFilter;
 
+str_enum!(
 /// `ExportFormat` and `'xmind'`: `MapSaveAsKind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MapSaveAsKind {
-    Xmind,
-    Png,
-    Svg,
-    Pdf,
-    Markdown,
-}
-
-impl MapSaveAsKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            MapSaveAsKind::Xmind => "xmind",
-            MapSaveAsKind::Png => "png",
-            MapSaveAsKind::Svg => "svg",
-            MapSaveAsKind::Pdf => "pdf",
-            MapSaveAsKind::Markdown => "markdown",
-        }
-    }
-}
+    pub enum MapSaveAsKind (as_str) { Xmind => "xmind", Png => "png", Svg => "svg", Pdf => "pdf", Markdown => "markdown" });
 
 /// `EXPORT_KINDS`: export kinds in the order the dialog lists them, with the
 /// label key and the extensions each accepts.

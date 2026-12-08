@@ -11,13 +11,9 @@ use crate::node_fs::{NodeError, node_error, node_error2};
 
 pub const OPEN_DOCUMENTS_FILE: &str = "open-documents.json";
 
-/// `OpenDocumentsRegistry`: the keys in the order of the TypeScript literal.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct OpenDocumentsRegistry {
-    pub pid: u32,
-    #[serde(rename = "updatedAt")]
-    pub updated_at: String,
-    pub paths: Vec<String>,
+dto! {
+    /// `OpenDocumentsRegistry`: the keys in the order of the TypeScript literal.
+    #[derive(Debug, Clone, PartialEq, Serialize)] pub struct OpenDocumentsRegistry { pub pid: u32, #[serde(rename = "updatedAt")] pub updated_at: String, pub paths: Vec<String> }
 }
 
 /// `new Date(ms).toISOString()` of an invalid time value throws this

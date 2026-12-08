@@ -55,13 +55,9 @@ pub fn dock_band(shell_content_bounds: &Rect, slack: f64, scale: f64) -> Rect {
     }
 }
 
-/// What `dockBandFor` reads of the shell window.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ShellWindowState {
-    pub destroyed: bool,
-    pub visible: bool,
-    pub minimized: bool,
-    pub content_bounds: Rect,
+dto! {
+    /// What `dockBandFor` reads of the shell window.
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct ShellWindowState { pub destroyed: bool, pub visible: bool, pub minimized: bool, pub content_bounds: Rect }
 }
 
 /// `dockBandFor`: the screen rect of the shell's dock band (`None` when
@@ -152,20 +148,10 @@ pub struct DetachedWindowOptions<V, B> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecId(pub usize);
 
-/// Core-owned identity and metadata captured before native window observation.
-#[derive(Clone)]
-pub struct DetachedSnapshotEntry<V, W> {
-    pub rec: RecId,
-    pub view: V,
-    pub window: W,
-    wc_id: i64,
-    kind: TabKind,
-    file_path: Option<String>,
-}
-
-pub struct DetachedSnapshotPlan<V, W> {
-    revision: std::rc::Rc<()>,
-    entries: Vec<DetachedSnapshotEntry<V, W>>,
+dto! {
+    /// Core-owned identity and metadata captured before native window observation.
+    #[derive(Clone)] pub struct DetachedSnapshotEntry<V, W> { pub rec: RecId, pub view: V, pub window: W, wc_id: i64, kind: TabKind, file_path: Option<String> }
+    pub struct DetachedSnapshotPlan<V, W> { revision: std::rc::Rc<()>, entries: Vec<DetachedSnapshotEntry<V, W>> }
 }
 
 impl<V, W> DetachedSnapshotPlan<V, W> {
@@ -174,15 +160,9 @@ impl<V, W> DetachedSnapshotPlan<V, W> {
     }
 }
 
-pub struct DetachedWindowObservation {
-    pub rec: RecId,
-    pub destroyed: bool,
-    pub title: String,
-}
-
-pub struct DetachedSessionSnapshot {
-    pub tabs: Vec<SessionDetachedTab>,
-    pub paths: Vec<String>,
+dto! {
+    pub struct DetachedWindowObservation { pub rec: RecId, pub destroyed: bool, pub title: String }
+    pub struct DetachedSessionSnapshot { pub tabs: Vec<SessionDetachedTab>, pub paths: Vec<String> }
 }
 
 struct DetachedRecord<V, W, B> {
@@ -241,34 +221,19 @@ pub struct DetachedCloseEvent<V, W> {
     pub step: DetachedCloseStep<V, W>,
 }
 
-/// `detachedOpenDocuments`' run: the windows still to ask and the list so far.
-pub struct DetachedOpenDocumentsRun {
-    remaining: Vec<RecId>,
-    out: Vec<OpenDocumentTab>,
-}
-
-struct Torn {
-    rec: RecId,
-    grab_dx: f64,
-    grab_dy: f64,
-}
-
-/// `SessionDetachedTab`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionDetachedTab {
-    pub id: String,
-    pub kind: TabKind,
-    pub title: String,
-    pub file_path: Option<String>,
+dto! {
+    /// `detachedOpenDocuments`' run: the windows still to ask and the list so far.
+    pub struct DetachedOpenDocumentsRun { remaining: Vec<RecId>, out: Vec<OpenDocumentTab> }
+    struct Torn { rec: RecId, grab_dx: f64, grab_dy: f64 }
+    /// `SessionDetachedTab`
+    #[derive(Debug, Clone, PartialEq)] pub struct SessionDetachedTab { pub id: String, pub kind: TabKind, pub title: String, pub file_path: Option<String> }
 }
 
 impl SessionDetachedTab {
     /// `{ id, kind, title, filePath? }`
     pub fn to_value(&self) -> Value {
         let mut map = Map::new();
-        map.insert("id".into(), Value::from(self.id.as_str()));
-        map.insert("kind".into(), Value::from(self.kind.as_str()));
-        map.insert("title".into(), Value::from(self.title.as_str()));
+        sset!(map, "id" => Value::from(self.id.as_str()), "kind" => Value::from(self.kind.as_str()), "title" => Value::from(self.title.as_str()));
         if let Some(path) = &self.file_path {
             map.insert("filePath".into(), Value::from(path.as_str()));
         }
@@ -276,31 +241,13 @@ impl SessionDetachedTab {
     }
 }
 
-/// `findDetachedTabByPath`'s answer, with the view in place of its `webContents`
-#[derive(Debug, Clone, PartialEq)]
-pub struct DetachedLookup<V> {
-    pub id: String,
-    pub kind: TabKind,
-    pub view: V,
-}
-
-/// `detachedDocumentFor`'s answer
-#[derive(Debug, Clone, PartialEq)]
-pub struct DetachedDocument {
-    pub id: String,
-    pub kind: TabKind,
-    pub title: String,
-    pub file_path: Option<String>,
-}
-
-/// `focusedDetachedTab`'s answer
-#[derive(Debug, Clone, PartialEq)]
-pub struct FocusedDetached<V, W> {
-    pub id: String,
-    pub kind: TabKind,
-    pub view: V,
-    pub file_path: Option<String>,
-    pub window: W,
+dto! {
+    /// `findDetachedTabByPath`'s answer, with the view in place of its `webContents`
+    #[derive(Debug, Clone, PartialEq)] pub struct DetachedLookup<V> { pub id: String, pub kind: TabKind, pub view: V }
+    /// `detachedDocumentFor`'s answer
+    #[derive(Debug, Clone, PartialEq)] pub struct DetachedDocument { pub id: String, pub kind: TabKind, pub title: String, pub file_path: Option<String> }
+    /// `focusedDetachedTab`'s answer
+    #[derive(Debug, Clone, PartialEq)] pub struct FocusedDetached<V, W> { pub id: String, pub kind: TabKind, pub view: V, pub file_path: Option<String>, pub window: W }
 }
 
 /// What the detached windows call: a `BrowserWindow` `W`, the screen, the

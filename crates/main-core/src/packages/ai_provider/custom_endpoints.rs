@@ -61,18 +61,12 @@ fn normalize_endpoints(raw: Option<&JsonValue>) -> Vec<(JsonValue, Option<JsonVa
             _ => None,
         };
         let mut e = Obj::new();
-        e.set("id", text(id));
-        e.set("name", text(str_trim(prop(entry, "name"))));
-        e.set("baseUrl", text(str_trim(prop(entry, "baseUrl"))));
-        e.set("apiKey", text(str_trim(prop(entry, "apiKey"))));
-        e.set("model", text(str_trim(prop(entry, "model"))));
+        jset!(e, "id" => text(id), "name" => text(str_trim(prop(entry, "name"))), "baseUrl" => text(str_trim(prop(entry, "baseUrl"))), "apiKey" => text(str_trim(prop(entry, "apiKey"))), "model" => text(str_trim(prop(entry, "model"))));
         if let Some(models) = models.filter(|m| !m.is_empty()) {
             let refs: Vec<&str> = models.iter().map(String::as_str).collect();
             e.set("models", string_list(&refs));
         }
-        if let Some(effort) = ai_effort_of(prop(entry, "effort")) {
-            e.set("effort", text(effort));
-        }
+        jset!(e, ?"effort" => ai_effort_of(prop(entry, "effort")));
         // local-only fields survive a read/write round trip; malformed ones are dropped
         e.assign(&local_endpoint_fields_of(entry));
         out.push((
@@ -86,10 +80,7 @@ fn normalize_endpoints(raw: Option<&JsonValue>) -> Vec<(JsonValue, Option<JsonVa
 /// The active server's level and what its model profile says the model
 /// takes, in the shape the request path reads from `providers.custom`.
 fn effort_of(endpoint: &JsonValue, proto: Option<&JsonValue>) -> Obj {
-    let mut out = Obj::new();
-    if let Some(effort) = ai_effort_of(prop(endpoint, "effort")) {
-        out.set("effort", text(effort));
-    }
+    let mut out = jobj! { #obj ?"effort" => ai_effort_of(prop(endpoint, "effort")) };
     let model = prop(endpoint, "model");
     let profile = prop(endpoint, "modelProfiles").and_then(|profiles| {
         as_str(model).and_then(|m| {
@@ -136,19 +127,9 @@ pub fn resolve_custom_endpoints(settings: &Obj) -> Obj {
     let mut endpoints: Vec<JsonValue> = normalized.into_iter().map(|(e, _)| e).collect();
     let slot = prop(&settings_value, "providers").and_then(|p| prop(p, "custom"));
     if endpoints.is_empty() && configured_slot(slot) {
-        endpoints = vec![object(vec![
-            ("id", text(new_custom_endpoint_id())),
-            ("name", text("")),
-            (
-                "baseUrl",
-                text(str_trim(slot.and_then(|s| prop(s, "baseUrl")))),
-            ),
-            (
-                "apiKey",
-                text(str_trim(slot.and_then(|s| prop(s, "apiKey")))),
-            ),
-            ("model", text(str_trim(slot.and_then(|s| prop(s, "model"))))),
-        ])];
+        endpoints = vec![
+            jobj! { "id" => text(new_custom_endpoint_id()), "name" => "", "baseUrl" => text(str_trim(slot.and_then(|s| prop(s, "baseUrl")))), "apiKey" => text(str_trim(slot.and_then(|s| prop(s, "apiKey")))), "model" => text(str_trim(slot.and_then(|s| prop(s, "model")))) },
+        ];
     }
     if endpoints.is_empty() {
         let mut rest = without(settings, &["customEndpoints", "customEndpoint"]);
@@ -184,20 +165,14 @@ pub fn resolve_custom_endpoints(settings: &Obj) -> Obj {
         // clear the mirror: isKeyProviderConfigured must read false
         providers.set(
             "custom",
-            object(vec![
-                ("apiKey", text("")),
-                ("model", text("")),
-                ("baseUrl", text("")),
-            ]),
+            jobj! { "apiKey" => "", "model" => "", "baseUrl" => "" },
         );
         next.set("providers", JsonValue::Object(providers));
         return next;
     };
     let field = |key: &str| prop(active, key).cloned().unwrap_or(JsonValue::Null);
     let mut custom = Obj::new();
-    custom.set("apiKey", field("apiKey"));
-    custom.set("model", field("model"));
-    custom.set("baseUrl", field("baseUrl"));
+    jset!(custom, "apiKey" => field("apiKey"), "model" => field("model"), "baseUrl" => field("baseUrl"));
     custom.assign(&effort_of(active, active_proto));
     next.set("customEndpoints", list);
     next.set("customEndpoint", field("id"));

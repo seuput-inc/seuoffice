@@ -22,27 +22,13 @@ use serde_json::{Map, Number, Value};
 /// the most ops one transaction holds
 pub const MAX_TXN_OPS: usize = 50;
 
+str_enum!(
 /// `isolation` of a transaction
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Isolation {
-    PerOp,
-    Atomic,
-}
+    pub enum Isolation (as_str) { PerOp => "per_op", Atomic => "atomic" });
 
-impl Isolation {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Isolation::PerOp => "per_op",
-            Isolation::Atomic => "atomic",
-        }
-    }
-}
-
-/// one `{ index, error }` of a result's `failures`
-#[derive(Debug, Clone, PartialEq)]
-pub struct TxnFailure {
-    pub index: f64,
-    pub error: String,
+dto! {
+    /// one `{ index, error }` of a result's `failures`
+    #[derive(Debug, Clone, PartialEq)] pub struct TxnFailure { pub index: f64, pub error: String }
 }
 
 /// `OpRecord`: an op the executor applied, as far as the post-pass reads it
@@ -57,13 +43,9 @@ pub struct TxnOpRecord {
     pub after: Option<Value>,
 }
 
-/// `TxnResult` of pptx-ops
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct TxnResult {
-    pub applied: bool,
-    pub plan: Option<Vec<Value>>,
-    pub failures: Option<Vec<TxnFailure>>,
-    pub records: Option<Vec<TxnOpRecord>>,
+dto! {
+    /// `TxnResult` of pptx-ops
+    #[derive(Debug, Clone, PartialEq, Default)] pub struct TxnResult { pub applied: bool, pub plan: Option<Vec<Value>>, pub failures: Option<Vec<TxnFailure>>, pub records: Option<Vec<TxnOpRecord>> }
 }
 
 /// How the session's holder records one applied transaction (`TxnHistory`).
@@ -144,13 +126,7 @@ fn failures_value(failures: &[TxnFailure]) -> Value {
         failures
             .iter()
             .map(|failure| {
-                let mut map = Map::new();
-                map.insert(
-                    "index".into(),
-                    Number::from_f64(failure.index).map_or(Value::Null, Value::Number),
-                );
-                map.insert("error".into(), Value::from(failure.error.as_str()));
-                Value::Object(map)
+                sobj! { "index" => Number::from_f64(failure.index).map_or(Value::Null, Value::Number), "error" => Value::from(failure.error.as_str()) }
             })
             .collect(),
     )
@@ -169,9 +145,7 @@ impl ApplyTxnResult {
                 }
             }
             ApplyTxnResult::DryRun { plan, failures } => {
-                map.insert("applied".into(), Value::Bool(false));
-                map.insert("dryRun".into(), Value::Bool(true));
-                map.insert("plan".into(), Value::Array(plan.clone()));
+                sset!(map, "applied" => false, "dryRun" => true, "plan" => Value::Array(plan.clone()));
                 if let Some(failures) = failures {
                     map.insert("failures".into(), failures_value(failures));
                 }
@@ -181,14 +155,7 @@ impl ApplyTxnResult {
                 failures,
                 slides,
             } => {
-                map.insert("applied".into(), Value::Bool(true));
-                map.insert(
-                    "records".into(),
-                    Value::Array(
-                        records
-                            .iter()
-                            .map(|record| {
-                                let mut out = Map::new();
+                sset!(map, "applied" => true, "records" => Value::Array( records .iter() .map(|record| { let mut out = Map::new();
                                 if let Some(op) = &record.op {
                                     out.insert("op".into(), op.clone());
                                 }
@@ -354,10 +321,8 @@ pub fn apply_txn_to_session<S: TxnSession, H: TxnHistory<S>>(
             rendered_by_idx.remove(&idx);
             continue;
         }
-        let mut rendered = match rendered_by_idx.remove(&idx) {
-            Some(held) => held,
-            None => session.rebuild_slide(idx),
-        };
+        let mut rendered =
+            (rendered_by_idx.remove(&idx)).unwrap_or_else(|| session.rebuild_slide(idx));
         rendered = session.apply_autofit_resize(idx, &id, rendered);
         rendered = session.sync_autofit_scale(idx, &id, rendered);
         rendered_by_idx.insert(idx, rendered);

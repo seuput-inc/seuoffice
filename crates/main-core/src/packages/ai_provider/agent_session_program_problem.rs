@@ -3,14 +3,9 @@
 
 use jscompat::{JsObject, JsonValue};
 
-/// `AgentProgramProblem`
-#[derive(Debug, Clone, PartialEq)]
-pub enum AgentProgramProblem {
-    UnsupportedPath,
-    Exited { exit_code: Option<f64> },
-    NoAnswer { step: String },
-    Refused { step: String, code: Option<f64> },
-    NoModel,
+plain_enum! {
+    /// `AgentProgramProblem`
+    #[derive(Debug, Clone, PartialEq)] pub enum AgentProgramProblem { UnsupportedPath, Exited { exit_code: Option<f64> }, NoAnswer { step: String }, Refused { step: String, code: Option<f64> }, NoModel, }
 }
 
 impl AgentProgramProblem {
@@ -33,29 +28,22 @@ impl AgentProgramProblem {
         match self {
             AgentProgramProblem::UnsupportedPath | AgentProgramProblem::NoModel => {}
             AgentProgramProblem::Exited { exit_code } => {
-                if let Some(code) = exit_code {
-                    object.set("exitCode", JsonValue::Number(*code));
-                }
+                jset!(object, ?"exitCode" => exit_code);
             }
             AgentProgramProblem::NoAnswer { step } => {
                 object.set("step", JsonValue::String(step.clone()));
             }
             AgentProgramProblem::Refused { step, code } => {
-                object.set("step", JsonValue::String(step.clone()));
-                if let Some(code) = code {
-                    object.set("code", JsonValue::Number(*code));
-                }
+                jset!(object, "step" => &step, ?"code" => code);
             }
         }
         JsonValue::Object(object)
     }
 }
 
-/// `AgentProgramError`: an `Error` named `AgentProgramError` that carries the problem
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentProgramError {
-    pub problem: AgentProgramProblem,
-    pub message: String,
+dto! {
+    /// `AgentProgramError`: an `Error` named `AgentProgramError` that carries the problem
+    #[derive(Debug, Clone, PartialEq)] pub struct AgentProgramError { pub problem: AgentProgramProblem, pub message: String }
 }
 
 impl AgentProgramError {

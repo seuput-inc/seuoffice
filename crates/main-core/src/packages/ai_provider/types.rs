@@ -45,16 +45,13 @@ pub const AI_SUBSCRIPTION_LOGIN_FAILURE_STEPS: [&str; 15] = [
     "plan-scope-missing",
 ];
 
-/// `AiChatResponse`: the answer of a one-shot chat, `{ ok, content?, error? }`
-/// in that key order. `content` is whatever the provider sent, unchanged: a
-/// protocol that reads a string out of its answer wraps it with `text`, the
-/// OpenAI-compatible protocol hands over any truthy `content` it parsed (an
-/// array of parts, an object, `true`, a number).
-#[derive(Debug, Clone, PartialEq)]
-pub struct AiChatResponse {
-    pub ok: bool,
-    pub content: Option<jscompat::JsonValue>,
-    pub error: Option<String>,
+dto! {
+    /// `AiChatResponse`: the answer of a one-shot chat, `{ ok, content?, error? }`
+    /// in that key order. `content` is whatever the provider sent, unchanged: a
+    /// protocol that reads a string out of its answer wraps it with `text`, the
+    /// OpenAI-compatible protocol hands over any truthy `content` it parsed (an
+    /// array of parts, an object, `true`, a number).
+    #[derive(Debug, Clone, PartialEq)] pub struct AiChatResponse { pub ok: bool, pub content: Option<jscompat::JsonValue>, pub error: Option<String> }
 }
 
 impl AiChatResponse {

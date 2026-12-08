@@ -10,13 +10,9 @@ use std::fs;
 
 use jscompat::JsMap;
 
-/// `EditFontStyle`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditFontStyle {
-    Regular,
-    Bold,
-    Italic,
-    BoldItalic,
+plain_enum! {
+    /// `EditFontStyle`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum EditFontStyle { Regular, Bold, Italic, BoldItalic, }
 }
 
 impl EditFontStyle {
@@ -121,10 +117,9 @@ pub const EDIT_FONT_PATHS: [(&str, [&[&str]; 4]); 3] = [
     ),
 ];
 
-/// `editFontCache`: `${id}#${style}` to the bytes, or `None` for none readable
-#[derive(Default)]
-pub struct EditFontCache {
-    cache: JsMap<Option<Vec<u8>>>,
+dto! {
+    /// `editFontCache`: `${id}#${style}` to the bytes, or `None` for none readable
+    #[derive(Default)] pub struct EditFontCache { cache: JsMap<Option<Vec<u8>>> }
 }
 
 impl EditFontCache {

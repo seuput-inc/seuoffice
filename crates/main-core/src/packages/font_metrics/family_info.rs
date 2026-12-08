@@ -98,13 +98,10 @@ pub fn declares_hangul(os2: Option<&[u8]>) -> bool {
     range & ((1 << 19) | (1 << 21)) != 0
 }
 
-/// `FaceFamily`: one family spelling of one face, with the Korean spelling of
-/// the same nameID
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FaceFamily {
-    pub name: String,
-    pub ko: Option<String>,
-    pub hangul: bool,
+dto! {
+    /// `FaceFamily`: one family spelling of one face, with the Korean spelling of
+    /// the same nameID
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct FaceFamily { pub name: String, pub ko: Option<String>, pub hangul: bool }
 }
 
 /// `faceFamilies(records, hangulDeclared)`: a Korean name is paired with the
@@ -249,12 +246,11 @@ fn scan_file(path: &str, faces: &mut Vec<FaceFamily>, seen: &mut HashSet<String>
     })();
 }
 
-/// `scan` and `scanGeneration`: scanned once per process (fonts installed
-/// later show up after a restart); naming the app's own font folders starts it
-/// over.
-pub struct FamilyInfoScan {
-    faces: Option<Vec<FaceFamily>>,
-    generation: i64,
+dto! {
+    /// `scan` and `scanGeneration`: scanned once per process (fonts installed
+    /// later show up after a restart); naming the app's own font folders starts it
+    /// over.
+    pub struct FamilyInfoScan { faces: Option<Vec<FaceFamily>>, generation: i64 }
 }
 
 impl Default for FamilyInfoScan {

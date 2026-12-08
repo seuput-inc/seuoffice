@@ -172,11 +172,9 @@ fn normalize_host(hostname: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FetchError(pub String);
 
-/// One answer of `dns.lookup(host, { all: true })`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LookupAddress {
-    pub address: String,
-    pub family: f64,
+dto! {
+    /// One answer of `dns.lookup(host, { all: true })`.
+    #[derive(Debug, Clone, PartialEq)] pub struct LookupAddress { pub address: String, pub family: f64 }
 }
 
 /// `dns.lookup(host, { all: true })`; an `Err` is a rejected lookup.

@@ -9,29 +9,13 @@ use file_commit::PrivateDirectory;
 
 pub type PairDiscardDone = Box<dyn FnOnce(Result<PairCleanupOutcome, PairDiscardFailure>) + Send>;
 
-/// The caller must retain this value on failure; it owns the FIFO turn and
-/// any quarantined entries or inverse operations until retry completes.
-#[must_use]
-pub struct PendingPairDiscard {
-    pair: CapturedPair,
-    admission: Admission,
-    turn: RecoveryPairTurn,
-    directory: Option<PrivateDirectory>,
-    cleanup: Option<ConditionalPairCleanup>,
-    mutation_started: bool,
+dto! {
+    /// The caller must retain this value on failure; it owns the FIFO turn and
+    /// any quarantined entries or inverse operations until retry completes.
+    #[must_use] pub struct PendingPairDiscard { pair: CapturedPair, admission: Admission, turn: RecoveryPairTurn, directory: Option<PrivateDirectory>, cleanup: Option<ConditionalPairCleanup>, mutation_started: bool }
 }
 
-pub enum PairDiscardFailure {
-    NotQueued {
-        error: NodeError,
-        pair: CapturedPair,
-        admission: Admission,
-    },
-    Pending {
-        error: NodeError,
-        pending: PendingPairDiscard,
-    },
-}
+plain_enum! { pub enum PairDiscardFailure { NotQueued { error: NodeError, pair: CapturedPair, admission: Admission, }, Pending { error: NodeError, pending: PendingPairDiscard, }, } }
 
 impl CapturedPair {
     /// `admission` must be the original document/choice authority or a
@@ -124,18 +108,11 @@ impl PendingPairDiscard {
             self.mutation_started = true;
         }
         if self.directory.is_none() {
-            let parent = self
-                .pair
-                .snapshot()
-                .parent_handle()
-                .ok_or_else(|| NodeError {
-                    code: None,
-                    message: "the captured recovery directory is unavailable".into(),
-                })?;
-            let directory = PrivateDirectory::create(parent).map_err(|error| NodeError {
-                code: None,
-                message: error.to_string(),
+            let parent = self.pair.snapshot().parent_handle().ok_or_else(|| {
+                NodeError::plain("the captured recovery directory is unavailable")
             })?;
+            let directory = PrivateDirectory::create(parent)
+                .map_err(|error| NodeError::plain(error.to_string()))?;
             self.directory = Some(directory);
             admitted(&self.admission, || ())?;
         }

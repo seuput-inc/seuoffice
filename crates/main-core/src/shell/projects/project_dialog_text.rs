@@ -21,7 +21,7 @@ use jscompat::{JsObject, JsonValue, date_parse, number_to_string, to_iso_string,
 
 use crate::packages::electron_utils::default_save_dir::Thrown;
 use crate::packages::electron_utils::message_box::MessageBoxOptions;
-use crate::packages::i18n::{I18n, Lang, create_i18n};
+use crate::packages::i18n::{I18n, Lang};
 use crate::packages::project_store::{ProjectTrustDecision, ProjectTrustPrompt};
 
 /// `PROJECT_DIALOG_STRINGS`: the dictionaries of `defineStrings({ en, ko })`,
@@ -141,15 +141,8 @@ pub const PROJECT_DIALOG_STRINGS: &[(&str, &str, &str)] = &[
     ("pickFolderButton", "Choose", "\u{ACE0}\u{B974}\u{AE30}"),
 ];
 
-static TRANSLATOR: LazyLock<I18n> = LazyLock::new(|| {
-    let mut en = JsObject::new();
-    let mut ko = JsObject::new();
-    for (key, en_text, ko_text) in PROJECT_DIALOG_STRINGS {
-        en.set(*key, (*en_text).to_owned());
-        ko.set(*key, (*ko_text).to_owned());
-    }
-    create_i18n(en, ko)
-});
+static TRANSLATOR: LazyLock<I18n> =
+    LazyLock::new(|| crate::common::i18n_from_triples(PROJECT_DIALOG_STRINGS));
 
 /// `projectDialogText(lang, key, params)`: a key that is in no dictionary
 /// comes back as itself, as `createI18n` returns it
@@ -242,13 +235,11 @@ fn shown_date(iso: &str, lang: Lang, intl: &dyn IntlFormat) -> String {
         .unwrap_or_else(|_| to_iso_string(at).expect("a time that parsed is a valid date"))
 }
 
-/// `ProjectTrustChoice`: what the person picked in the trust prompt: the
-/// answer, or `View` for [view all] (open the files, then ask again). `None`
-/// (`null`) is closed or cancelled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectTrustChoice {
-    Answer(ProjectTrustDecision),
-    View,
+dto! {
+    /// `ProjectTrustChoice`: what the person picked in the trust prompt: the
+    /// answer, or `View` for [view all] (open the files, then ask again). `None`
+    /// (`null`) is closed or cancelled.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ProjectTrustChoice { Answer(ProjectTrustDecision), View, }
 }
 
 /// the response index of each trust prompt button
@@ -407,12 +398,9 @@ pub fn use_existing_prompt_options(lang: Lang, folder_path: &str) -> MessageBoxO
     }
 }
 
-/// `ProjectFolderPickPurpose`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectFolderPickPurpose {
-    Add,
-    Relocate,
-    Parent,
+dto! {
+    /// `ProjectFolderPickPurpose`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ProjectFolderPickPurpose { Add, Relocate, Parent, }
 }
 
 /// `folderPickerOptions(lang, purpose)`: the options of the folder picker for
@@ -424,21 +412,5 @@ pub fn folder_picker_options(lang: Lang, purpose: ProjectFolderPickPurpose) -> J
         ProjectFolderPickPurpose::Relocate => "relocateTitle",
         ProjectFolderPickPurpose::Parent => "pickParentTitle",
     };
-    let mut options = JsObject::new();
-    options.set(
-        "title",
-        JsonValue::String(project_dialog_text(lang, title, None)),
-    );
-    options.set(
-        "buttonLabel",
-        JsonValue::String(project_dialog_text(lang, "pickFolderButton", None)),
-    );
-    options.set(
-        "properties",
-        JsonValue::Array(vec![
-            JsonValue::String("openDirectory".to_owned()),
-            JsonValue::String("createDirectory".to_owned()),
-        ]),
-    );
-    options
+    jobj! { #obj "title" => project_dialog_text(lang, title, None), "buttonLabel" => project_dialog_text(lang, "pickFolderButton", None), "properties" => JsonValue::Array(vec![ JsonValue::String("openDirectory".to_owned()), JsonValue::String("createDirectory".to_owned()), ]) }
 }

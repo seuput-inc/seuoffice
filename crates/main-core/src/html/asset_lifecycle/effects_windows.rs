@@ -26,11 +26,7 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 type R<T> = Result<T, NodeError>;
 
-#[derive(Debug)]
-pub(super) struct Directory {
-    pub(super) file: File,
-    pub(super) path: String,
-}
+dto! { #[derive(Debug)] pub(super) struct Directory { pub(super) file: File, pub(super) path: String } }
 
 fn wide(path: &str) -> R<Vec<u16>> {
     if path.contains('\0') {
@@ -65,16 +61,7 @@ pub(super) fn same_identity(
         && a.nFileIndexLow == b.nFileIndexLow
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Version {
-    volume: u32,
-    high: u32,
-    low: u32,
-    size_high: u32,
-    size_low: u32,
-    time_high: u32,
-    time_low: u32,
-}
+dto! { #[derive(Debug, Clone, PartialEq, Eq)] pub(super) struct Version { volume: u32, high: u32, low: u32, size_high: u32, size_low: u32, time_high: u32, time_low: u32 } }
 
 pub(super) fn version(file: &File, path: &str) -> R<Version> {
     let info = information(file, path)?;
@@ -95,15 +82,7 @@ impl Version {
     }
 }
 
-pub(super) struct PinnedSource {
-    file: Arc<File>,
-    version: Version,
-    root_input: String,
-    source_input: String,
-    root: PathBuf,
-    source: PathBuf,
-    _ancestors: Vec<Directory>,
-}
+dto! { pub(super) struct PinnedSource { file: Arc<File>, version: Version, root_input: String, source_input: String, root: PathBuf, source: PathBuf, _ancestors: Vec<Directory> } }
 
 fn canonical(path: &str) -> R<PathBuf> {
     std::fs::canonicalize(namespaced(path)).map_err(|error| node_error(&error, "realpath", path))
@@ -140,10 +119,7 @@ pub(super) fn pin_source(root: &str, path: &str) -> R<PinnedSource> {
     let root_path = canonical(root)?;
     let source_path = canonical(path)?;
     if !source_path.starts_with(&root_path) || source_path == root_path {
-        return Err(NodeError {
-            code: None,
-            message: "asset source is outside its root".into(),
-        });
+        return Err(NodeError::plain("asset source is outside its root"));
     }
     let parent = source_path
         .parent()
@@ -172,27 +148,22 @@ impl PinnedSource {
     pub(super) fn validate(&self) -> R<()> {
         for ancestor in &self._ancestors {
             if !ancestor.matches_path(&ancestor.path, false)? {
-                return Err(NodeError {
-                    code: None,
-                    message: "asset source ancestor changed during copy".into(),
-                });
+                return Err(NodeError::plain(
+                    "asset source ancestor changed during copy",
+                ));
             }
         }
         let current = open_pinned_source(&self.source, &self.source_input)?;
         if version(&current, &self.source_input)? != self.version {
-            return Err(NodeError {
-                code: None,
-                message: "asset source identity changed during copy".into(),
-            });
+            return Err(NodeError::plain(
+                "asset source identity changed during copy",
+            ));
         }
         if canonical(&self.root_input)? != self.root
             || canonical(&self.source_input)? != self.source
             || version(&self.file, &self.source_input)? != self.version
         {
-            return Err(NodeError {
-                code: None,
-                message: "asset source changed during copy".into(),
-            });
+            return Err(NodeError::plain("asset source changed during copy"));
         }
         Ok(())
     }
@@ -207,10 +178,7 @@ impl PinnedSource {
         }
         self.validate()?;
         if !destination.matches_path(&destination.path, false)? {
-            return Err(NodeError {
-                code: None,
-                message: "asset staging directory changed".into(),
-            });
+            return Err(NodeError::plain("asset staging directory changed"));
         }
         let target = jscompat::node_path::host::join(&[&destination.path, name]);
         let source_name = wide(&path_text(&self.source, &self.source_input)?)?;
@@ -240,22 +208,13 @@ impl PinnedSource {
             return Err(node_error(&io::Error::last_os_error(), "copyfile", &target));
         }
         if !context.saw_stream {
-            return Err(NodeError {
-                code: None,
-                message: "asset copy did not attest its stream".into(),
-            });
+            return Err(NodeError::plain("asset copy did not attest its stream"));
         }
         self.validate()
     }
 }
 
-struct CopyContext<'a> {
-    source: &'a PinnedSource,
-    destination: &'a Directory,
-    name: &'a str,
-    error: Option<NodeError>,
-    saw_stream: bool,
-}
+dto! { struct CopyContext<'a> { source: &'a PinnedSource, destination: &'a Directory, name: &'a str, error: Option<NodeError>, saw_stream: bool } }
 
 unsafe extern "system" fn copy_progress(
     _total: i64,
@@ -301,19 +260,13 @@ unsafe extern "system" fn copy_progress(
             &information(&context.source.file, &context.source.source_input)?,
             &source_info,
         ) {
-            return Err(NodeError {
-                code: None,
-                message: "asset copy source identity changed".into(),
-            });
+            return Err(NodeError::plain("asset copy source identity changed"));
         }
         if !context
             .destination
             .matches_path(&context.destination.path, false)?
         {
-            return Err(NodeError {
-                code: None,
-                message: "asset staging directory changed".into(),
-            });
+            return Err(NodeError::plain("asset staging directory changed"));
         }
         if stream != 1 {
             return Ok(());
@@ -330,10 +283,7 @@ unsafe extern "system" fn copy_progress(
             false,
         )?;
         if !same_identity(&information(&expected, &target)?, &destination_info) {
-            return Err(NodeError {
-                code: None,
-                message: "asset copy destination identity changed".into(),
-            });
+            return Err(NodeError::plain("asset copy destination identity changed"));
         }
         Ok(())
     })();
@@ -702,10 +652,7 @@ impl Directory {
         )?;
         if let Some(expected) = expected {
             if &version(&file, &path)? != expected {
-                return Err(NodeError {
-                    code: None,
-                    message: "asset object changed before removal".into(),
-                });
+                return Err(NodeError::plain("asset object changed before removal"));
             }
         }
         remove_handle(&file, &path)

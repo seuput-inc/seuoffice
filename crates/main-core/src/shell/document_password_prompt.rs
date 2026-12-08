@@ -1,40 +1,14 @@
 //! Asynchronous effects of `apps/shell/src/main/document-password-prompt.ts`.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PromptId(usize);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AskId(usize);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Effect {
-    Prompt {
-        prompt: PromptId,
-        ask: AskId,
-        file_name: String,
-        retry: bool,
-    },
-    CloseWindow {
-        prompt: PromptId,
-    },
-    Cancelled {
-        ask: AskId,
-    },
+newtype_ids! {
+    pub struct PromptId(usize);
+    pub struct AskId(usize);
 }
 
-struct Prompt {
-    file_name: String,
-    turn: Option<usize>,
-    released: bool,
-    shown: bool,
-    closed: bool,
-    waiting: Vec<(AskId, bool)>,
-}
-
-#[derive(Default)]
-pub struct DocumentPasswordPrompts {
-    prompts: Vec<Prompt>,
-    asks: usize,
+dto! {
+    #[derive(Debug, Clone, PartialEq, Eq)] pub enum Effect { Prompt { prompt: PromptId, ask: AskId, file_name: String, retry: bool, }, CloseWindow { prompt: PromptId, }, Cancelled { ask: AskId, }, }
+    struct Prompt { file_name: String, turn: Option<usize>, released: bool, shown: bool, closed: bool, waiting: Vec<(AskId, bool)> }
+    #[derive(Default)] pub struct DocumentPasswordPrompts { prompts: Vec<Prompt>, asks: usize }
 }
 
 impl DocumentPasswordPrompts {

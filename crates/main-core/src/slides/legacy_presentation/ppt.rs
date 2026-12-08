@@ -23,11 +23,7 @@ const CURRENT_USER: u16 = 0x0ff6;
 const PERSIST: u16 = 0x1772;
 const TEXTBOX: u16 = 0xf00d;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Error {
-    pub code: &'static str,
-    pub detail: Option<String>,
-}
+dto! { #[derive(Debug, Clone, PartialEq, Eq)] pub(super) struct Error { pub code: &'static str, pub detail: Option<String> } }
 impl Error {
     fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
@@ -64,25 +60,10 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Sequence {
-    pub kind: i32,
-    pub text: String,
-}
-#[derive(Debug)]
-pub(super) struct Presentation {
-    pub slides: Vec<Vec<Sequence>>,
-    pub width: u32,
-    pub height: u32,
-    pub warnings: Vec<String>,
-}
-#[derive(Clone, Copy)]
-struct Record {
-    version: u16,
-    instance: u16,
-    kind: u16,
-    offset: usize,
-    length: usize,
+dto! {
+    #[derive(Debug, Clone, PartialEq, Eq)] pub(super) struct Sequence { pub kind: i32, pub text: String }
+    #[derive(Debug)] pub(super) struct Presentation { pub slides: Vec<Vec<Sequence>>, pub width: u32, pub height: u32, pub warnings: Vec<String> }
+    #[derive(Clone, Copy)] struct Record { version: u16, instance: u16, kind: u16, offset: usize, length: usize }
 }
 impl Record {
     fn end(self) -> usize {
@@ -109,12 +90,7 @@ fn record_at(bytes: &[u8], at: usize) -> Option<Record> {
         length,
     })
 }
-struct Records<'a> {
-    bytes: &'a [u8],
-    at: usize,
-    end: usize,
-    cancelled: &'a dyn Fn() -> bool,
-}
+dto! { struct Records<'a> { bytes: &'a [u8], at: usize, end: usize, cancelled: &'a dyn Fn() -> bool } }
 impl<'a> Records<'a> {
     fn new(bytes: &'a [u8], from: usize, end: usize, cancelled: &'a dyn Fn() -> bool) -> Self {
         Self {
@@ -246,11 +222,7 @@ fn persist_chain(
     }
     Ok((directory, document_id))
 }
-struct Budget<'a> {
-    chars: usize,
-    paragraphs: usize,
-    cancelled: &'a dyn Fn() -> bool,
-}
+dto! { struct Budget<'a> { chars: usize, paragraphs: usize, cancelled: &'a dyn Fn() -> bool } }
 fn text(bytes: &[u8], record: Record, budget: &mut Budget<'_>) -> Result<String, Error> {
     let payload = record.payload(bytes);
     let charge = if record.kind == TEXT_CHARS {
@@ -390,11 +362,7 @@ fn disjoint(records: &[Record]) -> Result<(), Error> {
     }
     Ok(())
 }
-enum OutlineTarget {
-    Inactive,
-    Retained(usize),
-    Overflow,
-}
+plain_enum! { enum OutlineTarget { Inactive, Retained(usize), Overflow, } }
 pub(super) fn parse(
     bytes: &[u8],
     current: Option<&[u8]>,

@@ -57,11 +57,9 @@ fn trim(file: &str, max_bytes: f64) -> io::Result<()> {
     fs::write(file, kept)
 }
 
-/// The logger `createUpdateLog` returns; `now` answers `now().getTime()`.
-pub struct UpdateLog<N: FnMut() -> f64> {
-    file: String,
-    max_bytes: f64,
-    now: N,
+dto! {
+    /// The logger `createUpdateLog` returns; `now` answers `now().getTime()`.
+    pub struct UpdateLog<N: FnMut() -> f64> { file: String, max_bytes: f64, now: N }
 }
 
 /// `createUpdateLog`; pass [`UPDATE_LOG_MAX_BYTES`] for the default size.
@@ -109,12 +107,10 @@ impl<N: FnMut() -> f64> UpdateLog<N> {
     }
 }
 
-/// A value of `UpdateStepFields`; `null` and `undefined` are `None` at the
-/// field and are left out.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum StepField<'a> {
-    Str(&'a str),
-    Num(f64),
+dto! {
+    /// A value of `UpdateStepFields`; `null` and `undefined` are `None` at the
+    /// field and are left out.
+    #[derive(Debug, Clone, Copy, PartialEq)] pub enum StepField<'a> { Str(&'a str), Num(f64), }
 }
 
 /// What `createUpdateSteps` returns: call [`UpdateSteps::step`].

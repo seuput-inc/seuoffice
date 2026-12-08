@@ -34,6 +34,7 @@
 //! trait; the PDF and HWP readers the tools import are passed in as the
 //! traits of `pdf_tools` and `hwp_tools`, the CLI as `CliRunner`.
 
+use crate::common::JsonExt;
 use std::rc::Rc;
 
 use jscompat::{JsonValue, json_stringify, slice_utf16, trim};
@@ -81,18 +82,7 @@ pub struct AgentSkillProposalInput {
 impl AgentSkillProposalInput {
     /// the `input` argument of the `AgentSkillToolHooks.proposeSkill` call
     fn to_json(&self) -> JsonValue {
-        let mut out = jscompat::JsObject::new();
-        out.set("title", JsonValue::String(self.title.clone()));
-        out.set("name", JsonValue::String(self.name.clone()));
-        out.set("description", JsonValue::String(self.description.clone()));
-        out.set("body", JsonValue::String(self.body.clone()));
-        out.set("wantsTemplate", JsonValue::Bool(self.wants_template));
-        out.set("targetId", JsonValue::String(self.target_id.clone()));
-        out.set(
-            "suggestedTemplatePath",
-            JsonValue::String(self.suggested_template_path.clone()),
-        );
-        JsonValue::Object(out)
+        jobj! { "title" => self.title.clone(), "name" => self.name.clone(), "description" => self.description.clone(), "body" => self.body.clone(), "wantsTemplate" => self.wants_template, "targetId" => self.target_id.clone(), "suggestedTemplatePath" => self.suggested_template_path.clone() }
     }
 }
 
@@ -218,11 +208,7 @@ pub fn create_agent_skill_tools<'h>(has_hooks: bool) -> Vec<McpToolDefinition<'h
                 }
                 let shown = input.title.clone();
                 ToolStep::Await {
-                    call: HostCall {
-                        control: "AgentSkillToolHooks",
-                        method: "proposeSkill",
-                        args: vec![input.to_json()],
-                    },
+                    call: HostCall::new("AgentSkillToolHooks", "proposeSkill", vec![input.to_json()]),
                     then: Box::new(move |settled: Settled| match settled {
                         Err(message) => ToolStep::Done(Err(message)),
                         Ok(_) => ToolStep::Done(Ok(Some(JsonValue::String(format!(
@@ -253,11 +239,7 @@ pub fn create_agent_skill_tools<'h>(has_hooks: bool) -> Vec<McpToolDefinition<'h
                     ));
                 }
                 ToolStep::Await {
-                    call: HostCall {
-                        control: "AgentSkillToolHooks",
-                        method: "proposeInstall",
-                        args: vec![JsonValue::String(address)],
-                    },
+                    call: HostCall::new("AgentSkillToolHooks", "proposeInstall", vec![JsonValue::String(address)]),
                     then: Box::new(|settled: Settled| match settled {
                         Err(message) => ToolStep::Done(Err(message)),
                         Ok(_) => {
@@ -323,11 +305,11 @@ pub fn withholding_slides<'h>(step: ToolStep<'h>, deck_withholds: bool) -> ToolS
             let mut options = jscompat::JsObject::new();
             options.set("withhold", JsonValue::Bool(true));
             ToolStep::Await {
-                call: HostCall {
-                    control: "SlidesControl",
-                    method: "readDeck",
-                    args: vec![wc, JsonValue::Object(options)],
-                },
+                call: HostCall::new(
+                    "SlidesControl",
+                    "readDeck",
+                    vec![wc, JsonValue::Object(options)],
+                ),
                 then: Box::new(rewrap),
             }
         }
@@ -337,11 +319,7 @@ pub fn withholding_slides<'h>(step: ToolStep<'h>, deck_withholds: bool) -> ToolS
                 return rewrap(Err(WITHHELD_DECK.to_owned()));
             }
             ToolStep::Await {
-                call: HostCall {
-                    control: "SlidesControl",
-                    method: "deckWithholds",
-                    args: vec![wc],
-                },
+                call: HostCall::new("SlidesControl", "deckWithholds", vec![wc]),
                 then: Box::new(move |settled: Settled| match settled {
                     Err(message) => rewrap(Err(message)),
                     Ok(withholds) if withholds.as_ref().is_some_and(|value| value.truthy()) => {
@@ -472,10 +450,7 @@ fn inside_project<'h>(
         description,
         input_schema,
         handler: Box::new(move |args| {
-            let path = match args.get("path").as_deref() {
-                Some(JsonValue::String(path)) => path.clone(),
-                _ => String::new(),
-            };
+            let path = args.str_field("path").unwrap_or_default().to_owned();
             let platform = platform.as_deref();
             let root = comparable_path(&project_root, &project_root, platform);
             if path.is_empty()
@@ -600,11 +575,10 @@ pub(super) fn session_token(host: &dyn AgentMcpHost) -> String {
         .collect()
 }
 
-/// `AgentMcpServer`: one session's server. The caller drives
-/// [`service`](Self::service) and stops it when the session ends.
-pub struct AgentMcpServer<'h> {
-    service: McpServerService<'h>,
-    token: String,
+dto! {
+    /// `AgentMcpServer`: one session's server. The caller drives
+    /// [`service`](Self::service) and stops it when the session ends.
+    pub struct AgentMcpServer<'h> { service: McpServerService<'h>, token: String }
 }
 
 impl<'h> AgentMcpServer<'h> {

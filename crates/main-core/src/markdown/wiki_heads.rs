@@ -11,12 +11,9 @@ use super::wiki_resolve::{ResolveOptions, WikiFs, resolve_wiki_links};
 /// each kind is capped on its own, so a heading-heavy file still shows its blocks
 pub const MAX_HEAD_ENTRIES_PER_KIND: usize = 200;
 
-/// `WikiHeadEntry`
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum WikiHeadEntry {
-    Heading { text: String, level: usize },
-    Block { id: String, text: String },
+plain_enum! {
+    /// `WikiHeadEntry`
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(tag = "kind", rename_all = "lowercase")] pub enum WikiHeadEntry { Heading { text: String, level: usize }, Block { id: String, text: String }, }
 }
 
 fn trim_end(text: &str) -> &str {

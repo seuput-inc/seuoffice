@@ -117,12 +117,9 @@ pub struct SessionRecord {
     pub update_restart_last: bool,
 }
 
-/// `SessionSnapshot`: what the record keeps of the live app
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct SessionSnapshot {
-    pub tabs: Vec<SessionRecordTab>,
-    pub active: Option<usize>,
-    pub split: Option<SessionRecordSplit>,
+dto! {
+    /// `SessionSnapshot`: what the record keeps of the live app
+    #[derive(Debug, Clone, PartialEq, Default)] pub struct SessionSnapshot { pub tabs: Vec<SessionRecordTab>, pub active: Option<usize>, pub split: Option<SessionRecordSplit> }
 }
 
 /// `JSON.stringify` writes a number: NaN and the infinities as `null`.
@@ -156,13 +153,7 @@ pub fn tab_to_value(tab: &SessionRecordTab) -> Value {
 
 /// `{ a, b, orientation, ratio, focus }`
 pub fn split_to_value(split: &SessionRecordSplit) -> Value {
-    let mut map = Map::new();
-    map.insert("a".into(), num(split.a as f64));
-    map.insert("b".into(), num(split.b as f64));
-    map.insert("orientation".into(), Value::from(split.orientation));
-    map.insert("ratio".into(), num(split.ratio));
-    map.insert("focus".into(), Value::from(split.focus));
-    Value::Object(map)
+    sobj! { "a" => num(split.a as f64), "b" => num(split.b as f64), "orientation" => split.orientation, "ratio" => num(split.ratio), "focus" => split.focus }
 }
 
 fn tabs_to_value(tabs: &[SessionRecordTab]) -> Value {
@@ -172,12 +163,7 @@ fn tabs_to_value(tabs: &[SessionRecordTab]) -> Value {
 /// The record as `JSON.stringify` writes it.
 pub fn record_to_value(record: &SessionRecord) -> Value {
     let mut map = Map::new();
-    map.insert("version".into(), num(1.0));
-    map.insert("cleanExit".into(), Value::Bool(record.clean_exit));
-    map.insert("startedAt".into(), num(record.started_at));
-    map.insert("restoreRun".into(), Value::Bool(record.restore_run));
-    map.insert("pastStartup".into(), Value::Bool(record.past_startup));
-    map.insert("tabs".into(), tabs_to_value(&record.tabs));
+    sset!(map, "version" => num(1.0), "cleanExit" => record.clean_exit, "startedAt" => num(record.started_at), "restoreRun" => record.restore_run, "pastStartup" => record.past_startup, "tabs" => tabs_to_value(&record.tabs));
     if record.update_restart && !record.update_restart_last {
         map.insert("updateRestart".into(), Value::Bool(true));
     }
@@ -432,12 +418,9 @@ pub fn parse_session_record(raw: &JsonValue) -> Option<SessionRecord> {
     Some(parsed)
 }
 
-/// `SessionRecordReadResult`
-#[derive(Debug, Clone, PartialEq)]
-pub enum SessionRecordReadResult {
-    Missing,
-    Corrupt,
-    Ok(SessionRecord),
+dto! {
+    /// `SessionRecordReadResult`
+    #[derive(Debug, Clone, PartialEq)] pub enum SessionRecordReadResult { Missing, Corrupt, Ok(SessionRecord), }
 }
 
 /// `sessionRecordPath`
@@ -488,19 +471,7 @@ pub enum PreviousExitReason {
     UpdateRestart,
 }
 
-impl PreviousExitReason {
-    /// the TypeScript's string
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PreviousExitReason::NoRecord => "noRecord",
-            PreviousExitReason::Clean => "clean",
-            PreviousExitReason::NotClean => "notClean",
-            PreviousExitReason::UnresolvedCopies => "unresolvedCopies",
-            PreviousExitReason::CorruptRecord => "corruptRecord",
-            PreviousExitReason::UpdateRestart => "updateRestart",
-        }
-    }
-}
+impl_str_enum!(as_str PreviousExitReason { NoRecord => "noRecord", Clean => "clean", NotClean => "notClean", UnresolvedCopies => "unresolvedCopies", CorruptRecord => "corruptRecord", UpdateRestart => "updateRestart" });
 
 /// `PreviousExitJudgment`: how the previous run ended (spec 4)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,17 +575,9 @@ pub fn session_snapshot_from(
     let mut tabs: Vec<SessionRecordTab> = Vec::new();
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
     let mut add = |tab: &JsonValue, is_detached: bool| {
-        let mut raw: JsObject<JsonValue> = JsObject::new();
-        if let Some(kind) = field(tab, "kind") {
-            raw.set("kind", kind.clone());
-        }
-        if let Some(title) = field(tab, "title") {
-            raw.set("title", title.clone());
-        }
+        let mut raw = jobj! { #obj ?"kind" => field(tab, "kind"), ?"title" => field(tab, "title") };
         let file_path = field(tab, "filePath");
-        if let Some(file_path) = file_path {
-            raw.set("filePath", file_path.clone());
-        }
+        jset!(raw, ?"filePath" => file_path);
         // `tab.filePath ? undefined : source.untitledCopyFor?.(tab)`
         if !file_path.is_some_and(JsonValue::truthy)
             && let Some(copy_for) = untitled_copy_for.as_mut()
@@ -710,16 +673,10 @@ pub struct SessionRecorderOptions {
 
 static NEXT_RECORDER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// An immutable session snapshot. All writes for one recorder must run in a
-/// single FIFO through completion, including the in-place fallback write.
-#[derive(Debug, Clone)]
-pub struct SessionWritePlan {
-    pub recorder_id: u64,
-    pub revision: u64,
-    pub file_path: String,
-    pub record: SessionRecord,
-    json: String,
-    current_revision: Arc<Mutex<u64>>,
+dto! {
+    /// An immutable session snapshot. All writes for one recorder must run in a
+    /// single FIFO through completion, including the in-place fallback write.
+    #[derive(Debug, Clone)] pub struct SessionWritePlan { pub recorder_id: u64, pub revision: u64, pub file_path: String, pub record: SessionRecord, json: String, current_revision: Arc<Mutex<u64>> }
 }
 
 impl SessionWritePlan {
@@ -753,12 +710,7 @@ impl SessionWritePlan {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum PreparedSessionUpdate {
-    Unchanged,
-    Scheduled(SessionWritePlan),
-    Immediate(SessionWritePlan),
-}
+plain_enum! { #[derive(Debug, Clone)] pub enum PreparedSessionUpdate { Unchanged, Scheduled(SessionWritePlan), Immediate(SessionWritePlan), } }
 
 /// `SessionRecorder`
 #[derive(Debug)]
@@ -1003,11 +955,7 @@ impl SessionRecorder {
             return PreparedSessionUpdate::Unchanged;
         };
         let mut input: JsObject<JsonValue> = JsObject::new();
-        input.set("version", JsonValue::Number(1.0));
-        input.set("cleanExit", JsonValue::Bool(false));
-        input.set("startedAt", JsonValue::Number(current.started_at));
-        input.set("restoreRun", JsonValue::Bool(current.restore_run));
-        input.set("pastStartup", JsonValue::Bool(current.past_startup));
+        jset!(input, "version" => 1.0, "cleanExit" => false, "startedAt" => current.started_at, "restoreRun" => current.restore_run, "pastStartup" => current.past_startup);
         for (key, value) in [("tabs", tabs), ("active", active), ("split", split)] {
             if let Some(value) = value {
                 input.set(key, value.clone());
@@ -1196,11 +1144,10 @@ impl SessionRecorder {
     }
 }
 
-/// The process-wide recorder of the module (`activeRecorder`) and the
-/// functions that reach it.
-#[derive(Debug, Default)]
-pub struct SessionRecordProcess {
-    active: Option<SessionRecorder>,
+dto! {
+    /// The process-wide recorder of the module (`activeRecorder`) and the
+    /// functions that reach it.
+    #[derive(Debug, Default)] pub struct SessionRecordProcess { active: Option<SessionRecorder> }
 }
 
 impl SessionRecordProcess {
@@ -1300,10 +1247,7 @@ impl SessionRecordProcess {
 mod prepared_tests {
     use super::*;
 
-    struct Env {
-        writes: usize,
-        warnings: usize,
-    }
+    dto! { struct Env { writes: usize, warnings: usize } }
     impl SessionRecorderEnv for Env {
         fn now(&mut self) -> f64 {
             42.0

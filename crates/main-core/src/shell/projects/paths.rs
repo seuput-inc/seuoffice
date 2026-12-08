@@ -12,11 +12,9 @@ use crate::node_fs::namespaced;
 use crate::packages::project_store::{FolderRefusalReason, canonical_path_key, nfc};
 use crate::shell::agent::agent_sessions::agent_protected_paths;
 
-/// `typeof win32`: the `node:path` flavour `pathApi(platform)` answers
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PathApi {
-    Win32,
-    Posix,
+plain_enum! {
+    /// `typeof win32`: the `node:path` flavour `pathApi(platform)` answers
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum PathApi { Win32, Posix, }
 }
 
 impl PathApi {
@@ -168,12 +166,9 @@ pub fn relative_inside(root: &str, child: &str, platform: &str) -> Option<String
     Some(nfc(&rel.split(api.sep()).collect::<Vec<_>>().join("/")))
 }
 
-/// `RefusalContext`
-#[derive(Debug, Clone, PartialEq)]
-pub struct RefusalContext {
-    pub home_dir: String,
-    pub user_data: String,
-    pub platform: String,
+dto! {
+    /// `RefusalContext`
+    #[derive(Debug, Clone, PartialEq)] pub struct RefusalContext { pub home_dir: String, pub user_data: String, pub platform: String }
 }
 
 /// `folderRefusal(folder, ctx)`: why a folder cannot become a project, or

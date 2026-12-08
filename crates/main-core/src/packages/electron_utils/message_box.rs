@@ -6,24 +6,10 @@
 
 use serde::Serialize;
 
-/// the options `showMessageBox` is given, its keys in the order the modules'
-/// literals write them; a `None` is a key the literal leaves out
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MessageBoxOptions {
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    pub buttons: Vec<String>,
-    pub default_id: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cancel_id: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_link: Option<bool>,
+dto! {
+    /// the options `showMessageBox` is given, its keys in the order the modules'
+    /// literals write them; a `None` is a key the literal leaves out
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct MessageBoxOptions { #[serde(rename = "type")] pub kind: &'static str, #[serde(skip_serializing_if = "Option::is_none")] pub title: Option<String>, pub message: String, #[serde(skip_serializing_if = "Option::is_none")] pub detail: Option<String>, pub buttons: Vec<String>, pub default_id: u32, #[serde(skip_serializing_if = "Option::is_none")] pub cancel_id: Option<u32>, #[serde(skip_serializing_if = "Option::is_none")] pub no_link: Option<bool> }
 }
 
 /// the `isDestroyed` of the window a box sits over

@@ -15,6 +15,7 @@
 //! passes in. `withKeyProviderModels` answers `None` where the TypeScript
 //! returns the very `settings` object it was given (nothing changed).
 
+use crate::common::JsonExt;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -134,12 +135,10 @@ pub fn with_key_provider_models(
     Ok(Some(JsonValue::Object(out)))
 }
 
-/// What a listing answers: a bare id list (replaced listings in tests) carries
-/// no levels.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ListAnswer {
-    Models(Vec<String>),
-    Listing(KeyModelListing),
+dto! {
+    /// What a listing answers: a bare id list (replaced listings in tests) carries
+    /// no levels.
+    #[derive(Debug, Clone, PartialEq)] pub enum ListAnswer { Models(Vec<String>), Listing(KeyModelListing), }
 }
 
 /// `Promise<KeyModelListing | string[] | null>`
@@ -185,12 +184,9 @@ struct RefresherState {
     next: u64,
 }
 
-/// `KeyModelRefresher`
-pub struct KeyModelRefresher {
-    rt: Rt,
-    fx: AiFetch,
-    deps: KeyModelRefresherDeps,
-    state: Rc<RefCell<RefresherState>>,
+dto! {
+    /// `KeyModelRefresher`
+    pub struct KeyModelRefresher { rt: Rt, fx: AiFetch, deps: KeyModelRefresherDeps, state: Rc<RefCell<RefresherState>> }
 }
 
 /// `createKeyModelRefresher(deps)`
@@ -310,10 +306,7 @@ impl KeyModelRefresher {
                 Some(JsonValue::String(key)) => key.clone(),
                 _ => String::new(),
             };
-            let base_url = match prop(&config, "baseUrl") {
-                Some(JsonValue::String(url)) => Some(url.clone()),
-                _ => None,
-            };
+            let base_url = &config.str_field("baseUrl").map(str::to_owned);
             self.refresh(&id, &api_key, base_url.as_deref(), fingerprint);
         }
         Ok(())

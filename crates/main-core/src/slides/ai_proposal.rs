@@ -48,14 +48,9 @@ pub struct AiRun<S> {
     pub known_snapshots: Vec<u64>,
 }
 
-/// `HistoryMarker`: what the session looked like right after the revert.
-#[derive(Debug, Clone)]
-pub struct HistoryMarker<S> {
-    pub undo_top: Option<S>,
-    pub undo_len: usize,
-    pub redo_len: usize,
-    pub op_seq: u64,
-    pub meta_rev: u64,
+dto! {
+    /// `HistoryMarker`: what the session looked like right after the revert.
+    #[derive(Debug, Clone)] pub struct HistoryMarker<S> { pub undo_top: Option<S>, pub undo_len: usize, pub redo_len: usize, pub op_seq: u64, pub meta_rev: u64 }
 }
 
 /// `AiProposal`
@@ -342,12 +337,11 @@ pub fn accept_ai_proposal<D: Deck<S>, S: Clone + SameSnapshot, O: Clone, R>(
     Ok(Some(session.register_ai_snapshot(ids, &proposal.before)))
 }
 
-/// `windowLives`: bumped every time a window's runs are dropped (it went away,
-/// crashed or reloaded), so a run begin that was still waiting for writes can
-/// tell its window is no longer the one that asked.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct WindowLives {
-    lives: Vec<(f64, u64)>,
+dto! {
+    /// `windowLives`: bumped every time a window's runs are dropped (it went away,
+    /// crashed or reloaded), so a run begin that was still waiting for writes can
+    /// tell its window is no longer the one that asked.
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct WindowLives { lives: Vec<(f64, u64)> }
 }
 
 impl WindowLives {
@@ -405,10 +399,9 @@ pub fn reject_ai_proposal<S>(review: &mut AiReview<S>) -> bool {
     true
 }
 
-/// What `slides:ai-run-begin` read before it waited for the writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RunBeginTicket {
-    life: u64,
+dto! {
+    /// What `slides:ai-run-begin` read before it waited for the writes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct RunBeginTicket { life: u64 }
 }
 
 /// The first half of the `slides:ai-run-begin` handler: `None` answers `false`

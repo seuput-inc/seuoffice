@@ -89,32 +89,23 @@ pub trait SlidesBridgeHost {
     fn slide_hidden(&mut self, slide: &JsonValue) -> bool;
 }
 
-/// a `waitSession` that is waiting for its next poll
-struct SessionWait {
-    op: u64,
-    wc_id: i64,
-    deadline: f64,
-    timer: u64,
-}
-
-/// the state of `slides-bridge.ts`: only the polls in flight (the sessions
-/// are the slides main process's)
-pub struct SlidesBridge<H: SlidesBridgeHost> {
-    host: H,
-    waits: Vec<SessionWait>,
-    next_op: u64,
+dto! {
+    /// a `waitSession` that is waiting for its next poll
+    struct SessionWait { op: u64, wc_id: i64, deadline: f64, timer: u64 }
+    /// the state of `slides-bridge.ts`: only the polls in flight (the sessions
+    /// are the slides main process's)
+    pub struct SlidesBridge<H: SlidesBridgeHost> { host: H, waits: Vec<SessionWait>, next_op: u64 }
 }
 
 const NO_SESSION: &str =
     "the deck session is gone \u{2014} its tab was closed; call create_session again";
 
-/// how a readout treats withheld words. The outside MCP surface reads them as
-/// they are (its output is a published contract, decision 0016); an agent
-/// session reads each withheld run, and every word of a withheld element, as
-/// its `{{label}}` (decision 0032).
-#[derive(Debug, Clone, Copy)]
-struct ReadOptions {
-    withhold: bool,
+dto! {
+    /// how a readout treats withheld words. The outside MCP surface reads them as
+    /// they are (its output is a published contract, decision 0016); an agent
+    /// session reads each withheld run, and every word of a withheld element, as
+    /// its `{{label}}` (decision 0032).
+    #[derive(Debug, Clone, Copy)] struct ReadOptions { withhold: bool }
 }
 
 /// `value.key`, `None` being `undefined`
@@ -320,8 +311,7 @@ impl<H: SlidesBridgeHost> SlidesBridge<H> {
                 };
                 info.set("text", JsonValue::String(clip(&shown)));
                 if total_rows > MAX_TABLE_ROWS {
-                    info.set("textTruncated", JsonValue::Bool(true));
-                    info.set("rows", JsonValue::Number(total_rows as f64));
+                    jset!(info, "textTruncated" => true, "rows" => total_rows as f64);
                 }
             }
             Some("group") => {
@@ -387,13 +377,7 @@ impl<H: SlidesBridgeHost> SlidesBridge<H> {
                             }
                             _ => JsonValue::String("Unknown author".to_owned()),
                         };
-                        row.set("author", author);
-                        if let Some(value) = field(c, "dt") {
-                            row.set("dt", value);
-                        }
-                        if let Some(value) = field(c, "text") {
-                            row.set("text", value);
-                        }
+                        jset!(row, "author" => author, ?"dt" => field(c, "dt"), ?"text" => field(c, "text"));
                         JsonValue::Object(row)
                     })
                     .collect();
@@ -402,25 +386,9 @@ impl<H: SlidesBridgeHost> SlidesBridge<H> {
             slides.push(JsonValue::Object(out));
         }
         let mut model = JsObject::new();
-        model.set("emuPerPx", JsonValue::Number(EMU_PER_PX_96));
-        model.set(
-            "note",
-            JsonValue::String(
-                "x/y/w/h are EMU in slide space; elements inside a group use the group-local frame (marked coordinates:\"local-to-group\")."
-                    .to_owned(),
-            ),
-        );
-        let mut slide_size = JsObject::new();
-        slide_size.set(
-            "widthPx",
-            JsonValue::Number(js_round(dimension(&size, "cx") / EMU_PER_PX_96)),
-        );
-        slide_size.set(
-            "heightPx",
-            JsonValue::Number(js_round(dimension(&size, "cy") / EMU_PER_PX_96)),
-        );
-        model.set("slideSize", JsonValue::Object(slide_size));
-        model.set("slides", JsonValue::Array(slides));
+        jset!(model, "emuPerPx" => EMU_PER_PX_96, "note" => JsonValue::String( "x/y/w/h are EMU in slide space; elements inside a group use the group-local frame (marked coordinates:\"local-to-group\")." .to_owned(), ));
+        let slide_size = jobj! { #obj "widthPx" => js_round(dimension(&size, "cx") / EMU_PER_PX_96), "heightPx" => js_round(dimension(&size, "cy") / EMU_PER_PX_96) };
+        jset!(model, "slideSize" => JsonValue::Object(slide_size), "slides" => JsonValue::Array(slides));
         Ok(JsonValue::Object(model))
     }
 
@@ -530,12 +498,7 @@ impl<H: SlidesBridgeHost> SlidesBridge<H> {
                         size_out.set(key, value);
                     }
                 }
-                let mut payload = JsObject::new();
-                payload.set(
-                    "slides",
-                    field(&result, "slides").unwrap_or(JsonValue::Null),
-                );
-                payload.set("size", JsonValue::Object(size_out));
+                let payload = jobj! { #obj "slides" => field(&result, "slides").unwrap_or(JsonValue::Null), "size" => JsonValue::Object(size_out) };
                 let payload = JsonValue::Object(payload);
                 for id in ids {
                     self.host.send_deck_changed(id, &payload);
@@ -641,10 +604,7 @@ fn js_round(value: f64) -> f64 {
 mod tests {
     use super::*;
 
-    struct Host {
-        deck: Result<JsonValue, String>,
-        comments: Result<Vec<JsonValue>, String>,
-    }
+    dto! { struct Host { deck: Result<JsonValue, String>, comments: Result<Vec<JsonValue>, String> } }
 
     impl SlidesBridgeHost for Host {
         fn web_contents_alive(&mut self, _: i64) -> bool {
@@ -704,14 +664,11 @@ mod tests {
         assert_eq!(bridge.deck_withholds(1), Err("model unavailable".into()));
 
         let mut size = JsObject::new();
-        size.set("cx", JsonValue::Number(1.0));
-        size.set("cy", JsonValue::Number(1.0));
+        jset!(size, "cx" => 1.0, "cy" => 1.0);
         let mut slide = JsObject::new();
-        slide.set("path", JsonValue::String("ppt/slides/slide1.xml".into()));
-        slide.set("elements", JsonValue::Array(Vec::new()));
+        jset!(slide, "path" => "ppt/slides/slide1.xml", "elements" => JsonValue::Array(Vec::new()));
         let mut deck = JsObject::new();
-        deck.set("size", JsonValue::Object(size));
-        deck.set("slides", JsonValue::Array(vec![JsonValue::Object(slide)]));
+        jset!(deck, "size" => JsonValue::Object(size), "slides" => JsonValue::Array(vec![JsonValue::Object(slide)]));
         bridge.host_mut().deck = Ok(JsonValue::Object(deck));
         bridge.host_mut().comments = Err("comments unavailable".into());
         assert_eq!(

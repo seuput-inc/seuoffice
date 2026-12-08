@@ -13,7 +13,7 @@ use std::io::Read;
 
 use jscompat::node_path::host::join;
 use jscompat::{JsObject, JsonValue, json_parse, json_stringify_pretty, sort_by_number};
-use serde_json::{Map, Number, Value};
+use serde_json::{Number, Value};
 
 use crate::epub::result_paths::path_key;
 use crate::node_fs::{NodeError, namespaced, node_error};
@@ -40,25 +40,12 @@ pub const EPUB_VIEW_PREFS_DEFAULT: ViewPrefs = ViewPrefs {
     dark: false,
 };
 
-/// `EpubReadPosition`
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReadPosition {
-    pub spine_index: f64,
-    pub block_id: Option<String>,
-}
-
-/// `StoredPosition`: a position and when it was written.
-#[derive(Debug, Clone, PartialEq)]
-struct StoredPosition {
-    spine_index: f64,
-    block_id: Option<String>,
-    updated_at: f64,
-}
-
-#[derive(Debug, Clone)]
-struct ReadingFile {
-    view_prefs: ViewPrefs,
-    positions: JsObject<StoredPosition>,
+dto! {
+    /// `EpubReadPosition`
+    #[derive(Debug, Clone, PartialEq)] pub struct ReadPosition { pub spine_index: f64, pub block_id: Option<String> }
+    /// `StoredPosition`: a position and when it was written.
+    #[derive(Debug, Clone, PartialEq)] struct StoredPosition { spine_index: f64, block_id: Option<String>, updated_at: f64 }
+    #[derive(Debug, Clone)] struct ReadingFile { view_prefs: ViewPrefs, positions: JsObject<StoredPosition> }
 }
 
 /// `ReadingStateDeps`
@@ -71,11 +58,9 @@ pub trait ReadingStateDeps {
     fn now(&mut self) -> f64;
 }
 
-/// `EpubReadingState`: `{ position, viewPrefs }`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReadingStateAnswer {
-    pub position: Option<ReadPosition>,
-    pub view_prefs: ViewPrefs,
+dto! {
+    /// `EpubReadingState`: `{ position, viewPrefs }`.
+    #[derive(Debug, Clone, PartialEq)] pub struct ReadingStateAnswer { pub position: Option<ReadPosition>, pub view_prefs: ViewPrefs }
 }
 
 fn number(x: f64) -> Value {
@@ -85,14 +70,7 @@ fn number(x: f64) -> Value {
 impl ViewPrefs {
     /// `{ fontScale, lineHeight, dark }`
     pub fn to_json(&self) -> Value {
-        let mut out = Map::new();
-        out.insert("fontScale".into(), number(self.font_scale));
-        out.insert(
-            "lineHeight".into(),
-            self.line_height.map_or(Value::Null, number),
-        );
-        out.insert("dark".into(), Value::Bool(self.dark));
-        Value::Object(out)
+        sobj! { "fontScale" => number(self.font_scale), "lineHeight" => self.line_height.map_or(Value::Null, number), "dark" => self.dark }
     }
 
     fn to_js(&self) -> JsonValue {
@@ -110,27 +88,13 @@ impl ViewPrefs {
 impl ReadPosition {
     /// `{ spineIndex, blockId }`
     pub fn to_json(&self) -> Value {
-        let mut out = Map::new();
-        out.insert("spineIndex".into(), number(self.spine_index));
-        out.insert(
-            "blockId".into(),
-            self.block_id.clone().map_or(Value::Null, Value::String),
-        );
-        Value::Object(out)
+        sobj! { "spineIndex" => number(self.spine_index), "blockId" => self.block_id.clone().map_or(Value::Null, Value::String) }
     }
 }
 
 impl ReadingStateAnswer {
     pub fn to_json(&self) -> Value {
-        let mut out = Map::new();
-        out.insert(
-            "position".into(),
-            self.position
-                .as_ref()
-                .map_or(Value::Null, ReadPosition::to_json),
-        );
-        out.insert("viewPrefs".into(), self.view_prefs.to_json());
-        Value::Object(out)
+        sobj! { "position" => self.position .as_ref() .map_or(Value::Null, ReadPosition::to_json), "viewPrefs" => self.view_prefs.to_json() }
     }
 }
 

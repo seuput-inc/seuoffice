@@ -31,6 +31,7 @@
 //! surrogate pair gives U+FFFD where JavaScript keeps the lone half
 //! (`jscompat::slice_utf16`), which a Rust string cannot hold.
 
+use crate::common::JsonExt;
 use std::borrow::Cow;
 use std::fs::{File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -130,20 +131,12 @@ fn messages_rel(chat_id: &str) -> String {
     format!("{}/{}", chats_dir(), messages_name(chat_id))
 }
 
-/// What the TypeScript throws: an `Error` with this message, and the `code`
-/// of a Node file error the store passes on (the guide's `installId` that
-/// cannot write the settings file), `None` for the store's own errors
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChatStoreErrorKind {
-    Failure,
-    NeedInstallId,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatStoreError {
-    pub message: String,
-    pub code: Option<&'static str>,
-    pub kind: ChatStoreErrorKind,
+dto! {
+    /// What the TypeScript throws: an `Error` with this message, and the `code`
+    /// of a Node file error the store passes on (the guide's `installId` that
+    /// cannot write the settings file), `None` for the store's own errors
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ChatStoreErrorKind { Failure, NeedInstallId, }
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct ChatStoreError { pub message: String, pub code: Option<&'static str>, pub kind: ChatStoreErrorKind }
 }
 
 impl ChatStoreError {
@@ -164,30 +157,11 @@ impl ChatStoreError {
     }
 }
 
-impl From<NodeError> for ChatStoreError {
-    fn from(error: NodeError) -> Self {
-        ChatStoreError {
-            message: error.message,
-            code: error.code,
-            kind: ChatStoreErrorKind::Failure,
-        }
-    }
-}
+impl_from_err!(NodeError => ChatStoreError : |error| ChatStoreError { message: error.message, code: error.code, kind: ChatStoreErrorKind::Failure, });
 
-impl From<ChatStoreError> for NodeError {
-    fn from(error: ChatStoreError) -> Self {
-        NodeError {
-            code: error.code,
-            message: error.message,
-        }
-    }
-}
+impl_from_err!(ChatStoreError => NodeError : |error| NodeError { code: error.code, message: error.message, });
 
-impl std::fmt::Display for ChatStoreError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "Error: {}", self.message)
-    }
-}
+impl_display!(ChatStoreError : |s, formatter| write!(formatter, "Error: {}", s.message));
 
 impl std::error::Error for ChatStoreError {}
 
@@ -305,13 +279,9 @@ pub struct ChatSender {
 /// One message as stored or read: a JSON object whose keys keep their order
 pub type ChatRecord = JsObject<JsonValue>;
 
-/// `ProjectChatAppendedEvent`, with the message as stored
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatAppendedEvent {
-    pub project_id: ProjectId,
-    pub chat_id: ProjectId,
-    pub message: ChatRecord,
+dto! {
+    /// `ProjectChatAppendedEvent`, with the message as stored
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] pub struct ChatAppendedEvent { pub project_id: ProjectId, pub chat_id: ProjectId, pub message: ChatRecord }
 }
 
 /// `ChatAppendedListener`; `Err` carries the message of what it throws (the
@@ -413,42 +383,14 @@ fn project_editor(name: &str) -> ProjectEditor {
     }
 }
 
-/// `OpenProjectChatResult`, with the messages as stored
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
-pub enum OpenChatOutcome {
-    Ok {
-        info: ChatInfo,
-        messages: Vec<ChatRecord>,
-        foreign: bool,
-    },
-    NotFound,
-}
-
-/// `AppendProjectChatResult`, with the message as stored
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum AppendOutcome {
-    Saved { message: ChatRecord },
-    Pending { message: ChatRecord },
-    Unwritable,
-}
-
-/// The message was already appended and emitted; only metadata remains.
-#[derive(Debug)]
-pub struct AppendContinuation {
-    ticket: u64,
-    project_id: String,
-    chat_id: String,
-    root: String,
-    data_dir: String,
-    message: ChatRecord,
-}
-
-#[derive(Debug)]
-pub enum AppendProgress {
-    Done(AppendOutcome),
-    NeedInstallId(AppendContinuation),
+dto! {
+    /// `OpenProjectChatResult`, with the messages as stored
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(tag = "status", rename_all = "kebab-case")] pub enum OpenChatOutcome { Ok { info: ChatInfo, messages: Vec<ChatRecord>, foreign: bool, }, NotFound, }
+    /// `AppendProjectChatResult`, with the message as stored
+    #[derive(Debug, Clone, PartialEq, Serialize)] #[serde(tag = "status", rename_all = "lowercase")] pub enum AppendOutcome { Saved { message: ChatRecord }, Pending { message: ChatRecord }, Unwritable, }
+    /// The message was already appended and emitted; only metadata remains.
+    #[derive(Debug)] pub struct AppendContinuation { ticket: u64, project_id: String, chat_id: String, root: String, data_dir: String, message: ChatRecord }
+    #[derive(Debug)] pub enum AppendProgress { Done(AppendOutcome), NeedInstallId(AppendContinuation), }
 }
 
 static APPEND_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -481,23 +423,12 @@ struct ChatState {
     title: Option<String>,
 }
 
-struct ListedChat {
-    info: ChatInfo,
-    foreign: bool,
-}
-
-/// A foreign-message scan, valid while size and mtime stay the same
-struct ForeignScan {
-    size: u64,
-    mtime_ms: f64,
-    foreign: bool,
-}
-
-/// The chat a task serves: its project, its id and the project's folder
-struct Chat<'a> {
-    project_id: &'a str,
-    chat_id: &'a str,
-    root: &'a str,
+dto! {
+    struct ListedChat { info: ChatInfo, foreign: bool }
+    /// A foreign-message scan, valid while size and mtime stay the same
+    struct ForeignScan { size: u64, mtime_ms: f64, foreign: bool }
+    /// The chat a task serves: its project, its id and the project's folder
+    struct Chat<'a> { project_id: &'a str, chat_id: &'a str, root: &'a str }
 }
 
 fn assert_valid_id(value: &str, kind: &str) -> Result<(), ChatStoreError> {
@@ -572,15 +503,7 @@ fn tools_of(value: Option<&JsonValue>) -> Vec<JsonValue> {
         .filter(|tool| is_object_like(tool))
         .take(MAX_TOOLS_PER_MESSAGE)
         .map(|tool| {
-            let mut out = JsObject::new();
-            out.set(
-                "name",
-                string_value(clamp(str_prop(tool, "name"), TOOL_NAME_MAX_CHARS)),
-            );
-            out.set(
-                "summary",
-                string_value(clamp(str_prop(tool, "summary"), TOOL_SUMMARY_MAX_CHARS)),
-            );
+            let mut out = jobj! { #obj "name" => string_value(clamp(str_prop(tool, "name"), TOOL_NAME_MAX_CHARS)), "summary" => string_value(clamp(str_prop(tool, "summary"), TOOL_SUMMARY_MAX_CHARS)) };
             if let Some(JsonValue::Bool(flag)) = prop(tool, "isError").as_deref() {
                 out.set("isError", JsonValue::Bool(*flag));
             }
@@ -605,11 +528,7 @@ fn attachments_of(value: Option<&JsonValue>) -> Vec<JsonValue> {
         .filter(|item| is_object_like(item))
         .take(MAX_ATTACHMENTS_PER_MESSAGE)
         .map(|item| {
-            let mut out = JsObject::new();
-            out.set(
-                "name",
-                string_value(clamp(str_prop(item, "name"), ATTACHMENT_FIELD_MAX_CHARS)),
-            );
+            let mut out = jobj! { #obj "name" => string_value(clamp(str_prop(item, "name"), ATTACHMENT_FIELD_MAX_CHARS)) };
             if let Some(path) = str_prop(item, "path") {
                 out.set(
                     "path",
@@ -652,27 +571,15 @@ fn skill_chips_of(value: Option<&JsonValue>) -> Vec<JsonValue> {
             continue;
         }
         let mut chip = JsObject::new();
-        chip.set("id", string_value(id));
-        chip.set(
-            "source",
-            string_value(clamp(str_prop(entry, "source"), SKILL_FIELD_MAX_CHARS)),
-        );
-        chip.set(
-            "title",
-            string_value(clamp(str_prop(entry, "title"), SKILL_FIELD_MAX_CHARS)),
-        );
+        jset!(chip, "id" => string_value(id), "source" => string_value(clamp(str_prop(entry, "source"), SKILL_FIELD_MAX_CHARS)), "title" => string_value(clamp(str_prop(entry, "title"), SKILL_FIELD_MAX_CHARS)));
         out.push(JsonValue::Object(chip));
     }
     out
 }
 
-/// The fields `buildMessage` takes besides the arguments
-struct MessageFields {
-    seq: f64,
-    ts: String,
-    editor: String,
-    origin: String,
-    file_ref: Option<String>,
+dto! {
+    /// The fields `buildMessage` takes besides the arguments
+    struct MessageFields { seq: f64, ts: String, editor: String, origin: String, file_ref: Option<String> }
 }
 
 /// `buildMessage(args, fields)`: one message as stored, capped as project-store caps it
@@ -684,15 +591,7 @@ fn build_message(args: &JsonValue, fields: MessageFields) -> ChatRecord {
         args_text
     };
     let mut message = JsObject::new();
-    message.set("seq", JsonValue::Number(fields.seq));
-    message.set("ts", string_value(fields.ts));
-    message.set(
-        "role",
-        string_value(str_prop(args, "role").unwrap_or_default()),
-    );
-    message.set("text", string_value(text));
-    message.set("editor", string_value(fields.editor));
-    message.set("origin", string_value(fields.origin));
+    jset!(message, "seq" => fields.seq, "ts" => string_value(fields.ts), "role" => string_value(str_prop(args, "role").unwrap_or_default()), "text" => string_value(text), "editor" => string_value(fields.editor), "origin" => string_value(fields.origin));
     if let Some(file_ref) = fields.file_ref {
         message.set("fileRef", string_value(file_ref));
     }
@@ -709,11 +608,7 @@ fn build_message(args: &JsonValue, fields: MessageFields) -> ChatRecord {
     if let Some(scope) = prop(args, "scope")
         && is_object_like(&scope)
     {
-        let mut out = JsObject::new();
-        out.set(
-            "label",
-            string_value(clamp(str_prop(&scope, "label"), SCOPE_LABEL_MAX_CHARS)),
-        );
+        let mut out = jobj! { #obj "label" => string_value(clamp(str_prop(&scope, "label"), SCOPE_LABEL_MAX_CHARS)) };
         if let Some(text) = str_prop(&scope, "text") {
             out.set(
                 "text",
@@ -992,13 +887,9 @@ fn string_array(items: &[String]) -> JsonValue {
     JsonValue::Array(items.iter().cloned().map(JsonValue::String).collect())
 }
 
-/// A chat association waiting for the shared settings queue.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutsideChatAssociation {
-    pub doc_path: String,
-    pub project_id: String,
-    pub chat_id: String,
-    serial: u64,
+dto! {
+    /// A chat association waiting for the shared settings queue.
+    #[derive(Debug, Clone, PartialEq, Eq)] pub struct OutsideChatAssociation { pub doc_path: String, pub project_id: String, pub chat_id: String, serial: u64 }
 }
 
 fn acknowledge_outside_pending(latest: &mut JsMap<(u64, ProjectId)>, key: &str, serial: u64) {
@@ -1535,25 +1426,7 @@ impl<G: ChatStoreGuide, H: ChatStoreHost> ProjectChatStore<G, H> {
             let mut info = match parsed {
                 Some(parsed) => parsed,
                 None => {
-                    let mut fresh = JsObject::new();
-                    fresh.set(
-                        "version",
-                        JsonValue::Number(f64::from(PROJECT_FORMAT_VERSION)),
-                    );
-                    fresh.set("id", string_value(chat_id.to_owned()));
-                    fresh.set("projectId", string_value(project_id.to_owned()));
-                    fresh.set("title", string_value(String::new()));
-                    fresh.set("createdAt", string_value(at.clone()));
-                    fresh.set("updatedAt", string_value(at));
-                    fresh.set("origin", string_value(install_id()?));
-                    fresh.set(
-                        "lastEditor",
-                        string_value(match entries.first() {
-                            Some(entry) => record_str(&entry.message, "editor"),
-                            None => "home".to_owned(),
-                        }),
-                    );
-                    fresh.set("documents", JsonValue::Array(Vec::new()));
+                    let fresh = jobj! { #obj "version" => f64::from(PROJECT_FORMAT_VERSION), "id" => string_value(chat_id.to_owned()), "projectId" => string_value(project_id.to_owned()), "title" => string_value(String::new()), "createdAt" => string_value(at.clone()), "updatedAt" => string_value(at), "origin" => string_value(install_id()?), "lastEditor" => string_value(match entries.first() { Some(entry) => record_str(&entry.message, "editor"), None => "home".to_owned(), }), "documents" => JsonValue::Array(Vec::new()) };
                     ChatInfo(fresh)
                 }
             };
@@ -1800,10 +1673,7 @@ impl<G: ChatStoreGuide, H: ChatStoreHost> ProjectChatStore<G, H> {
                     Some(JsonValue::String(editor)) if is_editor(editor) => editor.clone(),
                     _ => last_editor.clone(),
                 };
-                let origin = match record.get("origin") {
-                    Some(JsonValue::String(origin)) => origin.clone(),
-                    _ => String::new(),
-                };
+                let origin = record.str_field("origin").unwrap_or_default().to_owned();
                 record.set("editor", string_value(editor));
                 record.set("origin", string_value(origin));
                 record
@@ -2266,12 +2136,7 @@ mod deferred_outside_tests {
         assert!(!latest.has("doc\nproject"));
     }
 
-    #[derive(Default)]
-    struct IdentityGuide {
-        ready: bool,
-        update_ready: bool,
-        appends: usize,
-    }
+    dto! { #[derive(Default)] struct IdentityGuide { ready: bool, update_ready: bool, appends: usize } }
     impl ChatStoreGuide for IdentityGuide {
         fn append_data(
             &mut self,
@@ -2626,43 +2491,10 @@ mod deferred_outside_tests {
     }
 }
 
-/// One owned worker operation. Renderer-only context remains with the W
-/// continuation; these arguments are exactly what the chat store consumes.
-#[derive(Debug)]
-pub enum ChatOperation {
-    New {
-        project_id: String,
-    },
-    List {
-        project_id: String,
-    },
-    Open {
-        args: JsonValue,
-    },
-    Rename {
-        args: JsonValue,
-    },
-    Attach {
-        chat_ref: ProjectChatRef,
-        doc_path: String,
-    },
-    Info {
-        chat_ref: ProjectChatRef,
-    },
-    ForDocument {
-        project_id: String,
-        doc_path: String,
-    },
-    Delete {
-        chat_ref: ProjectChatRef,
-    },
-    Append {
-        args: JsonValue,
-        sender: ChatSender,
-    },
-    ResumeAppend {
-        continuation: AppendContinuation,
-    },
+dto! {
+    /// One owned worker operation. Renderer-only context remains with the W
+    /// continuation; these arguments are exactly what the chat store consumes.
+    #[derive(Debug)] pub enum ChatOperation { New { project_id: String, }, List { project_id: String, }, Open { args: JsonValue, }, Rename { args: JsonValue, }, Attach { chat_ref: ProjectChatRef, doc_path: String, }, Info { chat_ref: ProjectChatRef, }, ForDocument { project_id: String, doc_path: String, }, Delete { chat_ref: ProjectChatRef, }, Append { args: JsonValue, sender: ChatSender, }, ResumeAppend { continuation: AppendContinuation, }, }
 }
 impl ChatOperation {
     pub fn project_id(&self) -> Option<&str> {
@@ -2674,10 +2506,7 @@ impl ChatOperation {
                 Some(&chat_ref.project_id)
             }
             Self::Open { args } | Self::Rename { args } | Self::Append { args, .. } => match args {
-                JsonValue::Object(raw) => match raw.get("projectId") {
-                    Some(JsonValue::String(id)) => Some(id),
-                    _ => None,
-                },
+                JsonValue::Object(raw) => raw.str_field("projectId"),
                 _ => None,
             },
             Self::ResumeAppend { continuation } => Some(&continuation.project_id),
@@ -2685,21 +2514,9 @@ impl ChatOperation {
     }
 }
 
-#[derive(Debug)]
-pub enum ChatIoResult {
-    New(ProjectId),
-    List(Vec<ProjectChatListItem>),
-    Open(OpenChatOutcome),
-    Info(Option<ChatInfo>),
-    ForDocument(Option<ProjectId>),
-    Write(ProjectWriteResult),
-    Append(AppendOutcome),
-}
-
-#[derive(Debug, Default)]
-pub struct ChatGuideChanges {
-    pub unwritable: Vec<String>,
-    pub identified: Vec<String>,
+dto! {
+    #[derive(Debug)] pub enum ChatIoResult { New(ProjectId), List(Vec<ProjectChatListItem>), Open(OpenChatOutcome), Info(Option<ChatInfo>), ForDocument(Option<ProjectId>), Write(ProjectWriteResult), Append(AppendOutcome), }
+    #[derive(Debug, Default)] pub struct ChatGuideChanges { pub unwritable: Vec<String>, pub identified: Vec<String> }
 }
 
 /// Implemented by the real owned ProjectGuide worker adapter. Its local marks
@@ -2731,43 +2548,15 @@ impl ChatWarningSink {
     }
 }
 
-struct ChatIoState {
-    platform: String,
-    states: JsMap<ChatState>,
-    pending_append: JsMap<u64>,
-    foreign_cache: JsMap<ForeignScan>,
-    outside_recorded: JsMap<ProjectId>,
-    pending_outside: Vec<OutsideChatAssociation>,
-    outside_pending_latest: JsMap<(u64, ProjectId)>,
-    next_outside_serial: u64,
-    state_limit: f64,
-    foreign_limit: f64,
-}
+dto! { struct ChatIoState { platform: String, states: JsMap<ChatState>, pending_append: JsMap<u64>, foreign_cache: JsMap<ForeignScan>, outside_recorded: JsMap<ProjectId>, pending_outside: Vec<OutsideChatAssociation>, outside_pending_latest: JsMap<(u64, ProjectId)>, next_outside_serial: u64, state_limit: f64, foreign_limit: f64 } }
 
 static CHAT_IO_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Move-only lease over the existing store state, not another chat registry.
-pub struct ChatIo {
-    ticket: u64,
-    outside_checkpoint: u64,
-    operation: ChatOperation,
-    state: ChatIoState,
-}
-
-pub struct ChatIoAppended {
-    pub event: ChatAppendedEvent,
-    pub sender: ChatSender,
-}
-
-pub struct ChatIoAcknowledgement {
-    ticket: u64,
-    outside_checkpoint: u64,
-    state: ChatIoState,
-    result: Result<ChatIoResult, ChatStoreError>,
-    continuation: Option<ChatOperation>,
-    pub appended: Vec<ChatIoAppended>,
-    pub warnings: Vec<(String, Option<String>)>,
-    pub changes: ChatGuideChanges,
+dto! {
+    /// Move-only lease over the existing store state, not another chat registry.
+    pub struct ChatIo { ticket: u64, outside_checkpoint: u64, operation: ChatOperation, state: ChatIoState }
+    pub struct ChatIoAppended { pub event: ChatAppendedEvent, pub sender: ChatSender }
+    pub struct ChatIoAcknowledgement { ticket: u64, outside_checkpoint: u64, state: ChatIoState, result: Result<ChatIoResult, ChatStoreError>, continuation: Option<ChatOperation>, pub appended: Vec<ChatIoAppended>, pub warnings: Vec<(String, Option<String>)>, pub changes: ChatGuideChanges }
 }
 
 impl ChatIoAcknowledgement {
@@ -2784,20 +2573,10 @@ pub enum IdentityRefusal {
     Answer(ChatIoResult),
 }
 
-pub enum ChatIoProgress {
-    Done(Result<ChatIoResult, ChatStoreError>),
-    NeedInstallId(Box<ChatIo>),
-}
-pub struct ChatIoCompletion {
-    pub progress: ChatIoProgress,
-    pub appended: Vec<ChatIoAppended>,
-    pub warnings: Vec<(String, Option<String>)>,
-    pub changes: ChatGuideChanges,
-}
-
-pub struct ChatIoAbandoned {
-    pub warnings: Vec<(String, Option<String>)>,
-    pub changes: ChatGuideChanges,
+dto! {
+    pub enum ChatIoProgress { Done(Result<ChatIoResult, ChatStoreError>), NeedInstallId(Box<ChatIo>), }
+    pub struct ChatIoCompletion { pub progress: ChatIoProgress, pub appended: Vec<ChatIoAppended>, pub warnings: Vec<(String, Option<String>)>, pub changes: ChatGuideChanges }
+    pub struct ChatIoAbandoned { pub warnings: Vec<(String, Option<String>)>, pub changes: ChatGuideChanges }
 }
 
 impl ChatIoState {
@@ -3010,10 +2789,7 @@ impl ChatAppendedListener for CollectAppended {
         Ok(())
     }
 }
-struct CollectWarnings<H> {
-    host: H,
-    warnings: ChatWarningSink,
-}
+dto! { struct CollectWarnings<H> { host: H, warnings: ChatWarningSink } }
 impl<H: ChatStoreHost> ChatStoreHost for CollectWarnings<H> {
     fn trash(&mut self, path: &str) -> Result<(), String> {
         self.host.trash(path)

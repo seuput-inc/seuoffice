@@ -18,12 +18,9 @@ pub const MAX_EXTRACT_BYTES: u64 = 64 * 1024 * 1024;
 /// body text kept for snippets and indexed; longer files are cut
 pub const MAX_BODY_CHARS: usize = 1_000_000;
 
-/// `Extracted`
-#[derive(Debug, Clone, PartialEq)]
-pub enum Extracted {
-    Text(String),
-    NameOnly,
-    Error(String),
+plain_enum! {
+    /// `Extracted`
+    #[derive(Debug, Clone, PartialEq)] pub enum Extracted { Text(String), NameOnly, Error(String), }
 }
 
 impl Extracted {
@@ -47,21 +44,11 @@ impl Extracted {
     }
 }
 
-/// `ParsedFileKind` of `@seuoffice/file-parse`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParsedFileKind {
-    Text,
-    Image,
-    Unsupported,
-}
-
-/// `ParsedFile` of `@seuoffice/file-parse`: what `extractText` reads of it
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedFile {
-    pub ok: bool,
-    pub text: Option<String>,
-    pub kind: ParsedFileKind,
-    pub error: Option<String>,
+dto! {
+    /// `ParsedFileKind` of `@seuoffice/file-parse`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ParsedFileKind { Text, Image, Unsupported, }
+    /// `ParsedFile` of `@seuoffice/file-parse`: what `extractText` reads of it
+    #[derive(Debug, Clone, PartialEq)] pub struct ParsedFile { pub ok: bool, pub text: Option<String>, pub kind: ParsedFileKind, pub error: Option<String> }
 }
 
 /// What `extractText` calls of `@seuoffice/file-parse`. `Err` is what the

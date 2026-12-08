@@ -15,7 +15,7 @@
 //! a copy tab's webContents is destroyed.
 
 use jscompat::node_path::host as path_host;
-use jscompat::{JsMap, JsObject, JsonValue, js_regex, json_value_to_serde, slice_utf16, trim};
+use jscompat::{JsMap, JsonValue, js_regex, json_value_to_serde, slice_utf16, trim};
 use serde_json::{Map, Value};
 
 use super::user_skills_service::{Failure, Svc, TemplateFile, UserSkillsFail};
@@ -81,13 +81,9 @@ pub trait TemplateTabsHost {
     fn owner_send(&mut self, owner_id: f64, channel: &str, payload: &JsonValue);
 }
 
-/// `UserSkillTemplateOpenInput`
-#[derive(Debug, Clone, PartialEq)]
-pub struct TemplateOpenInput {
-    pub skill_id: String,
-    pub text: String,
-    pub chips: Vec<HandoffSkillChip>,
-    pub with_current: bool,
+dto! {
+    /// `UserSkillTemplateOpenInput`
+    #[derive(Debug, Clone, PartialEq)] pub struct TemplateOpenInput { pub skill_id: String, pub text: String, pub chips: Vec<HandoffSkillChip>, pub with_current: bool }
 }
 
 fn chips_from_json(value: Option<&JsonValue>) -> Option<Vec<HandoffSkillChip>> {
@@ -200,16 +196,7 @@ impl PreviewEnded {
     }
 
     pub fn to_json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        object.set("previewId", JsonValue::String(self.preview_id.clone()));
-        object.set("outcome", JsonValue::String(self.outcome.clone()));
-        if let Some(skill_id) = &self.skill_id {
-            object.set("skillId", JsonValue::String(skill_id.clone()));
-        }
-        if let Some(title) = &self.title {
-            object.set("title", JsonValue::String(title.clone()));
-        }
-        JsonValue::Object(object)
+        jobj! { "previewId" => &self.preview_id, "outcome" => &self.outcome, ?"skillId" => &self.skill_id, ?"title" => &self.title }
     }
 }
 
@@ -255,31 +242,13 @@ pub fn copy_file_name_of(title: &str, extension: &str) -> String {
     )
 }
 
-/// What a begun copy open becomes once its tab exists
-enum PendingKind {
-    Template {
-        attach: Option<Vec<String>>,
-        text: String,
-        chips: Vec<HandoffSkillChip>,
-        opener_id: Option<f64>,
-    },
-    Preview {
-        preview_id: String,
-        owner_id: f64,
-        input: Box<PreviewInput>,
-    },
-    Copy {
-        request: String,
-        chips: Vec<HandoffSkillChip>,
-    },
-}
-
-/// A copy written to disk whose tab is not open yet: the shell opens
-/// [`PendingCopy::copy`] (asynchronously), then [`TemplateTabs::finish_open`] runs with the
-/// result, or [`TemplateTabs::abandon`] when the open will never answer.
-pub struct PendingCopy {
-    copy: TemplateCopy,
-    kind: PendingKind,
+dto! {
+    /// What a begun copy open becomes once its tab exists
+    enum PendingKind { Template { attach: Option<Vec<String>>, text: String, chips: Vec<HandoffSkillChip>, opener_id: Option<f64>, }, Preview { preview_id: String, owner_id: f64, input: Box<PreviewInput>, }, Copy { request: String, chips: Vec<HandoffSkillChip>, }, }
+    /// A copy written to disk whose tab is not open yet: the shell opens
+    /// [`PendingCopy::copy`] (asynchronously), then [`TemplateTabs::finish_open`] runs with the
+    /// result, or [`TemplateTabs::abandon`] when the open will never answer.
+    pub struct PendingCopy { copy: TemplateCopy, kind: PendingKind }
 }
 
 impl PendingCopy {
@@ -398,17 +367,7 @@ impl TemplateTabs {
                 preview_id, input, ..
             } => {
                 let mut preview = Map::new();
-                preview.insert("previewId".to_owned(), Value::from(preview_id.clone()));
-                preview.insert("title".to_owned(), Value::from(input.title.clone()));
-                preview.insert("fileName".to_owned(), Value::from(input.file_name.clone()));
-                preview.insert(
-                    "originalRedacted".to_owned(),
-                    Value::from(input.original_redacted),
-                );
-                preview.insert("proposal".to_owned(), input.proposal.clone());
-                if let Some(draft) = &input.draft {
-                    preview.insert("draft".to_owned(), draft.clone());
-                }
+                sset!(preview, "previewId" => Value::from(preview_id.clone()), "title" => Value::from(input.title.clone()), "fileName" => Value::from(input.file_name.clone()), "originalRedacted" => input.original_redacted, "proposal" => input.proposal.clone(), ?"draft" => &input.draft);
                 handoff(
                     host,
                     input.text.clone(),

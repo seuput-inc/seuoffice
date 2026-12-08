@@ -58,13 +58,10 @@ pub const WORKER_IDLE_MS: f64 = 5_000.0;
 /// name-only rows written in one go before yielding to the event loop
 const NAME_ONLY_BATCH: usize = 64;
 
-/// The constructor's tunables: `requestTimeoutMs`, `workerHeapLimitMb` and
-/// `workerIdleMs`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct IndexerConfig {
-    pub request_timeout_ms: f64,
-    pub worker_heap_limit_mb: f64,
-    pub worker_idle_ms: f64,
+dto! {
+    /// The constructor's tunables: `requestTimeoutMs`, `workerHeapLimitMb` and
+    /// `workerIdleMs`.
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct IndexerConfig { pub request_timeout_ms: f64, pub worker_heap_limit_mb: f64, pub worker_idle_ms: f64 }
 }
 
 impl Default for IndexerConfig {
@@ -137,31 +134,15 @@ pub trait IndexerHost {
     fn terminate(&mut self, worker: WorkerId);
 }
 
-/// a scanned file and whether its body is left out (not on this PC)
-#[derive(Debug, Clone, PartialEq)]
-struct QueuedFile {
-    file: ScannedFile,
-    cloud: bool,
-}
-
-/// who is waiting for a worker request
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Awaiter {
-    Scan,
-    Drain,
-}
-
-/// `waiting`: the callback of a request in flight
-struct Waiting {
-    id: f64,
-    awaiter: Awaiter,
-}
-
-/// a promise that settled and whose `await` has not resumed yet
-enum Ready {
-    Response(Awaiter, WorkerResponse),
-    NameOnly(Result<HashSet<String>, ()>),
-    DiffDone,
+dto! {
+    /// a scanned file and whether its body is left out (not on this PC)
+    #[derive(Debug, Clone, PartialEq)] struct QueuedFile { file: ScannedFile, cloud: bool }
+    /// who is waiting for a worker request
+    #[derive(Debug, Clone, Copy, PartialEq)] enum Awaiter { Scan, Drain, }
+    /// `waiting`: the callback of a request in flight
+    struct Waiting { id: f64, awaiter: Awaiter }
+    /// a promise that settled and whose `await` has not resumed yet
+    enum Ready { Response(Awaiter, WorkerResponse), NameOnly(Result<HashSet<String>, ()>), DiffDone, }
 }
 
 /// the `scan()` that is running
@@ -186,10 +167,7 @@ enum DrainWait {
     Extract(ScannedFile),
 }
 
-struct DrainTask {
-    name_only_run: usize,
-    wait: DrainWait,
-}
+dto! { struct DrainTask { name_only_run: usize, wait: DrainWait } }
 
 pub struct FileIndexer {
     config: IndexerConfig,

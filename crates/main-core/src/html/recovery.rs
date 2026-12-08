@@ -97,47 +97,23 @@ pub trait TextRecoveryHost {
     fn warn(&self, message: &str, detail: &str);
 }
 
+str_enum!(
 /// what a copy write answered
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextRecoveryWriteResult {
-    Written,
-    Superseded,
-    Unchanged,
-    Skipped,
-}
+    pub enum TextRecoveryWriteResult (as_str) { Written => "written", Superseded => "superseded", Unchanged => "unchanged", Skipped => "skipped" });
 
-impl TextRecoveryWriteResult {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TextRecoveryWriteResult::Written => "written",
-            TextRecoveryWriteResult::Superseded => "superseded",
-            TextRecoveryWriteResult::Unchanged => "unchanged",
-            TextRecoveryWriteResult::Skipped => "skipped",
-        }
-    }
-}
-
-/// a restored copy's text (see [`TextRecovery::resolve_open`])
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecoveredText {
-    pub text: String,
-    pub original_path: Option<String>,
+dto! {
+    /// a restored copy's text (see [`TextRecovery::resolve_open`])
+    #[derive(Debug, Clone, PartialEq)] pub struct RecoveredText { pub text: String, pub original_path: Option<String> }
 }
 
 /// `setTitleSource`'s function: the shell's tab title of a view; an `Err` is a throw
 pub type TitleSource<C> = Rc<dyn Fn(&C) -> Result<Option<String>, NodeError>>;
 
-/// one renderer a `writeCopiesNow` round waits for; `token` names its timer
-#[derive(Debug, Clone, PartialEq)]
-pub struct FlushWaiter {
-    pub wc_id: i64,
-    pub token: u64,
-}
-
-/// the promise `writeCopiesNow` returned: it settles when every waiter has
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct FlushRound {
-    pub waiters: Vec<FlushWaiter>,
+dto! {
+    /// one renderer a `writeCopiesNow` round waits for; `token` names its timer
+    #[derive(Debug, Clone, PartialEq)] pub struct FlushWaiter { pub wc_id: i64, pub token: u64 }
+    /// the promise `writeCopiesNow` returned: it settles when every waiter has
+    #[derive(Debug, Clone, Default, PartialEq)] pub struct FlushRound { pub waiters: Vec<FlushWaiter> }
 }
 
 struct ViewState<C> {
@@ -173,12 +149,11 @@ struct ViewState<C> {
 
 type View<C> = Rc<RefCell<ViewState<C>>>;
 
-/// The listener `track` put on `render-process-gone`, which fires once: the
-/// caller keeps it and hands it to [`TextRecovery::render_process_gone`] when
-/// the event comes.
-pub struct RenderGoneListener<C> {
-    state: View<C>,
-    fired: Cell<bool>,
+dto! {
+    /// The listener `track` put on `render-process-gone`, which fires once: the
+    /// caller keeps it and hands it to [`TextRecovery::render_process_gone`] when
+    /// the event comes.
+    pub struct RenderGoneListener<C> { state: View<C>, fired: Cell<bool> }
 }
 
 fn same_identity(a: &RecoveryIdentity, b: &RecoveryIdentity) -> bool {

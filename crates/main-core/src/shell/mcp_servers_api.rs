@@ -15,23 +15,9 @@ use crate::packages::agent_core::user_mcp_names::ToolNameProblem;
 /// How a tool may run (12.2)
 pub const MCP_PERMISSIONS: [&str; 3] = ["always", "ask", "off"];
 
+str_enum!(
 /// `McpPermission`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpPermission {
-    Always,
-    Ask,
-    Off,
-}
-
-impl McpPermission {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            McpPermission::Always => "always",
-            McpPermission::Ask => "ask",
-            McpPermission::Off => "off",
-        }
-    }
-}
+    pub enum McpPermission (as_str) { Always => "always", Ask => "ask", Off => "off" });
 
 /// A stored or pasted permission; anything unknown reads as `ask`
 pub fn permission_of(value: Option<&JsonValue>) -> McpPermission {
@@ -42,62 +28,18 @@ pub fn permission_of(value: Option<&JsonValue>) -> McpPermission {
     }
 }
 
+str_enum!(
 /// `McpServerKind`: `remote` is reached by address; `local` is a program the
 /// app starts on this PC
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpServerKind {
-    Remote,
-    Local,
-}
+    pub enum McpServerKind (as_str) { Remote => "remote", Local => "local" });
 
-impl McpServerKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            McpServerKind::Remote => "remote",
-            McpServerKind::Local => "local",
-        }
-    }
-}
-
+str_enum!(
 /// `McpTransport`: `auto` is Streamable HTTP, then SSE; `sse` is SSE only
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpTransport {
-    Auto,
-    Sse,
-}
+    pub enum McpTransport (as_str) { Auto => "auto", Sse => "sse" });
 
-impl McpTransport {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            McpTransport::Auto => "auto",
-            McpTransport::Sse => "sse",
-        }
-    }
-}
-
+str_enum!(
 /// `McpFailReason`: why a server could not be reached or started (12.2)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpFailReason {
-    Unreachable,
-    HttpError,
-    RuntimeMissing,
-    StartFailed,
-    RefusedRedirect,
-    InsecureAddress,
-}
-
-impl McpFailReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            McpFailReason::Unreachable => "unreachable",
-            McpFailReason::HttpError => "http-error",
-            McpFailReason::RuntimeMissing => "runtime-missing",
-            McpFailReason::StartFailed => "start-failed",
-            McpFailReason::RefusedRedirect => "refused-redirect",
-            McpFailReason::InsecureAddress => "insecure-address",
-        }
-    }
-}
+    pub enum McpFailReason (as_str) { Unreachable => "unreachable", HttpError => "http-error", RuntimeMissing => "runtime-missing", StartFailed => "start-failed", RefusedRedirect => "refused-redirect", InsecureAddress => "insecure-address" });
 
 /// `McpServerStatusInfo`: the one status a server card shows (12.2)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,13 +66,11 @@ impl McpServerStatusInfo {
             McpServerStatusInfo::Unchecked => object.set("status", status("unchecked")),
             McpServerStatusInfo::Connecting => object.set("status", status("connecting")),
             McpServerStatusInfo::Failed(reason) => {
-                object.set("status", status("failed"));
-                object.set("reason", status(reason.as_str()));
+                jset!(object, "status" => status("failed"), "reason" => status(reason.as_str()));
             }
             McpServerStatusInfo::LoginRequired => object.set("status", status("login-required")),
             McpServerStatusInfo::ReviewRequiredCommand => {
-                object.set("status", status("review-required"));
-                object.set("what", status("command"));
+                jset!(object, "status" => status("review-required"), "what" => status("command"));
             }
             McpServerStatusInfo::Disabled => object.set("status", status("disabled")),
         }
@@ -185,12 +125,9 @@ pub fn server_status_of(facts: &McpServerStatusFacts) -> McpServerStatusInfo {
     }
 }
 
-/// `McpToolDisplay`: how one tool row shows
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpToolDisplay {
-    Ok,
-    Review,
-    Unusable(ToolNameProblem),
+dto! {
+    /// `McpToolDisplay`: how one tool row shows
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum McpToolDisplay { Ok, Review, Unusable(ToolNameProblem), }
 }
 
 impl McpToolDisplay {
@@ -202,8 +139,7 @@ impl McpToolDisplay {
             McpToolDisplay::Ok => object.set("display", text("ok")),
             McpToolDisplay::Review => object.set("display", text("review")),
             McpToolDisplay::Unusable(reason) => {
-                object.set("display", text("unusable"));
-                object.set("reason", text(reason.as_str()));
+                jset!(object, "display" => "unusable", "reason" => text(reason.as_str()));
             }
         }
         JsonValue::Object(object)
@@ -278,23 +214,9 @@ pub(crate) fn strip_brackets(host: &str) -> String {
     js_regex!(r"^\[|\]$", "g").replace_all(host, |_| String::new())
 }
 
+str_enum!(
 /// `PlainHttpReach`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlainHttpReach {
-    Near,
-    Public,
-    Name,
-}
-
-impl PlainHttpReach {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PlainHttpReach::Near => "near",
-            PlainHttpReach::Public => "public",
-            PlainHttpReach::Name => "name",
-        }
-    }
-}
+    pub enum PlainHttpReach (as_str) { Near => "near", Public => "public", Name => "name" });
 
 /// Where a plain-http address leads, judged from the text alone (4.3), for
 /// the form to answer at once: `near`: this PC or a private range (allowed

@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use jscompat::node_path::host::{basename, dirname, extname, resolve};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::asker::DocAsker;
 use super::attachable::{
@@ -15,28 +15,13 @@ use super::attachable::{
 };
 use super::{DocItemGroup, DocItemState, DocListItem};
 
-/// `OpenDocumentEntry`
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpenDocumentEntry {
-    pub id: String,
-    pub path: Option<String>,
-    pub title: String,
-    pub dirty: bool,
-}
-
-/// `RecentDocumentEntry`
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecentDocumentEntry {
-    pub path: String,
-    pub title: String,
-    pub missing: bool,
-}
-
-/// One file of the asker's project, newest first
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProjectFile {
-    pub path: String,
-    pub title: String,
+dto! {
+    /// `OpenDocumentEntry`
+    #[derive(Debug, Clone, PartialEq)] pub struct OpenDocumentEntry { pub id: String, pub path: Option<String>, pub title: String, pub dirty: bool }
+    /// `RecentDocumentEntry`
+    #[derive(Debug, Clone, PartialEq)] pub struct RecentDocumentEntry { pub path: String, pub title: String, pub missing: bool }
+    /// One file of the asker's project, newest first
+    #[derive(Debug, Clone, PartialEq)] pub struct ProjectFile { pub path: String, pub title: String }
 }
 
 /// `DocListDeps` (the attachable formats are [`super::attachable`])
@@ -77,13 +62,7 @@ fn cap_for(ext: &str) -> f64 {
     }
 }
 
-struct Builder<'a> {
-    deps: &'a dyn DocListDeps,
-    items: Vec<DocListItem>,
-    seen: HashSet<String>,
-    dirty_keys: HashSet<String>,
-    asker_key: Option<String>,
-}
+dto! { struct Builder<'a> { deps: &'a dyn DocListDeps, items: Vec<DocListItem>, seen: HashSet<String>, dirty_keys: HashSet<String>, asker_key: Option<String> } }
 
 impl Builder<'_> {
     /// `include(path, title, group, knownMissing)`
@@ -206,16 +185,7 @@ pub struct MentionItem {
 
 impl MentionItem {
     pub fn to_json(&self) -> Value {
-        let mut o = Map::new();
-        o.insert(
-            "path".into(),
-            self.path.clone().map_or(Value::Null, Value::from),
-        );
-        o.insert("name".into(), self.name.clone().into());
-        o.insert("dir".into(), self.dir.clone().into());
-        o.insert("group".into(), self.group.as_str().into());
-        o.insert("state".into(), self.state.as_str().into());
-        Value::Object(o)
+        sobj! { "path" => self.path.as_deref(), "name" => &self.name, "dir" => &self.dir, "group" => self.group.as_str(), "state" => self.state.as_str() }
     }
 }
 

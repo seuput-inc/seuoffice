@@ -44,11 +44,9 @@ pub fn is_cjk(cp: u32) -> bool {
     CJK_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
 }
 
-/// `RunKind`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunKind {
-    Cjk,
-    Word,
+dto! {
+    /// `RunKind`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum RunKind { Cjk, Word, }
 }
 
 /// `Run`
@@ -129,11 +127,9 @@ pub struct QueryTerm {
     pub prefix: bool,
 }
 
-/// what `parseQuery` answers
-#[derive(Debug, Clone, PartialEq, Default, Serialize)]
-pub struct ParsedQuery {
-    pub include: Vec<QueryTerm>,
-    pub exclude: Vec<QueryTerm>,
+dto! {
+    /// what `parseQuery` answers
+    #[derive(Debug, Clone, PartialEq, Default, Serialize)] pub struct ParsedQuery { pub include: Vec<QueryTerm>, pub exclude: Vec<QueryTerm> }
 }
 
 /// Whitespace splits terms (AND); "quoted text" keeps one phrase; a leading
@@ -203,21 +199,9 @@ pub fn term_expr(term: &QueryTerm) -> String {
     }
 }
 
+str_enum!(
 /// `join` of `toMatchExpression`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchJoin {
-    And,
-    Or,
-}
-
-impl MatchJoin {
-    fn as_str(self) -> &'static str {
-        match self {
-            MatchJoin::And => "AND",
-            MatchJoin::Or => "OR",
-        }
-    }
-}
+    pub enum MatchJoin (priv_as_str) { And => "AND", Or => "OR" });
 
 /// FTS5 MATCH expression for the parsed query, or `None` when nothing is searchable
 pub fn to_match_expression(parsed: &ParsedQuery, join: MatchJoin) -> Option<String> {

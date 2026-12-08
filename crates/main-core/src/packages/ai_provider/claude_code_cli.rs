@@ -20,6 +20,7 @@
 //! - `setSubscriptionModelSource(PROVIDER, ...)`, which the TypeScript runs on
 //!   import, is [`install`]: the caller runs it once.
 
+use crate::common::JsonExt;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -189,19 +190,11 @@ impl ClaudeCodeContentBlock {
     pub fn to_json(&self) -> JsonValue {
         match self {
             ClaudeCodeContentBlock::Text(t) => {
-                object(vec![("type", text("text")), ("text", text(t.as_str()))])
+                jobj! { "type" => "text", "text" => text(t.as_str()) }
             }
-            ClaudeCodeContentBlock::Image { media_type, data } => object(vec![
-                ("type", text("image")),
-                (
-                    "source",
-                    object(vec![
-                        ("type", text("base64")),
-                        ("media_type", text(media_type.as_str())),
-                        ("data", text(data.as_str())),
-                    ]),
-                ),
-            ]),
+            ClaudeCodeContentBlock::Image { media_type, data } => {
+                jobj! { "type" => "image", "source" => jobj! { "type" => "base64", "media_type" => text(media_type.as_str()), "data" => text(data.as_str()) } }
+            }
         }
     }
 }
@@ -222,42 +215,17 @@ pub struct ClaudeCodeInput {
 impl ClaudeCodeInput {
     /// `input.initialize`
     pub fn initialize_json(&self) -> JsonValue {
-        object(vec![
-            ("type", text("control_request")),
-            ("request_id", text(INITIALIZE_REQUEST_ID)),
-            (
-                "request",
-                object(vec![
-                    ("subtype", text("initialize")),
-                    (
-                        "systemPrompt",
-                        JsonValue::Array(
-                            self.system_prompt
-                                .iter()
-                                .map(|p| text(p.as_str()))
-                                .collect(),
-                        ),
-                    ),
-                ]),
-            ),
-        ])
+        jobj! { "type" => "control_request", "request_id" => text(INITIALIZE_REQUEST_ID), "request" => jobj! { "subtype" => "initialize", "systemPrompt" => JsonValue::Array(
+            self.system_prompt
+                .iter()
+                .map(|p| text(p.as_str()))
+                .collect(),
+        ) } }
     }
 
     /// `input.user`
     pub fn user_json(&self) -> JsonValue {
-        object(vec![
-            ("type", text("user")),
-            (
-                "message",
-                object(vec![
-                    ("role", text("user")),
-                    (
-                        "content",
-                        JsonValue::Array(self.content.iter().map(|b| b.to_json()).collect()),
-                    ),
-                ]),
-            ),
-        ])
+        jobj! { "type" => "user", "message" => jobj! { "role" => "user", "content" => JsonValue::Array(self.content.iter().map(|b| b.to_json()).collect()) } }
     }
 }
 
@@ -280,57 +248,15 @@ pub fn claude_code_output_schema(tools: &[JsonValue]) -> Result<JsonValue, JsErr
             )));
         }
     }
-    let mut array = Obj::new();
-    array.set("type", text("array"));
-    if tools.is_empty() {
-        array.set("maxItems", JsonValue::Number(0.0));
-    }
-    let mut name = Obj::new();
-    name.set("type", text("string"));
-    if !tools.is_empty() {
-        name.set(
-            "enum",
-            JsonValue::Array(
-                tools
-                    .iter()
-                    .map(|t| text(name_of(t).unwrap_or("")))
-                    .collect(),
-            ),
-        );
-    }
+    let mut array = jobj! { #obj "type" => "array", if tools.is_empty() => "maxItems" => 0.0 };
+    let name = jobj! { #obj "type" => "string", if !tools.is_empty() => "enum" => JsonValue::Array( tools .iter() .map(|t| text(name_of(t).unwrap_or(""))) .collect(), ) };
     array.set(
         "items",
-        object(vec![
-            ("type", text("object")),
-            (
-                "properties",
-                object(vec![
-                    ("name", JsonValue::Object(name)),
-                    ("inputJson", object(vec![("type", text("string"))])),
-                ]),
-            ),
-            (
-                "required",
-                JsonValue::Array(vec![text("name"), text("inputJson")]),
-            ),
-            ("additionalProperties", JsonValue::Bool(false)),
-        ]),
+        jobj! { "type" => "object", "properties" => jobj! { "name" => JsonValue::Object(name), "inputJson" => jobj! { "type" => "string" } }, "required" => JsonValue::Array(vec![text("name"), text("inputJson")]), "additionalProperties" => false },
     );
-    Ok(object(vec![
-        ("type", text("object")),
-        (
-            "properties",
-            object(vec![
-                ("text", object(vec![("type", text("string"))])),
-                ("toolCalls", JsonValue::Object(array)),
-            ]),
-        ),
-        (
-            "required",
-            JsonValue::Array(vec![text("text"), text("toolCalls")]),
-        ),
-        ("additionalProperties", JsonValue::Bool(false)),
-    ]))
+    Ok(
+        jobj! { "type" => "object", "properties" => jobj! { "text" => jobj! { "type" => "string" }, "toolCalls" => JsonValue::Object(array) }, "required" => JsonValue::Array(vec![text("text"), text("toolCalls")]), "additionalProperties" => false },
+    )
 }
 
 /// `initializeRequest(system, instructions)`'s `systemPrompt`: the parts that
@@ -491,20 +417,13 @@ pub fn claude_code_structure_error(message: impl Into<String>) -> JsError {
     JsError::new("ClaudeCodeStructureError", message).named("Error")
 }
 
-/// What `parseClaudeCodeTurn` throws: a `ClaudeCodeStructureError`, or any
-/// other error (a budget).
-#[derive(Debug, Clone, PartialEq)]
-pub enum ClaudeCodeParseError {
-    Structure(String),
-    Other(JsError),
-}
-
-/// `{ text, toolCalls }`: each tool call an `AgentToolCall`
-/// (`{ id, name, input, inputError? }`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedTurn {
-    pub text: String,
-    pub tool_calls: Vec<JsonValue>,
+dto! {
+    /// What `parseClaudeCodeTurn` throws: a `ClaudeCodeStructureError`, or any
+    /// other error (a budget).
+    #[derive(Debug, Clone, PartialEq)] pub enum ClaudeCodeParseError { Structure(String), Other(JsError), }
+    /// `{ text, toolCalls }`: each tool call an `AgentToolCall`
+    /// (`{ id, name, input, inputError? }`).
+    #[derive(Debug, Clone, PartialEq)] pub struct ParsedTurn { pub text: String, pub tool_calls: Vec<JsonValue> }
 }
 
 /// `parseClaudeCodeTurn(raw, tools, idPrefix)`: parse the model's answer into
@@ -591,20 +510,7 @@ pub fn parse_claude_code_turn(
             let name = slice_to(name, 200);
             let list = names.join(", ");
             let mut entry = Obj::new();
-            entry.set("id", text(id));
-            entry.set("name", text(name.as_str()));
-            entry.set("input", JsonValue::Object(Obj::new()));
-            entry.set(
-                "inputError",
-                text(format!(
-                    "\"{name}\" is not a tool of this application and was not run. Use only these tools: {}",
-                    if list.is_empty() {
-                        "(none are available)"
-                    } else {
-                        list.as_str()
-                    }
-                )),
-            );
+            jset!(entry, "id" => text(id), "name" => text(name.as_str()), "input" => JsonValue::Object(Obj::new()), "inputError" => text(format!( "\"{name}\" is not a tool of this application and was not run. Use only these tools: {}", if list.is_empty() { "(none are available)" } else { list.as_str() } )));
             tool_calls.push(JsonValue::Object(entry));
             continue;
         }
@@ -618,12 +524,7 @@ pub fn parse_claude_code_turn(
             .map_err(ClaudeCodeParseError::Other)?;
         let (input, error) = parse_tool_input(&input_json);
         let mut entry = Obj::new();
-        entry.set("id", text(id));
-        entry.set("name", text(name));
-        entry.set("input", JsonValue::Object(input));
-        if let Some(error) = error {
-            entry.set("inputError", text(error));
-        }
+        jset!(entry, "id" => text(id), "name" => text(name), "input" => JsonValue::Object(input), ?"inputError" => error);
         tool_calls.push(JsonValue::Object(entry));
     }
     Ok(ParsedTurn {
@@ -638,23 +539,14 @@ fn is_high_surrogate(code: f64) -> bool {
     (55296.0..=56319.0).contains(&code)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScanState {
-    Opening,
-    Text,
-    Complete,
-    Off,
-}
-
-/// `TurnTextScanner`: decodes the `text` string of a structured turn while its
-/// JSON is still arriving, so prose reaches the user as it is written. Only an
-/// answer that opens with the `text` property is followed; anything else is
-/// delivered once the whole answer has been parsed. It walks UTF-16 code
-/// units, as the TypeScript does.
-#[derive(Debug, Clone)]
-pub struct TurnTextScanner {
-    pending: Vec<u16>,
-    state: ScanState,
+dto! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum ScanState { Opening, Text, Complete, Off, }
+    /// `TurnTextScanner`: decodes the `text` string of a structured turn while its
+    /// JSON is still arriving, so prose reaches the user as it is written. Only an
+    /// answer that opens with the `text` property is followed; anything else is
+    /// delivered once the whole answer has been parsed. It walks UTF-16 code
+    /// units, as the TypeScript does.
+    #[derive(Debug, Clone)] pub struct TurnTextScanner { pending: Vec<u16>, state: ScanState }
 }
 
 impl Default for TurnTextScanner {
@@ -1029,17 +921,10 @@ impl ClaudeCodeCliDeps {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Structured,
-    Plain,
-}
-
-/// `TurnRequest`
-struct TurnRequest {
-    mode: Mode,
-    input: ClaudeCodeInput,
-    tools: Vec<JsonValue>,
+dto! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] enum Mode { Structured, Plain, }
+    /// `TurnRequest`
+    struct TurnRequest { mode: Mode, input: ClaudeCodeInput, tools: Vec<JsonValue> }
 }
 
 /// `expectedTools(mode)`
@@ -1057,19 +942,17 @@ fn is_structured_output_use(block: Option<&JsonValue>) -> bool {
         && as_str(prop(block, "name")) == Some(STRUCTURED_OUTPUT_TOOL)
 }
 
-/// `directCallInput(tool, input)`'s answer: `{ inputJson }` or `{ input }`
-#[derive(Debug, Clone, PartialEq)]
-pub enum DirectCallInput {
-    InputJson(String),
-    Input(Obj),
+dto! {
+    /// `directCallInput(tool, input)`'s answer: `{ inputJson }` or `{ input }`
+    #[derive(Debug, Clone, PartialEq)] pub enum DirectCallInput { InputJson(String), Input(Obj), }
 }
 
 impl DirectCallInput {
     /// the `{ inputJson }` or `{ input }` object
     pub fn to_json(&self) -> JsonValue {
         match self {
-            DirectCallInput::InputJson(s) => object(vec![("inputJson", text(s.as_str()))]),
-            DirectCallInput::Input(o) => object(vec![("input", JsonValue::Object(o.clone()))]),
+            DirectCallInput::InputJson(s) => jobj! { "inputJson" => text(s.as_str()) },
+            DirectCallInput::Input(o) => jobj! { "input" => JsonValue::Object(o.clone()) },
         }
     }
 }
@@ -1126,12 +1009,9 @@ pub fn direct_call_input(tool: Option<&JsonValue>, input: Option<&JsonValue>) ->
     DirectCallInput::Input(out)
 }
 
-/// What `readLines` keeps between chunks of a stream
-pub struct LineReader {
-    decoder: StringDecoder,
-    pending: String,
-    pending_bytes: f64,
-    stopped: bool,
+dto! {
+    /// What `readLines` keeps between chunks of a stream
+    pub struct LineReader { decoder: StringDecoder, pending: String, pending_bytes: f64, stopped: bool }
 }
 
 impl Default for LineReader {
@@ -1230,9 +1110,7 @@ fn token_usage(usage: Option<&JsonValue>) -> Option<JsonValue> {
             .fold(0.0, |sum, count| sum + count.unwrap_or(0.0));
         result.set("inputTokens", JsonValue::Number(sum));
     }
-    if let Some(output) = output {
-        result.set("outputTokens", JsonValue::Number(output));
-    }
+    jset!(result, ?"outputTokens" => output);
     (!result.is_empty()).then_some(JsonValue::Object(result))
 }
 
@@ -1277,10 +1155,7 @@ fn is_str(value: Option<&JsonValue>, expected: &str) -> bool {
 }
 
 fn index_of_block(event: &Obj) -> Option<f64> {
-    match event.get("index") {
-        Some(JsonValue::Number(i)) => Some(*i),
-        _ => None,
-    }
+    event.f64_field("index")
 }
 
 fn tool_name_of(block: Option<&JsonValue>) -> String {
@@ -1589,10 +1464,7 @@ impl Turn {
             {
                 return;
             }
-            let partial = match delta.get("partial_json") {
-                Some(JsonValue::String(partial)) => Some(partial),
-                _ => None,
-            };
+            let partial = delta.str_field("partial_json");
             let known = index.is_some_and(|i| self.st.borrow().structured_blocks.contains(&i));
             let Some(partial) = partial.filter(|_| known) else {
                 self.refuse("Claude Code started to call a tool");
@@ -1641,10 +1513,7 @@ impl Turn {
                     .any(|tool| name_of(tool) == Some(name.as_str()))
             {
                 let mut call = Obj::new();
-                call.set("id", text(format!("claude-{}", self.rt.random_uuid())));
-                call.set("name", text(name));
-                call.set("input", JsonValue::Object(Obj::new()));
-                call.set("truncated", JsonValue::Bool(true));
+                jset!(call, "id" => text(format!("claude-{}", self.rt.random_uuid())), "name" => text(name), "input" => JsonValue::Object(Obj::new()), "truncated" => true);
                 (self.cb.on_tool_call)(JsonValue::Object(call));
                 return Ok(());
             }
@@ -1696,10 +1565,7 @@ impl Turn {
                 JsonValue::Object(entry)
             })
             .collect();
-        let turn = object(vec![
-            ("text", text(trim(&text_of(content)))),
-            ("toolCalls", JsonValue::Array(tool_calls)),
-        ]);
+        let turn = jobj! { "text" => text(trim(&text_of(content))), "toolCalls" => JsonValue::Array(tool_calls) };
         if let Err(error) = self.deliver_structured(&json_stringify(&turn), "tool_use") {
             self.finish(Some(error), false);
             return;
@@ -1860,10 +1726,7 @@ impl Turn {
                         subtype.map_or_else(|| "undefined".to_owned(), js_string)
                     )),
                 );
-                self.write(&object(vec![
-                    ("type", text("control_response")),
-                    ("response", JsonValue::Object(response)),
-                ]));
+                self.write(&jobj! { "type" => "control_response", "response" => JsonValue::Object(response) });
             }
             Some("system") if is_str(event.get("subtype"), "init") => {
                 self.check_tools(&event);
@@ -2398,15 +2261,7 @@ pub fn claude_code_models(initialized: Option<&JsonValue>) -> Vec<JsonValue> {
                         .collect()
                 })
             };
-        let mut model = Obj::new();
-        model.set("id", text(id));
-        model.set("label", text(if name.is_empty() { value } else { name }));
-        if let Some(resolved) = resolved {
-            model.set("resolved", text(resolved));
-        }
-        if is_default {
-            model.set("isDefault", JsonValue::Bool(true));
-        }
+        let mut model = jobj! { #obj "id" => text(id), "label" => text(if name.is_empty() { value } else { name }), ?"resolved" => resolved, if is_default => "isDefault" => true };
         if let Some(efforts) = efforts.filter(|e| !e.is_empty()) {
             model.set(
                 "efforts",
@@ -2427,18 +2282,9 @@ pub struct ClaudeCodeModelsRequest {
     pub timeout_ms: Option<f64>,
 }
 
-/// One model-list reading: the promise executor of `listClaudeCodeModels`
-struct ModelList {
-    rt: Rt,
-    signal: Signal,
-    child: Child,
-    kill: Rc<dyn Fn()>,
-    grace_ms: f64,
-    settle: Settle<Result<Vec<JsonValue>, JsError>>,
-    settled: Cell<bool>,
-    exited: Rc<Cell<bool>>,
-    timer: Cell<Option<Id>>,
-    abort_listener: Cell<Option<Id>>,
+dto! {
+    /// One model-list reading: the promise executor of `listClaudeCodeModels`
+    struct ModelList { rt: Rt, signal: Signal, child: Child, kill: Rc<dyn Fn()>, grace_ms: f64, settle: Settle<Result<Vec<JsonValue>, JsError>>, settled: Cell<bool>, exited: Rc<Cell<bool>>, timer: Cell<Option<Id>>, abort_listener: Cell<Option<Id>> }
 }
 
 impl ModelList {

@@ -18,24 +18,15 @@ pub const MCP_TOOLS_CHANNELS: [(&str, &str); 6] = [
 const NAME_MAX: usize = 256;
 const CALL_ID_MAX: usize = 200;
 
-/// `McpToolCallRequest`
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpToolCallRequest {
-    pub server: String,
-    pub tool: String,
-    pub input: JsObject<JsonValue>,
-    pub call_id: String,
+dto! {
+    /// `McpToolCallRequest`
+    #[derive(Debug, Clone, PartialEq)] pub struct McpToolCallRequest { pub server: String, pub tool: String, pub input: JsObject<JsonValue>, pub call_id: String }
 }
 
 impl McpToolCallRequest {
     /// The object the TypeScript builds: `{ server, tool, input, callId }`.
     pub fn to_json(&self) -> JsonValue {
-        let mut object = JsObject::new();
-        object.set("server", JsonValue::String(self.server.clone()));
-        object.set("tool", JsonValue::String(self.tool.clone()));
-        object.set("input", JsonValue::Object(self.input.clone()));
-        object.set("callId", JsonValue::String(self.call_id.clone()));
-        JsonValue::Object(object)
+        jobj! { "server" => &self.server, "tool" => &self.tool, "input" => JsonValue::Object(self.input.clone()), "callId" => &self.call_id }
     }
 }
 

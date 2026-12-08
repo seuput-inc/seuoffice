@@ -8,47 +8,17 @@ use jscompat::js_regex;
 use super::ipc::HwpFormat;
 use super::save_plan::with_format_extension;
 
+str_enum!(
 /// `HwpSaveAsKind`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HwpSaveAsKind {
-    Hwp,
-    Hwpx,
-    Pdf,
-}
+    pub enum HwpSaveAsKind (as_str) { Hwp => "hwp", Hwpx => "hwpx", Pdf => "pdf" });
 
-impl HwpSaveAsKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HwpSaveAsKind::Hwp => "hwp",
-            HwpSaveAsKind::Hwpx => "hwpx",
-            HwpSaveAsKind::Pdf => "pdf",
-        }
-    }
-}
-
+str_enum!(
 /// `SaveAsLabelKey`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SaveAsLabelKey {
-    FilterHwp,
-    FilterHwpx,
-    FilterPdf,
-}
+    pub enum SaveAsLabelKey (as_str) { FilterHwp => "filterHwp", FilterHwpx => "filterHwpx", FilterPdf => "filterPdf" });
 
-impl SaveAsLabelKey {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SaveAsLabelKey::FilterHwp => "filterHwp",
-            SaveAsLabelKey::FilterHwpx => "filterHwpx",
-            SaveAsLabelKey::FilterPdf => "filterPdf",
-        }
-    }
-}
-
-/// `SaveAsFilter`
-#[derive(Debug, Clone, PartialEq)]
-pub struct SaveAsFilter {
-    pub name: String,
-    pub extensions: Vec<String>,
+dto! {
+    /// `SaveAsFilter`
+    #[derive(Debug, Clone, PartialEq)] pub struct SaveAsFilter { pub name: String, pub extensions: Vec<String> }
 }
 
 /// The dialog's filters: the document's format, the other one, then, for Save As, PDF.

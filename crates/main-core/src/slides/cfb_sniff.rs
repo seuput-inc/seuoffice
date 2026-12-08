@@ -13,23 +13,9 @@ pub fn is_cfb_header(head: &[u8]) -> bool {
     header_is_cfb(head)
 }
 
+str_enum!(
 /// What `cfbKind` answers when the file has the CFB magic number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CfbKind {
-    Legacy,
-    Encrypted,
-    Damaged,
-}
-
-impl CfbKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CfbKind::Legacy => "legacy",
-            CfbKind::Encrypted => "encrypted",
-            CfbKind::Damaged => "damaged",
-        }
-    }
-}
+    pub enum CfbKind (as_str) { Legacy => "legacy", Encrypted => "encrypted", Damaged => "damaged" });
 
 /// `cfbKind(bytes)`: `None` is `null`
 pub fn cfb_kind(bytes: &[u8]) -> Option<CfbKind> {

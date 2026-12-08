@@ -16,7 +16,7 @@
 use jscompat::node_path::{host, posix, win32};
 use jscompat::{JsMap, JsObject, JsonValue};
 
-use crate::packages::ai_provider::jsval::{object, text};
+use crate::packages::ai_provider::jsval::text;
 use crate::packages::i18n::{ENV_PREFIX, OLD_ENV_PREFIX};
 
 /// `MCP_LOCAL_SYSTEM_ENV`: the system variables a server gets from the app's
@@ -80,23 +80,9 @@ pub fn process_env() -> JsObject<String> {
         .collect()
 }
 
+str_enum!(
 /// `McpRuntimeId`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpRuntimeId {
-    Node,
-    Uv,
-    Python,
-}
-
-impl McpRuntimeId {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            McpRuntimeId::Node => "node",
-            McpRuntimeId::Uv => "uv",
-            McpRuntimeId::Python => "python",
-        }
-    }
-}
+    pub enum McpRuntimeId (as_str) { Node => "node", Uv => "uv", Python => "python" });
 
 /// `RuntimeDownloadItem`
 #[derive(Debug, Clone, PartialEq)]
@@ -109,29 +95,13 @@ pub struct RuntimeDownloadItem {
 
 impl RuntimeDownloadItem {
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("runtime", text(self.runtime.as_str())),
-            ("version", text(self.version.as_str())),
-            ("bytes", JsonValue::Number(self.bytes)),
-        ])
+        jobj! { "runtime" => text(self.runtime.as_str()), "version" => text(self.version.as_str()), "bytes" => self.bytes }
     }
 }
 
+str_enum!(
 /// `ResolvedLaunch['source']`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchSource {
-    Pc,
-    App,
-}
-
-impl LaunchSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LaunchSource::Pc => "pc",
-            LaunchSource::App => "app",
-        }
-    }
-}
+    pub enum LaunchSource (as_str) { Pc => "pc", App => "app" });
 
 /// `ResolvedLaunch`
 #[derive(Debug, Clone, PartialEq)]
@@ -148,33 +118,9 @@ pub struct ResolvedLaunch {
     pub runtime: Option<McpRuntimeId>,
 }
 
+str_enum!(
 /// `RuntimeMissingDetail`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeMissingDetail {
-    NotFound,
-    UnsupportedPlatform,
-    Declined,
-    DownloadNeeded,
-    Offline,
-    HashMismatch,
-    ExtractFailed,
-    PythonInstallFailed,
-}
-
-impl RuntimeMissingDetail {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RuntimeMissingDetail::NotFound => "not-found",
-            RuntimeMissingDetail::UnsupportedPlatform => "unsupported-platform",
-            RuntimeMissingDetail::Declined => "declined",
-            RuntimeMissingDetail::DownloadNeeded => "download-needed",
-            RuntimeMissingDetail::Offline => "offline",
-            RuntimeMissingDetail::HashMismatch => "hash-mismatch",
-            RuntimeMissingDetail::ExtractFailed => "extract-failed",
-            RuntimeMissingDetail::PythonInstallFailed => "python-install-failed",
-        }
-    }
-}
+    pub enum RuntimeMissingDetail (as_str) { NotFound => "not-found", UnsupportedPlatform => "unsupported-platform", Declined => "declined", DownloadNeeded => "download-needed", Offline => "offline", HashMismatch => "hash-mismatch", ExtractFailed => "extract-failed", PythonInstallFailed => "python-install-failed" });
 
 /// `RuntimeMissing`
 #[derive(Debug, Clone, PartialEq)]
@@ -189,33 +135,18 @@ pub struct RuntimeMissing {
 
 impl RuntimeMissing {
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
-            ("ok", JsonValue::Bool(false)),
-            ("reason", text("runtime-missing")),
-            ("detail", text(self.detail.as_str())),
-            (
-                "runtime",
-                self.runtime.map_or(JsonValue::Null, |r| text(r.as_str())),
-            ),
-            (
-                "downloads",
-                JsonValue::Array(
-                    self.downloads
-                        .iter()
-                        .map(RuntimeDownloadItem::to_json)
-                        .collect(),
-                ),
-            ),
-            ("message", text(self.message.as_str())),
-        ])
+        jobj! { "ok" => false, "reason" => "runtime-missing", "detail" => text(self.detail.as_str()), "runtime" => self.runtime.map_or(JsonValue::Null, |r| text(r.as_str())), "downloads" => JsonValue::Array(
+            self.downloads
+                .iter()
+                .map(RuntimeDownloadItem::to_json)
+                .collect(),
+        ), "message" => text(self.message.as_str()) }
     }
 }
 
-/// `RuntimeResolution`
-#[derive(Debug, Clone, PartialEq)]
-pub enum RuntimeResolution {
-    Resolved(ResolvedLaunch),
-    Missing(RuntimeMissing),
+dto! {
+    /// `RuntimeResolution`
+    #[derive(Debug, Clone, PartialEq)] pub enum RuntimeResolution { Resolved(ResolvedLaunch), Missing(RuntimeMissing), }
 }
 
 /// `ResolveOptions` without the signal
@@ -231,29 +162,13 @@ pub trait McpRuntimeKit {
     fn resolve_command(&self, command: &str, options: &ResolveOptions) -> RuntimeResolution;
 }
 
+str_enum!(
 /// `PlannedEnvOrigin`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlannedEnvOrigin {
-    System,
-    Registered,
-    App,
-}
+    pub enum PlannedEnvOrigin (as_str) { System => "system", Registered => "registered", App => "app" });
 
-impl PlannedEnvOrigin {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PlannedEnvOrigin::System => "system",
-            PlannedEnvOrigin::Registered => "registered",
-            PlannedEnvOrigin::App => "app",
-        }
-    }
-}
-
-/// `PlannedEnvVar`
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlannedEnvVar {
-    pub name: String,
-    pub origin: PlannedEnvOrigin,
+dto! {
+    /// `PlannedEnvVar`
+    #[derive(Debug, Clone, PartialEq)] pub struct PlannedEnvVar { pub name: String, pub origin: PlannedEnvOrigin }
 }
 
 /// `PlannedLaunchReady`
@@ -273,25 +188,9 @@ pub struct PlannedLaunchReady {
     pub runtime: Option<McpRuntimeId>,
 }
 
+str_enum!(
 /// `LocalLaunchProblem`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalLaunchProblem {
-    EmptyCommand,
-    RuntimeMissing,
-    NeedsCommandWindow,
-    NotAProgram,
-}
-
-impl LocalLaunchProblem {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LocalLaunchProblem::EmptyCommand => "empty-command",
-            LocalLaunchProblem::RuntimeMissing => "runtime-missing",
-            LocalLaunchProblem::NeedsCommandWindow => "needs-command-window",
-            LocalLaunchProblem::NotAProgram => "not-a-program",
-        }
-    }
-}
+    pub enum LocalLaunchProblem (as_str) { EmptyCommand => "empty-command", RuntimeMissing => "runtime-missing", NeedsCommandWindow => "needs-command-window", NotAProgram => "not-a-program" });
 
 /// `PlannedLaunchBlocked`
 #[derive(Debug, Clone, PartialEq)]
@@ -303,11 +202,9 @@ pub struct PlannedLaunchBlocked {
     pub message: String,
 }
 
-/// `PlannedLaunch`
-#[derive(Debug, Clone, PartialEq)]
-pub enum PlannedLaunch {
-    Ready(PlannedLaunchReady),
-    Blocked(PlannedLaunchBlocked),
+dto! {
+    /// `PlannedLaunch`
+    #[derive(Debug, Clone, PartialEq)] pub enum PlannedLaunch { Ready(PlannedLaunchReady), Blocked(PlannedLaunchBlocked), }
 }
 
 fn string_array(items: &[String]) -> JsonValue {
@@ -318,45 +215,23 @@ impl PlannedLaunch {
     /// The plan as it crosses to a screen, keys in the interface's order
     pub fn to_json(&self) -> JsonValue {
         match self {
-            PlannedLaunch::Ready(ready) => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("command", text(ready.command.as_str())),
-                ("args", string_array(&ready.args)),
-                ("addedArgs", string_array(&ready.added_args)),
-                (
-                    "env",
-                    JsonValue::Array(
-                        ready
-                            .env
-                            .iter()
-                            .map(|v| {
-                                object(vec![
-                                    ("name", text(v.name.as_str())),
-                                    ("origin", text(v.origin.as_str())),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-                ("droppedEnv", string_array(&ready.dropped_env)),
-                ("source", text(ready.source.as_str())),
-                (
-                    "runtime",
-                    ready.runtime.map_or(JsonValue::Null, |r| text(r.as_str())),
-                ),
-            ]),
-            PlannedLaunch::Blocked(blocked) => object(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("problem", text(blocked.problem.as_str())),
-                (
-                    "runtime",
-                    blocked
-                        .runtime
-                        .as_ref()
-                        .map_or(JsonValue::Null, RuntimeMissing::to_json),
-                ),
-                ("message", text(blocked.message.as_str())),
-            ]),
+            PlannedLaunch::Ready(ready) => {
+                jobj! { "ok" => true, "command" => text(ready.command.as_str()), "args" => string_array(&ready.args), "addedArgs" => string_array(&ready.added_args), "env" => JsonValue::Array(
+                    ready
+                        .env
+                        .iter()
+                        .map(|v| {
+                            jobj! { "name" => text(v.name.as_str()), "origin" => text(v.origin.as_str()) }
+                        })
+                        .collect(),
+                ), "droppedEnv" => string_array(&ready.dropped_env), "source" => text(ready.source.as_str()), "runtime" => ready.runtime.map_or(JsonValue::Null, |r| text(r.as_str())) }
+            }
+            PlannedLaunch::Blocked(blocked) => {
+                jobj! { "ok" => false, "problem" => text(blocked.problem.as_str()), "runtime" => blocked
+                .runtime
+                .as_ref()
+                .map_or(JsonValue::Null, RuntimeMissing::to_json), "message" => text(blocked.message.as_str()) }
+            }
         }
     }
 }
@@ -374,12 +249,9 @@ pub struct PlanOptions {
     pub offer_download: Option<bool>,
 }
 
-/// `Pick<McpServerConfig, 'command' | 'args' | 'env'>`
-#[derive(Debug, Clone)]
-pub struct LaunchServer {
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: JsObject<String>,
+dto! {
+    /// `Pick<McpServerConfig, 'command' | 'args' | 'env'>`
+    #[derive(Debug, Clone)] pub struct LaunchServer { pub command: String, pub args: Vec<String>, pub env: JsObject<String> }
 }
 
 /// `PreparedLaunch`: a plan together with the variable values the launcher
@@ -490,11 +362,7 @@ fn put_env(
     );
 }
 
-struct EnvEntry {
-    name: String,
-    origin: PlannedEnvOrigin,
-    value: String,
-}
+dto! { struct EnvEntry { name: String, origin: PlannedEnvOrigin, value: String } }
 
 /// `prepareLocalLaunch(server, kit, options)`: resolve a stored local server
 /// into the program, arguments and environment that start it

@@ -26,11 +26,9 @@ use super::protocols_shared::{CappedReadOptions, endpoint_url, read_capped_respo
 use super::task::{Fetcher, Request, RequestBody, Rt, Signal};
 use super::watchdog::create_stream_watchdog;
 
-/// `AiLocalServerKind`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AiLocalServerKind {
-    Ollama,
-    OpenAiCompatible,
+plain_enum! {
+    /// `AiLocalServerKind`
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum AiLocalServerKind { Ollama, OpenAiCompatible, }
 }
 
 impl AiLocalServerKind {
@@ -53,46 +51,21 @@ impl AiLocalServerKind {
     }
 }
 
+str_enum!(
 /// `AiLocalDiscoveryErrorCode`: why a probe produced nothing. `Unreachable`
 /// nothing answered at the address, `Timeout` something is listening but did
 /// not answer in time, `Http` a route refused the request, `Shape` a route
 /// answered with something that is not this API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AiLocalDiscoveryErrorCode {
-    Unreachable,
-    Timeout,
-    Http,
-    Shape,
-}
+    pub enum AiLocalDiscoveryErrorCode (as_str) { Unreachable => "unreachable", Timeout => "timeout", Http => "http", Shape => "shape" });
 
-impl AiLocalDiscoveryErrorCode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AiLocalDiscoveryErrorCode::Unreachable => "unreachable",
-            AiLocalDiscoveryErrorCode::Timeout => "timeout",
-            AiLocalDiscoveryErrorCode::Http => "http",
-            AiLocalDiscoveryErrorCode::Shape => "shape",
-        }
-    }
-}
-
-/// `AiLocalFailure`: `{ ok: false, errorCode, status? }`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AiLocalFailure {
-    pub error_code: AiLocalDiscoveryErrorCode,
-    pub status: Option<f64>,
+dto! {
+    /// `AiLocalFailure`: `{ ok: false, errorCode, status? }`
+    #[derive(Debug, Clone, Copy, PartialEq)] pub struct AiLocalFailure { pub error_code: AiLocalDiscoveryErrorCode, pub status: Option<f64> }
 }
 
 impl AiLocalFailure {
     pub fn to_json(&self) -> JsonValue {
-        let mut entries = vec![
-            ("ok", JsonValue::Bool(false)),
-            ("errorCode", text(self.error_code.as_str())),
-        ];
-        if let Some(status) = self.status {
-            entries.push(("status", number(status)));
-        }
-        object(entries)
+        jobj! { "ok" => false, "errorCode" => text(self.error_code.as_str()), ?"status" => self.status }
     }
 }
 
@@ -126,41 +99,21 @@ impl AiLocalModelSummary {
     }
 
     pub fn to_json(&self) -> JsonValue {
-        let mut entries = vec![("id", text(self.id.clone()))];
-        if let Some(size) = self.size_bytes {
-            entries.push(("sizeBytes", number(size)));
-        }
-        if let Some(size) = &self.parameter_size {
-            entries.push(("parameterSize", text(size.clone())));
-        }
-        if let Some(quantization) = &self.quantization {
-            entries.push(("quantization", text(quantization.clone())));
-        }
-        object(entries)
+        jobj! { "id" => text(self.id.clone()), ?"sizeBytes" => self.size_bytes, ?"parameterSize" => self.parameter_size.as_deref(), ?"quantization" => self.quantization.as_deref() }
     }
 }
 
-/// `AiLocalDiscoveryResult`
-#[derive(Debug, Clone, PartialEq)]
-pub enum AiLocalDiscoveryResult {
-    Ok {
-        server: AiLocalServerKind,
-        models: Vec<AiLocalModelSummary>,
-    },
-    Failed(AiLocalFailure),
+dto! {
+    /// `AiLocalDiscoveryResult`
+    #[derive(Debug, Clone, PartialEq)] pub enum AiLocalDiscoveryResult { Ok { server: AiLocalServerKind, models: Vec<AiLocalModelSummary>, }, Failed(AiLocalFailure), }
 }
 
 impl AiLocalDiscoveryResult {
     pub fn to_json(&self) -> JsonValue {
         match self {
-            AiLocalDiscoveryResult::Ok { server, models } => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("server", text(server.as_str())),
-                (
-                    "models",
-                    JsonValue::Array(models.iter().map(AiLocalModelSummary::to_json).collect()),
-                ),
-            ]),
+            AiLocalDiscoveryResult::Ok { server, models } => {
+                jobj! { "ok" => true, "server" => text(server.as_str()), "models" => JsonValue::Array(models.iter().map(AiLocalModelSummary::to_json).collect()) }
+            }
             AiLocalDiscoveryResult::Failed(failure) => failure.to_json(),
         }
     }
@@ -210,20 +163,17 @@ impl AiLocalInspection {
     }
 }
 
-/// `AiLocalInspectionResult`
-#[derive(Debug, Clone, PartialEq)]
-pub enum AiLocalInspectionResult {
-    Ok { profile: AiLocalInspection },
-    Failed(AiLocalFailure),
+dto! {
+    /// `AiLocalInspectionResult`
+    #[derive(Debug, Clone, PartialEq)] pub enum AiLocalInspectionResult { Ok { profile: AiLocalInspection }, Failed(AiLocalFailure), }
 }
 
 impl AiLocalInspectionResult {
     pub fn to_json(&self) -> JsonValue {
         match self {
-            AiLocalInspectionResult::Ok { profile } => object(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("profile", profile.to_json()),
-            ]),
+            AiLocalInspectionResult::Ok { profile } => {
+                jobj! { "ok" => true, "profile" => profile.to_json() }
+            }
             AiLocalInspectionResult::Failed(failure) => failure.to_json(),
         }
     }
@@ -238,12 +188,11 @@ pub struct AiLocalDiscoveryRequest {
     pub api_key: Option<String>,
 }
 
-/// `AiLocalRequestOptions`: what a caller in the main process may add to a
-/// request. Aborting the signal ends the request in flight and sends no
-/// further one.
-#[derive(Clone, Default)]
-pub struct AiLocalRequestOptions {
-    pub signal: Option<Signal>,
+dto! {
+    /// `AiLocalRequestOptions`: what a caller in the main process may add to a
+    /// request. Aborting the signal ends the request in flight and sends no
+    /// further one.
+    #[derive(Clone, Default)] pub struct AiLocalRequestOptions { pub signal: Option<Signal> }
 }
 
 /// `AiLocalInspectionRequest`
@@ -680,10 +629,9 @@ async fn inspect_ollama_model(
     let request = Request {
         method: Some("POST".to_owned()),
         headers: show_headers,
-        body: Some(RequestBody::Text(json_stringify(&object(vec![(
-            "model",
-            text(model),
-        )])))),
+        body: Some(RequestBody::Text(json_stringify(
+            &jobj! { "model" => text(model) },
+        ))),
         ..Request::default()
     };
     let show = match request_text(rt, fx, &url, request, None).await {

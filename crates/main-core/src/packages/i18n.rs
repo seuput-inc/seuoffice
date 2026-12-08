@@ -8,23 +8,12 @@ use jscompat::{JsObject, JsonValue, Primitive, js_regex, number_to_string, to_pr
 
 // ---- index.ts ----
 
-/// `Lang`: `'en' | 'ko'`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Lang {
-    #[serde(rename = "en")]
-    En,
-    #[serde(rename = "ko")]
-    Ko,
+plain_enum! {
+    /// `Lang`: `'en' | 'ko'`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)] pub enum Lang { #[serde(rename = "en")] En, #[serde(rename = "ko")] Ko, }
 }
 
-impl Lang {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Lang::En => "en",
-            Lang::Ko => "ko",
-        }
-    }
-}
+impl_str_enum!(as_str Lang { En => "en", Ko => "ko" });
 
 /// `LANGS`
 pub const LANGS: [Lang; 2] = [Lang::En, Lang::Ko];
@@ -169,12 +158,10 @@ pub fn format(template: &str, params: &JsObject<JsonValue>) -> String {
     })
 }
 
-/// `createI18n(dicts)`: the dictionaries of each language. `en` defines the
-/// key set.
-#[derive(Debug, Clone, Default)]
-pub struct I18n {
-    pub en: JsObject<String>,
-    pub ko: JsObject<String>,
+dto! {
+    /// `createI18n(dicts)`: the dictionaries of each language. `en` defines the
+    /// key set.
+    #[derive(Debug, Clone, Default)] pub struct I18n { pub en: JsObject<String>, pub ko: JsObject<String> }
 }
 
 /// `createI18n(dicts)`

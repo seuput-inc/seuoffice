@@ -7,6 +7,8 @@
 //! stays; the Rust shell of stage 3 links it directly. Nothing here knows
 //! about either: paths, clocks and loggers come from the caller.
 
+#[macro_use]
+pub(crate) mod common;
 pub mod calls;
 pub mod diagram;
 pub mod docs;
