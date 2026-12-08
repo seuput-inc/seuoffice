@@ -122,6 +122,8 @@ import { ChartTypeDialog } from './ChartTypeDialog'
 import {
   BIG,
   Group,
+  RbBig,
+  RbIcon,
   RbCaret,
   RIBBON_SHAPE_STYLES,
   closeSiblingPanels,
@@ -659,25 +661,20 @@ function TableToggleBtn({
 }) {
   const { t } = useI18n()
   return (
-    <button
-      className={`rb-icon ${on ? 'active' : ''}`}
+    <RbIcon
+      active={on}
+      tip={t(on ? 'ribbonToggleOffTip' : 'ribbonToggleOnTip', { name: label })}
       disabled={disabled}
-      data-tip={t(on ? 'ribbonToggleOffTip' : 'ribbonToggleOnTip', { name: label })}
       onClick={() => (on ? offClick() : onClick())}
     >
       {label}
-    </button>
+    </RbIcon>
   )
 }
 
 function DisabledBig({ icon, label }: { icon: ReactNode; label: string }) {
   const { t } = useI18n()
-  return (
-    <button className="rb-big" disabled data-tip={t('ribbonNotSupported', { name: label })}>
-      <span className="rb-big-icon">{icon}</span>
-      <span>{label}</span>
-    </button>
-  )
+  return <RbBig icon={icon} label={label} disabled tip={t('ribbonNotSupported', { name: label })} />
 }
 
 /** per-tab priority for responsive collapse: when the ribbon
@@ -1349,65 +1346,66 @@ export function Ribbon({
   // the trigger's own (its toggle decides) and, for nested triggers, the panel
   // anchoring them.
   const closePanels = useCallback((keep: RibbonPanelKey[] = []) => {
-    if (!keep.includes('file')) setFileOpen(false)
-    if (!keep.includes('color')) setColorOpen(false)
-    if (!keep.includes('font')) setFontOpen(false)
-    if (!keep.includes('size')) setSizeOpen(false)
-    if (!keep.includes('lineSpacing')) setLineSpacingOpen(false)
-    if (!keep.includes('para')) setParaOpen(false)
-    if (!keep.includes('layoutPick')) setLayoutPickOpen(false)
-    if (!keep.includes('slideSize')) setSlideSizeOpen(false)
-    if (!keep.includes('transparency')) setTransparencyOpen(false)
-    if (!keep.includes('pictureBorder')) setPictureBorderOpen(false)
-    if (!keep.includes('changeShape')) setChangeShapeOpen(false)
-    if (!keep.includes('shapeStyle')) setShapeStyleOpen(false)
-    if (!keep.includes('shapeFill')) setShapeFillOpen(false)
-    if (!keep.includes('table')) setTableOpen(false)
-    if (!keep.includes('layout')) setLayoutOpen(false)
-    if (!keep.includes('translate')) setTranslateOpen(false)
-    if (!keep.includes('arrange')) setArrangeOpen(false)
-    if (!keep.includes('case')) setCaseOpen(false)
-    if (!keep.includes('highlight')) setHighlightOpen(false)
-    if (!keep.includes('spacing')) setSpacingOpen(false)
-    if (!keep.includes('merge')) setMergeOpen(false)
-    if (!keep.includes('insert')) setInsertDrop(null)
-    if (!keep.includes('chart')) setChartDrop(null)
-    if (!keep.includes('collapse')) setCollapseOpen(null)
-    if (!keep.includes('pen')) setPenPanel(null)
-    if (!keep.includes('slideShow')) setSlideShowOpen(false)
-    if (!keep.includes('record')) setRecordOpen(false)
+    const entries: Array<[RibbonPanelKey, () => void]> = [
+      ['file', () => setFileOpen(false)],
+      ['color', () => setColorOpen(false)],
+      ['font', () => setFontOpen(false)],
+      ['size', () => setSizeOpen(false)],
+      ['lineSpacing', () => setLineSpacingOpen(false)],
+      ['para', () => setParaOpen(false)],
+      ['layoutPick', () => setLayoutPickOpen(false)],
+      ['slideSize', () => setSlideSizeOpen(false)],
+      ['transparency', () => setTransparencyOpen(false)],
+      ['pictureBorder', () => setPictureBorderOpen(false)],
+      ['changeShape', () => setChangeShapeOpen(false)],
+      ['shapeStyle', () => setShapeStyleOpen(false)],
+      ['shapeFill', () => setShapeFillOpen(false)],
+      ['table', () => setTableOpen(false)],
+      ['layout', () => setLayoutOpen(false)],
+      ['translate', () => setTranslateOpen(false)],
+      ['arrange', () => setArrangeOpen(false)],
+      ['case', () => setCaseOpen(false)],
+      ['highlight', () => setHighlightOpen(false)],
+      ['spacing', () => setSpacingOpen(false)],
+      ['merge', () => setMergeOpen(false)],
+      ['insert', () => setInsertDrop(null)],
+      ['chart', () => setChartDrop(null)],
+      ['collapse', () => setCollapseOpen(null)],
+      ['pen', () => setPenPanel(null)],
+      ['slideShow', () => setSlideShowOpen(false)],
+      ['record', () => setRecordOpen(false)],
+    ]
+    for (const [key, close] of entries) if (!keep.includes(key)) close()
   }, [])
 
-  // Any ribbon popup open? Drives outside-press dismissal AND suspends the
-  // ribbon-tabs window drag region (drag regions swallow mousedown, so a
-  // press there could never dismiss otherwise)
-  const anyPanelOpen =
-    tableOpen ||
-    colorOpen ||
-    translateOpen ||
-    insertDrop != null ||
-    fontOpen ||
-    sizeOpen ||
-    layoutOpen ||
-    chartDrop != null ||
-    arrangeOpen ||
-    caseOpen ||
-    highlightOpen ||
-    spacingOpen ||
-    mergeOpen ||
-    slideShowOpen ||
-    paraOpen ||
-    pictureBorderOpen ||
-    changeShapeOpen ||
-    shapeStyleOpen ||
-    shapeFillOpen ||
-    layoutPickOpen ||
-    slideSizeOpen ||
-    transparencyOpen ||
-    lineSpacingOpen ||
-    recordOpen ||
-    collapseOpen != null ||
-    penPanel != null
+  const anyPanelOpen = [
+    tableOpen,
+    colorOpen,
+    translateOpen,
+    insertDrop != null,
+    fontOpen,
+    sizeOpen,
+    layoutOpen,
+    chartDrop != null,
+    arrangeOpen,
+    caseOpen,
+    highlightOpen,
+    spacingOpen,
+    mergeOpen,
+    slideShowOpen,
+    paraOpen,
+    pictureBorderOpen,
+    changeShapeOpen,
+    shapeStyleOpen,
+    shapeFillOpen,
+    layoutPickOpen,
+    slideSizeOpen,
+    transparencyOpen,
+    lineSpacingOpen,
+    recordOpen,
+    collapseOpen != null,
+    penPanel != null,
+  ].some(Boolean)
 
   // Clicking elsewhere collapses every popup (the font color palette uses
   // onMouseDown without stealing focus, collapsing naturally when the edit
@@ -1527,23 +1525,20 @@ export function Ribbon({
     webOff = false,
   ) => (
     <div className="rb-drop-wrap">
-      <button
-        className={`rb-big ${insertDrop === key ? 'active' : ''}`}
+      <RbBig
+        icon={icon}
+        label={label}
+        active={insertDrop === key}
+        caret
         disabled={disabled}
-        data-tip={title}
+        tip={title}
         onMouseDown={(e) => {
           e.stopPropagation()
           closeSiblingPanels(e, closePanels, 'insert')
         }}
         onClick={() => setInsertDrop((v) => (v === key ? null : key))}
         {...desktopOnlyButton(webOff)}
-      >
-        <span className="rb-big-icon">
-          {icon}
-          <RbCaret />
-        </span>
-        <span>{label}</span>
-      </button>
+      />
       {insertDrop === key && (
         <div className="rb-drop" onMouseDown={(e) => e.stopPropagation()}>
           {content}
@@ -1552,6 +1547,107 @@ export function Ribbon({
     </div>
   )
   // Apply a typed font size: any positive value, 0.5pt steps, clamped to 1-999.
+  const renderOutlineGroup = (withDash: boolean) => (
+    <Group label={t('paneFormatOutline')}>
+      <div className="rb-drop-wrap">
+        <RbBig
+          icon={<IconPageBorders size={BIG} />}
+          label={t('paneFormatOutline')}
+          active={pictureBorderOpen}
+          caret
+          disabled={!onPictureStroke}
+          onMouseDown={(e) => {
+            e.stopPropagation()
+            closeSiblingPanels(e, closePanels, 'pictureBorder')
+          }}
+          onClick={() => {
+            pictureBorderDraft.current = null
+            setPictureBorderOpen((v) => !v)
+          }}
+          tip={t('paneFormatOutline')}
+        />
+        {pictureBorderOpen && (
+          <div className="rb-drop rb-menu" onMouseDown={(e) => e.stopPropagation()}>
+            <label className="rb-menu-input">
+              {t('paneFormatOutlineColor')}
+              <input
+                type="color"
+                defaultValue={toPickerHex(contextPictureStroke?.color) ?? '#000000'}
+                onPointerDown={(e) => armColorInput(e.currentTarget)}
+                onChange={(e) => commitPictureBorder({ color: e.target.value })}
+              />
+            </label>
+            <div className="rb-menu-sep" />
+            {[0.5, 1, 1.5, 2.25, 3, 4.5, 6].map((pt) => (
+              <button
+                key={pt}
+                className={contextPictureStroke?.widthPt === pt ? 'active' : ''}
+                onClick={() => {
+                  setPictureBorderOpen(false)
+                  commitPictureBorder({ widthPt: pt }, true)
+                }}
+              >
+                {pt} pt
+              </button>
+            ))}
+            {withDash && (
+              <>
+                <div className="rb-menu-sep" />
+                {(
+                  [
+                    ['solid', t('ribbonLineSolid')],
+                    ['dash', t('ribbonLineDash')],
+                    ['sysDot', t('ribbonLineDot')],
+                    ['dashDot', t('ribbonLineDashDot')],
+                  ] as const
+                ).map(([dash, label]) => (
+                  <button
+                    key={dash}
+                    className={
+                      contextPictureStroke &&
+                      (dash === 'solid'
+                        ? !contextPictureStroke.dashPreset
+                        : contextPictureStroke.dashPreset === dash)
+                        ? 'active'
+                        : ''
+                    }
+                    onClick={() => {
+                      setPictureBorderOpen(false)
+                      onPictureStroke?.({
+                        color: toPickerHex(contextPictureStroke?.color) ?? '#000000',
+                        widthPt: contextPictureStroke?.widthPt ?? 1,
+                        dash,
+                      })
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </>
+            )}
+            <div className="rb-menu-sep" />
+            <button
+              className={!contextPictureStroke ? 'active' : ''}
+              onClick={() => {
+                setPictureBorderOpen(false)
+                // A pending debounced color commit still holds the prior draft
+                // in its closure and would re-apply the border after the clear
+                if (pictureBorderTimer.current) {
+                  window.clearTimeout(pictureBorderTimer.current)
+                  pictureBorderTimer.current = null
+                }
+                pictureBorderDraft.current = null
+                onPictureStroke?.(null)
+              }}
+            >
+              {t('paneFormatNoOutline')}
+            </button>
+          </div>
+        )}
+      </div>
+    </Group>
+  )
+
   // While text-editing, restore the selection saved when the input took focus so the size applies
   // to the selection instead of element-level
   const commitSizeDraft = () => {
@@ -2006,23 +2102,22 @@ export function Ribbon({
             </Group>
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupBackground')}>
-              <button
-                className="rb-big"
+              <RbBig
+                icon={<IconPageColor size={BIG} />}
+                label={t('ribbonFormatBackground')}
                 disabled={!hasDoc}
                 onClick={onFormatBackground}
-                data-tip={t('ribbonFormatBackgroundTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconPageColor size={BIG} />
-                </span>
-                <span>{t('ribbonFormatBackground')}</span>
-              </button>
+                tip={t('ribbonFormatBackgroundTip')}
+              />
             </Group>
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupCustomize')}>
               <div className="rb-drop-wrap">
-                <button
-                  className={`rb-big ${slideSizeOpen ? 'active' : ''}`}
+                <RbBig
+                  icon={<IconPageSize size={BIG} />}
+                  label={t('ribbonSlideSize')}
+                  active={slideSizeOpen}
+                  caret
                   disabled={!hasDoc}
                   onMouseDown={(e) => {
                     e.stopPropagation()
@@ -2032,14 +2127,8 @@ export function Ribbon({
                     if (!slideSizeOpen) void getSlideSize().then(setDeckSize)
                     setSlideSizeOpen((v) => !v)
                   }}
-                  data-tip={t('ribbonSlideSizeTip')}
-                >
-                  <span className="rb-big-icon">
-                    <IconPageSize size={BIG} />
-                    <RbCaret />
-                  </span>
-                  <span>{t('ribbonSlideSize')}</span>
-                </button>
+                  tip={t('ribbonSlideSizeTip')}
+                />
                 {slideSizeOpen && (
                   <div className="rb-drop rb-menu" onMouseDown={(e) => e.stopPropagation()}>
                     {(
@@ -2119,51 +2208,43 @@ export function Ribbon({
           <>
             <Group label={t('ribbonGroupTransitionToThis')}>
               {TRANSITIONS.map((tr) => (
-                <button
+                <RbBig
+                  icon={tr.icon}
+                  label={t(tr.label)}
+                  iconClassName="rb-trans-glyph"
+                  active={transition === tr.kind}
                   key={tr.kind}
-                  className={`rb-big ${transition === tr.kind ? 'active' : ''}`}
                   disabled={!hasDoc}
                   onClick={() => onTransition(tr.kind, false)}
-                  data-tip={
+                  tip={
                     tr.kind === 'none'
                       ? t('ribbonTransNoneTip')
                       : t('ribbonTransApplyTip', { name: t(tr.label) })
                   }
-                >
-                  <span className="rb-big-icon rb-trans-glyph">{tr.icon}</span>
-                  <span>{t(tr.label)}</span>
-                </button>
+                />
               ))}
             </Group>
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupTiming')}>
-              <button
-                className="rb-big"
+              <RbBig
+                icon={<IconApplyAll size={BIG} />}
+                label={t('ribbonApplyToAll')}
                 disabled={!hasDoc}
                 onClick={() => onTransition(transition, true)}
-                data-tip={t('ribbonTransApplyAllTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconApplyAll size={BIG} />
-                </span>
-                <span>{t('ribbonApplyToAll')}</span>
-              </button>
+                tip={t('ribbonTransApplyAllTip')}
+              />
             </Group>
           </>
         ) : tab === 'animations' ? (
           <>
             <Group label={t('ribbonPreview')}>
-              <button
-                className="rb-big"
+              <RbBig
+                icon={<IconPlayCurrent size={BIG} />}
+                label={t('ribbonPreview')}
                 disabled={!hasDoc || animCount === 0}
                 onClick={onAnimPreview}
-                data-tip={t('ribbonAnimPreviewTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconPlayCurrent size={BIG} />
-                </span>
-                <span>{t('ribbonPreview')}</span>
-              </button>
+                tip={t('ribbonAnimPreviewTip')}
+              />
             </Group>
             <div className="ribbon-sep" />
             <Group
@@ -2183,17 +2264,14 @@ export function Ribbon({
                 ),
               }}
             >
-              <button
-                className="rb-big"
+              <RbBig
+                icon={<IconAnimNone size={BIG} />}
+                label={t('ribbonNone')}
+                iconClassName="rb-anim-glyph"
                 disabled={!hasDoc || !hasSelection}
                 onClick={() => onApplyAnimation('none')}
-                data-tip={t('ribbonAnimNoneTip')}
-              >
-                <span className="rb-big-icon rb-anim-glyph">
-                  <IconAnimNone size={BIG} />
-                </span>
-                <span>{t('ribbonNone')}</span>
-              </button>
+                tip={t('ribbonAnimNoneTip')}
+              />
               {ANIM_EFFECTS.map((a) => (
                 <button
                   key={a.kind}
@@ -2235,20 +2313,19 @@ export function Ribbon({
               }}
             >
               {MOTION_PATHS.map((mp) => (
-                <button
+                <RbBig
+                  icon={mp.icon}
+                  label={t(mp.label)}
+                  iconClassName="rb-anim-glyph rb-anim-path"
                   key={mp.label}
-                  className="rb-big"
                   disabled={!hasDoc || !hasSelection}
                   onClick={() => onApplyMotionPath(mp.path)}
                   onMouseEnter={() => {
                     if (hasDoc && hasSelection) animHoverStart('motionPath', mp.path)
                   }}
                   onMouseLeave={animHoverStop}
-                  data-tip={t('ribbonMotionPathTip', { name: t(mp.label) })}
-                >
-                  <span className="rb-big-icon rb-anim-glyph rb-anim-path">{mp.icon}</span>
-                  <span>{t(mp.label)}</span>
-                </button>
+                  tip={t('ribbonMotionPathTip', { name: t(mp.label) })}
+                />
               ))}
             </Group>
             <div className="ribbon-sep" />
@@ -2292,22 +2369,21 @@ export function Ribbon({
                 </div>,
                 !hasDoc || !hasSelection,
               )}
-              <button
-                className={`rb-big ${animPaneOpen ? 'active' : ''}`}
+              <RbBig
+                icon={<IconNavPane size={BIG} />}
+                label={t('ribbonAnimPane')}
+                active={animPaneOpen}
                 disabled={!hasDoc}
                 onClick={onToggleAnimPane}
-                data-tip={t('ribbonAnimPaneTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconNavPane size={BIG} />
-                </span>
-                <span>{t('ribbonAnimPane')}</span>
-              </button>
+                tip={t('ribbonAnimPaneTip')}
+              />
               {onAnimPainterClick && (
-                <button
-                  className={`rb-big ${animPainterMode ? 'active' : ''}`}
+                <RbBig
+                  icon={<IconAnimPainter size={BIG} />}
+                  label={t('ribbonAnimPainter')}
+                  active={Boolean(animPainterMode)}
                   disabled={!hasDoc || !hasSelection}
-                  data-tip={
+                  tip={
                     animPainterMode === 'continuous'
                       ? t('ribbonAnimPainterTipContinuous')
                       : animPainterMode === 'once'
@@ -2319,24 +2395,16 @@ export function Ribbon({
                     e.preventDefault()
                     onAnimPainterDoubleClick?.()
                   }}
-                >
-                  <span className="rb-big-icon">
-                    <IconAnimPainter size={BIG} />
-                  </span>
-                  <span>{t('ribbonAnimPainter')}</span>
-                </button>
+                />
               )}
-              <button
-                className={`rb-big ${animByParagraph ? 'active' : ''}`}
+              <RbBig
+                icon={<IconBullets size={BIG} />}
+                label={t('ribbonAnimByPara')}
+                active={animByParagraph}
                 disabled={!hasDoc}
                 onClick={onToggleAnimByParagraph}
-                data-tip={t('ribbonAnimByParaTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconBullets size={BIG} />
-                </span>
-                <span>{t('ribbonAnimByPara')}</span>
-              </button>
+                tip={t('ribbonAnimByParaTip')}
+              />
             </Group>
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupTiming')}>
@@ -2413,89 +2481,63 @@ export function Ribbon({
         ) : tab === 'slideShow' ? (
           <>
             <Group label={t('ribbonGroupStartShow')}>
-              <button
-                className="rb-big"
+              <RbBig
+                icon={<IconPlayFromStart size={BIG} />}
+                label={t('ribbonFromBeginning')}
                 disabled={!hasDoc}
                 onClick={() => onSlideShow(true)}
-                data-tip={t('ribbonFromBeginningTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconPlayFromStart size={BIG} />
-                </span>
-                <span>{t('ribbonFromBeginning')}</span>
-              </button>
-              <button
-                className="rb-big"
+                tip={t('ribbonFromBeginningTip')}
+              />
+              <RbBig
+                icon={<IconPlayCurrent size={BIG} />}
+                label={t('ribbonFromCurrent')}
                 disabled={!hasDoc}
                 onClick={() => onSlideShow(false)}
-                data-tip={t('ribbonFromCurrentTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconPlayCurrent size={BIG} />
-                </span>
-                <span>{t('ribbonFromCurrent')}</span>
-              </button>
-              <button
-                className="rb-big"
+                tip={t('ribbonFromCurrentTip')}
+              />
+              <RbBig
+                icon={<IconPresenterView size={BIG} />}
+                label={t('ribbonPresenterView')}
                 disabled={!hasDoc}
                 onClick={() => onPresenterView(true)}
-                data-tip={t('ribbonPresenterViewTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconPresenterView size={BIG} />
-                </span>
-                <span>{t('ribbonPresenterView')}</span>
-              </button>
-              <button
-                className="rb-big"
+                tip={t('ribbonPresenterViewTip')}
+              />
+              <RbBig
+                icon={<IconCustomShow size={BIG} />}
+                label={t('ribbonCustomShow')}
                 disabled={!hasDoc}
                 onClick={onCustomShow}
-                data-tip={t('ribbonCustomShowTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconCustomShow size={BIG} />
-                </span>
-                <span>{t('ribbonCustomShow')}</span>
-              </button>
+                tip={t('ribbonCustomShowTip')}
+              />
             </Group>
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupSetUp')}>
               <DisabledBig icon={<IconSetupShow size={BIG} />} label={t('ribbonSetUpShow')} />
-              <button
-                className={`rb-big ${currentHidden ? 'active' : ''}`}
+              <RbBig
+                icon={<IconHideSlide size={BIG} />}
+                label={t('ribbonHideSlide')}
+                active={currentHidden}
                 disabled={!hasDoc}
                 onClick={onToggleHidden}
-                data-tip={currentHidden ? t('ribbonUnhideSlideTip') : t('ribbonHideSlideTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconHideSlide size={BIG} />
-                </span>
-                <span>{t('ribbonHideSlide')}</span>
-              </button>
-              <button
-                className="rb-big"
+                tip={currentHidden ? t('ribbonUnhideSlideTip') : t('ribbonHideSlideTip')}
+              />
+              <RbBig
+                icon={<IconRehearse size={BIG} />}
+                label={t('ribbonRehearse')}
                 disabled={!hasDoc}
                 onClick={onRehearse}
-                data-tip={t('ribbonRehearseTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconRehearse size={BIG} />
-                </span>
-                <span>{t('ribbonRehearse')}</span>
-              </button>
+                tip={t('ribbonRehearseTip')}
+              />
               <div className="rb-drop-wrap">
-                <button
-                  className={`rb-big${recordOpen ? ' active' : ''}`}
+                <RbBig
+                  icon={<IconRecord size={BIG} />}
+                  label={t('ribbonRecord')}
+                  active={recordOpen}
                   disabled={!hasDoc}
-                  onMouseDown={(e) => closeSiblingPanels(e, closePanels, 'record')}
                   onClick={() => setRecordOpen((v) => !v)}
-                  data-tip={t('ribbonRecordTip')}
-                >
-                  <span className="rb-big-icon">
-                    <IconRecord size={BIG} />
-                  </span>
-                  <span>{t('ribbonRecord')}</span>
-                </button>
+                  onMouseDown={(e) => closeSiblingPanels(e, closePanels, 'record')}
+                  tip={t('ribbonRecordTip')}
+                />
                 {recordOpen && (
                   <div className="rb-drop rb-menu" onMouseDown={(e) => e.stopPropagation()}>
                     <button
@@ -2545,40 +2587,37 @@ export function Ribbon({
         ) : tab === 'review' ? (
           <>
             <Group label={t('ribbonGroupProofing')}>
-              <button
-                className="rb-big"
-                disabled={!hasDoc}
-                data-tip={`${t('ribbonSpellCheckTip')} — ${t('ribbonAiCreditNote')}`}
-                onClick={async () => {
-                  if (await confirmAiRewrite()) onAiPreset(t('ribbonSpellCheckPrompt'))
-                }}
-              >
-                <span className="rb-big-icon">
+              <RbBig
+                icon={
                   <span className="ai-feature-icon" aria-hidden="true">
                     <img src={iconSpelling} width={22} height={22} alt="" />
                   </span>
-                </span>
-                <span>{t('ribbonSpellCheck')}</span>
-              </button>
+                }
+                label={t('ribbonSpellCheck')}
+                disabled={!hasDoc}
+                onClick={async () => {
+                  if (await confirmAiRewrite()) onAiPreset(t('ribbonSpellCheckPrompt'))
+                }}
+                tip={`${t('ribbonSpellCheckTip')} — ${t('ribbonAiCreditNote')}`}
+              />
               <div className="rb-drop-wrap">
-                <button
-                  className={`rb-big ${translateOpen ? 'active' : ''}`}
+                <RbBig
+                  icon={
+                    <span className="ai-feature-icon" aria-hidden="true">
+                      <img src={iconTranslate} width={22} height={22} alt="" />
+                    </span>
+                  }
+                  label={t('ribbonTranslate')}
+                  active={translateOpen}
+                  caret
                   disabled={!hasDoc}
-                  data-tip={`${t('ribbonTranslateTip')} — ${t('ribbonAiCreditNote')}`}
+                  tip={`${t('ribbonTranslateTip')} — ${t('ribbonAiCreditNote')}`}
                   onMouseDown={(e) => {
                     e.stopPropagation()
                     closeSiblingPanels(e, closePanels, 'translate')
                   }}
                   onClick={() => setTranslateOpen((v) => !v)}
-                >
-                  <span className="rb-big-icon">
-                    <span className="ai-feature-icon" aria-hidden="true">
-                      <img src={iconTranslate} width={22} height={22} alt="" />
-                    </span>
-                    <RbCaret />
-                  </span>
-                  <span>{t('ribbonTranslate')}</span>
-                </button>
+                />
                 {translateOpen && (
                   <div className="rb-drop rb-menu" onMouseDown={(e) => e.stopPropagation()}>
                     {TRANSLATE_TARGETS.map((lang) => (
@@ -2600,17 +2639,13 @@ export function Ribbon({
             </Group>
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupComments')}>
-              <button
-                className="rb-big"
+              <RbBig
+                icon={<IconComment size={BIG} />}
+                label={t('ribbonNewComment')}
                 disabled={!hasDoc}
                 onClick={onNewComment}
-                data-tip={t('ribbonNewCommentTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconComment size={BIG} />
-                </span>
-                <span>{t('ribbonNewComment')}</span>
-              </button>
+                tip={t('ribbonNewCommentTip')}
+              />
               <button
                 className={`rb-big ${commentsOpen ? 'active' : ''}`}
                 disabled={!hasDoc}
@@ -2658,28 +2693,23 @@ export function Ribbon({
                   ],
                 ] as const
               ).map(([mode, icon, label, title]) => (
-                <button
+                <RbBig
+                  icon={icon}
+                  label={label}
+                  active={viewMode === mode}
                   key={mode}
-                  className={`rb-big ${viewMode === mode ? 'active' : ''}`}
                   disabled={!hasDoc}
                   onClick={() => onViewMode(mode)}
-                  data-tip={title}
-                >
-                  <span className="rb-big-icon">{icon}</span>
-                  <span>{label}</span>
-                </button>
+                  tip={title}
+                />
               ))}
-              <button
-                className="rb-big"
+              <RbBig
+                icon={<IconSlideMaster size={BIG} />}
+                label={t('ribbonViewMaster')}
                 disabled={!hasDoc}
                 onClick={onSlideMaster}
-                data-tip={t('ribbonViewMasterTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconSlideMaster size={BIG} />
-                </span>
-                <span>{t('ribbonViewMaster')}</span>
-              </button>
+                tip={t('ribbonViewMasterTip')}
+              />
             </Group>
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupShow')}>
@@ -2736,17 +2766,13 @@ export function Ribbon({
                   <span>100%</span>
                 </button>
               </div>
-              <button
-                className="rb-big"
+              <RbBig
+                icon={<IconFitWindow size={BIG} />}
+                label={t('ribbonFitWindow')}
                 disabled={!hasDoc}
                 onClick={onZoomFit}
-                data-tip={t('ribbonFitWindowTip')}
-              >
-                <span className="rb-big-icon">
-                  <IconFitWindow size={BIG} />
-                </span>
-                <span>{t('ribbonFitWindow')}</span>
-              </button>
+                tip={t('ribbonFitWindowTip')}
+              />
             </Group>
           </>
         ) : tab === 'tableDesign' ? (
@@ -2832,10 +2858,8 @@ export function Ribbon({
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupBorders')}>
               <div className="rb-table-border-row">
-                <button
-                  className="rb-icon"
-                  data-tip={t('ribbonAllBordersTip')}
-                  aria-label={t('ribbonAllBordersTip')}
+                <RbIcon
+                  tip={t('ribbonAllBordersTip')}
                   disabled={!onEditTableStyle}
                   onClick={() =>
                     onEditTableStyle?.({
@@ -2846,16 +2870,14 @@ export function Ribbon({
                   }
                 >
                   ⊞
-                </button>
-                <button
-                  className="rb-icon"
-                  data-tip={t('ribbonClearBordersTip')}
-                  aria-label={t('ribbonClearBordersTip')}
+                </RbIcon>
+                <RbIcon
+                  tip={t('ribbonClearBordersTip')}
                   disabled={!onEditTableStyle}
                   onClick={() => onEditTableStyle?.({ borderPreset: 'none' })}
                 >
                   ⊟
-                </button>
+                </RbIcon>
               </div>
               <div className="rb-table-border-row">
                 <span className="rb-label">{t('ribbonBorderColorLabel')}</span>
@@ -2908,14 +2930,13 @@ export function Ribbon({
                         defaultValue={contextChartStyle?.title ?? ''}
                         placeholder={t('ribbonEmptyHidden')}
                       />
-                      <button
-                        className="rb-icon"
+                      <RbIcon
                         onClick={() =>
                           onEditChart?.({ title: chartTitleRef.current?.value.trim() ?? '' })
                         }
                       >
                         {t('ribbonApply')}
-                      </button>
+                      </RbIcon>
                     </div>
                     <div className="rb-drop-title">{t('ribbonAxisTitles')}</div>
                     <label className="rb-row">
@@ -2937,8 +2958,7 @@ export function Ribbon({
                       />
                     </label>
                     <div className="rb-row">
-                      <button
-                        className="rb-icon"
+                      <RbIcon
                         onClick={() =>
                           onEditChart?.({
                             catAxisTitle: catAxisRef.current?.value.trim() ?? '',
@@ -2947,7 +2967,7 @@ export function Ribbon({
                         }
                       >
                         {t('ribbonApply')}
-                      </button>
+                      </RbIcon>
                     </div>
                     <div className="rb-drop-title">{t('ribbonLegend')}</div>
                     <div className="rb-row">
@@ -2960,31 +2980,31 @@ export function Ribbon({
                           ['l', t('ribbonLegendLeft')],
                         ] as const
                       ).map(([pos, label]) => (
-                        <button
+                        <RbIcon
+                          active={(contextChartStyle?.legendPos ?? 'b') === pos}
                           key={pos}
-                          className={`rb-icon ${(contextChartStyle?.legendPos ?? 'b') === pos ? 'active' : ''}`}
                           onClick={() => onEditChart?.({ legendPos: pos })}
                         >
                           {label}
-                        </button>
+                        </RbIcon>
                       ))}
                     </div>
                     <div className="rb-drop-title">{t('ribbonElementToggles')}</div>
                     <div className="rb-row">
-                      <button
-                        className={`rb-icon ${contextChartStyle?.dataLabels ? 'active' : ''}`}
+                      <RbIcon
+                        active={contextChartStyle?.dataLabels}
                         onClick={() =>
                           onEditChart?.({ dataLabels: !contextChartStyle?.dataLabels })
                         }
                       >
                         {t('ribbonDataLabels')}
-                      </button>
-                      <button
-                        className={`rb-icon ${contextChartStyle?.gridlines ? 'active' : ''}`}
+                      </RbIcon>
+                      <RbIcon
+                        active={contextChartStyle?.gridlines}
                         onClick={() => onEditChart?.({ gridlines: !contextChartStyle?.gridlines })}
                       >
                         {t('ribbonGridlines')}
-                      </button>
+                      </RbIcon>
                     </div>
                   </div>
                 )}
@@ -3059,42 +3079,30 @@ export function Ribbon({
             </Group>
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupData')}>
-              <button
-                className="rb-big"
-                data-tip={t('ribbonSwitchRowColTip')}
+              <RbBig
+                icon={<IconSwitchRowCol size={BIG} />}
+                label={t('ribbonSwitchRowCol')}
                 disabled={!onEditChart}
                 onClick={() => onEditChart?.({ switchRowCol: true })}
-              >
-                <span className="rb-big-icon">
-                  <IconSwitchRowCol size={BIG} />
-                </span>
-                <span>{t('ribbonSwitchRowCol')}</span>
-              </button>
-              <button
-                className="rb-big"
-                data-tip={t('ribbonEditDataTip')}
+                tip={t('ribbonSwitchRowColTip')}
+              />
+              <RbBig
+                icon={<IconEditChartData size={BIG} />}
+                label={t('ribbonEditData')}
                 disabled={!onOpenChartDataDialog}
                 onClick={onOpenChartDataDialog}
-              >
-                <span className="rb-big-icon">
-                  <IconEditChartData size={BIG} />
-                </span>
-                <span>{t('ribbonEditData')}</span>
-              </button>
+                tip={t('ribbonEditDataTip')}
+              />
             </Group>
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupType')}>
-              <button
-                className="rb-big"
+              <RbBig
+                icon={<IconChangeChartType size={BIG} />}
+                label={t('ribbonChangeChartType')}
                 disabled={!onEditChart}
-                data-tip={t('ribbonChangeChartType')}
                 onClick={() => setChartTypeDlgOpen(true)}
-              >
-                <span className="rb-big-icon">
-                  <IconChangeChartType size={BIG} />
-                </span>
-                <span>{t('ribbonChangeChartType')}</span>
-              </button>
+                tip={t('ribbonChangeChartType')}
+              />
             </Group>
             {chartTypeDlgOpen && (
               <ChartTypeDialog
@@ -3114,52 +3122,49 @@ export function Ribbon({
         ) : tab === 'pictureFormat' ? (
           <>
             <Group label={t('ribbonGroupAdjust')}>
-              <button
-                className="rb-big"
-                data-tip={
-                  contextPictureCanCutout ? t('ribbonRemoveBgTip') : t('ribbonRemoveBgDisabledTip')
+              <RbBig
+                icon={
+                  <>
+                    {/* BIG, not BIG+2: the shared 28px glyph size keeps this button's
+                      icon-row height (and label line) identical to its neighbors */}
+                    <IconRemoveBg size={BIG} />
+                  </>
                 }
+                label={t('ribbonRemoveBg')}
                 disabled={!onPictureCutout || !contextPictureCanCutout}
                 onClick={onPictureCutout}
-              >
-                <span className="rb-big-icon">
-                  {/* BIG, not BIG+2: the shared 28px glyph size keeps this button's
-                      icon-row height (and label line) identical to its neighbors */}
-                  <IconRemoveBg size={BIG} />
-                </span>
-                <span>{t('ribbonRemoveBg')}</span>
-              </button>
-              <button
-                className="rb-big"
-                data-tip={t('ribbonReplacePicture')}
+                tip={
+                  contextPictureCanCutout ? t('ribbonRemoveBgTip') : t('ribbonRemoveBgDisabledTip')
+                }
+              />
+              <RbBig
+                icon={<IconReplacePicture size={BIG} />}
+                label={t('ribbonReplacePicture')}
                 disabled={!onPictureReplace || contextElementType !== 'picture'}
                 onClick={onPictureReplace}
-              >
-                <span className="rb-big-icon">
-                  <IconReplacePicture size={BIG} />
-                </span>
-                <span>{t('ribbonReplacePicture')}</span>
-              </button>
+                tip={t('ribbonReplacePicture')}
+              />
               <div className="rb-drop-wrap">
-                <button
-                  className={`rb-big ${transparencyOpen ? 'active' : ''}`}
+                <RbBig
+                  icon={
+                    <>
+                      {/* 28px box around the 22px art so the icon row matches the SVG glyphs' height */}
+                      <span className="ai-feature-icon" aria-hidden="true">
+                        <img src={iconTransparency} width={22} height={22} alt="" />
+                      </span>
+                    </>
+                  }
+                  label={t('ribbonTransparency')}
+                  active={transparencyOpen}
+                  caret
                   disabled={!onPictureOpacity || contextElementType !== 'picture'}
                   onMouseDown={(e) => {
                     e.stopPropagation()
                     closeSiblingPanels(e, closePanels, 'transparency')
                   }}
                   onClick={() => setTransparencyOpen((v) => !v)}
-                  data-tip={t('ribbonTransparency')}
-                >
-                  <span className="rb-big-icon">
-                    {/* 28px box around the 22px art so the icon row matches the SVG glyphs' height */}
-                    <span className="ai-feature-icon" aria-hidden="true">
-                      <img src={iconTransparency} width={22} height={22} alt="" />
-                    </span>
-                    <RbCaret />
-                  </span>
-                  <span>{t('ribbonTransparency')}</span>
-                </button>
+                  tip={t('ribbonTransparency')}
+                />
                 {transparencyOpen && (
                   <div className="rb-drop rb-menu" onMouseDown={(e) => e.stopPropagation()}>
                     {[0, 15, 30, 50, 65, 80, 95].map((pct) => (
@@ -3178,87 +3183,21 @@ export function Ribbon({
               </div>
             </Group>
             <div className="ribbon-sep" />
-            <Group label={t('paneFormatOutline')}>
-              <div className="rb-drop-wrap">
-                <button
-                  className={`rb-big ${pictureBorderOpen ? 'active' : ''}`}
-                  disabled={!onPictureStroke}
-                  onMouseDown={(e) => {
-                    e.stopPropagation()
-                    closeSiblingPanels(e, closePanels, 'pictureBorder')
-                  }}
-                  onClick={() => {
-                    pictureBorderDraft.current = null
-                    setPictureBorderOpen((v) => !v)
-                  }}
-                  data-tip={t('paneFormatOutline')}
-                >
-                  <span className="rb-big-icon">
-                    <IconPageBorders size={BIG} />
-                    <RbCaret />
-                  </span>
-                  <span>{t('paneFormatOutline')}</span>
-                </button>
-                {pictureBorderOpen && (
-                  <div className="rb-drop rb-menu" onMouseDown={(e) => e.stopPropagation()}>
-                    <label className="rb-menu-input">
-                      {t('paneFormatOutlineColor')}
-                      <input
-                        type="color"
-                        defaultValue={toPickerHex(contextPictureStroke?.color) ?? '#000000'}
-                        onPointerDown={(e) => armColorInput(e.currentTarget)}
-                        onChange={(e) => commitPictureBorder({ color: e.target.value })}
-                      />
-                    </label>
-                    <div className="rb-menu-sep" />
-                    {[0.5, 1, 1.5, 2.25, 3, 4.5, 6].map((pt) => (
-                      <button
-                        key={pt}
-                        className={contextPictureStroke?.widthPt === pt ? 'active' : ''}
-                        onClick={() => {
-                          setPictureBorderOpen(false)
-                          commitPictureBorder({ widthPt: pt }, true)
-                        }}
-                      >
-                        {pt} pt
-                      </button>
-                    ))}
-                    <div className="rb-menu-sep" />
-                    <button
-                      className={!contextPictureStroke ? 'active' : ''}
-                      onClick={() => {
-                        setPictureBorderOpen(false)
-                        // A pending debounced color commit still holds the prior draft
-                        // in its closure and would re-apply the border after the clear
-                        if (pictureBorderTimer.current) {
-                          window.clearTimeout(pictureBorderTimer.current)
-                          pictureBorderTimer.current = null
-                        }
-                        pictureBorderDraft.current = null
-                        onPictureStroke?.(null)
-                      }}
-                    >
-                      {t('paneFormatNoOutline')}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </Group>
+            {renderOutlineGroup(false)}
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupSize')}>
-              <button
-                className={`rb-big ${cropActive ? 'active' : ''}`}
-                data-tip={t('ribbonCropTip')}
-                disabled={!onPictureCrop || contextElementType !== 'picture'}
-                onClick={onPictureCrop}
-              >
-                <span className="rb-big-icon">
+              <RbBig
+                icon={
                   <span className="ai-feature-icon" aria-hidden="true">
                     <img src={iconCrop} width={22} height={22} alt="" />
                   </span>
-                </span>
-                <span>{t('ribbonCrop')}</span>
-              </button>
+                }
+                label={t('ribbonCrop')}
+                active={cropActive}
+                tip={t('ribbonCropTip')}
+                disabled={!onPictureCrop || contextElementType !== 'picture'}
+                onClick={onPictureCrop}
+              />
             </Group>
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupArrange')}>
@@ -3302,16 +3241,12 @@ export function Ribbon({
           </>
         ) : tab === 'model3dFormat' ? (
           <Group label={t('ribbonModel3dViews')}>
-            <button
-              className="rb-big"
+            <RbBig
+              icon={<Icon3d size={BIG} />}
+              label={t('ribbonModel3dReset')}
               disabled={!onModel3dView}
               onClick={() => onModel3dView?.(NO_ROTATION)}
-            >
-              <span className="rb-big-icon">
-                <Icon3d size={BIG} />
-              </span>
-              <span>{t('ribbonModel3dReset')}</span>
-            </button>
+            />
             {[0, 3, 6].map((start) => (
               <div key={start} className="rb-col">
                 {MODEL3D_VIEWS.slice(start, start + 3).map(({ label, rot }) => (
@@ -3332,22 +3267,19 @@ export function Ribbon({
           <>
             <Group label={t('ribbonShapes')}>
               <div className="rb-drop-wrap">
-                <button
-                  className={`rb-big ${changeShapeOpen ? 'active' : ''}`}
+                <RbBig
+                  icon={<IconShapes size={BIG} />}
+                  label={t('ribbonChangeShape')}
+                  active={changeShapeOpen}
+                  caret
                   disabled={!onChangeShape}
-                  data-tip={t('ribbonChangeShape')}
+                  tip={t('ribbonChangeShape')}
                   onMouseDown={(e) => {
                     e.stopPropagation()
                     closeSiblingPanels(e, closePanels, 'changeShape')
                   }}
                   onClick={() => setChangeShapeOpen((v) => !v)}
-                >
-                  <span className="rb-big-icon">
-                    <IconShapes size={BIG} />
-                    <RbCaret />
-                  </span>
-                  <span>{t('ribbonChangeShape')}</span>
-                </button>
+                />
                 {changeShapeOpen && (
                   <div className="rb-drop" onMouseDown={(e) => e.stopPropagation()}>
                     <ShapeGalleryContent
@@ -3361,24 +3293,19 @@ export function Ribbon({
               </div>
               {onMergeShapes && (
                 <div className="rb-drop-wrap">
-                  <button
-                    className={`rb-big ${mergeOpen ? 'active' : ''}`}
+                  <RbBig
+                    icon={<IconMergeShapes size={BIG} />}
+                    label={t('ribbonMergeShapes')}
+                    active={mergeOpen}
+                    caret
                     disabled={!canMergeShapes}
-                    data-tip={
-                      canMergeShapes ? t('ribbonMergeShapesTip') : t('ribbonMergeShapesHint')
-                    }
+                    tip={canMergeShapes ? t('ribbonMergeShapesTip') : t('ribbonMergeShapesHint')}
                     onMouseDown={(e) => {
                       e.stopPropagation()
                       closeSiblingPanels(e, closePanels, 'merge')
                     }}
                     onClick={() => setMergeOpen((v) => !v)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconMergeShapes size={BIG} />
-                      <RbCaret />
-                    </span>
-                    <span>{t('ribbonMergeShapes')}</span>
-                  </button>
+                  />
                   {mergeOpen && (
                     <div className="rb-drop rb-menu" onMouseDown={(e) => e.stopPropagation()}>
                       {(
@@ -3408,22 +3335,19 @@ export function Ribbon({
             <div className="ribbon-sep" />
             <Group label={t('ribbonGroupShapeStyle')}>
               <div className="rb-drop-wrap">
-                <button
-                  className={`rb-big ${shapeStyleOpen ? 'active' : ''}`}
+                <RbBig
+                  icon={<IconShapeStyle size={BIG} />}
+                  label={t('ribbonGroupShapeStyle')}
+                  active={shapeStyleOpen}
+                  caret
                   disabled={!onShapeStyle}
-                  data-tip={t('ribbonShapeStyleTip')}
+                  tip={t('ribbonShapeStyleTip')}
                   onMouseDown={(e) => {
                     e.stopPropagation()
                     closeSiblingPanels(e, closePanels, 'shapeStyle')
                   }}
                   onClick={() => setShapeStyleOpen((v) => !v)}
-                >
-                  <span className="rb-big-icon">
-                    <IconShapeStyle size={BIG} />
-                    <RbCaret />
-                  </span>
-                  <span>{t('ribbonGroupShapeStyle')}</span>
-                </button>
+                />
                 {shapeStyleOpen && (
                   <div
                     className="rb-drop rb-menu ctx-style-grid"
@@ -3452,22 +3376,19 @@ export function Ribbon({
             <div className="ribbon-sep" />
             <Group label={t('paneFormatFill')}>
               <div className="rb-drop-wrap">
-                <button
-                  className={`rb-big ${shapeFillOpen ? 'active' : ''}`}
+                <RbBig
+                  icon={<IconFillColor size={BIG} />}
+                  label={t('paneFormatFill')}
+                  active={shapeFillOpen}
+                  caret
                   disabled={!onShapeFill}
-                  data-tip={t('paneFormatFill')}
+                  tip={t('paneFormatFill')}
                   onMouseDown={(e) => {
                     e.stopPropagation()
                     closeSiblingPanels(e, closePanels, 'shapeFill')
                   }}
                   onClick={() => setShapeFillOpen((v) => !v)}
-                >
-                  <span className="rb-big-icon">
-                    <IconFillColor size={BIG} />
-                    <RbCaret />
-                  </span>
-                  <span>{t('paneFormatFill')}</span>
-                </button>
+                />
                 {shapeFillOpen && (
                   <ShapeFillMenu
                     currentFill={contextShapeFill ?? null}
@@ -3482,103 +3403,7 @@ export function Ribbon({
               </div>
             </Group>
             <div className="ribbon-sep" />
-            <Group label={t('paneFormatOutline')}>
-              <div className="rb-drop-wrap">
-                <button
-                  className={`rb-big ${pictureBorderOpen ? 'active' : ''}`}
-                  disabled={!onPictureStroke}
-                  onMouseDown={(e) => {
-                    e.stopPropagation()
-                    closeSiblingPanels(e, closePanels, 'pictureBorder')
-                  }}
-                  onClick={() => {
-                    pictureBorderDraft.current = null
-                    setPictureBorderOpen((v) => !v)
-                  }}
-                  data-tip={t('paneFormatOutline')}
-                >
-                  <span className="rb-big-icon">
-                    <IconPageBorders size={BIG} />
-                    <RbCaret />
-                  </span>
-                  <span>{t('paneFormatOutline')}</span>
-                </button>
-                {pictureBorderOpen && (
-                  <div className="rb-drop rb-menu" onMouseDown={(e) => e.stopPropagation()}>
-                    <label className="rb-menu-input">
-                      {t('paneFormatOutlineColor')}
-                      <input
-                        type="color"
-                        defaultValue={toPickerHex(contextPictureStroke?.color) ?? '#000000'}
-                        onPointerDown={(e) => armColorInput(e.currentTarget)}
-                        onChange={(e) => commitPictureBorder({ color: e.target.value })}
-                      />
-                    </label>
-                    <div className="rb-menu-sep" />
-                    {[0.5, 1, 1.5, 2.25, 3, 4.5, 6].map((pt) => (
-                      <button
-                        key={pt}
-                        className={contextPictureStroke?.widthPt === pt ? 'active' : ''}
-                        onClick={() => {
-                          setPictureBorderOpen(false)
-                          commitPictureBorder({ widthPt: pt }, true)
-                        }}
-                      >
-                        {pt} pt
-                      </button>
-                    ))}
-                    <div className="rb-menu-sep" />
-                    {(
-                      [
-                        ['solid', t('ribbonLineSolid')],
-                        ['dash', t('ribbonLineDash')],
-                        ['sysDot', t('ribbonLineDot')],
-                        ['dashDot', t('ribbonLineDashDot')],
-                      ] as const
-                    ).map(([dash, label]) => (
-                      <button
-                        key={dash}
-                        className={
-                          contextPictureStroke &&
-                          (dash === 'solid'
-                            ? !contextPictureStroke.dashPreset
-                            : contextPictureStroke.dashPreset === dash)
-                            ? 'active'
-                            : ''
-                        }
-                        onClick={() => {
-                          setPictureBorderOpen(false)
-                          onPictureStroke?.({
-                            color: toPickerHex(contextPictureStroke?.color) ?? '#000000',
-                            widthPt: contextPictureStroke?.widthPt ?? 1,
-                            dash,
-                          })
-                        }}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                    <div className="rb-menu-sep" />
-                    <button
-                      className={!contextPictureStroke ? 'active' : ''}
-                      onClick={() => {
-                        setPictureBorderOpen(false)
-                        // A pending debounced color commit still holds the prior draft
-                        // in its closure and would re-apply the border after the clear
-                        if (pictureBorderTimer.current) {
-                          window.clearTimeout(pictureBorderTimer.current)
-                          pictureBorderTimer.current = null
-                        }
-                        pictureBorderDraft.current = null
-                        onPictureStroke?.(null)
-                      }}
-                    >
-                      {t('paneFormatNoOutline')}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </Group>
+            {renderOutlineGroup(true)}
           </>
         ) : null}
       </div>

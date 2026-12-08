@@ -3,7 +3,13 @@
  * small layout components, and the RibbonTabCtx bundle handed to the
  * extracted tab components.
  */
-import type { Dispatch, MouseEvent as ReactMouseEvent, ReactNode, SetStateAction } from 'react'
+import type {
+  ButtonHTMLAttributes,
+  Dispatch,
+  MouseEvent as ReactMouseEvent,
+  ReactNode,
+  SetStateAction,
+} from 'react'
 import type {
   AnimEffectKind,
   AnimTrigger,
@@ -24,7 +30,9 @@ import type { SlideThemePreset } from '../themes'
 import type { CaseMode } from '../text-case'
 import type { MergeMode } from '../merge-shapes'
 import type { ChartStyleInfo } from '@seuoffice/pptx-render'
+import { platformShortcuts } from '@seuoffice/i18n'
 import { BUILTIN_FONT_FAMILIES } from '@seuoffice/ui'
+import { IconNewSlide } from './icons'
 import type { Model3dRotation } from '@seuoffice/pptx-engine/model3d'
 import type { ContextElementType, ContextTabRequest } from './context-tabs'
 import { useI18n } from '../i18n/locale'
@@ -119,6 +127,8 @@ export const RIBBON_SHAPE_STYLES: ShapeStylePreset[] = [
   ...STYLE_ACCENTS.map((c) => ({ fill: '#FFFFFF', stroke: c, dash: 'dash' })),
 ]
 
+const IS_MAC = navigator.platform.toLowerCase().includes('mac')
+
 /** Thin dropdown chevron (replaces the ▾ text glyph) */
 export function RbCaret() {
   return (
@@ -138,6 +148,124 @@ export function RbCaret() {
         strokeLinejoin="round"
       />
     </svg>
+  )
+}
+
+/** Shared New Slide split button + layout dropdown (Home and Insert tabs). */
+export function NewSlideSplitBtn({ rb }: { rb: RibbonTabCtx }) {
+  const {
+    closePanels,
+    hasDoc,
+    layoutOpen,
+    layouts,
+    layoutSize,
+    onAddSlide,
+    onAddSlideWithLayout,
+    setLayoutOpen,
+    t,
+  } = rb
+  return (
+    <div className="rb-drop-wrap">
+      <button
+        className="rb-big rb-split"
+        disabled={!hasDoc}
+        onClick={onAddSlide}
+        data-tip={platformShortcuts(t('ribbonNewSlideTip'))}
+        data-tip-kbd={IS_MAC ? '⇧⌘N' : 'Ctrl+M'}
+      >
+        <span className="rb-big-icon">
+          <span className="rb-split-main">
+            <IconNewSlide size={BIG} />
+          </span>
+          <span
+            className={`rb-caret-hit${layoutOpen ? ' active' : ''}`}
+            data-tip={t('ribbonChooseLayoutNew')}
+            onMouseDown={(e) => {
+              e.stopPropagation()
+              closeSiblingPanels(e, closePanels, 'layout')
+            }}
+            onClick={(e) => {
+              e.stopPropagation()
+              if (hasDoc) setLayoutOpen((v) => !v)
+            }}
+          >
+            <RbCaret />
+          </span>
+        </span>
+        <span>{t('ribbonNewSlide')}</span>
+      </button>
+      {layoutOpen && (
+        <div className="rb-drop rb-layout-panel" onMouseDown={(e) => e.stopPropagation()}>
+          <div className="rb-drop-title">{t('ribbonChooseLayoutNew')}</div>
+          <LayoutList
+            layouts={layouts}
+            size={layoutSize}
+            onPick={(path) => {
+              setLayoutOpen(false)
+              onAddSlideWithLayout(path)
+            }}
+          />
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Standard large ribbon button (icon stacked over label, optional dropdown caret). */
+export function RbBig({
+  icon,
+  label,
+  tip,
+  kbd,
+  active,
+  webOff,
+  caret,
+  className,
+  iconClassName,
+  ...rest
+}: Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'children'> & {
+  icon: ReactNode
+  label: ReactNode
+  tip?: string
+  kbd?: string
+  active?: boolean
+  webOff?: boolean
+  caret?: boolean
+  iconClassName?: string
+  'data-keep-edit'?: string
+}) {
+  const cls = ['rb-big', active && 'active', webOff && 'is-web-off', className]
+    .filter(Boolean)
+    .join(' ')
+  return (
+    <button {...rest} className={cls} data-tip={tip} data-tip-kbd={kbd}>
+      <span className={iconClassName ? `rb-big-icon ${iconClassName}` : 'rb-big-icon'}>
+        {icon}
+        {caret && <RbCaret />}
+      </span>
+      <span>{label}</span>
+    </button>
+  )
+}
+
+/** Compact icon-only ribbon button (sets matching data-tip and aria-label when `tip` is given). */
+export function RbIcon({
+  tip,
+  active,
+  on,
+  className,
+  children,
+  ...rest
+}: ButtonHTMLAttributes<HTMLButtonElement> & {
+  tip?: string
+  active?: boolean
+  on?: boolean
+}) {
+  const cls = ['rb-icon', active && 'active', on && 'on', className].filter(Boolean).join(' ')
+  return (
+    <button {...rest} className={cls} data-tip={tip} aria-label={rest['aria-label'] ?? tip}>
+      {children}
+    </button>
   )
 }
 

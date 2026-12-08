@@ -1,5 +1,7 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import type { AgentToolCall, AgentToolDef, ToolExecution } from '@seuoffice/agent-core'
+import { defineTool, param, type ParamSchema } from '@seuoffice/agent-core/define-tool'
+import { formatImageSearchResult, hostOfUrl } from '@seuoffice/agent-core/search-skill'
 import type { OutlineNode } from '../OutlinePanel'
 import type { PageEntry, SearchIndex } from '../search'
 import { runCharsInX, runSpanX, searchInIndex } from '../search'
@@ -273,997 +275,597 @@ export type SplitPdfOutcome =
 /** App-side capability surface: everything but the confirmation card, which the panel renders */
 export type PdfAppDeps = Omit<PdfAiDeps, 'confirmFileOp'>
 
+const S = (description: string, optional?: true) =>
+  param.string({ description, ...(optional ? { optional: true } : {}) })
+const I = (description: string, optional?: true) =>
+  param.integer({ description, ...(optional ? { optional: true } : {}) })
+const N = (description: string, optional?: true) =>
+  param.number({ description, ...(optional ? { optional: true } : {}) })
+const B = (description: string, optional?: true) =>
+  param.boolean({ description, ...(optional ? { optional: true } : {}) })
+const E = <const V extends readonly (string | number)[]>(
+  values: V,
+  description: string,
+  optional?: true,
+) => param.enum(values, { description, ...(optional ? { optional: true } : {}) })
+const toolDef = (
+  name: string,
+  description: string,
+  params?: Record<string, ParamSchema>,
+): AgentToolDef =>
+  defineTool({
+    name,
+    description,
+    ...(params ? { params } : {}),
+    execute: () => ({ output: '', summary: '' }),
+  }).def
+
 export const AGENT_TOOLS: AgentToolDef[] = [
-  {
-    name: 'read_pages',
-    description:
-      'Read the content of a page range (with [Page N] markers). Read the relevant pages before answering questions; at most 10 pages per call, over-long output is truncated. ' +
-      'The text is the reflowed document structure: headings as #, tables as Markdown tables, footnotes in a "Footnotes:" block at the end of their page, headers/footers/page numbers left out, and a page kept as an image marked as such; a page the user had read by AI shows the AI reading. ' +
-      'If the structured reading is unavailable, the first line says so and the plain page text follows. Lines may be joined, so confirm an exact fragment with search_text before an edit that needs it.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        start: { type: 'integer', description: 'Start page number (1-based)' },
-        end: {
-          type: 'integer',
-          description: 'End page number (inclusive); if omitted, only the start page is read',
-        },
-      },
-      required: ['start'],
+  toolDef(
+    'read_pages',
+    'Read the content of a page range (with [Page N] markers). Read the relevant pages before answering questions; at most 10 pages per call, over-long output is truncated. The text is the reflowed document structure: headings as #, tables as Markdown tables, footnotes in a "Footnotes:" block at the end of their page, headers/footers/page numbers left out, and a page kept as an image marked as such; a page the user had read by AI shows the AI reading. If the structured reading is unavailable, the first line says so and the plain page text follows. Lines may be joined, so confirm an exact fragment with search_text before an edit that needs it.',
+    {
+      start: I('Start page number (1-based)'),
+      end: I('End page number (inclusive); if omitted, only the start page is read', true),
     },
-  },
-  {
-    name: 'search_text',
-    description:
-      'Search the full text for a string; returns the page number and a context excerpt for each hit. Prefer this when locating which page something is on.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Text to search for (case-insensitive)' },
-      },
-      required: ['query'],
+  ),
+  toolDef(
+    'search_text',
+    'Search the full text for a string; returns the page number and a context excerpt for each hit. Prefer this when locating which page something is on.',
+    {
+      query: S('Text to search for (case-insensitive)'),
     },
-  },
-  {
-    name: 'read_url',
-    description:
-      "Read the text of a web page (http/https) — an article, a document, or a skill's instructions (SKILL.md on GitHub). HTML is converted to readable text and links are kept. Long pages are cut at 50,000 characters; continue with offset. Downloads (PDF, images, Office files) are not supported: ask the user to attach those. GitHub blob links are converted to the raw (or API) address automatically; private repositories work when the user adds a read-only GitHub token in settings, and a directory list is readable at api.github.com/repos/…/contents/. Relative links inside a skill document resolve against that document's address.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        url: { type: 'string', description: 'http(s) address of the page to read' },
-        offset: { type: 'integer', description: 'character to start from (default 0)' },
-      },
-      required: ['url'],
+  ),
+  toolDef(
+    'read_url',
+    "Read the text of a web page (http/https) — an article, a document, or a skill's instructions (SKILL.md on GitHub). HTML is converted to readable text and links are kept. Long pages are cut at 50,000 characters; continue with offset. Downloads (PDF, images, Office files) are not supported: ask the user to attach those. GitHub blob links are converted to the raw (or API) address automatically; private repositories work when the user adds a read-only GitHub token in settings, and a directory list is readable at api.github.com/repos/…/contents/. Relative links inside a skill document resolve against that document's address.",
+    {
+      url: S('http(s) address of the page to read'),
+      offset: I('character to start from (default 0)', true),
     },
-  },
-  {
-    name: 'goto_page',
-    description: 'Scroll the reading view to the given page so the user can see it.',
-    inputSchema: {
-      type: 'object',
-      properties: { page: { type: 'integer', description: 'Page number (1-based)' } },
-      required: ['page'],
+  ),
+  toolDef('goto_page', 'Scroll the reading view to the given page so the user can see it.', {
+    page: I('Page number (1-based)'),
+  }),
+  toolDef(
+    'markup_text',
+    'Add a markup (highlight/underline/squiggly/strikeout) to a text passage on the given page. text must be a verbatim fragment that actually exists on that page (confirm with read_pages or search_text first); by default only the first occurrence is marked, all=true marks every occurrence on that page.',
+    {
+      page: I('Page number (1-based)'),
+      text: S('Verbatim text fragment from the page'),
+      type: E(['highlight', 'underline', 'squiggly', 'strikeout'], 'Markup type'),
+      all: B('Whether to mark every occurrence on the page; defaults to false', true),
+      color: S(
+        "Markup color as #RRGGBB hex; omit to use the user's current color for the type",
+        true,
+      ),
     },
-  },
-  {
-    name: 'markup_text',
-    description:
-      'Add a markup (highlight/underline/squiggly/strikeout) to a text passage on the given page. text must be a verbatim fragment that actually exists on that page (confirm with read_pages or search_text first); by default only the first occurrence is marked, all=true marks every occurrence on that page.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        text: { type: 'string', description: 'Verbatim text fragment from the page' },
-        type: {
-          type: 'string',
-          enum: ['highlight', 'underline', 'squiggly', 'strikeout'],
-          description: 'Markup type',
-        },
-        all: {
-          type: 'boolean',
-          description: 'Whether to mark every occurrence on the page; defaults to false',
-        },
-        color: {
-          type: 'string',
-          description:
-            "Markup color as #RRGGBB hex; omit to use the user's current color for the type",
-        },
-      },
-      required: ['page', 'text', 'type'],
+  ),
+  toolDef(
+    'read_annotations',
+    'List the comment notes (sticky notes, with their reply threads) and text markups (highlight/underline/strikeout) in the document — both saved in the file and queued unsaved this session. Optional page range; omit to read the whole document. Reply to a note with reply_note or change its text with edit_note using the returned note ids (replies have their own ids).',
+    {
+      start: I('First page (1-based); omit to start at page 1', true),
+      end: I('Last page (inclusive); omit to read to the end', true),
     },
-  },
-  {
-    name: 'read_annotations',
-    description:
-      'List the comment notes (sticky notes, with their reply threads) and text markups (highlight/underline/strikeout) in the document — both saved in the file and queued unsaved this session. Optional page range; omit to read the whole document. Reply to a note with reply_note or change its text with edit_note using the returned note ids (replies have their own ids).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        start: { type: 'integer', description: 'First page (1-based); omit to start at page 1' },
-        end: { type: 'integer', description: 'Last page (inclusive); omit to read to the end' },
-      },
+  ),
+  toolDef(
+    'add_note',
+    'Add a sticky-note comment to a page (takes effect on save; authored as "AI Assistant"). Anchor it with anchor_text (a verbatim fragment on the page — the note pin lands at its end) or explicit x/y in points from the page top-left as displayed.',
+    {
+      page: I('Page number (1-based)'),
+      text: S('Note contents'),
+      anchor_text: S('Verbatim text fragment on the page the note refers to', true),
+      x: N('Pin x in points from the page left edge', true),
+      y: N('Pin y in points from the page TOP edge', true),
+      color: S("Note pin color as #RRGGBB hex; omit to use the user's current draw color", true),
     },
-  },
-  {
-    name: 'add_note',
-    description:
-      'Add a sticky-note comment to a page (takes effect on save; authored as "AI Assistant"). Anchor it with anchor_text (a verbatim fragment on the page — the note pin lands at its end) or explicit x/y in points from the page top-left as displayed.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        text: { type: 'string', description: 'Note contents' },
-        anchor_text: {
-          type: 'string',
-          description: 'Verbatim text fragment on the page the note refers to',
-        },
-        x: { type: 'number', description: 'Pin x in points from the page left edge' },
-        y: { type: 'number', description: 'Pin y in points from the page TOP edge' },
-        color: {
-          type: 'string',
-          description: "Note pin color as #RRGGBB hex; omit to use the user's current draw color",
-        },
-      },
-      required: ['page', 'text'],
+  ),
+  toolDef(
+    'reply_note',
+    'Append a reply to an existing note thread (takes effect on save; authored as "AI Assistant"). note_id is a thread id from read_annotations.',
+    {
+      page: I('Page number (1-based) the thread is on'),
+      note_id: S('Thread id from read_annotations (e.g. "S12")'),
+      text: S('Reply contents'),
     },
-  },
-  {
-    name: 'reply_note',
-    description:
-      'Append a reply to an existing note thread (takes effect on save; authored as "AI Assistant"). note_id is a thread id from read_annotations.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based) the thread is on' },
-        note_id: { type: 'string', description: 'Thread id from read_annotations (e.g. "S12")' },
-        text: { type: 'string', description: 'Reply contents' },
-      },
-      required: ['page', 'note_id', 'text'],
+  ),
+  toolDef(
+    'edit_note',
+    'Replace the text of an existing sticky-note comment — a thread root or a reply — keeping its author, position, and thread (takes effect on save). note_id is a note or reply id from read_annotations. Only edit notes the user explicitly asked to change.',
+    {
+      page: I('Page number (1-based) the note is on'),
+      note_id: S('Note or reply id from read_annotations (e.g. "S12", "Pd3k")'),
+      text: S('New note contents (replaces the old text)'),
     },
-  },
-  {
-    name: 'edit_note',
-    description:
-      'Replace the text of an existing sticky-note comment — a thread root or a reply — keeping its author, position, and thread (takes effect on save). note_id is a note or reply id from read_annotations. Only edit notes the user explicitly asked to change.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based) the note is on' },
-        note_id: {
-          type: 'string',
-          description: 'Note or reply id from read_annotations (e.g. "S12", "Pd3k")',
-        },
-        text: { type: 'string', description: 'New note contents (replaces the old text)' },
-      },
-      required: ['page', 'note_id', 'text'],
+  ),
+  toolDef(
+    'delete_markup',
+    'Remove text markups (highlight / underline / strikeout) from a page, whether saved in the file or added this session (takes effect on save). Call read_annotations first: it lists every markup with its id. Pass markup_ids to remove specific ones, or omit it to remove all markups on the page; type narrows either form to one kind.',
+    {
+      page: I('Page number (1-based)'),
+      markup_ids: param.array(param.raw({ type: 'string' }), {
+        description: 'Markup ids from read_annotations; omit to target every markup on the page',
+        optional: true,
+      }),
+      type: E(
+        ['highlight', 'underline', 'squiggly', 'strikeout'],
+        'Only remove markups of this kind',
+        true,
+      ),
     },
-  },
-  {
-    name: 'delete_markup',
-    description:
-      'Remove text markups (highlight / underline / strikeout) from a page, whether saved in the file or added this session (takes effect on save). Call read_annotations first: it lists every markup with its id. Pass markup_ids to remove specific ones, or omit it to remove all markups on the page; type narrows either form to one kind.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        markup_ids: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Markup ids from read_annotations; omit to target every markup on the page',
-        },
-        type: {
-          type: 'string',
-          enum: ['highlight', 'underline', 'squiggly', 'strikeout'],
-          description: 'Only remove markups of this kind',
-        },
-      },
-      required: ['page'],
+  ),
+  toolDef(
+    'delete_note',
+    'Delete a sticky-note thread (the root comment and all of its replies) from a page (takes effect on save). note_id is the thread id shown by read_annotations. Only delete notes the user explicitly asked to remove.',
+    {
+      page: I('Page number (1-based)'),
+      note_id: S('Thread id from read_annotations (e.g. "S12")'),
     },
-  },
-  {
-    name: 'delete_note',
-    description:
-      'Delete a sticky-note thread (the root comment and all of its replies) from a page (takes effect on save). note_id is the thread id shown by read_annotations. Only delete notes the user explicitly asked to remove.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        note_id: { type: 'string', description: 'Thread id from read_annotations (e.g. "S12")' },
-      },
-      required: ['page', 'note_id'],
+  ),
+  toolDef(
+    'edit_text',
+    'Replace a short text run on a page (rewrites the PDF content; takes effect on save). old_text must be a verbatim fragment that actually exists on that page (confirm with read_pages or search_text first); only the first occurrence on the page is edited unless occurrence is given. The replacement is drawn from the original position without reflowing the page, so keep it close to the original length. An empty new_text deletes the run outright (the space it occupied stays blank; nothing moves up) — never substitute a placeholder such as "." for deletion. Alignment cannot be changed here (a run keeps its position); use edit_block with align for that.',
+    {
+      page: I('Page number (1-based)'),
+      old_text: S('Verbatim text fragment currently on the page'),
+      new_text: S('Replacement text; "\\n" splits it into stacked lines; "" deletes the run'),
+      occurrence: I(
+        'Which occurrence of old_text on the page to edit (1-based); defaults to 1',
+        true,
+      ),
+      font_size: N('New font size in PDF points; omit to keep the original size', true),
+      color: S('New text color as #RRGGBB hex; omit to keep the original color', true),
+      font: E(
+        ['arial', 'times', 'courier'],
+        'Font for the replacement; ignored when the face lacks glyphs for it (e.g. CJK). Omit for automatic',
+        true,
+      ),
+      bold: B('Set the replacement in the bold variant', true),
+      italic: B('Set the replacement in the italic variant', true),
     },
-  },
-  {
-    name: 'edit_text',
-    description:
-      'Replace a short text run on a page (rewrites the PDF content; takes effect on save). old_text must be a verbatim fragment that actually exists on that page (confirm with read_pages or search_text first); only the first occurrence on the page is edited unless occurrence is given. The replacement is drawn from the original position without reflowing the page, so keep it close to the original length. An empty new_text deletes the run outright (the space it occupied stays blank; nothing moves up) — never substitute a placeholder such as "." for deletion. Alignment cannot be changed here (a run keeps its position); use edit_block with align for that.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        old_text: { type: 'string', description: 'Verbatim text fragment currently on the page' },
-        new_text: {
-          type: 'string',
-          description: 'Replacement text; "\\n" splits it into stacked lines; "" deletes the run',
-        },
-        occurrence: {
-          type: 'integer',
-          description: 'Which occurrence of old_text on the page to edit (1-based); defaults to 1',
-        },
-        font_size: {
-          type: 'number',
-          description: 'New font size in PDF points; omit to keep the original size',
-        },
-        color: {
-          type: 'string',
-          description: 'New text color as #RRGGBB hex; omit to keep the original color',
-        },
-        font: {
-          type: 'string',
-          enum: ['arial', 'times', 'courier'],
-          description:
-            'Font for the replacement; ignored when the face lacks glyphs for it (e.g. CJK). Omit for automatic',
-        },
-        bold: { type: 'boolean', description: 'Set the replacement in the bold variant' },
-        italic: { type: 'boolean', description: 'Set the replacement in the italic variant' },
-      },
-      required: ['page', 'old_text', 'new_text'],
+  ),
+  toolDef(
+    'edit_block',
+    "Rewrite a whole paragraph on a page (rewrites the PDF content; takes effect on save). The paragraph is located by paragraph_text — a distinctive verbatim fragment of it. The ENTIRE paragraph is replaced by new_text, which is re-wrapped automatically within the paragraph's original width (the block grows downward when the text is longer). An empty new_text deletes the whole paragraph (its area stays blank; content below does not move up). Use edit_text instead to change a few words without reflowing.",
+    {
+      page: I('Page number (1-based)'),
+      paragraph_text: S(
+        'Verbatim fragment identifying the paragraph; must match exactly one paragraph on the page',
+      ),
+      new_text: S(
+        'Full replacement for the paragraph; "\\n" separates paragraphs within the block; "" deletes the paragraph',
+      ),
+      font_size: N('New font size in PDF points; omit to keep the original size', true),
+      color: S('New text color as #RRGGBB hex; omit to keep the original color', true),
+      font: E(
+        ['arial', 'times', 'courier'],
+        'Font for the replacement; ignored when the face lacks glyphs for it (e.g. CJK). Omit for automatic',
+        true,
+      ),
+      bold: B('Set the paragraph in the bold variant', true),
+      italic: B('Set the paragraph in the italic variant', true),
+      align: E(
+        ['left', 'center', 'right'],
+        "Alignment of the reflowed lines within the paragraph's original width; omit to keep the paragraph's current alignment",
+        true,
+      ),
     },
-  },
-  {
-    name: 'edit_block',
-    description:
-      "Rewrite a whole paragraph on a page (rewrites the PDF content; takes effect on save). The paragraph is located by paragraph_text — a distinctive verbatim fragment of it. The ENTIRE paragraph is replaced by new_text, which is re-wrapped automatically within the paragraph's original width (the block grows downward when the text is longer). An empty new_text deletes the whole paragraph (its area stays blank; content below does not move up). Use edit_text instead to change a few words without reflowing.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        paragraph_text: {
-          type: 'string',
-          description:
-            'Verbatim fragment identifying the paragraph; must match exactly one paragraph on the page',
-        },
-        new_text: {
-          type: 'string',
-          description:
-            'Full replacement for the paragraph; "\\n" separates paragraphs within the block; "" deletes the paragraph',
-        },
-        font_size: {
-          type: 'number',
-          description: 'New font size in PDF points; omit to keep the original size',
-        },
-        color: {
-          type: 'string',
-          description: 'New text color as #RRGGBB hex; omit to keep the original color',
-        },
-        font: {
-          type: 'string',
-          enum: ['arial', 'times', 'courier'],
-          description:
-            'Font for the replacement; ignored when the face lacks glyphs for it (e.g. CJK). Omit for automatic',
-        },
-        bold: { type: 'boolean', description: 'Set the paragraph in the bold variant' },
-        italic: { type: 'boolean', description: 'Set the paragraph in the italic variant' },
-        align: {
-          type: 'string',
-          enum: ['left', 'center', 'right'],
-          description:
-            "Alignment of the reflowed lines within the paragraph's original width; omit to keep the paragraph's current alignment",
-        },
-      },
-      required: ['page', 'paragraph_text', 'new_text'],
+  ),
+  toolDef(
+    'move_text_block',
+    'Move a whole paragraph to another position on its page without changing its text (takes effect on save; fonts and spacing are kept as-is). The paragraph is located like in edit_block: paragraph_text must match exactly one paragraph. dx/dy are the offset in PDF points as displayed: positive dx moves right, positive dy moves DOWN on screen (negative dy moves up). Nothing else on the page moves, so check the target area is free (read the page layout first). Typical use: after deleting a paragraph, move the following paragraph up by the deleted height to close the gap.',
+    {
+      page: I('Page number (1-based)'),
+      paragraph_text: S(
+        'Verbatim fragment identifying the paragraph; must match exactly one paragraph on the page',
+      ),
+      dx: N('Horizontal offset in points; positive moves right'),
+      dy: N('Vertical offset in points as displayed; positive moves down, negative up'),
     },
-  },
-  {
-    name: 'move_text_block',
-    description:
-      'Move a whole paragraph to another position on its page without changing its text (takes effect on save; fonts and spacing are kept as-is). The paragraph is located like in edit_block: paragraph_text must match exactly one paragraph. dx/dy are the offset in PDF points as displayed: positive dx moves right, positive dy moves DOWN on screen (negative dy moves up). Nothing else on the page moves, so check the target area is free (read the page layout first). Typical use: after deleting a paragraph, move the following paragraph up by the deleted height to close the gap.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        paragraph_text: {
-          type: 'string',
-          description:
-            'Verbatim fragment identifying the paragraph; must match exactly one paragraph on the page',
-        },
-        dx: { type: 'number', description: 'Horizontal offset in points; positive moves right' },
-        dy: {
-          type: 'number',
-          description: 'Vertical offset in points as displayed; positive moves down, negative up',
-        },
-      },
-      required: ['page', 'paragraph_text', 'dx', 'dy'],
+  ),
+  toolDef(
+    'insert_text',
+    'Add NEW text to a page (drawn as new content on top of the page; takes effect on save). Use this for blank pages, empty areas, and filling in non-interactive form blanks — to change text that already exists, use edit_text or edit_block instead. Position with anchor_text (a verbatim fragment on the page, e.g. a form label) plus placement, or with x/y as the TOP-LEFT corner of the text block in points measured from the page top-left as displayed; with neither, the block is centered horizontally near the top. "\\n" starts a new line; pass max_width to auto-wrap long paragraphs within that width.',
+    {
+      page: I('Page number (1-based)'),
+      text: S('Text to insert; "\\n" separates lines/paragraphs'),
+      anchor_text: S(
+        'Verbatim text fragment on the page (e.g. a form label) to position the new text against',
+        true,
+      ),
+      placement: E(
+        ['right', 'below', 'above'],
+        'Which side of anchor_text to place the text on; defaults to right',
+        true,
+      ),
+      x: N('Left edge of the text block in points from the page left edge', true),
+      y: N('Top edge of the text block in points from the page TOP edge', true),
+      font_size: N('Font size in PDF points; defaults to 14', true),
+      color: S('Text color as #RRGGBB hex; defaults to black', true),
+      max_width: N(
+        'Wrap width in points: paragraphs are re-wrapped to fit; omit to keep the given line breaks as-is',
+        true,
+      ),
+      align: E(
+        ['left', 'center', 'right'],
+        'Line alignment within max_width (or the widest line); defaults to left',
+        true,
+      ),
+      font: E(
+        ['arial', 'times', 'courier'],
+        'Font for the text; ignored when the face lacks glyphs for it (e.g. CJK). Omit for automatic',
+        true,
+      ),
+      bold: B('Set the text in the bold variant', true),
+      italic: B('Set the text in the italic variant', true),
     },
-  },
-  {
-    name: 'insert_text',
-    description:
-      'Add NEW text to a page (drawn as new content on top of the page; takes effect on save). Use this for blank pages, empty areas, and filling in non-interactive form blanks — to change text that already exists, use edit_text or edit_block instead. Position with anchor_text (a verbatim fragment on the page, e.g. a form label) plus placement, or with x/y as the TOP-LEFT corner of the text block in points measured from the page top-left as displayed; with neither, the block is centered horizontally near the top. "\\n" starts a new line; pass max_width to auto-wrap long paragraphs within that width.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        text: { type: 'string', description: 'Text to insert; "\\n" separates lines/paragraphs' },
-        anchor_text: {
-          type: 'string',
-          description:
-            'Verbatim text fragment on the page (e.g. a form label) to position the new text against',
-        },
-        placement: {
-          type: 'string',
-          enum: ['right', 'below', 'above'],
-          description: 'Which side of anchor_text to place the text on; defaults to right',
-        },
-        x: {
-          type: 'number',
-          description: 'Left edge of the text block in points from the page left edge',
-        },
-        y: {
-          type: 'number',
-          description: 'Top edge of the text block in points from the page TOP edge',
-        },
-        font_size: { type: 'number', description: 'Font size in PDF points; defaults to 14' },
-        color: { type: 'string', description: 'Text color as #RRGGBB hex; defaults to black' },
-        max_width: {
-          type: 'number',
-          description:
-            'Wrap width in points: paragraphs are re-wrapped to fit; omit to keep the given line breaks as-is',
-        },
-        align: {
-          type: 'string',
-          enum: ['left', 'center', 'right'],
-          description: 'Line alignment within max_width (or the widest line); defaults to left',
-        },
-        font: {
-          type: 'string',
-          enum: ['arial', 'times', 'courier'],
-          description:
-            'Font for the text; ignored when the face lacks glyphs for it (e.g. CJK). Omit for automatic',
-        },
-        bold: { type: 'boolean', description: 'Set the text in the bold variant' },
-        italic: { type: 'boolean', description: 'Set the text in the italic variant' },
-      },
-      required: ['page', 'text'],
+  ),
+  toolDef(
+    'add_form_mark',
+    'Place a check mark or cross on a page (drawn as new content; takes effect on save). Use it to tick check boxes printed on non-interactive forms — interactive check boxes are set with apply_ops setFormValue instead. Position exactly like insert_text: anchor_text (verbatim fragment, e.g. the label next to the box) plus placement, with the mark centered against that side of the anchor, or x/y as the TOP-LEFT corner of the mark in points from the page top-left as displayed. The mark fits itself to a printed box under its center; when that spot is an interactive check box the field is ticked instead.',
+    {
+      page: I('Page number (1-based)'),
+      kind: E(['check', 'cross'], 'Mark to draw'),
+      anchor_text: S(
+        'Verbatim text fragment on the page (e.g. the box label) to position the mark against',
+        true,
+      ),
+      placement: E(
+        ['right', 'left', 'below', 'above'],
+        'Which side of anchor_text the mark goes on; defaults to right',
+        true,
+      ),
+      x: N('Left edge of the mark in points from the page left edge', true),
+      y: N('Top edge of the mark in points from the page TOP edge', true),
+      size: N(`Side of the square mark in points; defaults to ${STATIC_FORM_MARK_SIZE}`, true),
     },
-  },
-  {
-    name: 'add_form_mark',
-    description:
-      'Place a check mark or cross on a page (drawn as new content; takes effect on save). Use it to tick check boxes printed on non-interactive forms — interactive check boxes are set with apply_ops setFormValue instead. Position exactly like insert_text: anchor_text (verbatim fragment, e.g. the label next to the box) plus placement, with the mark centered against that side of the anchor, or x/y as the TOP-LEFT corner of the mark in points from the page top-left as displayed. The mark fits itself to a printed box under its center; when that spot is an interactive check box the field is ticked instead.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        kind: { type: 'string', enum: ['check', 'cross'], description: 'Mark to draw' },
-        anchor_text: {
-          type: 'string',
-          description:
-            'Verbatim text fragment on the page (e.g. the box label) to position the mark against',
-        },
-        placement: {
-          type: 'string',
-          enum: ['right', 'left', 'below', 'above'],
-          description: 'Which side of anchor_text the mark goes on; defaults to right',
-        },
-        x: {
-          type: 'number',
-          description: 'Left edge of the mark in points from the page left edge',
-        },
-        y: { type: 'number', description: 'Top edge of the mark in points from the page TOP edge' },
-        size: {
-          type: 'number',
-          description: `Side of the square mark in points; defaults to ${STATIC_FORM_MARK_SIZE}`,
-        },
-      },
-      required: ['page', 'kind'],
+  ),
+  toolDef(
+    'list_inserted_text',
+    'List the text blocks added with insert_text this session that are still unsaved: id, page, top-left position in points as displayed, font size, and a text preview. Their ids feed edit_inserted_text / move_inserted_text / delete_inserted_text. Once the user saves, inserted text becomes page content and is no longer listed — change it with edit_text then.',
+    {
+      page: I('Only list blocks on this page (1-based); omit for all', true),
     },
-  },
-  {
-    name: 'list_inserted_text',
-    description:
-      'List the text blocks added with insert_text this session that are still unsaved: id, page, top-left position in points as displayed, font size, and a text preview. Their ids feed edit_inserted_text / move_inserted_text / delete_inserted_text. Once the user saves, inserted text becomes page content and is no longer listed — change it with edit_text then.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: {
-          type: 'integer',
-          description: 'Only list blocks on this page (1-based); omit for all',
-        },
-      },
+  ),
+  toolDef(
+    'edit_inserted_text',
+    'Change an unsaved inserted text block (same as the user double-clicking it): new text, font size, color, or alignment; omitted fields keep their value. The block stays anchored where it is. Get ids from list_inserted_text or the insert_text output. For text that is already saved use edit_text instead.',
+    {
+      id: S('Inserted text id (e.g. "Td3k9a1")'),
+      text: S('Replacement text; "\\n" separates lines', true),
+      font_size: N('New font size in PDF points', true),
+      color: S('New text color as #RRGGBB hex', true),
+      align: E(['left', 'center', 'right'], 'New line alignment', true),
     },
-  },
-  {
-    name: 'edit_inserted_text',
-    description:
-      'Change an unsaved inserted text block (same as the user double-clicking it): new text, font size, color, or alignment; omitted fields keep their value. The block stays anchored where it is. Get ids from list_inserted_text or the insert_text output. For text that is already saved use edit_text instead.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: 'Inserted text id (e.g. "Td3k9a1")' },
-        text: { type: 'string', description: 'Replacement text; "\\n" separates lines' },
-        font_size: { type: 'number', description: 'New font size in PDF points' },
-        color: { type: 'string', description: 'New text color as #RRGGBB hex' },
-        align: {
-          type: 'string',
-          enum: ['left', 'center', 'right'],
-          description: 'New line alignment',
-        },
-      },
-      required: ['id'],
+  ),
+  toolDef(
+    'move_inserted_text',
+    'Move an unsaved inserted text block (same as the user dragging it). Give x/y as the new TOP-LEFT corner in points from the page top-left as displayed, or dx/dy as an offset in points (positive dy moves down). Only pending inserts can be moved; saved text is page content.',
+    {
+      id: S('Inserted text id from list_inserted_text'),
+      x: N('New left edge in points from the page left edge', true),
+      y: N('New top edge in points from the page top edge', true),
+      dx: N('Horizontal offset in points (positive = right)', true),
+      dy: N('Vertical offset in points (positive = down)', true),
     },
-  },
-  {
-    name: 'move_inserted_text',
-    description:
-      'Move an unsaved inserted text block (same as the user dragging it). Give x/y as the new TOP-LEFT corner in points from the page top-left as displayed, or dx/dy as an offset in points (positive dy moves down). Only pending inserts can be moved; saved text is page content.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: 'Inserted text id from list_inserted_text' },
-        x: { type: 'number', description: 'New left edge in points from the page left edge' },
-        y: { type: 'number', description: 'New top edge in points from the page top edge' },
-        dx: { type: 'number', description: 'Horizontal offset in points (positive = right)' },
-        dy: { type: 'number', description: 'Vertical offset in points (positive = down)' },
-      },
-      required: ['id'],
+  ),
+  toolDef(
+    'delete_inserted_text',
+    'Remove an unsaved inserted text block (same as the user pressing Delete on it). Only pending inserts can be removed this way; to delete saved text use edit_text with an empty new_text.',
+    {
+      id: S('Inserted text id from list_inserted_text'),
     },
-  },
-  {
-    name: 'delete_inserted_text',
-    description:
-      'Remove an unsaved inserted text block (same as the user pressing Delete on it). Only pending inserts can be removed this way; to delete saved text use edit_text with an empty new_text.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: 'Inserted text id from list_inserted_text' },
-      },
-      required: ['id'],
+  ),
+  toolDef(
+    'image_search',
+    'Search the web for images. Returns a numbered list with direct imageUrl links; pick one and pass its URL to insert_image. Use for real photos/logos; use generate_image for custom illustrations.',
+    {
+      query: S('Image search keywords (English works better)'),
+      max_results: I('Max results, default 8', true),
     },
-  },
-  {
-    name: 'image_search',
-    description:
-      'Search the web for images. Returns a numbered list with direct imageUrl links; pick one and pass its URL to insert_image. Use for real photos/logos; use generate_image for custom illustrations.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Image search keywords (English works better)' },
-        max_results: { type: 'integer', description: 'Max results, default 8' },
-      },
-      required: ['query'],
+  ),
+  toolDef(
+    'generate_image',
+    'Generate an image with AI from a text prompt; returns an image URL to pass to insert_image. Use for custom illustrations/icons/diagrams; for real photos prefer image_search.',
+    {
+      prompt: S(
+        'Image description, English works better (keep any text to render in the image verbatim)',
+      ),
+      aspect_ratio: S('Aspect ratio: 1:1|4:3|16:9|9:16|3:4|2:3|3:2|auto', true),
     },
-  },
-  {
-    name: 'generate_image',
-    description:
-      'Generate an image with AI from a text prompt; returns an image URL to pass to insert_image. Use for custom illustrations/icons/diagrams; for real photos prefer image_search.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        prompt: {
-          type: 'string',
-          description:
-            'Image description, English works better (keep any text to render in the image verbatim)',
-        },
-        aspect_ratio: {
-          type: 'string',
-          description: 'Aspect ratio: 1:1|4:3|16:9|9:16|3:4|2:3|3:2|auto',
-        },
-      },
-      required: ['prompt'],
+  ),
+  toolDef(
+    'list_page_images',
+    'List the images embedded in the page content: per-page image numbers with position/size in points as displayed (x from the left edge, y from the page TOP, page rotation applied). Call this before transform_image or delete_image. Images inserted in this session but not yet saved are not listed.',
+    {
+      page: I('Page number (1-based); omit to list images on every page', true),
     },
-  },
-  {
-    name: 'list_page_images',
-    description:
-      'List the images embedded in the page content: per-page image numbers with position/size in points as displayed (x from the left edge, y from the page TOP, page rotation applied). Call this before transform_image or delete_image. Images inserted in this session but not yet saved are not listed.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: {
-          type: 'integer',
-          description: 'Page number (1-based); omit to list images on every page',
-        },
-      },
+  ),
+  toolDef(
+    'insert_image',
+    'Download an image URL (from image_search or generate_image) and place it on a page (takes effect on save). Position it either with anchor_text (a verbatim text fragment on the page) plus placement, or with explicit x/y in points measured from the page top-left as displayed; with neither, the image is centered on the page.',
+    {
+      page: I('Page number (1-based)'),
+      url: S('Direct image link (from image_search or generate_image)'),
+      anchor_text: S('Verbatim text fragment on the page to position the image relative to', true),
+      placement: E(
+        ['below', 'above', 'right', 'left'],
+        'Which side of anchor_text to place the image on; defaults to below',
+        true,
+      ),
+      x: N('Left edge in points from the page left edge as displayed', true),
+      y: N('Top edge in points from the page TOP edge as displayed', true),
+      width: N(
+        'Display width in PDF points; height follows the aspect ratio. Default: natural size, capped to half the page width',
+        true,
+      ),
+      layer: E(
+        ['above_text', 'below_text'],
+        'Z-order relative to the page text; below_text (default) never covers text',
+        true,
+      ),
     },
-  },
-  {
-    name: 'insert_image',
-    description:
-      'Download an image URL (from image_search or generate_image) and place it on a page (takes effect on save). Position it either with anchor_text (a verbatim text fragment on the page) plus placement, or with explicit x/y in points measured from the page top-left as displayed; with neither, the image is centered on the page.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        url: {
-          type: 'string',
-          description: 'Direct image link (from image_search or generate_image)',
-        },
-        anchor_text: {
-          type: 'string',
-          description: 'Verbatim text fragment on the page to position the image relative to',
-        },
-        placement: {
-          type: 'string',
-          enum: ['below', 'above', 'right', 'left'],
-          description: 'Which side of anchor_text to place the image on; defaults to below',
-        },
-        x: {
-          type: 'number',
-          description: 'Left edge in points from the page left edge as displayed',
-        },
-        y: {
-          type: 'number',
-          description: 'Top edge in points from the page TOP edge as displayed',
-        },
-        width: {
-          type: 'number',
-          description:
-            'Display width in PDF points; height follows the aspect ratio. Default: natural size, capped to half the page width',
-        },
-        layer: {
-          type: 'string',
-          enum: ['above_text', 'below_text'],
-          description: 'Z-order relative to the page text; below_text (default) never covers text',
-        },
-      },
-      required: ['page', 'url'],
+  ),
+  toolDef(
+    'transform_image',
+    'Move/resize an existing page image, or change its z-order relative to the text (takes effect on save). Call list_page_images first; image_number refers to that listing. Omitted parameters keep their current value; giving only width (or only height) scales the other side by the aspect ratio.',
+    {
+      page: I('Page number (1-based)'),
+      image_number: I('Image number from list_page_images (1-based, per page)'),
+      x: N('New left edge in points from the page left edge as displayed', true),
+      y: N('New top edge in points from the page TOP edge as displayed', true),
+      width: N('New width in PDF points', true),
+      height: N('New height in PDF points', true),
+      layer: E(['above_text', 'below_text'], 'Z-order relative to the page text', true),
     },
-  },
-  {
-    name: 'transform_image',
-    description:
-      'Move/resize an existing page image, or change its z-order relative to the text (takes effect on save). Call list_page_images first; image_number refers to that listing. Omitted parameters keep their current value; giving only width (or only height) scales the other side by the aspect ratio.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        image_number: {
-          type: 'integer',
-          description: 'Image number from list_page_images (1-based, per page)',
-        },
-        x: {
-          type: 'number',
-          description: 'New left edge in points from the page left edge as displayed',
-        },
-        y: {
-          type: 'number',
-          description: 'New top edge in points from the page TOP edge as displayed',
-        },
-        width: { type: 'number', description: 'New width in PDF points' },
-        height: { type: 'number', description: 'New height in PDF points' },
-        layer: {
-          type: 'string',
-          enum: ['above_text', 'below_text'],
-          description: 'Z-order relative to the page text',
-        },
-      },
-      required: ['page', 'image_number'],
+  ),
+  toolDef(
+    'rotate_image',
+    'Rotate an existing page image about its center (takes effect on save). Call list_page_images first; image_number refers to that listing. Quarter turns only; the footprint width/height swap for 90°/270°.',
+    {
+      page: I('Page number (1-based)'),
+      image_number: I('Image number from list_page_images (1-based, per page)'),
+      direction: E(
+        ['cw', 'ccw', '180'],
+        'cw = 90° clockwise (default), ccw = 90° counter-clockwise, 180 = half turn',
+        true,
+      ),
     },
-  },
-  {
-    name: 'rotate_image',
-    description:
-      'Rotate an existing page image about its center (takes effect on save). Call list_page_images first; image_number refers to that listing. Quarter turns only; the footprint width/height swap for 90°/270°.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        image_number: {
-          type: 'integer',
-          description: 'Image number from list_page_images (1-based, per page)',
-        },
-        direction: {
-          type: 'string',
-          enum: ['cw', 'ccw', '180'],
-          description: 'cw = 90° clockwise (default), ccw = 90° counter-clockwise, 180 = half turn',
-        },
-      },
-      required: ['page', 'image_number'],
+  ),
+  toolDef(
+    'replace_image',
+    'Swap an existing page image\'s pixels for a downloaded URL (from image_search or generate_image) in place — footprint and z-order survive; the new image stretches to the old footprint (takes effect on save). Call list_page_images first; image_number refers to that listing. This is the tool for "change/AI-edit this image": generate_image with the desired edit, then replace_image with the returned URL.',
+    {
+      page: I('Page number (1-based)'),
+      image_number: I('Image number from list_page_images (1-based, per page)'),
+      url: S('Direct image link (PNG/JPEG)'),
     },
-  },
-  {
-    name: 'replace_image',
-    description:
-      'Swap an existing page image\'s pixels for a downloaded URL (from image_search or generate_image) in place — footprint and z-order survive; the new image stretches to the old footprint (takes effect on save). Call list_page_images first; image_number refers to that listing. This is the tool for "change/AI-edit this image": generate_image with the desired edit, then replace_image with the returned URL.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        image_number: {
-          type: 'integer',
-          description: 'Image number from list_page_images (1-based, per page)',
-        },
-        url: { type: 'string', description: 'Direct image link (PNG/JPEG)' },
-      },
-      required: ['page', 'image_number', 'url'],
+  ),
+  toolDef(
+    'flip_image',
+    'Mirror an existing page image horizontally (left-right as displayed) or vertically (top-bottom as displayed) in place; footprint and z-order kept (takes effect on save). Call list_page_images first; image_number refers to that listing.',
+    {
+      page: I('Page number (1-based)'),
+      image_number: I('Image number from list_page_images (1-based, per page)'),
+      axis: E(
+        ['horizontal', 'vertical'],
+        "'horizontal' mirrors left-right, 'vertical' mirrors top-bottom, both as the page is displayed",
+      ),
     },
-  },
-  {
-    name: 'flip_image',
-    description:
-      'Mirror an existing page image horizontally (left-right as displayed) or vertically (top-bottom as displayed) in place; footprint and z-order kept (takes effect on save). Call list_page_images first; image_number refers to that listing.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        image_number: {
-          type: 'integer',
-          description: 'Image number from list_page_images (1-based, per page)',
-        },
-        axis: {
-          type: 'string',
-          enum: ['horizontal', 'vertical'],
-          description:
-            "'horizontal' mirrors left-right, 'vertical' mirrors top-bottom, both as the page is displayed",
-        },
-      },
-      required: ['page', 'image_number', 'axis'],
+  ),
+  toolDef(
+    'set_image_opacity',
+    'Make an existing page image semi-transparent (fade/watermark look) by baking the opacity into its pixels; footprint and z-order kept (takes effect on save). Absolute, not cumulative. Call list_page_images first; image_number refers to that listing.',
+    {
+      page: I('Page number (1-based)'),
+      image_number: I('Image number from list_page_images (1-based, per page)'),
+      opacity: N(
+        'Resulting opacity from 0 (invisible) to 1 (fully opaque); e.g. 0.5 = half transparent',
+      ),
     },
-  },
-  {
-    name: 'set_image_opacity',
-    description:
-      'Make an existing page image semi-transparent (fade/watermark look) by baking the opacity into its pixels; footprint and z-order kept (takes effect on save). Absolute, not cumulative. Call list_page_images first; image_number refers to that listing.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        image_number: {
-          type: 'integer',
-          description: 'Image number from list_page_images (1-based, per page)',
-        },
-        opacity: {
-          type: 'number',
-          description:
-            'Resulting opacity from 0 (invisible) to 1 (fully opaque); e.g. 0.5 = half transparent',
-        },
-      },
-      required: ['page', 'image_number', 'opacity'],
+  ),
+  toolDef(
+    'crop_image',
+    "Crop an existing page image: trims the given margins off the picture and shrinks its footprint on the page to the kept region (the kept pixels stay at their current size and place; z-order kept; takes effect on save). Each inset is a fraction 0-1 of the image's current displayed width (left/right) or height (top/bottom) as listed by list_page_images, measured inward from that edge; omitted insets are 0. Example: left 0.25 removes the left quarter. Call list_page_images first; image_number refers to that listing.",
+    {
+      page: I('Page number (1-based)'),
+      image_number: I('Image number from list_page_images (1-based, per page)'),
+      left: N('Fraction of the width to trim from the left edge (0-1)', true),
+      top: N('Fraction of the height to trim from the top edge (0-1)', true),
+      right: N('Fraction of the width to trim from the right edge (0-1)', true),
+      bottom: N('Fraction of the height to trim from the bottom edge (0-1)', true),
     },
-  },
-  {
-    name: 'crop_image',
-    description:
-      "Crop an existing page image: trims the given margins off the picture and shrinks its footprint on the page to the kept region (the kept pixels stay at their current size and place; z-order kept; takes effect on save). Each inset is a fraction 0-1 of the image's current displayed width (left/right) or height (top/bottom) as listed by list_page_images, measured inward from that edge; omitted insets are 0. Example: left 0.25 removes the left quarter. Call list_page_images first; image_number refers to that listing.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        image_number: {
-          type: 'integer',
-          description: 'Image number from list_page_images (1-based, per page)',
-        },
-        left: {
-          type: 'number',
-          description: 'Fraction of the width to trim from the left edge (0-1)',
-        },
-        top: {
-          type: 'number',
-          description: 'Fraction of the height to trim from the top edge (0-1)',
-        },
-        right: {
-          type: 'number',
-          description: 'Fraction of the width to trim from the right edge (0-1)',
-        },
-        bottom: {
-          type: 'number',
-          description: 'Fraction of the height to trim from the bottom edge (0-1)',
-        },
-      },
-      required: ['page', 'image_number'],
+  ),
+  toolDef(
+    'remove_image_background',
+    'Remove the background of an existing page image (makes the edge-connected background color transparent, like "Remove Background" in Office); footprint and z-order kept (takes effect on save). Works best on photos/logos on a plain background. Call list_page_images first; image_number refers to that listing.',
+    {
+      page: I('Page number (1-based)'),
+      image_number: I('Image number from list_page_images (1-based, per page)'),
+      tolerance: N(
+        `Color tolerance 0-100 (default ${DEFAULT_CUTOUT_TOLERANCE}); raise it when background remains, lower it when parts of the subject disappear`,
+        true,
+      ),
     },
-  },
-  {
-    name: 'remove_image_background',
-    description:
-      'Remove the background of an existing page image (makes the edge-connected background color transparent, like "Remove Background" in Office); footprint and z-order kept (takes effect on save). Works best on photos/logos on a plain background. Call list_page_images first; image_number refers to that listing.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        image_number: {
-          type: 'integer',
-          description: 'Image number from list_page_images (1-based, per page)',
-        },
-        tolerance: {
-          type: 'number',
-          description: `Color tolerance 0-100 (default ${DEFAULT_CUTOUT_TOLERANCE}); raise it when background remains, lower it when parts of the subject disappear`,
-        },
-      },
-      required: ['page', 'image_number'],
+  ),
+  toolDef(
+    'delete_image',
+    'Delete an existing page image (takes effect on save; the user can undo before saving). Call list_page_images first; image_number refers to that listing.',
+    {
+      page: I('Page number (1-based)'),
+      image_number: I('Image number from list_page_images (1-based, per page)'),
     },
-  },
-  {
-    name: 'delete_image',
-    description:
-      'Delete an existing page image (takes effect on save; the user can undo before saving). Call list_page_images first; image_number refers to that listing.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        page: { type: 'integer', description: 'Page number (1-based)' },
-        image_number: {
-          type: 'integer',
-          description: 'Image number from list_page_images (1-based, per page)',
-        },
-      },
-      required: ['page', 'image_number'],
-    },
-  },
-  {
-    name: 'list_form_fields',
-    description:
-      'List all form fields in the document (name/type/current value/options/page). Must be called before filling forms to learn the fields.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'apply_ops',
-    description:
-      "Apply a list of canonical pending edits as ONE transaction and ONE undo step — atomic: any invalid op rejects the whole batch and nothing is applied. This is THE tool for rotating, deleting and reordering pages, filling form fields (call list_form_fields first), authoring new fillable fields (addFormField) and setting document properties, and for removing a pending highlight or inserted text block or rewriting a pending note; a single op is a perfectly fine batch. Everything stays unsaved until the user saves. Page numbers are the document's 1-based numbers like every other tool (to rotate every page, list them all); ids are the P… / T… ids the read tools report.\n" +
+  ),
+  toolDef(
+    'list_form_fields',
+    'List all form fields in the document (name/type/current value/options/page). Must be called before filling forms to learn the fields.',
+  ),
+  toolDef(
+    'apply_ops',
+    "Apply a list of canonical pending edits as ONE transaction and ONE undo step — atomic: any invalid op rejects the whole batch and nothing is applied. This is THE tool for rotating, deleting and reordering pages, filling form fields (call list_form_fields first), authoring new fillable fields (addFormField) and setting document properties, and for removing a pending highlight or inserted text block or rewriting a pending note; a single op is a perfectly fine batch. Everything stays unsaved until the user saves. Page numbers are the document's 1-based numbers like every other tool (to rotate every page, list them all); ids are the P… / T… ids the read tools report.\n" +
       'Set dry_run:true to validate the batch without changing anything. A failing op returns its exact signature; an unknown op name returns the full vocabulary.\n' +
       'Op reference (? marks optional fields):\n' +
       opSignatureIndex(),
-    inputSchema: {
-      type: 'object',
-      properties: {
-        ops: {
-          type: 'array',
-          items: { type: 'object' },
-          description:
-            'The op list, applied in order as one transaction (at most 50); each item is {op:"<name>", …fields}',
-        },
-        dry_run: {
-          type: 'boolean',
-          description: 'Validate the batch only; the document is untouched',
-        },
-      },
-      required: ['ops'],
+    {
+      ops: param.array(param.raw({ type: 'object' }), {
+        description:
+          'The op list, applied in order as one transaction (at most 50); each item is {op:"<name>", …fields}',
+      }),
+      dry_run: B('Validate the batch only; the document is untouched', true),
     },
-  },
-  {
-    name: 'insert_blank_page',
-    description:
-      'Insert a blank page (same size as its neighbor) after the given page; after_page 0 inserts it as the first page. A pending edit like rotatePages/deletePage: it shows up immediately, the user can drag or undo it, and it is written to the file when they save. Existing pages keep their original numbers; the result tells you the original page number to use when addressing the new page in later tools.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        after_page: {
-          type: 'integer',
-          description:
-            'Original page number to insert after (1-based); 0 = insert as the first page',
-        },
-      },
-      required: ['after_page'],
+  ),
+  toolDef(
+    'insert_blank_page',
+    'Insert a blank page (same size as its neighbor) after the given page; after_page 0 inserts it as the first page. A pending edit like rotatePages/deletePage: it shows up immediately, the user can drag or undo it, and it is written to the file when they save. Existing pages keep their original numbers; the result tells you the original page number to use when addressing the new page in later tools.',
+    {
+      after_page: I('Original page number to insert after (1-based); 0 = insert as the first page'),
     },
-  },
-  {
-    name: 'set_page_size',
-    description:
-      'Resize every page of the document to a paper size (content scaled to fit, portrait). Pass either preset or both width and height in points. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved and the file on disk is rewritten, which cannot be undone. Afterwards the document reloads and page numbers change; re-read (search_text/read_pages) before any further edit. Prefer apply_ops (deletePage / setPageOrder / rotatePages) when it suffices.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        preset: {
-          type: 'string',
-          enum: PAPER_SIZES.map((p) => p.label),
-          description: 'Paper size preset',
-        },
-        width: { type: 'number', description: 'Page width in points (when no preset)' },
-        height: { type: 'number', description: 'Page height in points (when no preset)' },
-      },
+  ),
+  toolDef(
+    'set_page_size',
+    'Resize every page of the document to a paper size (content scaled to fit, portrait). Pass either preset or both width and height in points. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved and the file on disk is rewritten, which cannot be undone. Afterwards the document reloads and page numbers change; re-read (search_text/read_pages) before any further edit. Prefer apply_ops (deletePage / setPageOrder / rotatePages) when it suffices.',
+    {
+      preset: param.raw(
+        { type: 'string', enum: PAPER_SIZES.map((p) => p.label), description: 'Paper size preset' },
+        { optional: true },
+      ),
+      width: N('Page width in points (when no preset)', true),
+      height: N('Page height in points (when no preset)', true),
     },
-  },
-  {
-    name: 'crop_pages',
-    description:
-      'Crop pages to a sub-rectangle of the displayed page. left/top/right/bottom are fractions 0-1 of the page width/height describing the rectangle that is KEPT (left=0, top=0, right=1, bottom=1 is the whole page and is rejected); e.g. left 0.1, right 0.9 trims 10% off each side. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved and the file on disk is rewritten, which cannot be undone. Afterwards the document reloads and page numbers change; re-read (search_text/read_pages) before any further edit. Prefer apply_ops (deletePage / setPageOrder / rotatePages) when it suffices.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        pages: {
-          type: 'string',
-          description: '"all" or original page numbers as a range string, e.g. "1-3,5"',
-        },
-        left: { type: 'number', description: 'Left edge of the kept area (0-1)' },
-        top: { type: 'number', description: 'Top edge of the kept area (0-1)' },
-        right: { type: 'number', description: 'Right edge of the kept area (0-1)' },
-        bottom: { type: 'number', description: 'Bottom edge of the kept area (0-1)' },
-      },
-      required: ['pages', 'left', 'top', 'right', 'bottom'],
+  ),
+  toolDef(
+    'crop_pages',
+    'Crop pages to a sub-rectangle of the displayed page. left/top/right/bottom are fractions 0-1 of the page width/height describing the rectangle that is KEPT (left=0, top=0, right=1, bottom=1 is the whole page and is rejected); e.g. left 0.1, right 0.9 trims 10% off each side. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved and the file on disk is rewritten, which cannot be undone. Afterwards the document reloads and page numbers change; re-read (search_text/read_pages) before any further edit. Prefer apply_ops (deletePage / setPageOrder / rotatePages) when it suffices.',
+    {
+      pages: S('"all" or original page numbers as a range string, e.g. "1-3,5"'),
+      left: N('Left edge of the kept area (0-1)'),
+      top: N('Top edge of the kept area (0-1)'),
+      right: N('Right edge of the kept area (0-1)'),
+      bottom: N('Bottom edge of the kept area (0-1)'),
     },
-  },
-  {
-    name: 'extract_pages',
-    description:
-      'Copy the given pages into a new PDF. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved to disk (cannot be undone) and the result is written as a NEW file in the default save folder and opened in a new tab; the current document keeps its pages.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        pages: {
-          type: 'string',
-          description: 'Original page numbers as a range string, e.g. "1-3,5"',
-        },
-      },
-      required: ['pages'],
+  ),
+  toolDef(
+    'extract_pages',
+    'Copy the given pages into a new PDF. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved to disk (cannot be undone) and the result is written as a NEW file in the default save folder and opened in a new tab; the current document keeps its pages.',
+    {
+      pages: S('Original page numbers as a range string, e.g. "1-3,5"'),
     },
-  },
-  {
-    name: 'split_pdf',
-    description:
-      'Split the document into several PDF files of pages_per_file pages each (at least two files). A native folder picker opens for the user to choose where the files go; the current document keeps its pages. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved to disk (cannot be undone) and the result is written as a NEW file in the default save folder and opened in a new tab; the current document keeps its pages.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        pages_per_file: {
-          type: 'integer',
-          description: 'Pages per output file (1 to page count - 1)',
-        },
-      },
-      required: ['pages_per_file'],
+  ),
+  toolDef(
+    'split_pdf',
+    'Split the document into several PDF files of pages_per_file pages each (at least two files). A native folder picker opens for the user to choose where the files go; the current document keeps its pages. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved to disk (cannot be undone) and the result is written as a NEW file in the default save folder and opened in a new tab; the current document keeps its pages.',
+    {
+      pages_per_file: I('Pages per output file (1 to page count - 1)'),
     },
-  },
-  {
-    name: 'split_pages',
-    description:
-      'Cut every page into a grid of 2, 4, or 9 smaller pages (inverse of merge_pages). IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved to disk (cannot be undone) and the result is written as a NEW file in the default save folder and opened in a new tab; the current document keeps its pages.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        per_page: { type: 'integer', enum: [2, 4, 9], description: 'Pieces per page' },
-      },
-      required: ['per_page'],
+  ),
+  toolDef(
+    'split_pages',
+    'Cut every page into a grid of 2, 4, or 9 smaller pages (inverse of merge_pages). IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved to disk (cannot be undone) and the result is written as a NEW file in the default save folder and opened in a new tab; the current document keeps its pages.',
+    {
+      per_page: param.raw({ type: 'integer', enum: [2, 4, 9], description: 'Pieces per page' }),
     },
-  },
-  {
-    name: 'merge_pages',
-    description:
-      'N-up imposition: place per_sheet consecutive pages onto one sheet (e.g. 2 = two pages side by side). IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved to disk (cannot be undone) and the result is written as a NEW file in the default save folder and opened in a new tab; the current document keeps its pages.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        per_sheet: { type: 'integer', description: 'Pages per sheet, 2-16' },
-        direction: {
-          type: 'string',
-          enum: ['horizontal', 'vertical'],
-          description:
-            'Fill order: horizontal = left to right then down, vertical = top to bottom then right (default)',
-        },
-        separator: {
-          type: 'boolean',
-          description: 'Draw hairlines between the placed pages (default false)',
-        },
-      },
-      required: ['per_sheet'],
+  ),
+  toolDef(
+    'merge_pages',
+    'N-up imposition: place per_sheet consecutive pages onto one sheet (e.g. 2 = two pages side by side). IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved to disk (cannot be undone) and the result is written as a NEW file in the default save folder and opened in a new tab; the current document keeps its pages.',
+    {
+      per_sheet: I('Pages per sheet, 2-16'),
+      direction: E(
+        ['horizontal', 'vertical'],
+        'Fill order: horizontal = left to right then down, vertical = top to bottom then right (default)',
+        true,
+      ),
+      separator: B('Draw hairlines between the placed pages (default false)', true),
     },
-  },
-  {
-    name: 'replace_pages',
-    description:
-      'Replace the given pages with all pages of another PDF. A native file picker opens for the user to choose that PDF. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved and the file on disk is rewritten, which cannot be undone. Afterwards the document reloads and page numbers change; re-read (search_text/read_pages) before any further edit. Prefer apply_ops (deletePage / setPageOrder / rotatePages) when it suffices.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        pages: {
-          type: 'string',
-          description: 'Original page numbers to replace as a range string, e.g. "1-3,5"',
-        },
-      },
-      required: ['pages'],
+  ),
+  toolDef(
+    'replace_pages',
+    'Replace the given pages with all pages of another PDF. A native file picker opens for the user to choose that PDF. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved and the file on disk is rewritten, which cannot be undone. Afterwards the document reloads and page numbers change; re-read (search_text/read_pages) before any further edit. Prefer apply_ops (deletePage / setPageOrder / rotatePages) when it suffices.',
+    {
+      pages: S('Original page numbers to replace as a range string, e.g. "1-3,5"'),
     },
-  },
-  {
-    name: 'get_outline',
-    description:
-      'Read the document outline (bookmarks) tree, including entry titles. Returns empty if the document has no outline.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'set_watermark',
-    description:
-      'Add or replace a text watermark drawn diagonally across every page (takes effect on save); pass text "" to remove the watermark added this session. It is stamped above the page content and cannot remove a watermark that is part of the original document.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        text: { type: 'string', description: 'Watermark text; "" removes it' },
-        angle: {
-          type: 'number',
-          description: `Counterclockwise angle in degrees (default ${DEFAULT_WATERMARK.angle})`,
-        },
-        opacity: {
-          type: 'number',
-          description: `Opacity 0–1 (default ${DEFAULT_WATERMARK.opacity})`,
-        },
-        color: {
-          type: 'string',
-          description: `Text color as #RRGGBB (default ${DEFAULT_WATERMARK.color})`,
-        },
-        size: {
-          type: 'number',
-          description: `Font size as a fraction of the page width, 0.02–0.5 (default ${DEFAULT_WATERMARK.sizeRatio})`,
-        },
-      },
-      required: ['text'],
+  ),
+  toolDef(
+    'get_outline',
+    'Read the document outline (bookmarks) tree, including entry titles. Returns empty if the document has no outline.',
+  ),
+  toolDef(
+    'set_watermark',
+    'Add or replace a text watermark drawn diagonally across every page (takes effect on save); pass text "" to remove the watermark added this session. It is stamped above the page content and cannot remove a watermark that is part of the original document.',
+    {
+      text: S('Watermark text; "" removes it'),
+      angle: N(`Counterclockwise angle in degrees (default ${DEFAULT_WATERMARK.angle})`, true),
+      opacity: N(`Opacity 0–1 (default ${DEFAULT_WATERMARK.opacity})`, true),
+      color: S(`Text color as #RRGGBB (default ${DEFAULT_WATERMARK.color})`, true),
+      size: N(
+        `Font size as a fraction of the page width, 0.02–0.5 (default ${DEFAULT_WATERMARK.sizeRatio})`,
+        true,
+      ),
     },
-  },
-  {
-    name: 'set_header_footer',
-    description:
-      'Set the header and footer stamped on every page (takes effect on save): six text slots (header/footer × left/center/right) plus an automatic page number in the footer center. Text may contain {page} and {total} placeholders. The call replaces the header/footer set earlier this session — omitted slots become empty — and a call with every slot empty and page_number false removes it.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        header_left: { type: 'string' },
-        header_center: { type: 'string' },
-        header_right: { type: 'string' },
-        footer_left: { type: 'string' },
-        footer_center: { type: 'string' },
-        footer_right: { type: 'string' },
-        page_number: {
-          type: 'boolean',
-          description:
-            'Print the page number in the footer center (overrides footer_center); default false',
-        },
-        start_at: {
-          type: 'integer',
-          description: `Number of the first page when page_number is on (default ${DEFAULT_HEADER_FOOTER.startAt})`,
-        },
-        font_size: {
-          type: 'number',
-          description: `Font size in points (default ${DEFAULT_HEADER_FOOTER.fontSize})`,
-        },
-        color: {
-          type: 'string',
-          description: `Text color as #RRGGBB (default ${DEFAULT_HEADER_FOOTER.color})`,
-        },
-      },
+  ),
+  toolDef(
+    'set_header_footer',
+    'Set the header and footer stamped on every page (takes effect on save): six text slots (header/footer × left/center/right) plus an automatic page number in the footer center. Text may contain {page} and {total} placeholders. The call replaces the header/footer set earlier this session — omitted slots become empty — and a call with every slot empty and page_number false removes it.',
+    {
+      header_left: param.raw({ type: 'string' }, { optional: true }),
+      header_center: param.raw({ type: 'string' }, { optional: true }),
+      header_right: param.raw({ type: 'string' }, { optional: true }),
+      footer_left: param.raw({ type: 'string' }, { optional: true }),
+      footer_center: param.raw({ type: 'string' }, { optional: true }),
+      footer_right: param.raw({ type: 'string' }, { optional: true }),
+      page_number: B(
+        'Print the page number in the footer center (overrides footer_center); default false',
+        true,
+      ),
+      start_at: I(
+        `Number of the first page when page_number is on (default ${DEFAULT_HEADER_FOOTER.startAt})`,
+        true,
+      ),
+      font_size: N(`Font size in points (default ${DEFAULT_HEADER_FOOTER.fontSize})`, true),
+      color: S(`Text color as #RRGGBB (default ${DEFAULT_HEADER_FOOTER.color})`, true),
     },
-  },
-  {
-    name: 'create_document',
-    description:
-      'Create a NEW standalone file in the default save folder and open it in a new tab; the current PDF is not modified. Use when the user asks to put content (a summary, an extraction, an analysis result) into a new/separate document. ' +
-      "type 'pdf' (default) and 'docx' take simple HTML in content (<h1>-<h6>, <p>, <ul>/<ol>/<li>, <table>, <pre>, <blockquote>; inline <strong>/<em>/<u>/<s>); type 'md' takes Markdown source; type 'html' takes a complete standalone HTML page (opens in the HTML editor). Images are not supported in the new file's content.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        type: {
-          type: 'string',
-          enum: ['pdf', 'docx', 'md', 'html'],
-          description: "target file type (default 'pdf')",
-        },
-        title: { type: 'string', description: 'document title, used as the file name' },
-        content: {
-          type: 'string',
-          description: 'full document content: simple HTML for pdf/docx, Markdown for md',
-        },
-      },
-      required: ['title', 'content'],
+  ),
+  toolDef(
+    'create_document',
+    "Create a NEW standalone file in the default save folder and open it in a new tab; the current PDF is not modified. Use when the user asks to put content (a summary, an extraction, an analysis result) into a new/separate document. type 'pdf' (default) and 'docx' take simple HTML in content (<h1>-<h6>, <p>, <ul>/<ol>/<li>, <table>, <pre>, <blockquote>; inline <strong>/<em>/<u>/<s>); type 'md' takes Markdown source; type 'html' takes a complete standalone HTML page (opens in the HTML editor). Images are not supported in the new file's content.",
+    {
+      type: E(['pdf', 'docx', 'md', 'html'], "target file type (default 'pdf')", true),
+      title: S('document title, used as the file name'),
+      content: S('full document content: simple HTML for pdf/docx, Markdown for md'),
     },
-  },
-  {
-    name: 'start_ai_page_reading',
-    description:
-      'Open the AI page-reading window for this PDF: the AI reads pages from their page images (scanned pages, pages whose text cannot be extracted properly, pages with tables or formulas) and the reading is kept for Markdown/EPUB conversion, read_pages and search. ' +
-      'The window preselects scanned and unreadable pages; the user adjusts the pages and confirms the number of calls and the provider before anything is sent. ' +
-      'The tool only opens the window and returns at once; the reading runs as a separate job while the conversation goes on. It has not read anything when it returns: never claim pages were read.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        pages: {
-          type: 'array',
-          items: { type: 'integer' },
-          description:
-            'original 1-based page numbers the user asked for; omit to preselect scanned and unreadable pages',
-        },
-      },
+  ),
+  toolDef(
+    'start_ai_page_reading',
+    'Open the AI page-reading window for this PDF: the AI reads pages from their page images (scanned pages, pages whose text cannot be extracted properly, pages with tables or formulas) and the reading is kept for Markdown/EPUB conversion, read_pages and search. The window preselects scanned and unreadable pages; the user adjusts the pages and confirms the number of calls and the provider before anything is sent. The tool only opens the window and returns at once; the reading runs as a separate job while the conversation goes on. It has not read anything when it returns: never claim pages were read.',
+    {
+      pages: param.array(param.raw({ type: 'integer' }), {
+        description:
+          'original 1-based page numbers the user asked for; omit to preselect scanned and unreadable pages',
+        optional: true,
+      }),
     },
-  },
-  {
-    name: 'start_document_translation',
-    description:
-      'Open the document-translation window for this PDF: the AI translates the text of the whole document (or the pages named) into another language and writes a translated PDF, Markdown or EPUB file. ' +
-      'The window opens with the requested language preselected; the user picks the pages and output formats and confirms the number of calls and the provider before anything is sent. ' +
-      'The tool only opens the window and returns at once; the translation runs as a separate job while the conversation goes on. Nothing has been translated when it returns: never claim the document was translated, and do not translate the document yourself in the chat.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        language: {
+  ),
+  toolDef(
+    'start_document_translation',
+    'Open the document-translation window for this PDF: the AI translates the text of the whole document (or the pages named) into another language and writes a translated PDF, Markdown or EPUB file. The window opens with the requested language preselected; the user picks the pages and output formats and confirms the number of calls and the provider before anything is sent. The tool only opens the window and returns at once; the translation runs as a separate job while the conversation goes on. Nothing has been translated when it returns: never claim the document was translated, and do not translate the document yourself in the chat.',
+    {
+      language: param.raw(
+        {
           type: 'string',
           enum: [...TRANSLATION_LANGUAGES],
           description:
             'target language code the user asked for (en, ko, ja, zh = Simplified Chinese, zh-TW = Traditional Chinese, …); omit when they did not name one',
         },
-        pages: {
-          type: 'array',
-          items: { type: 'integer' },
-          description:
-            'original 1-based page numbers the user asked for; omit for the whole document',
-        },
-      },
+        { optional: true },
+      ),
+      pages: param.array(param.raw({ type: 'integer' }), {
+        description:
+          'original 1-based page numbers the user asked for; omit for the whole document',
+        optional: true,
+      }),
     },
-  },
+  ),
 ]
 
 const READONLY_OUTPUT =
@@ -1549,23 +1151,10 @@ async function searchText(deps: PdfAiDeps, input: Record<string, unknown>): Prom
   }
 }
 
-/** The display name of a page in the model-facing text: its title, else its host. */
-function hostForLabel(rawUrl: string): string {
-  try {
-    return new URL(rawUrl).host
-  } catch {
-    return rawUrl
-  }
-}
-
-/**
- * Read one web page through the shared ai:read-url handler (read-url.ts): HTML is
- * converted to readable text there, pages are cut at 50,000 characters and offset
- * continues a long page. The model-facing text matches the other editors.
- */
+/** Read one web page through the shared ai:read-url handler. */
 async function readUrl(input: Record<string, unknown>): Promise<ToolExecution> {
   const url = String(input.url ?? '').trim()
-  const requestedHost = hostForLabel(url)
+  const requestedHost = hostOfUrl(url)
   if (!url) return err('url must not be empty', t('aiToolReadUrlFail', { host: requestedHost }))
   const rawOffset = input.offset
   const offset =
@@ -1575,14 +1164,13 @@ async function readUrl(input: Record<string, unknown>): Promise<ToolExecution> {
   const result = await window.pdfApi.readUrl(url, offset)
   if (!result.ok) return err(result.error, t('aiToolReadUrlFail', { host: requestedHost }))
   const end = result.offset + result.text.length
-  const name =
-    result.title !== undefined && result.title !== '' ? result.title : hostForLabel(result.url)
+  const name = result.title || hostOfUrl(result.url)
   return {
     output:
       `${name} — characters ${result.offset}..${end} of ${result.totalChars}` +
       (result.truncated ? ' (continue with offset)' : ' (end)') +
       `\n${result.url}\n\n${result.text}`,
-    summary: t('aiToolReadUrl', { host: hostForLabel(result.url), n: result.text.length }),
+    summary: t('aiToolReadUrl', { host: hostOfUrl(result.url), n: result.text.length }),
   }
 }
 
@@ -2103,6 +1691,40 @@ async function insertBlankPageTool(
   }
 }
 
+async function runFileOp<T extends FileOpResult | NewFileResult | SplitPdfOutcome>(
+  deps: PdfAiDeps,
+  opts: {
+    summary: string
+    detail?: string
+    signal?: AbortSignal
+    stillValid?: () => boolean
+    cancelWhat?: string
+    run: () => Promise<T>
+    onOk: (res: Exclude<T, FileOpCanceled | { ok: false; error: string }>) => string
+  },
+): Promise<ToolExecution> {
+  if (deps.readOnly()) return err(READONLY_OUTPUT, opts.summary)
+  const denied = await fileOpGate(
+    deps,
+    { summary: opts.summary, ...(opts.detail ? { detail: opts.detail } : {}) },
+    opts.signal,
+  )
+  if (denied) return { output: denied, summary: opts.summary }
+  if (opts.stillValid && !opts.stillValid()) {
+    return { output: LAYOUT_CHANGED_OUTPUT, summary: opts.summary }
+  }
+  const r = await opts.run()
+  if (!r.ok) return err(r.error, opts.summary)
+  if ('canceled' in r) {
+    return { output: canceledOutput(r, opts.cancelWhat ?? 'operation'), summary: opts.summary }
+  }
+  return {
+    output: opts.onOk(r as Exclude<T, FileOpCanceled | { ok: false; error: string }>),
+    mutated: true,
+    summary: opts.summary,
+  }
+}
+
 async function setPageSizeTool(
   deps: PdfAiDeps,
   input: Record<string, unknown>,
@@ -2133,18 +1755,12 @@ async function setPageSizeTool(
     size = { w, h }
     label = `${Math.round(w)} × ${Math.round(h)} pt`
   }
-  const summary = t('aiToolSetPageSize', { size: label })
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const denied = await fileOpGate(deps, { summary }, signal)
-  if (denied) return { output: denied, summary }
-  const r = await deps.setPageSize(size.w, size.h)
-  if (!r.ok) return err(r.error, summary)
-  if ('canceled' in r) return { output: canceledOutput(r, 'operation'), summary }
-  return {
-    output: `Resized all pages to ${label}.${reloadedNote(r.pageCount)}`,
-    mutated: true,
-    summary,
-  }
+  return runFileOp(deps, {
+    summary: t('aiToolSetPageSize', { size: label }),
+    ...(signal ? { signal } : {}),
+    run: () => deps.setPageSize(size.w, size.h),
+    onOk: (r) => `Resized all pages to ${label}.${reloadedNote(r.pageCount)}`,
+  })
 }
 
 async function cropPagesTool(
@@ -2153,10 +1769,9 @@ async function cropPagesTool(
   signal?: AbortSignal,
 ): Promise<ToolExecution> {
   const fallback = t('aiToolCropPages', { pages: '?', w: '?', h: '?' })
-  const edges = ['left', 'top', 'right', 'bottom'].map((k) => {
-    const v = input[k] === undefined ? `${k} is required` : numberParam(input, k, 0, 1)
-    return v
-  })
+  const edges = ['left', 'top', 'right', 'bottom'].map((k) =>
+    input[k] === undefined ? `${k} is required` : numberParam(input, k, 0, 1),
+  )
   const bad = edges.find((v): v is string => typeof v === 'string')
   if (bad) return err(bad, fallback)
   const [l, tp, rt, b] = edges as [number, number, number, number]
@@ -2168,20 +1783,14 @@ async function cropPagesTool(
   const range = resolveVisibleRange(deps, input.pages)
   if ('bad' in range) return err(range.bad, fallback)
   const pct = (v: number) => Math.round(v * 100)
-  const summary = t('aiToolCropPages', { pages: range.label, w: pct(rt - l), h: pct(b - tp) })
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const denied = await fileOpGate(deps, { summary }, signal)
-  if (denied) return { output: denied, summary }
-  if (!rangeStillValid(deps, input.pages, range.map))
-    return { output: LAYOUT_CHANGED_OUTPUT, summary }
-  const r = await deps.cropPages(range.vis, { l, t: tp, r: rt, b })
-  if (!r.ok) return err(r.error, summary)
-  if ('canceled' in r) return { output: canceledOutput(r, 'operation'), summary }
-  return {
-    output: `Cropped pages ${range.label} to the area left ${pct(l)}%, top ${pct(tp)}%, right ${pct(rt)}%, bottom ${pct(b)}% of the page.${reloadedNote(r.pageCount)}`,
-    mutated: true,
-    summary,
-  }
+  return runFileOp(deps, {
+    summary: t('aiToolCropPages', { pages: range.label, w: pct(rt - l), h: pct(b - tp) }),
+    ...(signal ? { signal } : {}),
+    stillValid: () => rangeStillValid(deps, input.pages, range.map),
+    run: () => deps.cropPages(range.vis, { l, t: tp, r: rt, b }),
+    onOk: (r) =>
+      `Cropped pages ${range.label} to the area left ${pct(l)}%, top ${pct(tp)}%, right ${pct(rt)}%, bottom ${pct(b)}% of the page.${reloadedNote(r.pageCount)}`,
+  })
 }
 
 async function extractPagesTool(
@@ -2191,20 +1800,15 @@ async function extractPagesTool(
 ): Promise<ToolExecution> {
   const range = resolveVisibleRange(deps, input.pages)
   if ('bad' in range) return err(range.bad, t('aiToolExtractPages', { pages: '?' }))
-  const summary = t('aiToolExtractPages', { pages: range.label })
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const denied = await fileOpGate(deps, { summary, detail: t('aiFileOpNewFile') }, signal)
-  if (denied) return { output: denied, summary }
-  if (!rangeStillValid(deps, input.pages, range.map))
-    return { output: LAYOUT_CHANGED_OUTPUT, summary }
-  const r = await deps.extractPages(range.vis)
-  if (!r.ok) return err(r.error, summary)
-  if ('canceled' in r) return { output: canceledOutput(r, 'operation'), summary }
-  return {
-    output: `Extracted pages ${range.label} into a new PDF ${fmtPath(r)}. The current document was saved and keeps all its pages.`,
-    mutated: true,
-    summary,
-  }
+  return runFileOp(deps, {
+    summary: t('aiToolExtractPages', { pages: range.label }),
+    detail: t('aiFileOpNewFile'),
+    ...(signal ? { signal } : {}),
+    stillValid: () => rangeStillValid(deps, input.pages, range.map),
+    run: () => deps.extractPages(range.vis),
+    onOk: (r) =>
+      `Extracted pages ${range.label} into a new PDF ${fmtPath(r)}. The current document was saved and keeps all its pages.`,
+  })
 }
 
 async function splitPdfTool(
@@ -2221,18 +1825,16 @@ async function splitPdfTool(
       summary,
     )
   }
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const denied = await fileOpGate(deps, { summary, detail: t('aiFileOpPickFolder') }, signal)
-  if (denied) return { output: denied, summary }
-  if (deps.pageOrder().length !== total) return { output: LAYOUT_CHANGED_OUTPUT, summary }
-  const r = await deps.splitPdf(n)
-  if (!r.ok) return err(r.error, summary)
-  if ('canceled' in r) return { output: canceledOutput(r, 'folder picker'), summary }
-  return {
-    output: `Wrote ${r.count} PDF files of up to ${n} pages each into ${r.savedDir}. The current document was saved and keeps all its pages.`,
-    mutated: true,
+  return runFileOp(deps, {
     summary,
-  }
+    detail: t('aiFileOpPickFolder'),
+    ...(signal ? { signal } : {}),
+    stillValid: () => deps.pageOrder().length === total,
+    cancelWhat: 'folder picker',
+    run: () => deps.splitPdf(n),
+    onOk: (r) =>
+      `Wrote ${r.count} PDF files of up to ${n} pages each into ${r.savedDir}. The current document was saved and keeps all its pages.`,
+  })
 }
 
 async function splitPagesTool(
@@ -2243,17 +1845,14 @@ async function splitPagesTool(
   const n = Number(input.per_page)
   const summary = t('aiToolSplitPages', { n: Number.isFinite(n) ? n : '?' })
   if (n !== 2 && n !== 4 && n !== 9) return err('per_page must be 2, 4, or 9', summary)
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const denied = await fileOpGate(deps, { summary, detail: t('aiFileOpNewFile') }, signal)
-  if (denied) return { output: denied, summary }
-  const r = await deps.splitPages(n)
-  if (!r.ok) return err(r.error, summary)
-  if ('canceled' in r) return { output: canceledOutput(r, 'operation'), summary }
-  return {
-    output: `Split every page into ${n} pages; the new PDF is ${fmtPath(r)}. The current document was saved and is unchanged.`,
-    mutated: true,
+  return runFileOp(deps, {
     summary,
-  }
+    detail: t('aiFileOpNewFile'),
+    ...(signal ? { signal } : {}),
+    run: () => deps.splitPages(n),
+    onOk: (r) =>
+      `Split every page into ${n} pages; the new PDF is ${fmtPath(r)}. The current document was saved and is unchanged.`,
+  })
 }
 
 async function mergePagesTool(
@@ -2269,17 +1868,14 @@ async function mergePagesTool(
   if (direction !== 'horizontal' && direction !== 'vertical') {
     return err('direction must be horizontal or vertical', summary)
   }
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const denied = await fileOpGate(deps, { summary, detail: t('aiFileOpNewFile') }, signal)
-  if (denied) return { output: denied, summary }
-  const r = await deps.mergePages(n, direction, input.separator === true)
-  if (!r.ok) return err(r.error, summary)
-  if ('canceled' in r) return { output: canceledOutput(r, 'operation'), summary }
-  return {
-    output: `Placed ${n} pages per sheet (${direction} order); the new PDF is ${fmtPath(r)}. The current document was saved and is unchanged.`,
-    mutated: true,
+  return runFileOp(deps, {
     summary,
-  }
+    detail: t('aiFileOpNewFile'),
+    ...(signal ? { signal } : {}),
+    run: () => deps.mergePages(n, direction, input.separator === true),
+    onOk: (r) =>
+      `Placed ${n} pages per sheet (${direction} order); the new PDF is ${fmtPath(r)}. The current document was saved and is unchanged.`,
+  })
 }
 
 async function replacePagesTool(
@@ -2289,20 +1885,16 @@ async function replacePagesTool(
 ): Promise<ToolExecution> {
   const range = resolveVisibleRange(deps, input.pages)
   if ('bad' in range) return err(range.bad, t('aiToolReplacePages', { pages: '?' }))
-  const summary = t('aiToolReplacePages', { pages: range.label })
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const denied = await fileOpGate(deps, { summary, detail: t('aiFileOpPickFile') }, signal)
-  if (denied) return { output: denied, summary }
-  if (!rangeStillValid(deps, input.pages, range.map))
-    return { output: LAYOUT_CHANGED_OUTPUT, summary }
-  const r = await deps.replacePages(range.vis)
-  if (!r.ok) return err(r.error, summary)
-  if ('canceled' in r) return { output: canceledOutput(r, 'file picker'), summary }
-  return {
-    output: `Replaced pages ${range.label} with the pages of the chosen PDF.${reloadedNote(r.pageCount)}`,
-    mutated: true,
-    summary,
-  }
+  return runFileOp(deps, {
+    summary: t('aiToolReplacePages', { pages: range.label }),
+    detail: t('aiFileOpPickFile'),
+    ...(signal ? { signal } : {}),
+    stillValid: () => rangeStillValid(deps, input.pages, range.map),
+    cancelWhat: 'file picker',
+    run: () => deps.replacePages(range.vis),
+    onOk: (r) =>
+      `Replaced pages ${range.label} with the pages of the chosen PDF.${reloadedNote(r.pageCount)}`,
+  })
 }
 
 function setHeaderFooterTool(deps: PdfAiDeps, input: Record<string, unknown>): ToolExecution {
@@ -3092,11 +2684,10 @@ async function imageSearchTool(
       summary,
     )
   }
-  const lines = r.images.map(
-    (im, i) =>
-      `${i + 1}. ${im.title || '(untitled)'} [${im.width ?? '?'}x${im.height ?? '?'}]\n   ${im.imageUrl}`,
-  )
-  return { output: lines.join('\n') || '(no images found)', summary }
+  return {
+    output: r.images.length > 0 ? formatImageSearchResult(r) : '(no images found)',
+    summary,
+  }
 }
 
 async function generateImageTool(
@@ -3210,57 +2801,80 @@ async function insertImageTool(
   }
 }
 
+const ABORTED_OUTPUT = 'stopped by the user; nothing was changed'
+
+async function withEditableImage(
+  deps: PdfAiDeps,
+  input: Record<string, unknown>,
+  summary: string,
+  signal: AbortSignal | undefined,
+  run: (ctx: {
+    origIdx: number
+    geom: PageGeom
+    ref: PageImageRef
+  }) => ToolExecution | Promise<ToolExecution>,
+  validate?: () => string | null,
+): Promise<ToolExecution> {
+  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
+  const r = resolvePage(deps, input.page)
+  if ('bad' in r) return err(r.bad, summary)
+  const geom = deps.pageGeom(r.origIdx)
+  if (!geom) return err('Document not ready', summary)
+  const invalid = validate?.()
+  if (invalid) return err(invalid, summary)
+  const ref = await resolveImageRef(deps, r.origIdx, geom, input.image_number)
+  if (signal?.aborted) return err(ABORTED_OUTPUT, summary)
+  if (typeof ref === 'string') return err(ref, summary)
+  return run({ origIdx: r.origIdx, geom, ref })
+}
+
 async function transformImageTool(
   deps: PdfAiDeps,
   input: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<ToolExecution> {
   const summary = t('aiToolMoveImage', { page: Number(input.page) })
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const r = resolvePage(deps, input.page)
-  if ('bad' in r) return err(r.bad, summary)
-  const geom = deps.pageGeom(r.origIdx)
-  if (!geom) return err('Document not ready', summary)
-  const size = geomDispSize(geom)
-  const ref = await resolveImageRef(deps, r.origIdx, geom, input.image_number)
-  if (signal?.aborted) return err('stopped by the user; nothing was changed', summary)
-  if (typeof ref === 'string') return err(ref, summary)
-  const cur = dispBox(geom, ref.rect)
+  return withEditableImage(deps, input, summary, signal, ({ origIdx, geom, ref }) => {
+    const size = geomDispSize(geom)
+    const cur = dispBox(geom, ref.rect)
+    let w = input.width === undefined ? undefined : Number(input.width)
+    let h = input.height === undefined ? undefined : Number(input.height)
+    if ((w !== undefined && !(w > 0)) || (h !== undefined && !(h > 0)))
+      return err('width/height must be positive numbers', summary)
+    if (w === undefined && h === undefined) {
+      w = cur.width
+      h = cur.height
+    } else {
+      w ??= (h! * cur.width) / cur.height
+      h ??= (w * cur.height) / cur.width
+    }
+    const fitK = Math.min(1, size.width / w, size.height / h)
+    w *= fitK
+    h *= fitK
 
-  let w = input.width === undefined ? undefined : Number(input.width)
-  let h = input.height === undefined ? undefined : Number(input.height)
-  if ((w !== undefined && !(w > 0)) || (h !== undefined && !(h > 0)))
-    return err('width/height must be positive numbers', summary)
-  if (w === undefined && h === undefined) {
-    w = cur.width
-    h = cur.height
-  } else {
-    // one side given → keep the aspect ratio
-    w ??= (h! * cur.width) / cur.height
-    h ??= (w * cur.height) / cur.width
-  }
-  const fitK = Math.min(1, size.width / w, size.height / h)
-  w *= fitK
-  h *= fitK
+    let tx = input.x === undefined ? cur.left : Number(input.x)
+    let ty = input.y === undefined ? cur.top : Number(input.y)
+    if (!Number.isFinite(tx) || !Number.isFinite(ty))
+      return err('x and y must be numbers (points from the page top-left as displayed)', summary)
+    tx = Math.min(Math.max(tx, 0), size.width - w)
+    ty = Math.min(Math.max(ty, 0), size.height - h)
 
-  let tx = input.x === undefined ? cur.left : Number(input.x)
-  let ty = input.y === undefined ? cur.top : Number(input.y)
-  if (!Number.isFinite(tx) || !Number.isFinite(ty))
-    return err('x and y must be numbers (points from the page top-left as displayed)', summary)
-  tx = Math.min(Math.max(tx, 0), size.width - w)
-  ty = Math.min(Math.max(ty, 0), size.height - h)
-
-  const layer: ImageLayer | undefined =
-    input.layer === undefined ? undefined : input.layer === 'above_text' ? 'aboveText' : 'belowText'
-  deps.transformImage(ref, dispToPdfRect(geom, tx, ty, w, h), layer)
-  deps.gotoPage(r.origIdx + 1)
-  return {
-    output: `Adjusted image ${Number(input.image_number)} on page ${r.origIdx + 1}: now ${fmt(w)} × ${fmt(h)} pt at x=${fmt(tx)}, y=${fmt(ty)}${
-      layer ? `, moved ${layer === 'aboveText' ? 'above' : 'below'} the text` : ''
-    } (unsaved; the user saves with ⌘S).`,
-    mutated: true,
-    summary,
-  }
+    const layer: ImageLayer | undefined =
+      input.layer === undefined
+        ? undefined
+        : input.layer === 'above_text'
+          ? 'aboveText'
+          : 'belowText'
+    deps.transformImage(ref, dispToPdfRect(geom, tx, ty, w, h), layer)
+    deps.gotoPage(origIdx + 1)
+    return {
+      output: `Adjusted image ${Number(input.image_number)} on page ${origIdx + 1}: now ${fmt(w)} × ${fmt(h)} pt at x=${fmt(tx)}, y=${fmt(ty)}${
+        layer ? `, moved ${layer === 'aboveText' ? 'above' : 'below'} the text` : ''
+      } (unsaved; the user saves with ⌘S).`,
+      mutated: true,
+      summary,
+    }
+  })
 }
 
 async function rotateImageTool(
@@ -3269,37 +2883,31 @@ async function rotateImageTool(
   signal?: AbortSignal,
 ): Promise<ToolExecution> {
   const summary = t('aiToolRotateImage', { page: Number(input.page) })
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const r = resolvePage(deps, input.page)
-  if ('bad' in r) return err(r.bad, summary)
-  const geom = deps.pageGeom(r.origIdx)
-  if (!geom) return err('Document not ready', summary)
-  const ref = await resolveImageRef(deps, r.origIdx, geom, input.image_number)
-  if (signal?.aborted) return err('stopped by the user; nothing was changed', summary)
-  if (typeof ref === 'string') return err(ref, summary)
-  const dir = input.direction === undefined ? 'cw' : String(input.direction)
-  if (dir !== 'cw' && dir !== 'ccw' && dir !== '180')
-    return err("direction must be 'cw', 'ccw' or '180'", summary)
-  const turns = dir === 'cw' ? 1 : dir === 'ccw' ? 3 : 2
-  const [x1, y1, x2, y2] = ref.rect
-  const rect: [number, number, number, number] =
-    turns % 2 === 1
-      ? [
-          (x1 + x2) / 2 - (y2 - y1) / 2,
-          (y1 + y2) / 2 - (x2 - x1) / 2,
-          (x1 + x2) / 2 + (y2 - y1) / 2,
-          (y1 + y2) / 2 + (x2 - x1) / 2,
-        ]
-      : [x1, y1, x2, y2]
-  deps.transformImage(ref, rect, undefined, turns)
-  deps.gotoPage(r.origIdx + 1)
-  return {
-    output: `Rotated image ${Number(input.image_number)} on page ${r.origIdx + 1} ${
-      dir === '180' ? '180°' : dir === 'cw' ? '90° clockwise' : '90° counter-clockwise'
-    } about its center (unsaved; the user saves with ⌘S).`,
-    mutated: true,
-    summary,
-  }
+  return withEditableImage(deps, input, summary, signal, ({ origIdx, ref }) => {
+    const dir = input.direction === undefined ? 'cw' : String(input.direction)
+    if (dir !== 'cw' && dir !== 'ccw' && dir !== '180')
+      return err("direction must be 'cw', 'ccw' or '180'", summary)
+    const turns = dir === 'cw' ? 1 : dir === 'ccw' ? 3 : 2
+    const [x1, y1, x2, y2] = ref.rect
+    const rect: [number, number, number, number] =
+      turns % 2 === 1
+        ? [
+            (x1 + x2) / 2 - (y2 - y1) / 2,
+            (y1 + y2) / 2 - (x2 - x1) / 2,
+            (x1 + x2) / 2 + (y2 - y1) / 2,
+            (y1 + y2) / 2 + (x2 - x1) / 2,
+          ]
+        : [x1, y1, x2, y2]
+    deps.transformImage(ref, rect, undefined, turns)
+    deps.gotoPage(origIdx + 1)
+    return {
+      output: `Rotated image ${Number(input.image_number)} on page ${origIdx + 1} ${
+        dir === '180' ? '180°' : dir === 'cw' ? '90° clockwise' : '90° counter-clockwise'
+      } about its center (unsaved; the user saves with ⌘S).`,
+      mutated: true,
+      summary,
+    }
+  })
 }
 
 async function replaceImageTool(
@@ -3308,29 +2916,24 @@ async function replaceImageTool(
   signal?: AbortSignal,
 ): Promise<ToolExecution> {
   const summary = t('aiToolReplaceImage', { page: Number(input.page) })
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const r = resolvePage(deps, input.page)
-  if ('bad' in r) return err(r.bad, summary)
-  const geom = deps.pageGeom(r.origIdx)
-  if (!geom) return err('Document not ready', summary)
-  const ref = await resolveImageRef(deps, r.origIdx, geom, input.image_number)
-  if (typeof ref === 'string') return err(ref, summary)
-  const url = String(input.url ?? '')
-  if (!/^https?:\/\//.test(url)) return err('url must be a direct http(s) image link', summary)
-  const fetched = await deps.fetchImage(url)
-  if (signal?.aborted) return err('stopped by the user; nothing was changed', summary)
-  if (!fetched)
-    return err(
-      'The image could not be downloaded or decoded (the link may be inaccessible or not a raster image); pick another result or generate a new one.',
+  return withEditableImage(deps, input, summary, signal, async ({ origIdx, ref }) => {
+    const url = String(input.url ?? '')
+    if (!/^https?:\/\//.test(url)) return err('url must be a direct http(s) image link', summary)
+    const fetched = await deps.fetchImage(url)
+    if (signal?.aborted) return err(ABORTED_OUTPUT, summary)
+    if (!fetched)
+      return err(
+        'The image could not be downloaded or decoded (the link may be inaccessible or not a raster image); pick another result or generate a new one.',
+        summary,
+      )
+    deps.replaceImage(ref, fetched.png)
+    deps.gotoPage(origIdx + 1)
+    return {
+      output: `Replaced the pixels of image ${Number(input.image_number)} on page ${origIdx + 1} in place; footprint and z-order kept (unsaved; the user saves with ⌘S).`,
+      mutated: true,
       summary,
-    )
-  deps.replaceImage(ref, fetched.png)
-  deps.gotoPage(r.origIdx + 1)
-  return {
-    output: `Replaced the pixels of image ${Number(input.image_number)} on page ${r.origIdx + 1} in place; footprint and z-order kept (unsaved; the user saves with ⌘S).`,
-    mutated: true,
-    summary,
-  }
+    }
+  })
 }
 
 const BAKE_FAILED =
@@ -3440,39 +3043,40 @@ async function bakeImageTool(
   signal?: AbortSignal,
 ): Promise<ToolExecution> {
   const summary = t(BAKE_SUMMARY_KEYS[name], { page: Number(input.page) })
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const r = resolvePage(deps, input.page)
-  if ('bad' in r) return err(r.bad, summary)
-  const geom = deps.pageGeom(r.origIdx)
-  if (!geom) return err('Document not ready', summary)
   const parsed = parseBakeOp(name, input)
-  if (typeof parsed === 'string') return err(parsed, summary)
-  const ref = await resolveImageRef(deps, r.origIdx, geom, input.image_number)
-  if (signal?.aborted) return err('stopped by the user; nothing was changed', summary)
-  if (typeof ref === 'string') return err(ref, summary)
-  // the bake runs on unrotated object-space pixels; the model speaks display space
-  const quarterTurned = geom.rot % 180 !== 0
-  const op: ImageBakeOp =
-    parsed.op.kind === 'crop'
-      ? { kind: 'crop', crop: displayCropToObject(geom, ref.rect, parsed.op.crop) }
-      : parsed.op.kind === 'flip' && quarterTurned
-        ? { kind: 'flip', axis: parsed.op.axis === 'h' ? 'v' : 'h' }
-        : parsed.op
-  const ok = await deps.bakeImage(ref, op, signal)
-  if (signal?.aborted) return err('stopped by the user; nothing was changed', summary)
-  if (!ok) return err(BAKE_FAILED, summary)
-  deps.gotoPage(r.origIdx + 1)
-  const where = `image ${Number(input.image_number)} on page ${r.origIdx + 1}`
-  let detail = 'footprint and z-order kept'
-  if (op.kind === 'crop') {
-    const kept = dispBox(geom, cropRect(ref.rect, op.crop))
-    detail = `now ${fmt(kept.width)} × ${fmt(kept.height)} pt at x=${fmt(kept.left)}, y=${fmt(kept.top)}; z-order kept`
-  }
-  return {
-    output: `${parsed.what} ${where} in place; ${detail} (unsaved; the user can undo with ⌘Z and saves with ⌘S).`,
-    mutated: true,
+  return withEditableImage(
+    deps,
+    input,
     summary,
-  }
+    signal,
+    async ({ origIdx, geom, ref }) => {
+      if (typeof parsed === 'string') return err(parsed, summary)
+      // the bake runs on unrotated object-space pixels; the model speaks display space
+      const quarterTurned = geom.rot % 180 !== 0
+      const op: ImageBakeOp =
+        parsed.op.kind === 'crop'
+          ? { kind: 'crop', crop: displayCropToObject(geom, ref.rect, parsed.op.crop) }
+          : parsed.op.kind === 'flip' && quarterTurned
+            ? { kind: 'flip', axis: parsed.op.axis === 'h' ? 'v' : 'h' }
+            : parsed.op
+      const ok = await deps.bakeImage(ref, op, signal)
+      if (signal?.aborted) return err(ABORTED_OUTPUT, summary)
+      if (!ok) return err(BAKE_FAILED, summary)
+      deps.gotoPage(origIdx + 1)
+      const where = `image ${Number(input.image_number)} on page ${origIdx + 1}`
+      let detail = 'footprint and z-order kept'
+      if (op.kind === 'crop') {
+        const kept = dispBox(geom, cropRect(ref.rect, op.crop))
+        detail = `now ${fmt(kept.width)} × ${fmt(kept.height)} pt at x=${fmt(kept.left)}, y=${fmt(kept.top)}; z-order kept`
+      }
+      return {
+        output: `${parsed.what} ${where} in place; ${detail} (unsaved; the user can undo with ⌘Z and saves with ⌘S).`,
+        mutated: true,
+        summary,
+      }
+    },
+    () => (typeof parsed === 'string' ? parsed : null),
+  )
 }
 
 async function deleteImageTool(
@@ -3481,21 +3085,15 @@ async function deleteImageTool(
   signal?: AbortSignal,
 ): Promise<ToolExecution> {
   const summary = t('aiToolDeleteImage', { page: Number(input.page) })
-  if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const r = resolvePage(deps, input.page)
-  if ('bad' in r) return err(r.bad, summary)
-  const geom = deps.pageGeom(r.origIdx)
-  if (!geom) return err('Document not ready', summary)
-  const ref = await resolveImageRef(deps, r.origIdx, geom, input.image_number)
-  if (signal?.aborted) return err('stopped by the user; nothing was changed', summary)
-  if (typeof ref === 'string') return err(ref, summary)
-  deps.deleteImage(ref)
-  deps.gotoPage(r.origIdx + 1)
-  return {
-    output: `Deleted image ${Number(input.image_number)} on page ${r.origIdx + 1} (unsaved; the user can undo with ⌘Z and saves with ⌘S).`,
-    mutated: true,
-    summary,
-  }
+  return withEditableImage(deps, input, summary, signal, ({ origIdx, ref }) => {
+    deps.deleteImage(ref)
+    deps.gotoPage(origIdx + 1)
+    return {
+      output: `Deleted image ${Number(input.image_number)} on page ${origIdx + 1} (unsaved; the user can undo with ⌘Z and saves with ⌘S).`,
+      mutated: true,
+      summary,
+    }
+  })
 }
 
 /** Whole-document form field inventory (radios aggregate exportValue lists by field name) */
@@ -3842,149 +3440,113 @@ function singleOpSummary(op: Op, before: number[]): string {
   }
 }
 
+type ToolHandler = (
+  deps: PdfAiDeps,
+  input: Record<string, unknown>,
+  signal?: AbortSignal,
+) => ToolExecution | Promise<ToolExecution>
+
+const PDF_TOOL_HANDLERS: Record<string, ToolHandler> = {
+  read_pages: readPages,
+  search_text: searchText,
+  read_url: (_deps, input) => readUrl(input),
+  goto_page: (deps, input) => {
+    const summary = t('aiToolGoto', { page: Number(input.page) })
+    const r = resolvePage(deps, input.page)
+    if ('bad' in r) return err(r.bad, summary)
+    deps.gotoPage(r.origIdx + 1)
+    return { output: `Jumped to page ${r.origIdx + 1}`, summary }
+  },
+  markup_text: markupText,
+  edit_text: editText,
+  edit_block: editBlock,
+  move_text_block: moveTextBlockTool,
+  insert_text: insertTextTool,
+  add_form_mark: addFormMarkTool,
+  list_inserted_text: listInsertedTextTool,
+  edit_inserted_text: editInsertedTextTool,
+  move_inserted_text: moveInsertedTextTool,
+  delete_inserted_text: deleteInsertedTextTool,
+  read_annotations: readAnnotations,
+  add_note: addNoteTool,
+  reply_note: replyNoteTool,
+  edit_note: editNoteTool,
+  delete_markup: deleteMarkupTool,
+  delete_note: deleteNoteTool,
+  image_search: imageSearchTool,
+  generate_image: generateImageTool,
+  list_page_images: listPageImagesTool,
+  insert_image: insertImageTool,
+  transform_image: transformImageTool,
+  rotate_image: rotateImageTool,
+  replace_image: replaceImageTool,
+  delete_image: deleteImageTool,
+  flip_image: (d, i, s) => bakeImageTool('flip_image', d, i, s),
+  set_image_opacity: (d, i, s) => bakeImageTool('set_image_opacity', d, i, s),
+  crop_image: (d, i, s) => bakeImageTool('crop_image', d, i, s),
+  remove_image_background: (d, i, s) => bakeImageTool('remove_image_background', d, i, s),
+  list_form_fields: (deps) => listFormFields(deps),
+  apply_ops: applyOpsTool,
+  insert_blank_page: insertBlankPageTool,
+  set_page_size: setPageSizeTool,
+  crop_pages: cropPagesTool,
+  extract_pages: extractPagesTool,
+  split_pdf: splitPdfTool,
+  split_pages: splitPagesTool,
+  merge_pages: mergePagesTool,
+  replace_pages: replacePagesTool,
+  set_watermark: setWatermarkTool,
+  set_header_footer: setHeaderFooterTool,
+  get_outline: (deps) => {
+    const lines: string[] = []
+    const walk = (nodes: OutlineNode[], depth: number) => {
+      for (const n of nodes) {
+        lines.push(`${'  '.repeat(depth)}${n.title}`)
+        if (n.items) walk(n.items, depth + 1)
+      }
+    }
+    const outline = deps.outline()
+    if (outline) walk(outline, 0)
+    return {
+      output: lines.join('\n') || 'The document has no outline',
+      summary: t('aiToolOutline'),
+    }
+  },
+  create_document: async (deps, input) => {
+    const typeRaw = input.type === undefined ? 'pdf' : String(input.type)
+    const summary = t('aiToolCreateDocument')
+    if (typeRaw !== 'pdf' && typeRaw !== 'docx' && typeRaw !== 'md' && typeRaw !== 'html')
+      return err('type must be one of pdf/docx/md/html', summary)
+    const type: CreateDocumentType = typeRaw
+    const title = String(input.title ?? '').trim()
+    if (!title) return err('title must not be empty', summary)
+    const content = String(input.content ?? '')
+    if (!content.trim()) return err('content must not be empty', summary)
+    if (type !== 'md') {
+      const echo = contentEchoError(content)
+      if (echo) return err(echo, summary)
+    }
+    const r = await deps.createDocument({ type, title, content })
+    if (!r.ok) return err(r.error ?? 'creating the document failed', summary)
+    const name = `${title}.${type}`
+    return {
+      output: r.path
+        ? `Created the new document at ${r.path} and opened it in a new tab.`
+        : `Created the new document "${name}" in a new tab; it saves itself into the default folder.`,
+      summary: t('aiToolCreatedDocument', { name }),
+    }
+  },
+  start_ai_page_reading: startAiPageReading,
+  start_document_translation: startDocumentTranslation,
+}
+
 export async function executePdfTool(
   deps: PdfAiDeps,
   call: AgentToolCall,
   signal?: AbortSignal,
 ): Promise<ToolExecution> {
-  const input = call.input
-  switch (call.name) {
-    case 'read_pages':
-      return readPages(deps, input, signal)
-    case 'search_text':
-      return searchText(deps, input)
-    case 'read_url':
-      return readUrl(input)
-    case 'goto_page': {
-      const summary = t('aiToolGoto', { page: Number(input.page) })
-      const r = resolvePage(deps, input.page)
-      if ('bad' in r) return err(r.bad, summary)
-      deps.gotoPage(r.origIdx + 1)
-      return { output: `Jumped to page ${r.origIdx + 1}`, summary }
-    }
-    case 'markup_text':
-      return markupText(deps, input)
-    case 'edit_text':
-      return editText(deps, input)
-    case 'edit_block':
-      return editBlock(deps, input)
-    case 'move_text_block':
-      return moveTextBlockTool(deps, input)
-    case 'insert_text':
-      return insertTextTool(deps, input, signal)
-    case 'add_form_mark':
-      return addFormMarkTool(deps, input, signal)
-    case 'list_inserted_text':
-      return listInsertedTextTool(deps, input)
-    case 'edit_inserted_text':
-      return editInsertedTextTool(deps, input)
-    case 'move_inserted_text':
-      return moveInsertedTextTool(deps, input)
-    case 'delete_inserted_text':
-      return deleteInsertedTextTool(deps, input)
-    case 'read_annotations':
-      return readAnnotations(deps, input)
-    case 'add_note':
-      return addNoteTool(deps, input, signal)
-    case 'reply_note':
-      return replyNoteTool(deps, input, signal)
-    case 'edit_note':
-      return editNoteTool(deps, input, signal)
-    case 'delete_markup':
-      return deleteMarkupTool(deps, input)
-    case 'delete_note':
-      return deleteNoteTool(deps, input)
-    case 'image_search':
-      return imageSearchTool(deps, input)
-    case 'generate_image':
-      return generateImageTool(deps, input)
-    case 'list_page_images':
-      return listPageImagesTool(deps, input)
-    case 'insert_image':
-      return insertImageTool(deps, input, signal)
-    case 'transform_image':
-      return transformImageTool(deps, input, signal)
-    case 'rotate_image':
-      return rotateImageTool(deps, input, signal)
-    case 'replace_image':
-      return replaceImageTool(deps, input, signal)
-    case 'delete_image':
-      return deleteImageTool(deps, input, signal)
-    case 'flip_image':
-    case 'set_image_opacity':
-    case 'crop_image':
-    case 'remove_image_background':
-      return bakeImageTool(call.name, deps, input, signal)
-    case 'list_form_fields':
-      return listFormFields(deps)
-    case 'apply_ops':
-      return applyOpsTool(deps, input)
-    case 'insert_blank_page':
-      return insertBlankPageTool(deps, input, signal)
-    case 'set_page_size':
-      return setPageSizeTool(deps, input, signal)
-    case 'crop_pages':
-      return cropPagesTool(deps, input, signal)
-    case 'extract_pages':
-      return extractPagesTool(deps, input, signal)
-    case 'split_pdf':
-      return splitPdfTool(deps, input, signal)
-    case 'split_pages':
-      return splitPagesTool(deps, input, signal)
-    case 'merge_pages':
-      return mergePagesTool(deps, input, signal)
-    case 'replace_pages':
-      return replacePagesTool(deps, input, signal)
-    case 'set_watermark':
-      return setWatermarkTool(deps, input)
-    case 'set_header_footer':
-      return setHeaderFooterTool(deps, input)
-    case 'get_outline': {
-      const outline = deps.outline()
-      const lines: string[] = []
-      const walk = (nodes: OutlineNode[], depth: number) => {
-        for (const n of nodes) {
-          lines.push(`${'  '.repeat(depth)}${n.title}`)
-          if (n.items) walk(n.items, depth + 1)
-        }
-      }
-      if (outline) walk(outline, 0)
-      return {
-        output: lines.join('\n') || 'The document has no outline',
-        summary: t('aiToolOutline'),
-      }
-    }
-    case 'create_document': {
-      const typeRaw = input.type === undefined ? 'pdf' : String(input.type)
-      const summary = t('aiToolCreateDocument')
-      if (typeRaw !== 'pdf' && typeRaw !== 'docx' && typeRaw !== 'md' && typeRaw !== 'html')
-        return err('type must be one of pdf/docx/md/html', summary)
-      const type: CreateDocumentType = typeRaw
-      const title = String(input.title ?? '').trim()
-      if (!title) return err('title must not be empty', summary)
-      const content = String(input.content ?? '')
-      if (!content.trim()) return err('content must not be empty', summary)
-      if (type !== 'md') {
-        const echo = contentEchoError(content)
-        if (echo) return err(echo, summary)
-      }
-      const r = await deps.createDocument({ type, title, content })
-      if (!r.ok) return err(r.error ?? 'creating the document failed', summary)
-      const name = `${title}.${type}`
-      return {
-        output: r.path
-          ? `Created the new document at ${r.path} and opened it in a new tab.`
-          : `Created the new document "${name}" in a new tab; it saves itself into the default folder.`,
-        summary: t('aiToolCreatedDocument', { name }),
-      }
-    }
-    case 'start_ai_page_reading':
-      return startAiPageReading(deps, input)
-    case 'start_document_translation':
-      return startDocumentTranslation(deps, input)
-    default:
-      return err(`Unknown tool: ${call.name}`, call.name)
-  }
+  const handler = PDF_TOOL_HANDLERS[call.name]
+  return handler ? handler(deps, call.input, signal) : err(`Unknown tool: ${call.name}`, call.name)
 }
 
 /** open the AI page-reading window; the user confirms before anything is sent (spec §7, §9) */

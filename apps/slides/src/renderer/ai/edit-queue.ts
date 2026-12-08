@@ -10,6 +10,12 @@
  * Staleness is decided at submit time rather than stored, so undo/redo of a
  * delete heals itself.
  */
+import {
+  EDIT_INSTRUCTION_MAX,
+  EDIT_QUEUE_MAX,
+  groupQueueEntriesByIndex,
+  truncateQueueText,
+} from '@seuoffice/agent-core/edit-queue'
 import { textForModel } from './redact-view'
 import type {
   GroupRenderNode,
@@ -31,10 +37,7 @@ export const NODE_NOUN_KEY: Record<RenderNodeType, StringKey> = {
   'placeholder-chip': 'aiElShape',
 }
 
-/** Hard cap on queued edits: keeps one submission inside the agent's turn budget and the card readable */
-export const EDIT_QUEUE_MAX = 10
-/** Soft cap on one instruction; longer requests belong in the main composer */
-export const EDIT_INSTRUCTION_MAX = 500
+export { EDIT_QUEUE_MAX, EDIT_INSTRUCTION_MAX }
 
 export type EditQueueStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
 
@@ -110,9 +113,7 @@ export function describeNode(node: RenderNode): NodeDescriptor {
   return desc
 }
 
-export function truncate(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}…` : text
-}
+export const truncate = truncateQueueText
 
 /** English one-liner handed to the model (the prompt is English regardless of UI language) */
 export function promptLabel(desc: NodeDescriptor): string {
@@ -242,16 +243,10 @@ export function resolveQueue(slides: RenderSlide[], items: EditQueueItem[]): Res
 export function groupByPage(
   resolved: ResolvedItem[],
 ): { slideIndex: number; entries: Extract<ResolvedItem, { ok: true }>[] }[] {
-  const byPage = new Map<number, Extract<ResolvedItem, { ok: true }>[]>()
-  for (const r of resolved) {
-    if (!r.ok) continue
-    const list = byPage.get(r.slideIndex) ?? []
-    list.push(r)
-    byPage.set(r.slideIndex, list)
-  }
-  return [...byPage.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([slideIndex, entries]) => ({ slideIndex, entries }))
+  return groupQueueEntriesByIndex(
+    resolved.filter((r): r is Extract<ResolvedItem, { ok: true }> => r.ok),
+    (r) => r.slideIndex,
+  ).map(({ index, entries }) => ({ slideIndex: index, entries }))
 }
 
 function describeEntry(entry: Extract<ResolvedItem, { ok: true }>): string {
