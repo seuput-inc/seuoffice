@@ -57,4 +57,16 @@ describe('the preview page cache', () => {
     pages.delete(9)
     expect(dispose).not.toHaveBeenCalled()
   })
+
+  it('peek reads a cached page without changing eviction order', () => {
+    const { pages } = cache(2)
+    pages.set(1, 'one')
+    pages.set(2, 'two')
+    expect(pages.peek(1)).toBe('one')
+    pages.set(3, 'three')
+    // 1 was only peeked, not touched via get(), so it remains least recently used and is evicted.
+    expect(pages.has(1)).toBe(false)
+    expect(pages.peek(2)).toBe('two')
+    expect(pages.peek(3)).toBe('three')
+  })
 })

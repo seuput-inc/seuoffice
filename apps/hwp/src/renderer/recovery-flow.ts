@@ -219,6 +219,7 @@ const READING_CALLS: ReadonlySet<string> = new Set([
   'measureTabs',
   'printPages',
   'previewPage',
+  'previewPages',
   'pageTarget',
   'listMemos',
   'memoSelection',

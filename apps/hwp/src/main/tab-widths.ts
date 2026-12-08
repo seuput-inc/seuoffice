@@ -58,10 +58,29 @@ const validMeasure = (tab: TabMeasure): boolean =>
 /** A table's control: its id, four characters, read as a little-endian number. */
 const TABLE_CONTROL = 0x74626c20 // 'tbl '
 const TAB = 9
-/** Characters of the paragraph text that take eight code units (a control and its data). */
-const LONG_CHARS = new Set([
-  1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-])
+/** Bitmask of paragraph text characters that take eight code units (a control and its data). */
+const LONG_CHAR_MASK =
+  (1 << 1) |
+  (1 << 2) |
+  (1 << 3) |
+  (1 << 4) |
+  (1 << 5) |
+  (1 << 6) |
+  (1 << 7) |
+  (1 << 8) |
+  (1 << 9) |
+  (1 << 11) |
+  (1 << 12) |
+  (1 << 14) |
+  (1 << 15) |
+  (1 << 16) |
+  (1 << 17) |
+  (1 << 18) |
+  (1 << 19) |
+  (1 << 20) |
+  (1 << 21) |
+  (1 << 22) |
+  (1 << 23)
 
 /**
  * Where the code units after a tab character start in a paragraph text, for each tab, and
@@ -72,7 +91,7 @@ function tabsInText(data: Buffer, text: HwpRecord): { at: number; empty: boolean
   let at = text.body
   while (at + 1 < text.end) {
     const unit = data.readUInt16LE(at)
-    if (unit < 32 && LONG_CHARS.has(unit)) {
+    if (unit < 32 && (LONG_CHAR_MASK & (1 << unit)) !== 0) {
       if (at + 16 > text.end) break
       if (unit === TAB) {
         const ext = at + 2
@@ -177,6 +196,75 @@ function walkHwpList(
   }
 }
 
+function selectWantedTabs(
+  spots: readonly TabSpot[],
+  measured: readonly MeasuredTab[],
+): Map<string, TabMeasure> {
+  const byKey = new Map<string, TabSpot>()
+  const limit = Math.min(spots.length, MAX_NEW_TABS)
+  for (let i = 0; i < limit; i++) {
+    const spot = spots[i]!
+    byKey.set(keyOf(spot), spot)
+  }
+  const wanted = new Map<string, TabMeasure>()
+  const measureLimit = Math.min(measured.length, MAX_NEW_TABS)
+  for (let i = 0; i < measureLimit; i++) {
+    const tab = measured[i]!
+    const key = keyOf(tab)
+    const spot = byKey.get(key)
+    // the paragraph's tab count is part of the place: one that does not match is not written
+    if (spot && spot.tabs === tab.tabs && validMeasure(tab)) {
+      wanted.set(key, { width: tab.width, type: tab.type, fill: tab.fill })
+    }
+  }
+  return wanted
+}
+
+/**
+ * Find empty-width tabs across already-inflated HWP5 sections and patch the ones with
+ * valid measures, returning only the mutated section buffers (never re-parsing CFB).
+ */
+export function patchHwpTabsInSections(
+  count: number,
+  readSection: (sec: number) => { data: Buffer; records: HwpRecord[] } | null,
+  measured: readonly MeasuredTab[],
+): { changed: Map<number, Buffer>; written: number } | null {
+  const sections: { section: number; data: Buffer; found: FoundTab[] }[] = []
+  const allSpots: TabSpot[] = []
+  for (let sec = 0; sec < count; sec++) {
+    const parsed = readSection(sec)
+    if (!parsed) return null
+    const found: FoundTab[] = []
+    walkHwpList(
+      parsed.data,
+      parsed.records,
+      0,
+      parsed.records.length,
+      0,
+      (k) => ({ sec, para: k, cells: [] }),
+      found,
+    )
+    for (const tab of found) allSpots.push(tab.spot)
+    sections.push({ section: sec, data: parsed.data, found })
+  }
+  const wanted = selectWantedTabs(allSpots, measured)
+  if (wanted.size === 0) return { changed: new Map(), written: 0 }
+  const changed = new Map<number, Buffer>()
+  for (const { section, data: source, found } of sections) {
+    let data: Buffer | null = null
+    for (const tab of found) {
+      const value = wanted.get(keyOf(tab.spot))
+      if (!value) continue
+      data ??= Buffer.from(source)
+      data.writeUInt32LE(value.width, tab.at)
+      // the kind one above how tab stops number it, in the high byte; the leader in the low one
+      data.writeUInt16LE(((value.type + 1) << 8) | value.fill, tab.at + 4)
+    }
+    if (data) changed.set(section, data)
+  }
+  return { changed, written: changed.size > 0 ? wanted.size : 0 }
+}
+
 function hwpTabs(file: Uint8Array): { section: number; found: FoundTab[] }[] | null {
   const opened = openHwp(file)
   if (!opened) return null
@@ -193,26 +281,32 @@ function hwpTabs(file: Uint8Array): { section: number; found: FoundTab[] }[] | n
   return sections
 }
 
-function writeHwpTabs(file: Uint8Array, measured: Map<string, TabMeasure>): Uint8Array | null {
+function writeHwpTabs(
+  file: Uint8Array,
+  measured: readonly MeasuredTab[],
+): { bytes: Uint8Array; written: number } {
   const opened = openHwp(file)
-  const sections = hwpTabs(file)
-  if (!opened || !sections) return null
-  const changed = new Map<string, Buffer>()
-  for (const { section, found } of sections) {
-    const due = found.filter((tab) => measured.has(keyOf(tab.spot)))
-    if (due.length === 0) continue
-    const data = Buffer.from(streamOf(opened, SECTION(section))!)
-    for (const tab of due) {
-      const value = measured.get(keyOf(tab.spot))!
-      data.writeUInt32LE(value.width, tab.at)
-      // the kind one above how tab stops number it, in the high byte; the leader in the low one
-      data.writeUInt16LE(((value.type + 1) << 8) | value.fill, tab.at + 4)
-    }
-    changed.set(SECTION(section), data)
-  }
-  if (changed.size === 0) return file
-  const written = rewriteStreams(opened, changed)
-  return written ? new Uint8Array(written.buffer, written.byteOffset, written.byteLength) : null
+  if (!opened) return { bytes: file, written: 0 }
+  const count = sectionCount(opened)
+  const patched = patchHwpTabsInSections(
+    count,
+    (sec) => {
+      const data = streamOf(opened, SECTION(sec))
+      const records = data ? recordsOf(data) : null
+      return data && records ? { data, records } : null
+    },
+    measured,
+  )
+  if (!patched || patched.changed.size === 0) return { bytes: file, written: 0 }
+  const streamUpdates = new Map<string, Buffer>()
+  for (const [sec, data] of patched.changed) streamUpdates.set(SECTION(sec), data)
+  const written = rewriteStreams(opened, streamUpdates)
+  return written
+    ? {
+        bytes: new Uint8Array(written.buffer, written.byteOffset, written.byteLength),
+        written: patched.written,
+      }
+    : { bytes: file, written: 0 }
 }
 
 // ---- HWPX ----
@@ -374,14 +468,15 @@ interface XmlTab {
 }
 
 const TAG = /<(\/?)([A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/g
-const attrOf = (attrs: string, name: string): string | undefined =>
-  new RegExp(`\\s${name}="([^"]*)"`).exec(attrs)?.[1]
+const WIDTH_ATTR = /\swidth="([^"]*)"/
 
 /**
  * The tabs without values of one section part: `width="0"` (the engine's way of writing a
  * tab with none) in body paragraphs and the cells of tables in them.
  */
 function xmlTabs(xml: string, sec: number): XmlTab[] {
+  // Fast path: sections without any empty-width tab cannot produce a tab spot.
+  if (!xml.includes('width="0"')) return []
   interface Frame {
     name: string
     /** for a paragraph: where it is, or null when it is not one looked at */
@@ -463,7 +558,7 @@ function xmlTabs(xml: string, sec: number): XmlTab[] {
       const para = nearest('p')
       if (para?.counter) {
         const nth = para.counter.tabs++
-        if (para.place && attrOf(attrs!, 'width') === '0') {
+        if (para.place && WIDTH_ATTR.exec(attrs!)?.[1] === '0') {
           out.push({
             spot: { ...para.place, tab: nth },
             start: match.index,
@@ -499,43 +594,70 @@ function hwpxSections(zip: Buffer): {
 
 const xmlSpot = (tab: XmlTab): TabSpot => ({ ...tab.spot, tabs: tab.counter.tabs })
 
-function writeHwpxTabs(file: Uint8Array, measured: Map<string, TabMeasure>): Uint8Array | null {
+function writeHwpxTabs(
+  file: Uint8Array,
+  measured: readonly MeasuredTab[],
+): { bytes: Uint8Array; written: number } {
   const zip = Buffer.from(file.buffer, file.byteOffset, file.byteLength)
   const read = hwpxSections(zip)
-  if (!read) return null
+  if (!read) return { bytes: file, written: 0 }
+  const sorted = [...read.sections].sort((a, b) => a.sec - b.sec)
+  const allSpots = sorted.flatMap((section) => section.tabs.map(xmlSpot))
+  const wanted = selectWantedTabs(allSpots, measured)
+  if (wanted.size === 0) return { bytes: file, written: 0 }
   const changed = new Map<string, Buffer>()
   for (const section of read.sections) {
-    let xml = ''
+    if (section.tabs.length === 0) continue
+    const chunks: string[] = []
     let at = 0
     let any = false
     for (const tab of section.tabs) {
-      const value = measured.get(keyOf(xmlSpot(tab)))
+      const value = wanted.get(keyOf(xmlSpot(tab)))
       if (!value) continue
       const element = section.xml
         .slice(tab.start, tab.end)
         .replace(/\swidth="[^"]*"/, ` width="${value.width}"`)
         .replace(/\sleader="[^"]*"/, ` leader="${value.fill}"`)
         .replace(/\stype="[^"]*"/, ` type="${value.type + 1}"`)
-      xml += section.xml.slice(at, tab.start) + element
+      chunks.push(section.xml.slice(at, tab.start), element)
       at = tab.end
       any = true
     }
-    if (any) changed.set(section.name, Buffer.from(xml + section.xml.slice(at), 'utf8'))
+    if (any) {
+      chunks.push(section.xml.slice(at))
+      changed.set(section.name, Buffer.from(chunks.join(''), 'utf8'))
+    }
   }
-  if (changed.size === 0) return file
+  if (changed.size === 0) return { bytes: file, written: 0 }
   const written = rewriteZip(zip, read.parts, changed)
-  // read back: every other entry as it was, the changed ones as meant
+  // read back: every changed entry inflates to what was meant, and every unchanged entry's
+  // compressed bytes and central metadata came back identical without re-inflating binary assets
   const check = zipEntries(written)
-  if (!check || check.entries.length !== read.parts.entries.length) return null
+  if (!check || check.entries.length !== read.parts.entries.length) {
+    return { bytes: file, written: 0 }
+  }
   for (const [index, entry] of check.entries.entries()) {
     const was = read.parts.entries[index]!
-    if (entry.name !== was.name) return null
+    if (entry.name !== was.name) return { bytes: file, written: 0 }
     const meant = changed.get(entry.name)
-    const now = entryData(written, entry)
-    const before = meant ?? entryData(zip, was)
-    if (!now || !before || !now.equals(before)) return null
+    if (meant) {
+      const now = entryData(written, entry)
+      if (!now || !now.equals(meant)) return { bytes: file, written: 0 }
+    } else if (
+      entry.method !== was.method ||
+      entry.compressedSize !== was.compressedSize ||
+      !entry.central.subarray(8, 28).equals(was.central.subarray(8, 28)) ||
+      !written
+        .subarray(entry.dataStart, entry.dataStart + entry.compressedSize)
+        .equals(zip.subarray(was.dataStart, was.dataStart + was.compressedSize))
+    ) {
+      return { bytes: file, written: 0 }
+    }
   }
-  return new Uint8Array(written.buffer, written.byteOffset, written.byteLength)
+  return {
+    bytes: new Uint8Array(written.buffer, written.byteOffset, written.byteLength),
+    written: wanted.size,
+  }
 }
 
 // ---- both ----
@@ -549,10 +671,18 @@ const HWPX_MEMO_FIELD = /<[^>]*\btype\s*=\s*["']MEMO["'][^>]*>/g
  */
 export function hwpxMemoCountOf(file: Uint8Array): number | null {
   try {
-    const read = hwpxSections(Buffer.from(file.buffer, file.byteOffset, file.byteLength))
-    if (!read) return null
+    const zip = Buffer.from(file.buffer, file.byteOffset, file.byteLength)
+    const parts = zipEntries(zip)
+    if (!parts) return null
     let count = 0
-    for (const section of read.sections) count += section.xml.match(HWPX_MEMO_FIELD)?.length ?? 0
+    for (const entry of parts.entries) {
+      if (!SECTION_PART.test(entry.name)) continue
+      const data = entryData(zip, entry)
+      if (!data) return null
+      const xml = data.toString('utf8')
+      if (!xml.includes('MEMO')) continue
+      count += xml.match(HWPX_MEMO_FIELD)?.length ?? 0
+    }
     return count
   } catch {
     return null
@@ -594,18 +724,7 @@ export function writeTabWidths(
 ): { bytes: Uint8Array; written: number } {
   try {
     if (measured.length === 0) return { bytes: file, written: 0 }
-    const spots = new Map(newTabsOf(file, format).map((spot) => [keyOf(spot), spot]))
-    const wanted = new Map<string, TabMeasure>()
-    for (const tab of measured.slice(0, MAX_NEW_TABS)) {
-      const spot = spots.get(keyOf(tab))
-      // the paragraph's tab count is part of the place: one that does not match is not written
-      if (spot && spot.tabs === tab.tabs && validMeasure(tab)) {
-        wanted.set(keyOf(tab), { width: tab.width, type: tab.type, fill: tab.fill })
-      }
-    }
-    if (wanted.size === 0) return { bytes: file, written: 0 }
-    const bytes = format === 'hwp' ? writeHwpTabs(file, wanted) : writeHwpxTabs(file, wanted)
-    return bytes && bytes !== file ? { bytes, written: wanted.size } : { bytes: file, written: 0 }
+    return format === 'hwp' ? writeHwpTabs(file, measured) : writeHwpxTabs(file, measured)
   } catch {
     return { bytes: file, written: 0 }
   }

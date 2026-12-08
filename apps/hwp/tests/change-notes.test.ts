@@ -55,6 +55,7 @@ describe('a call that leaves the saved file as it was is not counted as a change
     ['formatting', []],
     ['paragraphLooks', []],
     ['pageTarget', [0]],
+    ['previewPages', [[0]]],
     ['selection', []],
     ['listMemos', []],
     ['memoSelection', []],
