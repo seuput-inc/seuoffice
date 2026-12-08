@@ -1,4 +1,4 @@
-import { reportError, type WebDocument } from '@seuoffice/web-platform'
+import { historyMode, reportError, type WebDocument } from '@seuoffice/web-platform'
 import { createHash } from '@seuoffice/web-platform/shims/crypto'
 import {
   DocxDecryptError,
@@ -42,10 +42,13 @@ async function openResult(
   plain: Uint8Array,
   encrypted: boolean,
 ): Promise<OpenFileResult> {
+  // History replay hashes `doc.bytes` after the editor opens; keep its buffer
+  // intact instead of letting the parse worker transfer and detach it.
+  const handoff = historyMode() && plain.buffer === doc.bytes.buffer ? plain.slice() : plain
   return {
     path: doc.virtualPath,
     name: doc.fileName,
-    dataUrl: registerDocBytes(plain),
+    dataUrl: registerDocBytes(handoff),
     hash: await sha256Hex(doc.bytes),
     encrypted,
     recovered: false,
