@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use xlsx_sidecar::archive::{
     EntryContent, archive_manifest, read_entries_to_dir, save_archive, scan_entries_for_text,
 };
@@ -109,14 +108,20 @@ struct Request {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Response {
+struct SuccessResponse<'a, T: Serialize> {
     version: u8,
-    request_id: String,
+    request_id: &'a str,
     ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<ErrorBody>,
+    result: T,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ErrorResponse<'a> {
+    version: u8,
+    request_id: &'a str,
+    ok: bool,
+    error: ErrorBody,
 }
 
 #[derive(Serialize)]
@@ -125,41 +130,71 @@ struct ErrorBody {
     message: String,
 }
 
-impl Response {
-    fn success(request_id: String, result: Value) -> Self {
-        Self {
-            version: PROTOCOL_VERSION,
-            request_id,
-            ok: true,
-            result: Some(result),
-            error: None,
-        }
-    }
-
-    fn failure(request_id: String, code: &'static str, message: String) -> Self {
-        Self {
-            version: PROTOCOL_VERSION,
-            request_id,
-            ok: false,
-            result: None,
-            error: Some(ErrorBody { code, message }),
-        }
-    }
-
-    fn from_error(request_id: String, error: SidecarError) -> Self {
-        let code = match error {
-            SidecarError::InvalidRequest(_) => "invalid_request",
-            SidecarError::Io(_) => "io_error",
-            SidecarError::Workbook(_) => "workbook_error",
-            SidecarError::Refused(_) => "recalc_refused",
-            SidecarError::Cancelled => "cancelled",
-        };
-        Self::failure(request_id, code, error.to_string())
-    }
+#[derive(Serialize)]
+struct ClosedResult {
+    closed: bool,
 }
 
-fn to_json_value<T: Serialize>(value: T) -> Result<Value, SidecarError> {
-    serde_json::to_value(value).map_err(SidecarError::from)
+#[derive(Serialize)]
+struct ForgottenResult {
+    forgotten: bool,
+}
+
+#[derive(Serialize)]
+struct PendingResult {
+    pending: bool,
+}
+
+#[derive(Serialize)]
+struct EntriesResult<T: Serialize> {
+    entries: T,
+}
+
+#[derive(Serialize)]
+struct MatchesResult {
+    matches: Vec<String>,
+}
+
+fn serialize_failure(request_id: &str, code: &'static str, message: String) -> Vec<u8> {
+    let response = ErrorResponse {
+        version: PROTOCOL_VERSION,
+        request_id,
+        ok: false,
+        error: ErrorBody { code, message },
+    };
+    serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn serialize_error(request_id: &str, error: SidecarError) -> Vec<u8> {
+    let code = match error {
+        SidecarError::InvalidRequest(_) => "invalid_request",
+        SidecarError::Io(_) => "io_error",
+        SidecarError::Workbook(_) => "workbook_error",
+        SidecarError::Refused(_) => "recalc_refused",
+        SidecarError::Cancelled => "cancelled",
+    };
+    serialize_failure(request_id, code, error.to_string())
+}
+
+/// Serializes the typed result directly to JSON bytes without building an
+/// intermediate `serde_json::Value` tree, avoiding double allocation on large
+/// `read_range` and `open` payloads in linear memory.
+fn serialize_result<T: Serialize>(request_id: &str, result: Result<T, SidecarError>) -> Vec<u8> {
+    match result {
+        Ok(value) => {
+            let response = SuccessResponse {
+                version: PROTOCOL_VERSION,
+                request_id,
+                ok: true,
+                result: value,
+            };
+            match serde_json::to_vec(&response) {
+                Ok(bytes) => bytes,
+                Err(error) => serialize_error(request_id, SidecarError::from(error)),
+            }
+        }
+        Err(error) => serialize_error(request_id, error),
+    }
 }
 
 /// What the formula engine may import in a page: about 460 bytes of memory per
@@ -188,126 +223,133 @@ fn admit(path: &Path) -> Result<(), SidecarError> {
     Ok(())
 }
 
-fn handle(request: Request) -> Response {
+fn handle(request: Request) -> Vec<u8> {
     let request_id = request.request_id;
     if request.version != PROTOCOL_VERSION {
-        return Response::failure(
-            request_id,
+        return serialize_failure(
+            &request_id,
             "unsupported_version",
             "Unsupported sidecar protocol version.".into(),
         );
     }
     let command = match request.command {
         Command::Unsupported => {
-            return Response::failure(
-                request_id,
+            return serialize_failure(
+                &request_id,
                 "unsupported_on_web",
                 "This command is not available in the web build.".into(),
             );
         }
         Command::RecalcCells { path, edits, reads } => {
             let result = admit(&path).and_then(|()| {
-                RECALC.with(|cache| {
-                    recalc_cells(&mut cache.borrow_mut(), &path, &edits, &reads)
-                        .and_then(to_json_value)
-                })
+                RECALC.with(|cache| recalc_cells(&mut cache.borrow_mut(), &path, &edits, &reads))
             });
-            return match result {
-                Ok(value) => Response::success(request_id, value),
-                Err(error) => Response::from_error(request_id, error),
-            };
+            return serialize_result(&request_id, result);
         }
         Command::ForgetRecalc { path } => {
             RECALC.with(|cache| cache.borrow_mut().purge(&path));
             ADMITTED.with(|admitted| admitted.borrow_mut().remove(&path));
-            return Response::success(request_id, serde_json::json!({ "forgotten": true }));
+            return serialize_result(&request_id, Ok(ForgottenResult { forgotten: true }));
         }
         command => command,
     };
-    let result = SESSIONS.with(|sessions| {
+    SESSIONS.with(|sessions| {
         let mut sessions = sessions.borrow_mut();
         match command {
             Command::Open {
                 path,
                 locale,
                 short_date_format,
-            } => sessions
-                .open_with_locale(
+            } => serialize_result(
+                &request_id,
+                sessions.open_with_locale(
                     &path,
                     &locale,
                     short_date_format.as_deref(),
                     &AtomicBool::new(false),
-                )
-                .and_then(to_json_value),
+                ),
+            ),
             Command::ReadRange {
                 session_id,
                 sheet_id,
                 range,
-            } => sessions
-                .read_range(&session_id, &sheet_id, &range)
-                .and_then(to_json_value),
-            Command::Close { session_id } => sessions
-                .close(&session_id)
-                .and_then(|()| to_json_value(serde_json::json!({ "closed": true }))),
+            } => serialize_result(
+                &request_id,
+                sessions.read_range(&session_id, &sheet_id, &range),
+            ),
+            Command::Close { session_id } => serialize_result(
+                &request_id,
+                sessions
+                    .close(&session_id)
+                    .map(|()| ClosedResult { closed: true }),
+            ),
             Command::ReadMedia {
                 session_id,
                 visual_id,
-            } => sessions
-                .read_media(&session_id, &visual_id)
-                .and_then(to_json_value),
+            } => serialize_result(&request_id, sessions.read_media(&session_id, &visual_id)),
             Command::ReadFormulaCells {
                 session_id,
                 sheet_id,
-            } => sessions
-                .read_formula_cells(&session_id, &sheet_id)
-                .and_then(to_json_value),
-            Command::ArchiveManifest { path } => archive_manifest(&path)
-                .and_then(|entries| to_json_value(serde_json::json!({ "entries": entries }))),
+            } => serialize_result(
+                &request_id,
+                sessions.read_formula_cells(&session_id, &sheet_id),
+            ),
+            Command::ArchiveManifest { path } => serialize_result(
+                &request_id,
+                archive_manifest(&path).map(|entries| EntriesResult { entries }),
+            ),
             Command::ReadEntries {
                 path,
                 entries,
                 output_dir,
-            } => read_entries_to_dir(&path, &entries, &output_dir)
-                .and_then(|extracted| to_json_value(serde_json::json!({ "entries": extracted }))),
+            } => serialize_result(
+                &request_id,
+                read_entries_to_dir(&path, &entries, &output_dir)
+                    .map(|extracted| EntriesResult { entries: extracted }),
+            ),
             Command::ScanEntries {
                 path,
                 entries,
                 needle,
-            } => scan_entries_for_text(&path, &entries, &needle)
-                .and_then(|matches| to_json_value(serde_json::json!({ "matches": matches }))),
+            } => serialize_result(
+                &request_id,
+                scan_entries_for_text(&path, &entries, &needle)
+                    .map(|matches| MatchesResult { matches }),
+            ),
             Command::SaveArchive {
                 source_path,
                 target_path,
                 replacements,
                 removals,
                 additions,
-            } => save_archive(
-                &source_path,
-                &target_path,
-                &replacements,
-                &removals,
-                &additions,
-                &[],
-            )
-            .and_then(to_json_value),
-            Command::IndexStep { chunks } => {
-                to_json_value(serde_json::json!({ "pending": sessions.index_step(chunks) }))
-            }
+            } => serialize_result(
+                &request_id,
+                save_archive(
+                    &source_path,
+                    &target_path,
+                    &replacements,
+                    &removals,
+                    &additions,
+                    &[],
+                ),
+            ),
+            Command::IndexStep { chunks } => serialize_result(
+                &request_id,
+                Ok(PendingResult {
+                    pending: sessions.index_step(chunks),
+                }),
+            ),
             Command::Unsupported | Command::RecalcCells { .. } | Command::ForgetRecalc { .. } => {
                 unreachable!("answered above")
             }
         }
-    });
-    match result {
-        Ok(value) => Response::success(request_id, value),
-        Err(error) => Response::from_error(request_id, error),
-    }
+    })
 }
 
-fn respond(input: &[u8]) -> Response {
+fn respond(input: &[u8]) -> Vec<u8> {
     match serde_json::from_slice::<Request>(input) {
         Ok(request) => handle(request),
-        Err(error) => Response::failure(String::new(), "invalid_request", error.to_string()),
+        Err(error) => serialize_failure("", "invalid_request", error.to_string()),
     }
 }
 
@@ -333,7 +375,7 @@ pub unsafe extern "C" fn seu_free(ptr: *mut u8, len: u32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn seu_call(ptr: *const u8, len: u32) -> u64 {
     let input = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    let body = serde_json::to_vec(&respond(input)).unwrap_or_else(|_| b"{}".to_vec());
+    let body = respond(input);
     let length = body.len() as u64;
     let pointer = Box::into_raw(body.into_boxed_slice()).cast::<u8>() as usize as u64;
     (pointer << 32) | length
