@@ -43,4 +43,6 @@ mod generated;
 mod wire;
 
 pub use generated::*;
-pub use wire::{Bytes, False, FieldKey, MapEntries, NumberRecord, SharedStr, True};
+pub use wire::{
+    Bytes, False, FieldKey, MapEntries, NumberRecord, SharedStr, True, serialize_with_blob_refs,
+};

@@ -18,7 +18,7 @@ use super::drawings::settings::{
     parse_sources,
 };
 use super::tables::hf::hf_part_info;
-use super::tables::hf_part::{HfPart, parse_all_hf_parts, read_header_footer_part};
+use super::tables::hf_part::{HfPart, parse_all_hf_parts_cached, read_header_footer_part_cached};
 use super::text::{
     BuildContext, SectionIndex, ZoteroFieldParagraph, apply_toc_entry_numbers, build_block,
     cross_paragraph_zotero_fields, fold_field_code_paragraphs, json, model_of, note_numbers_of,
@@ -31,9 +31,13 @@ use crate::block_passes::{
 use crate::doc_properties::read_document_properties;
 use crate::doc_properties::zotero::read_zotero_document_data;
 use crate::font_table::{FONT_TABLE_PART_PATH, parse_font_table, read_embedded_fonts};
-use crate::ink::find_ink_runs;
+use crate::ink::{INK_NAME_PREFIX, find_ink_runs};
 use crate::inline_opaque::part_namespaces;
-use crate::model::{Block, Bytes, ParsedDoc, ParsedDocFull};
+use crate::model::{
+    Block, BodyElement as ModelBodyElement, Bytes, EmbeddedFont as ModelEmbeddedFont,
+    EmbeddedFontLineMetrics as ModelEmbeddedFontLineMetrics, ParseExtrasOpaqueRegionsItem,
+    ParsedDoc, ParsedDocFull,
+};
 use crate::notes::NoteKind;
 use crate::numbering::{NumberingDef, parse_numbering};
 use crate::package::{
@@ -90,7 +94,20 @@ pub fn parse_docx_full_with(
     host: &dyn MediaHost,
     options: ParseOptions,
 ) -> Result<ParsedDocFull, String> {
-    jscompat::reading_leniently(|| parse_docx_with(bytes, host, options)).map(|parsed| parsed.doc)
+    jscompat::reading_leniently(|| parse_docx_with(bytes, host, options, true))
+        .map(|parsed| parsed.doc)
+}
+
+/// Wire variant of [`parse_docx_full_with`] when the caller substitutes
+/// `internal.originalBytes` with its own input buffer (`{"$input": 0}`),
+/// avoiding cloning the full docx archive into the returned model.
+pub fn parse_docx_full_for_wire(
+    bytes: &[u8],
+    host: &dyn MediaHost,
+    options: ParseOptions,
+) -> Result<ParsedDocFull, String> {
+    jscompat::reading_leniently(|| parse_docx_with(bytes, host, options, false))
+        .map(|parsed| parsed.doc)
 }
 
 /// `parseDocx(bytes)` without its `extras`: the `ParsedDoc` of the model.
@@ -115,6 +132,7 @@ fn parse_docx_with(
     bytes: &[u8],
     host: &dyn MediaHost,
     options: ParseOptions,
+    include_original_bytes: bool,
 ) -> Result<Parsed, String> {
     let zip = ooxml_pkg::load_docx_package(bytes)?;
     let media = MediaEnv::new(host);
@@ -182,18 +200,22 @@ fn parse_docx_with(
     };
     let embedded_fonts = read_embedded_fonts(&zip, &font_table)?;
 
-    let ranged_comment_ids: HashSet<String> = js_regex!(
-        r#"<w:commentRangeStart\b[^>]*\bw:id\s*=\s*["']([^"']+)["']"#,
-        "g"
-    )
-    .find_iter(&document_xml)
-    .filter_map(|found| found.get(1).map(str::to_owned))
-    .collect();
-    let reference_only_comments: HashSet<String> = comments
-        .iter()
-        .map(|c| c.id.clone())
-        .filter(|id| !ranged_comment_ids.contains(id))
+    let reference_only_comments: HashSet<String> = if comments.is_empty() {
+        HashSet::new()
+    } else {
+        let ranged_comment_ids: HashSet<String> = js_regex!(
+            r#"<w:commentRangeStart\b[^>]*\bw:id\s*=\s*["']([^"']+)["']"#,
+            "g"
+        )
+        .find_iter(&document_xml)
+        .filter_map(|found| found.get(1).map(str::to_owned))
         .collect();
+        comments
+            .iter()
+            .map(|c| c.id.clone())
+            .filter(|id| !ranged_comment_ids.contains(id))
+            .collect()
+    };
 
     let scan = scan_body(&document_xml).map_err(|error| format!("{error:?}"))?;
     let media_by_rid = table_blip_media(
@@ -437,8 +459,9 @@ fn parse_docx_with(
 
     // from here on the resolver is the final one (alt chunks may have extended it)
     let resolver = Rc::clone(&ctx.resolver);
-    let read_hf = |kind: HfKind, hf_type: &str| -> Result<Option<HfPart>, Thrown> {
-        read_header_footer_part(
+    let mut hf_cache = std::collections::HashMap::new();
+    let mut read_hf = |kind: HfKind, hf_type: &str| -> Result<Option<HfPart>, Thrown> {
+        read_header_footer_part_cached(
             &zip,
             &document_xml,
             &rels,
@@ -448,6 +471,7 @@ fn parse_docx_with(
             compatibility_mode,
             &doc_path,
             &media,
+            &mut hf_cache,
         )
     };
     let mut header = read_hf(HfKind::Header, "default")?;
@@ -460,13 +484,14 @@ fn parse_docx_with(
     let even_and_odd_headers = parse_settings_flag(&zip, "w:evenAndOddHeaders")?;
     let mirror_margins = parse_settings_flag(&zip, "w:mirrorMargins")?;
     let track_revisions = parse_settings_flag(&zip, "w:trackRevisions")?;
-    let mut hf_parts = parse_all_hf_parts(
+    let mut hf_parts = parse_all_hf_parts_cached(
         &zip,
         &rels,
         &resolver,
         compatibility_mode,
         &doc_path,
         &media,
+        &mut hf_cache,
     )?;
     if layout_settings.balance_dbcs_spacing == Some(true) {
         let mut groups: Vec<Option<&mut Vec<crate::model::Run>>> = block_run_groups(&mut blocks);
@@ -510,14 +535,16 @@ fn parse_docx_with(
     let mut inks: Vec<Value> = Vec::new();
     for block in &blocks {
         let docx_index = *block.docx_index;
-        let original = (*block.original_xml).clone().flatten();
+        let original = (*block.original_xml)
+            .as_ref()
+            .and_then(|inner| inner.as_deref());
         let (Some(Some(docx_index)), Some(original)) = (docx_index, original) else {
             continue;
         };
-        if original.is_empty() {
+        if original.is_empty() || !original.contains(INK_NAME_PREFIX) {
             continue;
         }
-        for run in find_ink_runs(&original) {
+        for run in find_ink_runs(original) {
             let mut ink = Map::new();
             ink.insert("anchorIndex".to_owned(), json(&docx_index));
             ink.insert("offsetXPx".to_owned(), json(&run.offset_x_px));
@@ -601,23 +628,23 @@ fn parse_docx_with(
     if !font_table.is_empty() {
         doc.insert("fontTable".to_owned(), json(&font_table));
     }
-    if !embedded_fonts.is_empty() {
-        let fonts: Vec<Value> = embedded_fonts
-            .iter()
-            .map(|font| {
-                let mut map = Map::new();
-                map.insert("family".to_owned(), Value::from(font.family.as_str()));
-                map.insert("bold".to_owned(), Value::Bool(font.bold));
-                map.insert("italic".to_owned(), Value::Bool(font.italic));
-                map.insert("data".to_owned(), json(&Bytes(font.data.clone())));
-                if let Some(metrics) = &font.line_metrics {
-                    map.insert("lineMetrics".to_owned(), json(metrics));
-                }
-                Value::Object(map)
-            })
-            .collect();
-        doc.insert("embeddedFonts".to_owned(), Value::Array(fonts));
-    }
+    let embedded_fonts_out: Option<Vec<ModelEmbeddedFont>> =
+        (!embedded_fonts.is_empty()).then(|| {
+            embedded_fonts
+                .into_iter()
+                .map(|font| ModelEmbeddedFont {
+                    family: font.family,
+                    bold: font.bold,
+                    italic: font.italic,
+                    data: Bytes(font.data),
+                    line_metrics: font.line_metrics.map(|m| ModelEmbeddedFontLineMetrics {
+                        ascent: m.ascent,
+                        descent: m.descent,
+                        line_gap: m.line_gap,
+                    }),
+                })
+                .collect()
+        });
     let header_ref = header.as_ref();
     let footer_ref = footer.as_ref();
     doc.insert(
@@ -708,48 +735,49 @@ fn parse_docx_with(
                 .map(|(k, v)| (k.to_owned(), v.clone())),
         ),
     );
+    let at_num = |byte: usize| JsNum(f64::from(units.to_utf16(byte)));
     let mut internal = Map::new();
-    internal.insert("originalBytes".to_owned(), json(&Bytes(bytes.to_vec())));
-    internal.insert("documentXml".to_owned(), Value::from(document_xml.as_str()));
-    let at = |byte: usize| num(f64::from(units.to_utf16(byte)));
-    internal.insert("bodyInnerStart".to_owned(), at(scan.inner_start));
-    internal.insert("bodyInnerEnd".to_owned(), at(scan.inner_end));
-    internal.insert("bodyContentStart".to_owned(), at(scan.body_content_start));
-    internal.insert("bodyContentEnd".to_owned(), at(scan.body_content_end));
+    // originalBytes and documentXml are assigned directly on ParsedDocFull below to
+    // avoid copying and base64-encoding the entire archive through serde_json::Value.
+    internal.insert(
+        "originalBytes".to_owned(),
+        serde_json::json!({ "$bytes": "" }),
+    );
+    internal.insert("documentXml".to_owned(), Value::from(""));
+    internal.insert("bodyInnerStart".to_owned(), num(at_num(scan.inner_start).0));
+    internal.insert("bodyInnerEnd".to_owned(), num(at_num(scan.inner_end).0));
+    internal.insert(
+        "bodyContentStart".to_owned(),
+        num(at_num(scan.body_content_start).0),
+    );
+    internal.insert(
+        "bodyContentEnd".to_owned(),
+        num(at_num(scan.body_content_end).0),
+    );
     doc.insert("internal".to_owned(), Value::Object(internal));
 
+    let model_elements: Vec<ModelBodyElement> = elements
+        .into_iter()
+        .map(|(name, start, end)| ModelBodyElement {
+            name,
+            start: at_num(start),
+            end: at_num(end),
+        })
+        .collect();
+    let model_opaque_regions: Vec<ParseExtrasOpaqueRegionsItem> = scan
+        .opaque_regions
+        .iter()
+        .map(|region| ParseExtrasOpaqueRegionsItem {
+            start: at_num(region.start),
+            end: at_num(region.end),
+        })
+        .collect();
+
     let mut extras = Map::new();
-    extras.insert(
-        "elements".to_owned(),
-        Value::Array(
-            elements
-                .iter()
-                .map(|(name, start, end)| {
-                    let mut el = Map::new();
-                    el.insert("name".to_owned(), Value::from(name.as_str()));
-                    el.insert("start".to_owned(), at(*start));
-                    el.insert("end".to_owned(), at(*end));
-                    Value::Object(el)
-                })
-                .collect(),
-        ),
-    );
-    extras.insert(
-        "opaqueRegions".to_owned(),
-        Value::Array(
-            scan.opaque_regions
-                .iter()
-                .map(|region| {
-                    let mut r = Map::new();
-                    r.insert("start".to_owned(), at(region.start));
-                    r.insert("end".to_owned(), at(region.end));
-                    Value::Object(r)
-                })
-                .collect(),
-        ),
-    );
-    extras.insert("chartParts".to_owned(), json(&*ctx.chart_parts.borrow()));
-    extras.insert("lazyMediaHashes".to_owned(), json(&media.lazy_hashes()));
+    extras.insert("elements".to_owned(), Value::Array(Vec::new()));
+    extras.insert("opaqueRegions".to_owned(), Value::Array(Vec::new()));
+    extras.insert("chartParts".to_owned(), Value::Object(Map::new()));
+    extras.insert("lazyMediaHashes".to_owned(), Value::Array(Vec::new()));
     if unconverted.get() > 0.0 {
         extras.insert("altChunksNeedConverter".to_owned(), num(unconverted.get()));
     }
@@ -788,6 +816,17 @@ fn parse_docx_with(
     let numbering_out = ctx.resolver.numbering.clone();
     let mut parsed: ParsedDocFull = model_of(Value::Object(doc))?;
     parsed.blocks = blocks;
+    parsed.embedded_fonts = embedded_fonts_out;
+    parsed.internal.original_bytes = if include_original_bytes {
+        Bytes(bytes.to_vec())
+    } else {
+        Bytes(Vec::new())
+    };
+    parsed.internal.document_xml = document_xml;
+    parsed.extras.elements = model_elements;
+    parsed.extras.opaque_regions = model_opaque_regions;
+    parsed.extras.chart_parts = ctx.chart_parts.into_inner();
+    parsed.extras.lazy_media_hashes = media.lazy_hashes();
     parsed.header_paras = Some(header.as_mut().map(|part| std::mem::take(&mut part.paras)));
     parsed.footer_paras = Some(footer.as_mut().map(|part| std::mem::take(&mut part.paras)));
     parsed.header_images = Some(header.as_mut().and_then(|part| part.images.take()));
@@ -927,6 +966,7 @@ fn expand_alt_chunk_inner(
             expand_alt_chunks: false,
             shadow_resolve: false,
         },
+        false,
     )?;
     let resolver = Rc::make_mut(&mut ctx.resolver);
     let styles = Rc::make_mut(&mut resolver.styles);

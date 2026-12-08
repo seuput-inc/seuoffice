@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use jscompat::js_regex;
-use ooxml_pkg::{Package, Part};
+use ooxml_pkg::Package;
 
 use super::external::{
     CUSTOM_PROPERTIES_CONTENT_TYPE, CUSTOM_PROPERTIES_PATH, THEME_CONTENT_TYPE,
@@ -333,7 +333,10 @@ impl Saver<'_> {
             } else if let Some(base64) = options.part_binary.as_ref().and_then(|map| map.get(name))
             {
                 jszip_base64(base64)?
-            } else if js_regex!(r"^word\/[^/]+\.xml$").test(name) {
+            } else if name.starts_with("word/")
+                && name.ends_with(".xml")
+                && !name["word/".len()..].contains('/')
+            {
                 // a story part kept as it was still carries its marks into the
                 // copy: its root says so, as the parts written anew do
                 match with_redact_root(entry.text().map_err(|e| e.to_string())?) {
@@ -469,14 +472,7 @@ impl Saver<'_> {
         let mut flat = Package::default();
         for part in out.into_parts() {
             if !part.is_dir {
-                flat.set(
-                    Part::new(
-                        part.name.clone(),
-                        false,
-                        part.bytes().map(<[u8]>::to_vec).map_err(|e| e.reason),
-                    )
-                    .with_date(part.date),
-                );
+                flat.set(part);
             }
         }
         ooxml_pkg::write::generate(&flat, self.now_ms).map_err(|e| e.to_string())

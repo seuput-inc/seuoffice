@@ -345,10 +345,14 @@ pub struct RevisionIds {
 }
 
 impl RevisionIds {
-    pub fn new(parts_xml: &[String], floor: f64) -> Result<Self, String> {
+    pub fn new<S: AsRef<str>>(parts_xml: &[S], floor: f64) -> Result<Self, String> {
         let mut next = jscompat::math_max(9001.0, floor);
         let re = try_js_regex!(r#"\bw:id\s*=\s*["'](\d+)["']"#, "g");
         for xml in parts_xml {
+            let xml = xml.as_ref();
+            if !xml.contains("w:id") {
+                continue;
+            }
             for found in re.try_find_iter(xml) {
                 let found = found.map_err(limit)?;
                 next = jscompat::math_max(
@@ -386,6 +390,9 @@ pub fn fill_revision_ids(
     xml: &str,
     allocate: &mut dyn FnMut() -> String,
 ) -> Result<String, String> {
+    if !xml.contains("w:id=\"\"") {
+        return Ok(xml.to_owned());
+    }
     try_js_regex!(r#"(<w:(?:ins|del|cellIns|cellDel)\b[^>]*?\sw:id=)"""#, "g")
         .try_replace_all(xml, |found| {
             format!("{}\"{}\"", found.get(1).unwrap_or_default(), allocate())
@@ -395,6 +402,9 @@ pub fn fill_revision_ids(
 
 /// `maxBookmarkId`: highest w:bookmarkStart/@w:id in the document, 0 when it holds no bookmark.
 pub fn max_bookmark_id(document_xml: &str) -> Result<f64, String> {
+    if !document_xml.contains("<w:bookmark") {
+        return Ok(0.0);
+    }
     let mut max = 0.0;
     for found in try_js_regex!(
         r#"<w:bookmark(?:Start|End)\s[^>]*?\bid\s*=\s*(["'])(\d+)\1"#,
@@ -457,6 +467,9 @@ pub fn next_image_seq(zip: &Package) -> f64 {
 
 /// `maxDocPrId`: highest wp:docPr/@id in the document, 0 when it holds no drawing.
 pub fn max_doc_pr_id(document_xml: &str) -> Result<f64, String> {
+    if !document_xml.contains("<wp:docPr") {
+        return Ok(0.0);
+    }
     let mut max = 0.0;
     for found in try_js_regex!(r#"<wp:docPr\s[^>]*?\bid\s*=\s*(["'])(\d+)\1"#, "g")
         .try_find_iter(document_xml)

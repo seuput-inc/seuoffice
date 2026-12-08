@@ -61,6 +61,26 @@ fn next_tag(xml: &str, cursor: usize) -> Option<NextTag<'_>> {
     })
 }
 
+fn starts_with_tag(tag: &str, name: &str) -> bool {
+    let Some(rest) = tag.strip_prefix(name) else {
+        return false;
+    };
+    matches!(
+        rest.as_bytes().first(),
+        Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+    )
+}
+
+fn is_close_tag(tag: &str, prefix: &str) -> bool {
+    let Some(rest) = tag.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(ws) = rest.strip_suffix('>') else {
+        return false;
+    };
+    ws.bytes().all(|b| b.is_ascii_whitespace())
+}
+
 fn field_tokens(xml: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut cursor = 0;
@@ -72,19 +92,19 @@ fn field_tokens(xml: &str) -> Vec<Token> {
         if tag.text.is_empty() {
             continue;
         }
-        if js_regex!(r"^<w:p(?:\s|>)").test(tag.text) {
+        if starts_with_tag(tag.text, "<w:p") && !tag.text.starts_with("<w:p/") {
             tokens.push(Token {
                 start: tag.start,
                 kind: TokenKind::POpen {
                     self_closing: tag.text.ends_with("/>"),
                 },
             });
-        } else if js_regex!(r"^<\/w:p\s*>").test(tag.text) {
+        } else if is_close_tag(tag.text, "</w:p") {
             tokens.push(Token {
                 start: tag.start,
                 kind: TokenKind::PClose,
             });
-        } else if js_regex!(r"^<w:fldChar\b").test(tag.text) {
+        } else if starts_with_tag(tag.text, "<w:fldChar") {
             let found = js_regex!(
                 r#"\bw:fldCharType\s*=\s*(?:"(begin|separate|end)"|'(begin|separate|end)')"#
             )
@@ -117,9 +137,12 @@ fn run_bounds(xml: &str, at: usize, scan_from: usize) -> Option<(usize, usize)> 
         if tag.text.is_empty() || tag.start >= at {
             continue;
         }
-        if js_regex!(r"^<w:r(?:\s|>)").test(tag.text) && !tag.text.ends_with("/>") {
+        if starts_with_tag(tag.text, "<w:r")
+            && !tag.text.starts_with("<w:r/")
+            && !tag.text.ends_with("/>")
+        {
             open = Some(tag.start);
-        } else if js_regex!(r"^<\/w:r\s*>").test(tag.text) {
+        } else if is_close_tag(tag.text, "</w:r") {
             open = None;
         }
     }
@@ -130,7 +153,7 @@ fn run_bounds(xml: &str, at: usize, scan_from: usize) -> Option<(usize, usize)> 
             break;
         };
         close_cursor = tag.end;
-        if !tag.text.is_empty() && js_regex!(r"^<\/w:r\s*>").test(tag.text) {
+        if !tag.text.is_empty() && is_close_tag(tag.text, "</w:r") {
             return Some((open, tag.end));
         }
     }

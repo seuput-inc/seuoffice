@@ -554,14 +554,15 @@ fn parse_docx_command(
     let sequences = docx_engine::sequences::save();
     let media =
         invoke::host::RecordingHost::new(resolved_of(resolved, blobs)?, alt_chunk_converter);
-    let parsed = docx_engine::parse::parse_docx_full_with(
-        docx,
-        &media,
-        docx_engine::parse::ParseOptions {
-            expand_alt_chunks: options.expand_alt_chunks != Some(false),
-            shadow_resolve: options.shadow_resolve == Some(true),
-        },
-    );
+    let parse_opts = docx_engine::parse::ParseOptions {
+        expand_alt_chunks: options.expand_alt_chunks != Some(false),
+        shadow_resolve: options.shadow_resolve == Some(true),
+    };
+    let parsed = if blob_refs {
+        docx_engine::parse::parse_docx_full_for_wire(docx, &media, parse_opts)
+    } else {
+        docx_engine::parse::parse_docx_full_with(docx, &media, parse_opts)
+    };
     let warnings = docx_engine::warnings::take();
     let model = parsed?;
     // blob 0 is the model: the conversions owed follow it
@@ -580,22 +581,20 @@ fn parse_docx_command(
             reply_blobs,
         ));
     }
-    let text = if blob_refs {
-        let mut value = jscompat::writing_for_host(|| serde_json::to_value(&model))
-            .map_err(|error| error.to_string())?;
-        if let Some(internal) = value.get_mut("internal").and_then(Value::as_object_mut) {
-            internal.insert(
-                "originalBytes".to_owned(),
-                serde_json::json!({ "$input": 0 }),
-            );
-        }
-        invoke::blobify(&mut value, &mut reply_blobs);
-        value.to_string()
+    let json_bytes = if blob_refs {
+        jscompat::writing_for_host(|| {
+            docx_engine::model::serialize_with_blob_refs(
+                &model,
+                &mut reply_blobs,
+                Some(&model.internal.original_bytes.0),
+            )
+        })
+        .map_err(|error| error.to_string())?
     } else {
-        jscompat::writing_for_host(|| serde_json::to_string(&model))
+        jscompat::writing_for_host(|| serde_json::to_vec(&model))
             .map_err(|error| error.to_string())?
     };
-    reply_blobs[0] = text.into_bytes();
+    reply_blobs[0] = json_bytes;
     Ok((
         Reply::Parsed {
             model: true,

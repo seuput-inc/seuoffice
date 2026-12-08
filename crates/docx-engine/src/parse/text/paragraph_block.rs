@@ -6,11 +6,11 @@ use ooxml_xml::XNode;
 use serde_json::{Map, Value};
 
 use super::context::BuildContext;
-use super::convert::{eff_to_model, into_map, json, model_of, num};
+use super::convert::{eff_to_model, into_map, json, model_of, num, tab_stop_to_model};
 use super::extract_runs::extract_runs;
 use super::paragraph::{
     ParaResolve, char_units_of, extract_para_format_map, outline_only_heading, para_cs_size,
-    resolved_para_format_map, shadow_para_format_map, style_bidi_of_ctx,
+    resolved_para_format, shadow_para_format, style_bidi_of_ctx,
 };
 use super::{
     ZoteroFieldParagraph, fold_effective_format, heading_level_of, list_kind_of, list_ref_of,
@@ -19,7 +19,11 @@ use super::{
 use crate::fields::display::field_display_of;
 use crate::fields::{direct_para_geometry, field_label, field_stack_after, mark_inside_field_code};
 use crate::inline_opaque::inline_raw_source;
-use crate::model::{Block, FieldRun, ParaFormat, Run};
+use crate::model::{
+    Block, BlockList, BlockListKind, BlockMoveRevision, BlockPPrChangeInfo, BlockParaMarkDel,
+    BlockParaMarkIns, BlockParaMarkRPrChange, BlockType, FieldRun, ParaFormat, PropChangeInfo,
+    RevisionInfo, Run, TabStopRel,
+};
 use crate::package::{Thrown, parse_part};
 use crate::props::{
     all_runs_vanished, bookmark_names_of, break_only_runs, cross_para_comment_markers,
@@ -133,12 +137,18 @@ pub fn build_text_paragraph(
         return hidden_paragraph();
     }
     let list_ref = list_ref_of(&ctx.style_ctx(), p_pr, style_id)?;
-    let direct = resolved_para_format_map(&eff0, p_pr, ctx.resolver.theme_colors.as_ref());
-    let mut format: Option<Map<String, Value>> = direct.clone();
+    let mut format: Option<ParaFormat> =
+        resolved_para_format(&eff0, p_pr, ctx.resolver.theme_colors.as_ref())?;
     let raw_p_pr = raw_ppr_of(xml);
-    let math_xml = math_source_xml_of(xml);
-    let omml = omml_fragments_of(&math_xml);
-    let ruby = crate::props::ruby_fragments_of(&math_xml);
+    let math_xml = if xml.contains("<m:oMath") || xml.contains("<w:ruby>") {
+        Some(math_source_xml_of(xml))
+    } else {
+        None
+    };
+    let omml = math_xml.as_deref().map_or_else(Vec::new, omml_fragments_of);
+    let ruby = math_xml
+        .as_deref()
+        .map_or_else(Vec::new, crate::props::ruby_fragments_of);
     let raw = inline_raw_source(xml, p_node);
     let mut runs: Vec<Run> = extract_runs(
         p_node,
@@ -150,14 +160,16 @@ pub fn build_text_paragraph(
         Some(&ParaResolve { eff: &eff0, rctx }),
         Some(&raw),
     )?;
-    shadow_para_format_map(
-        ctx,
-        "body",
-        p_pr,
-        style_bidi_of_ctx(ctx, style_id, list_ref.as_ref())?,
-        direct.as_ref(),
-        &runs,
-    )?;
+    if ctx.resolve_diff.is_some() {
+        shadow_para_format(
+            ctx,
+            "body",
+            p_pr,
+            style_bidi_of_ctx(ctx, style_id, list_ref.as_ref())?,
+            format.as_ref(),
+            &runs,
+        )?;
+    }
     let texts: Vec<&str> = runs
         .iter()
         .map(|r| r.text.as_deref().unwrap_or(""))
@@ -188,39 +200,34 @@ pub fn build_text_paragraph(
             });
         if let Some(empty_sz) = empty_sz.filter(|size| *size != 0.0 && !size.is_nan()) {
             format
-                .get_or_insert_with(Map::new)
-                .insert("emptyRunSizeHalfPoints".to_owned(), num(empty_sz));
+                .get_or_insert_with(ParaFormat::default)
+                .empty_run_size_half_points
+                .set(JsNum(empty_sz));
         }
         if let Some(font) =
             empty_para_mark_font(p_node, p_pr, ctx.resolver.theme_fonts.as_ref(), space_only)
         {
             format
-                .get_or_insert_with(Map::new)
-                .insert("emptyRunFontFamily".to_owned(), Value::from(font));
+                .get_or_insert_with(ParaFormat::default)
+                .empty_run_font_family
+                .set(font);
         }
     }
 
     // w:ptab absolute-position tabs: surface each as a display-only margin-relative stop
     let ptab_stops = ptab_display_stops(p_node);
     if !ptab_stops.is_empty() {
-        let mut stops: Vec<Value> = format
-            .as_ref()
-            .and_then(|f| f.get("tabStops"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let f = format.get_or_insert_with(ParaFormat::default);
+        let mut stops = (*f.tab_stops).clone().unwrap_or_default();
         for st in &ptab_stops {
-            let exists = stops.iter().any(|s| {
-                s.get("rel").and_then(Value::as_str) == Some("margin")
-                    && s.get("pos") == Some(&json(&st.pos))
-            });
+            let exists = stops
+                .iter()
+                .any(|s| s.rel == Some(TabStopRel::Margin) && s.pos == st.pos);
             if !exists {
-                stops.push(json(st));
+                stops.push(tab_stop_to_model(st));
             }
         }
-        format
-            .get_or_insert_with(Map::new)
-            .insert("tabStops".to_owned(), Value::Array(stops));
+        f.tab_stops.set(stops);
     }
 
     // allowOverlap="0" colliding with a sibling anchor (tdf#134114)
@@ -230,16 +237,20 @@ pub fn build_text_paragraph(
     let comments = cross_para_comment_markers(&stripped);
 
     // --- move revision detection ---
-    let move_revision = if js_regex!(r"<w:moveFrom[\s/>]").test(xml) {
-        Some("from")
-    } else if js_regex!(r"<w:moveTo[\s/>]").test(xml) {
-        Some("to")
+    let move_revision = if xml.contains("<w:move") {
+        if js_regex!(r"<w:moveFrom[\s/>]").test(xml) {
+            Some(BlockMoveRevision::From)
+        } else if js_regex!(r"<w:moveTo[\s/>]").test(xml) {
+            Some(BlockMoveRevision::To)
+        } else {
+            None
+        }
     } else {
         None
     };
 
     // --- pPrChange info extraction ---
-    let mut p_pr_change_info: Option<Map<String, Value>> = None;
+    let mut p_pr_change_info: Option<BlockPPrChangeInfo> = None;
     if let Some(p_pr) = p_pr
         && let Some(change_el) = p_pr.find_child("w:pPrChange")
     {
@@ -279,23 +290,68 @@ pub fn build_text_paragraph(
                 info.insert("old".to_owned(), Value::Object(old));
             }
         }
-        p_pr_change_info = Some(info);
+        p_pr_change_info = Some(model_of(Value::Object(info))?);
     }
 
     // --- deleted / inserted paragraph mark ---
-    let para_mark_revision = |tag: &str| -> Option<Map<String, Value>> {
-        let p_r_pr = p_pr.and_then(|p_pr| p_pr.find_child("w:rPr"));
-        let el = p_r_pr.and_then(|r| r.find_child(tag))?;
-        Some(revision_map(el))
+    let rev_fields = |el: &XNode| -> (String, Option<String>, Option<String>, Option<String>) {
+        (
+            el.attr("w:author").unwrap_or("").to_owned(),
+            truthy(el.attr("w:date")).map(str::to_owned),
+            truthy(el.attr("w16du:dateUtc")).map(str::to_owned),
+            truthy(el.attr("w:id")).map(str::to_owned),
+        )
     };
-    let para_mark_del = para_mark_revision("w:del").or_else(|| para_mark_revision("w:moveFrom"));
-    let para_mark_ins = para_mark_revision("w:ins").or_else(|| para_mark_revision("w:moveTo"));
-    let para_mark_r_pr_change = para_mark_revision("w:rPrChange");
-    let prop_change_in = |holder: &str, tag: &str| -> Option<Map<String, Value>> {
+    let p_r_pr = p_pr.and_then(|p_pr| p_pr.find_child("w:rPr"));
+    let para_mark_del = p_r_pr
+        .and_then(|r| r.find_child("w:del").or_else(|| r.find_child("w:moveFrom")))
+        .map(|el| {
+            let (author, date, date_utc, id) = rev_fields(el);
+            BlockParaMarkDel {
+                author,
+                date,
+                date_utc,
+                id,
+            }
+        });
+    let para_mark_ins = p_r_pr
+        .and_then(|r| r.find_child("w:ins").or_else(|| r.find_child("w:moveTo")))
+        .map(|el| {
+            let (author, date, date_utc, id) = rev_fields(el);
+            BlockParaMarkIns {
+                author,
+                date,
+                date_utc,
+                id,
+            }
+        });
+    let para_mark_r_pr_change = p_r_pr.and_then(|r| r.find_child("w:rPrChange")).map(|el| {
+        let (author, date, date_utc, id) = rev_fields(el);
+        BlockParaMarkRPrChange {
+            author,
+            date,
+            date_utc,
+            id,
+        }
+    });
+    let prop_change_in = |holder: &str, tag: &str| -> Option<PropChangeInfo> {
         let el = p_pr
             .and_then(|p_pr| p_pr.find_child(holder))
             .and_then(|h| h.find_child(tag))?;
-        Some(revision_map(el))
+        let (author, date, date_utc, id) = rev_fields(el);
+        Some(PropChangeInfo {
+            revision_info: RevisionInfo {
+                author,
+                date,
+                date_utc,
+                id,
+                r#move: None,
+            },
+            v_merge: None,
+            v_merge_orig: None,
+            old_xml: None,
+            resolved: None,
+        })
     };
     let numbering_change = prop_change_in("w:numPr", "w:numberingChange");
     let sect_pr_change = prop_change_in("w:sectPr", "w:sectPrChange");
@@ -312,115 +368,106 @@ pub fn build_text_paragraph(
             },
         )?
     } else {
-        eff0.clone()
+        eff0
     };
     let eff_model = eff_to_model(&eff)?;
-    let typed_format: Option<ParaFormat> =
-        format.map(|f| model_of(Value::Object(f))).transpose()?;
-    let folded = fold_effective_format(typed_format.as_ref(), p_pr, &eff_model);
-    let mut format = into_map(json(&folded));
+    let mut folded = fold_effective_format(format.as_ref(), p_pr, &eff_model);
     let mark_sz = if list_ref.is_some() {
         mark_size_of(&eff_model, p_pr)
     } else {
         None
     };
     if let Some(mark_sz) = mark_sz.filter(|size| size.0 != 0.0 && !size.0.is_nan()) {
-        format.insert("markSizeHalfPoints".to_owned(), json(&mark_sz));
+        folded.mark_size_half_points.set(mark_sz);
     }
-    // extra revision fields shared across all return paths
-    let mut rev_extras = Map::new();
-    if let Some(mv) = move_revision {
-        rev_extras.insert("moveRevision".to_owned(), Value::from(mv));
-    }
-    for (key, value) in [
-        ("pPrChangeInfo", p_pr_change_info),
-        ("paraMarkDel", para_mark_del),
-        ("paraMarkIns", para_mark_ins),
-        ("paraMarkRPrChange", para_mark_r_pr_change),
-        ("numberingChange", numbering_change),
-        ("sectPrChange", sect_pr_change),
-    ] {
-        if let Some(value) = value {
-            rev_extras.insert(key.to_owned(), Value::Object(value));
-        }
-    }
-    let mut map = base.map();
-    let common = |map: &mut Map<String, Value>, format: &Map<String, Value>| {
-        if let Some(id) = style_id {
-            map.insert("styleId".to_owned(), Value::from(id));
-        }
-        map.insert("format".to_owned(), Value::Object(format.clone()));
+
+    let mut block = Block::default();
+    block.id.set(base.id.clone());
+    block.docx_index.set(Some(base.docx_index));
+    block.original_xml.set(Some(base.original_xml.clone()));
+
+    let set_common_after_style = |block: &mut Block, folded: ParaFormat, runs: Vec<Run>| {
+        block.format.set(folded);
         if let Some(raw) = raw_p_pr {
-            map.insert("rawPPr".to_owned(), Value::from(raw));
+            block.raw_p_pr.set(raw.to_owned());
         }
-        if let Some(bookmarks) = &names.bookmarks {
-            map.insert("bookmarks".to_owned(), json(bookmarks));
+        if let Some(bookmarks) = names.bookmarks {
+            block.bookmarks.set(bookmarks);
         }
-        if let Some(hidden) = &names.hidden_bookmarks {
-            map.insert("hiddenBookmarks".to_owned(), json(hidden));
+        if let Some(hidden) = names.hidden_bookmarks {
+            block.hidden_bookmarks.set(hidden);
         }
-        if let Some(starts) = &comments.comment_starts {
-            map.insert("commentStarts".to_owned(), json(starts));
+        if let Some(starts) = comments.comment_starts {
+            block.comment_starts.set(starts);
         }
-        if let Some(ends) = &comments.comment_ends {
-            map.insert("commentEnds".to_owned(), json(ends));
+        if let Some(ends) = comments.comment_ends {
+            block.comment_ends.set(ends);
         }
-        // the runs go in by value below
-        map.insert("runs".to_owned(), Value::Array(Vec::new()));
+        block.runs.set(runs);
+        if let Some(mv) = move_revision {
+            block.move_revision.set(mv);
+        }
+        if let Some(v) = p_pr_change_info {
+            block.p_pr_change_info.set(v);
+        }
+        if let Some(v) = para_mark_del {
+            block.para_mark_del.set(v);
+        }
+        if let Some(v) = para_mark_ins {
+            block.para_mark_ins.set(v);
+        }
+        if let Some(v) = para_mark_r_pr_change {
+            block.para_mark_r_pr_change.set(v);
+        }
+        if let Some(v) = numbering_change {
+            block.numbering_change.set(v);
+        }
+        if let Some(v) = sect_pr_change {
+            block.sect_pr_change.set(v);
+        }
     };
-    // A JSON value would copy the data URL of every picture among the runs.
-    let finish = |map: Map<String, Value>| -> Result<Block, Thrown> {
-        let mut block = block_of(map)?;
-        if let Some(slot) = block.runs.as_mut() {
-            *slot = runs;
-        }
-        Ok(block)
-    };
-    if let Some(list_ref) = &list_ref {
+
+    if let Some(list_ref) = list_ref {
         let kind = list_kind_of(&ctx.style_ctx(), &list_ref.num_id, list_ref.ilvl.0)?;
-        map.insert("type".to_owned(), Value::from("listItem"));
+        block.r#type.set(BlockType::ListItem);
         // `styleId` precedes `list` in the literal
         if let Some(id) = style_id {
-            map.insert("styleId".to_owned(), Value::from(id));
+            block.style_id.set(id.to_owned());
         }
-        let mut list = Map::new();
-        list.insert("kind".to_owned(), Value::from(kind));
-        list.insert("numId".to_owned(), Value::from(list_ref.num_id.as_str()));
-        list.insert("ilvl".to_owned(), json(&list_ref.ilvl));
-        map.insert("list".to_owned(), Value::Object(list));
-        let mut rest = Map::new();
-        common(&mut rest, &format);
-        rest.shift_remove("styleId");
-        for (key, value) in rest {
-            map.insert(key, value);
-        }
-        for (key, value) in rev_extras {
-            map.insert(key, value);
-        }
-        return finish(map);
+        block.list.set(BlockList {
+            kind: if kind == "bullet" {
+                BlockListKind::Bullet
+            } else {
+                BlockListKind::Ordered
+            },
+            num_id: list_ref.num_id,
+            ilvl: list_ref.ilvl,
+        });
+        set_common_after_style(&mut block, folded, runs);
+        return Ok(block);
     }
 
     // heading?
     let heading_level = heading_level_of(p_pr, style_id, &ctx.style_ctx())?;
     if let Some(level) = heading_level.filter(|l| l.0 != 0.0 && !l.0.is_nan()) {
-        map.insert("type".to_owned(), Value::from("heading"));
-        map.insert("level".to_owned(), json(&level));
+        block.r#type.set(BlockType::Heading);
+        block.level.set(level);
         if outline_only_heading(p_pr, style_id, ctx)? {
-            map.insert("outlineOnly".to_owned(), Value::Bool(true));
+            block.outline_only.set(true);
         }
-        common(&mut map, &format);
-        for (key, value) in rev_extras {
-            map.insert(key, value);
+        if let Some(id) = style_id {
+            block.style_id.set(id.to_owned());
         }
-        return finish(map);
+        set_common_after_style(&mut block, folded, runs);
+        return Ok(block);
     }
 
-    map.insert("type".to_owned(), Value::from("paragraph"));
-    common(&mut map, &format);
-    for (key, value) in rev_extras {
-        map.insert(key, value);
+    block.r#type.set(BlockType::Paragraph);
+    if let Some(id) = style_id {
+        block.style_id.set(id.to_owned());
     }
-    finish(map)
+    set_common_after_style(&mut block, folded, runs);
+    Ok(block)
 }
 
 /// Where an `allowOverlap="0"` float collides with a sibling anchor, Word

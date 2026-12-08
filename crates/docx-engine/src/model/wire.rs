@@ -2,6 +2,7 @@
 //! reading of an object, and the wire forms of `Map`, `Uint8Array`, `true`
 //! and `false` as a type.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -315,12 +316,88 @@ impl<'de> Deserialize<'de> for SharedStr {
 pub struct Bytes(pub Vec<u8>);
 
 const BYTES_KEY: &str = "$bytes";
+const BLOB_KEY: &str = "$blob";
+const INPUT_KEY: &str = "$input";
+
+struct BlobSink {
+    blobs: Vec<Vec<u8>>,
+    input0_ptr: Option<usize>,
+}
+
+thread_local! {
+    static BLOB_SINK: RefCell<Option<BlobSink>> = const { RefCell::new(None) };
+}
+
+/// Serializes `value` directly to JSON bytes while diverting every [`Bytes`]
+/// value into `blobs` as `{"$blob": n}` (avoiding intermediate `serde_json::Value`
+/// trees and base64 encode/decode round-trips). When `input0` is `Some`, the
+/// [`Bytes`] whose backing `Vec<u8>` sits at that address is emitted as
+/// `{"$input": 0}` without cloning its bytes.
+pub fn serialize_with_blob_refs<T: Serialize>(
+    value: &T,
+    blobs: &mut Vec<Vec<u8>>,
+    input0: Option<&Vec<u8>>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    struct Guard<'a> {
+        target: &'a mut Vec<Vec<u8>>,
+        prev: Option<BlobSink>,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let active = BLOB_SINK.with(|cell| cell.borrow_mut().take());
+            if let Some(sink) = active {
+                *self.target = sink.blobs;
+            }
+            if let Some(prev) = self.prev.take() {
+                BLOB_SINK.with(|cell| *cell.borrow_mut() = Some(prev));
+            }
+        }
+    }
+    let taken = std::mem::take(blobs);
+    let input0_ptr = input0.map(|v| std::ptr::from_ref(v) as usize);
+    let prev = BLOB_SINK.with(|cell| {
+        cell.borrow_mut().replace(BlobSink {
+            blobs: taken,
+            input0_ptr,
+        })
+    });
+    let _guard = Guard {
+        target: blobs,
+        prev,
+    };
+    serde_json::to_vec(value)
+}
 
 impl Serialize for Bytes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(1))?;
-        map.serialize_entry(BYTES_KEY, &jscompat::base64(&self.0))?;
-        map.end()
+        let diverted = BLOB_SINK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let sink = slot.as_mut()?;
+            if sink.input0_ptr == Some(std::ptr::from_ref(&self.0) as usize) {
+                Some(None)
+            } else {
+                let index = sink.blobs.len();
+                sink.blobs.push(self.0.clone());
+                Some(Some(index))
+            }
+        });
+        match diverted {
+            Some(None) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(INPUT_KEY, &0usize)?;
+                map.end()
+            }
+            Some(Some(index)) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(BLOB_KEY, &index)?;
+                map.end()
+            }
+            None => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(BYTES_KEY, &jscompat::base64(&self.0))?;
+                map.end()
+            }
+        }
     }
 }
 
@@ -538,5 +615,32 @@ mod tests {
         assert_eq!(lenient_wm.r_id, "");
         assert!(lenient_wm.width_pt.0.is_nan());
         assert!(!lenient_wm.washout);
+    }
+
+    #[test]
+    fn serialize_with_blob_refs_diverts_input0_and_blobs() {
+        #[derive(Serialize)]
+        struct Envelope {
+            source: Bytes,
+            font_a: Bytes,
+            font_b: Bytes,
+        }
+        let env = Envelope {
+            source: Bytes(Vec::new()),
+            font_a: Bytes(vec![1, 2, 3]),
+            font_b: Bytes(vec![4, 5]),
+        };
+        let mut blobs = Vec::new();
+        let json = serialize_with_blob_refs(&env, &mut blobs, Some(&env.source.0)).unwrap();
+        assert_eq!(
+            String::from_utf8(json).unwrap(),
+            r#"{"source":{"$input":0},"font_a":{"$blob":0},"font_b":{"$blob":1}}"#
+        );
+        assert_eq!(blobs, vec![vec![1, 2, 3], vec![4, 5]]);
+        // Outside the scope, Bytes serializes as base64 again.
+        assert_eq!(
+            serde_json::to_string(&env.font_a).unwrap(),
+            r#"{"$bytes":"AQID"}"#
+        );
     }
 }
