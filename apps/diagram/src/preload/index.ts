@@ -4,10 +4,10 @@
  * included). It runs in the editor page only; the draw.io frame inside it
  * gets nothing from here.
  */
+import { createPreloadHelpers, projectChatBridge } from '@seuoffice/electron-utils/preload-bridge'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { AiStreamChunk } from '@seuoffice/ai-provider'
 import { SUBSCRIPTION_IPC_CHANNELS } from '@seuoffice/ai-provider/browser'
-import type { ProjectApi } from '@seuoffice/project-store'
 import type { AiPanelPrefs } from '@seuoffice/ui'
 import { SPLIT_PANE_BRIDGE_KEY, splitPaneBridge } from '@seuoffice/electron-utils/split-pane-bridge'
 import {
@@ -48,15 +48,8 @@ import {
 } from '../shared/subscription-api'
 import type { DiagramSubscriptionApi } from '../shared/subscription-api'
 
-/** Subscribes to a channel the main process sends on; returns the way to stop. */
-function listen<Args extends unknown[]>(
-  channel: string,
-  handler: (...args: Args) => void,
-): () => void {
-  const listener = (_e: Electron.IpcRendererEvent, ...args: unknown[]) => handler(...(args as Args))
-  ipcRenderer.on(channel, listener)
-  return () => ipcRenderer.removeListener(channel, listener)
-}
+/** Subscribes to a channel the main process sends on; the handler call returns the way to stop. */
+const { listen } = createPreloadHelpers(ipcRenderer)
 
 const core: DiagramCoreApi = {
   consumePending: () => ipcRenderer.invoke(DIAGRAM_CHANNELS.consumePending),
@@ -65,33 +58,31 @@ const core: DiagramCoreApi = {
   save: (request) => ipcRenderer.invoke(DIAGRAM_CHANNELS.save, request),
   saveIntoProject: (request) => ipcRenderer.invoke(DIAGRAM_CHANNELS.saveIntoProject, request),
   setDirty: (dirty) => ipcRenderer.send(DIAGRAM_CHANNELS.dirtyChanged, dirty),
-  onSaveRequest: (handler) =>
-    listen<[SaveRequestMode, string?]>(DIAGRAM_CHANNELS.saveRequest, handler),
+  onSaveRequest: listen<[SaveRequestMode, string?]>(DIAGRAM_CHANNELS.saveRequest),
   sendSaveRequestAck: (ok, requestId) =>
     ipcRenderer.send(DIAGRAM_CHANNELS.saveRequestAck, ok, requestId),
-  onCloseSaveRequest: (handler) => listen<[]>(DIAGRAM_CHANNELS.closeSaveRequest, handler),
+  onCloseSaveRequest: listen<[]>(DIAGRAM_CHANNELS.closeSaveRequest),
   sendCloseSaveResult: (ok) => ipcRenderer.send(DIAGRAM_CHANNELS.closeSaveResult, ok),
-  onFileRenamed: (handler) => listen<[string]>(DIAGRAM_CHANNELS.fileRenamed, handler),
+  onFileRenamed: listen<[string]>(DIAGRAM_CHANNELS.fileRenamed),
   openLink: (url) => ipcRenderer.invoke(DIAGRAM_CHANNELS.openLink, url),
   openHelp: () => ipcRenderer.send(DIAGRAM_CHANNELS.openHelp),
   openFailed: (message) => ipcRenderer.invoke(DIAGRAM_CHANNELS.openFailed, message),
-  onMenuCommand: (handler) => listen<[DiagramMenuCommand]>(DIAGRAM_CHANNELS.menuCommand, handler),
+  onMenuCommand: listen<[DiagramMenuCommand]>(DIAGRAM_CHANNELS.menuCommand),
   getLanguage: () => ipcRenderer.invoke(APP_CHANNELS.getLanguage),
-  onLanguageChanged: (handler) => listen<[Lang]>(APP_CHANNELS.languageChanged, handler),
+  onLanguageChanged: listen<[Lang]>(APP_CHANNELS.languageChanged),
   getTheme: () => ipcRenderer.invoke(APP_CHANNELS.getTheme),
-  onThemeChanged: (handler) => listen<[UiTheme]>(APP_CHANNELS.themeChanged, handler),
+  onThemeChanged: listen<[UiTheme]>(APP_CHANNELS.themeChanged),
   getAutoSaveDefault: () => ipcRenderer.invoke(APP_CHANNELS.getAutoSaveDefault),
-  onAutoSaveDefaultChanged: (handler) =>
-    listen<[AutoSaveDefault]>(APP_CHANNELS.autoSaveDefaultChanged, handler),
-  onChromePressed: (handler) => listen<[]>(APP_CHANNELS.chromePressed, handler),
+  onAutoSaveDefaultChanged: listen<[AutoSaveDefault]>(APP_CHANNELS.autoSaveDefaultChanged),
+  onChromePressed: listen<[]>(APP_CHANNELS.chromePressed),
   takeSeed: () => ipcRenderer.invoke(DIAGRAM_CHANNELS.seedTake),
   recoveryInitialized: (token, ok, error) =>
     ipcRenderer.invoke(DIAGRAM_CHANNELS.recoveryInitialized, token, ok, error),
 }
 
 const exporting: DiagramExportApi = {
-  onExportRequest: (handler) => listen<[ExportFormat]>(DIAGRAM_CHANNELS.exportRequest, handler),
-  onPrintRequest: (handler) => listen<[]>(DIAGRAM_CHANNELS.printRequest, handler),
+  onExportRequest: listen<[ExportFormat]>(DIAGRAM_CHANNELS.exportRequest),
+  onPrintRequest: listen<[]>(DIAGRAM_CHANNELS.printRequest),
   exportImages: (request) => ipcRenderer.invoke(DIAGRAM_CHANNELS.exportImages, request),
   exportPdf: (request) => ipcRenderer.invoke(DIAGRAM_CHANNELS.exportPdf, request),
   print: (request) => ipcRenderer.invoke(DIAGRAM_CHANNELS.print, request),
@@ -99,18 +90,18 @@ const exporting: DiagramExportApi = {
 
 const recovery: DiagramRecoveryApi = {
   writeRecoveryCopy: (request) => ipcRenderer.invoke(DIAGRAM_CHANNELS.recoveryCopy, request),
-  onRecoveryCopyNow: (handler) => listen<[number]>(DIAGRAM_CHANNELS.recoveryCopyNow, handler),
+  onRecoveryCopyNow: listen<[number]>(DIAGRAM_CHANNELS.recoveryCopyNow),
   sendRecoveryCopyNowDone: (generation, error) =>
     ipcRenderer.send(DIAGRAM_CHANNELS.recoveryCopyNowDone, generation, error),
-  onRecoveryReset: (handler) => listen<[]>(DIAGRAM_CHANNELS.recoveryReset, handler),
+  onRecoveryReset: listen<[]>(DIAGRAM_CHANNELS.recoveryReset),
 }
 
 const queries: DiagramQueryApi = {
-  onReadRequest: (handler) => listen<[DiagramReadQuery]>(DIAGRAM_CHANNELS.readRequest, handler),
+  onReadRequest: listen<[DiagramReadQuery]>(DIAGRAM_CHANNELS.readRequest),
   sendReadResult: (reply) => ipcRenderer.send(DIAGRAM_CHANNELS.readResult, reply),
-  onApplyRequest: (handler) => listen<[DiagramApplyQuery]>(DIAGRAM_CHANNELS.applyRequest, handler),
+  onApplyRequest: listen<[DiagramApplyQuery]>(DIAGRAM_CHANNELS.applyRequest),
   sendApplyResult: (reply) => ipcRenderer.send(DIAGRAM_CHANNELS.applyResult, reply),
-  onBytesRequest: (handler) => listen<[]>(DIAGRAM_CHANNELS.bytesRequest, handler),
+  onBytesRequest: listen<[]>(DIAGRAM_CHANNELS.bytesRequest),
   sendBytesResult: (reply) => ipcRenderer.send(DIAGRAM_CHANNELS.bytesResult, reply),
 }
 
@@ -158,7 +149,7 @@ const subscription: DiagramSubscriptionApi = {
       await ipcRenderer.invoke(SUBSCRIPTION_IPC_CHANNELS.metered, { provider, accepted }),
     ),
   onChanged: (handler) =>
-    listen<[unknown]>(SUBSCRIPTION_IPC_CHANNELS.changed, (statuses) =>
+    listen<[unknown]>(SUBSCRIPTION_IPC_CHANNELS.changed)((statuses) =>
       handler(subscriptionStatusMapOf(statuses)),
     ),
   openInstallHelp: async (provider) => {
@@ -179,32 +170,24 @@ const ai: DiagramAiApi = {
   openSourcePath: (path) => ipcRenderer.invoke(APP_CHANNELS.openSourcePath, path),
   getAiPanelPrefs: () => ipcRenderer.invoke(APP_CHANNELS.getAiPanelPrefs),
   setAiPanelPrefs: (patch) => ipcRenderer.invoke(APP_CHANNELS.setAiPanelPrefs, patch),
-  onAiPanelPrefsChanged: (handler) =>
-    listen<[AiPanelPrefs]>(APP_CHANNELS.aiPanelPrefsChanged, handler),
+  onAiPanelPrefsChanged: listen<[AiPanelPrefs]>(APP_CHANNELS.aiPanelPrefsChanged),
   getAiSettings: () => ipcRenderer.invoke(AI_CHANNELS.getSettings),
   setAiSettings: (settings) => ipcRenderer.invoke(AI_CHANNELS.setSettings, settings),
-  onAiSettingsChanged: (handler) => listen<[]>(AI_CHANNELS.settingsChanged, handler),
+  onAiSettingsChanged: listen<[]>(AI_CHANNELS.settingsChanged),
   openAiModelSettings: () => ipcRenderer.invoke(AI_CHANNELS.openModelSettings),
   subscription,
   aiStream: (request) => ipcRenderer.invoke(AI_CHANNELS.stream, request),
   aiStreamCancel: (requestId) => ipcRenderer.invoke(AI_CHANNELS.streamCancel, requestId),
-  onAiStream: (handler) => listen<[AiStreamChunk]>(AI_CHANNELS.streamChunk, handler),
+  onAiStream: listen<[AiStreamChunk]>(AI_CHANNELS.streamChunk),
   webSearch: (query, maxResults) => ipcRenderer.invoke(AI_CHANNELS.webSearch, query, maxResults),
   readUrl: (url, offset) => ipcRenderer.invoke(AI_CHANNELS.readUrl, url, offset),
 }
 
 const api: DiagramApi = { ...core, ...exporting, ...recovery, ...queries, ...headless, ...ai }
 
-/** Chat persistence: the shared project:* handlers are registered once by the shell */
-const projectApi: Pick<ProjectApi, 'resolveChat' | 'appendChat' | 'loadChat' | 'rebindChat'> = {
-  resolveChat: (args) => ipcRenderer.invoke('project:resolveChat', args),
-  appendChat: (args) => ipcRenderer.invoke('project:appendChat', args),
-  loadChat: (args) => ipcRenderer.invoke('project:loadChat', args),
-  rebindChat: (args) => ipcRenderer.invoke('project:rebindChat', args),
-}
-
 contextBridge.exposeInMainWorld('diagramApi', api)
-contextBridge.exposeInMainWorld('projectApi', projectApi)
+// chat persistence: the shell registers the shared project:* handlers once
+contextBridge.exposeInMainWorld('projectApi', projectChatBridge(ipcRenderer))
 // Google Drive for this editor's AI: search and read only (decision 0033)
 contextBridge.exposeInMainWorld('aiOfficeDriveAi', driveAiBridge())
 contextBridge.exposeInMainWorld('aiOfficeOutbound', outboundBridge())

@@ -1,5 +1,6 @@
 import type { AiPanelPrefs } from '@seuoffice/ui'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import { aiNamingBridge, projectChatBridge } from '@seuoffice/electron-utils/preload-bridge'
 import { driveAiBridge } from '@seuoffice/electron-utils/drive-ai-bridge'
 import { mcpToolsBridge } from '@seuoffice/electron-utils/mcp-tools-bridge'
 import { outboundBridge } from '@seuoffice/electron-utils/outbound-bridge'
@@ -13,7 +14,6 @@ import { docAttachBridge } from '@seuoffice/electron-utils/doc-attach-bridge'
 import { DOC_ATTACH_BRIDGE_KEY } from '@seuoffice/electron-utils/doc-attach-channels'
 import { splitPaneBridge } from '@seuoffice/electron-utils/split-pane-bridge'
 import type { IpcRendererEvent } from 'electron'
-import type { ProjectApi } from '@seuoffice/project-store'
 import { installDropOpenBridge } from '@seuoffice/electron-utils/drop-open'
 import type { TemplateSelectionInput } from '../shared/template-selection'
 import type {
@@ -642,29 +642,6 @@ const api: SlidesApi = {
   templateBytes: () => ipcRenderer.invoke('slides:template-bytes'),
 }
 
-/**
- * Model file naming: the transport half of `suggestFileName`.
- *
- * Inlined rather than imported — a preload entry must stay a single-file bundle,
- * or the sandbox drops every global it exposed. The one `ai:` channel is
- * registered app-wide by the shell (`registerAiNamingIpc`), not by this app, the
- * same arrangement the `project:*` bridge below already depends on. A slides
- * window running on its own has no such handler: the invoke rejects, and the
- * shared client treats that as a declined naming, which leaves the deck with
- * the name it already had.
- *
- * `content` crosses this bridge verbatim and the main process cannot see what
- * this editor withheld, so what the caller hands over is exactly what the model
- * sees. A caller that passed raw document text would undo its own redactions.
- *
- * The global is `aiNamingApi`, not `aiOffice`: `aiOffice` is the shell's home
- * API, and a partial one in an editor window would shadow it there.
- */
-const aiNamingApi = {
-  suggestFileName: (input: { content: string }) =>
-    ipcRenderer.invoke('ai:suggest-file-name', input),
-}
-
 contextBridge.exposeInMainWorld('slidesApi', api)
 // Google Drive for this editor's AI: search and read only (decision 0033)
 contextBridge.exposeInMainWorld('aiOfficeDriveAi', driveAiBridge())
@@ -675,7 +652,9 @@ contextBridge.exposeInMainWorld('aiOfficeMcpTools', mcpToolsBridge())
 contextBridge.exposeInMainWorld(USER_SKILLS_BRIDGE_KEY, userSkillsBridge())
 // The shell's document picker, for this editor's AI attach button
 contextBridge.exposeInMainWorld(DOC_ATTACH_BRIDGE_KEY, docAttachBridge())
-contextBridge.exposeInMainWorld('aiNamingApi', aiNamingApi)
+// model file naming; `content` reaches the model verbatim, so callers pass only what they
+// already redacted. Not `aiOffice`: that is the shell's home API and would be shadowed.
+contextBridge.exposeInMainWorld('aiNamingApi', aiNamingBridge(ipcRenderer))
 
 // Chat attachment bridge: method names/signatures match the window.desktop attachment subset in docs, so the renderer's files-skill is copied over wholesale
 const filesApi: DesktopFilesApi = {
@@ -691,13 +670,8 @@ const filesApi: DesktopFilesApi = {
 
 contextBridge.exposeInMainWorld('desktop', filesApi)
 
-const projectApi: ProjectApi = {
-  resolveChat: (args) => ipcRenderer.invoke('project:resolveChat', args),
-  appendChat: (args) => ipcRenderer.invoke('project:appendChat', args),
-  loadChat: (args) => ipcRenderer.invoke('project:loadChat', args),
-  rebindChat: (args) => ipcRenderer.invoke('project:rebindChat', args),
-}
-contextBridge.exposeInMainWorld('projectApi', projectApi)
+// chat persistence: the shell registers the shared project:* handlers once
+contextBridge.exposeInMainWorld('projectApi', projectChatBridge(ipcRenderer))
 // project folders (decision 0088): main identifies this window, the bridge forwards ids only
 contextBridge.exposeInMainWorld(PROJECT_FOLDER_BRIDGE_KEY, projectFolderBridge(ipcRenderer))
 

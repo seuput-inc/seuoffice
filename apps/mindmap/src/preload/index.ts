@@ -1,4 +1,5 @@
 import type { AiPanelPrefs } from '@seuoffice/ui'
+import { createPreloadHelpers, projectChatBridge } from '@seuoffice/electron-utils/preload-bridge'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { driveAiBridge } from '@seuoffice/electron-utils/drive-ai-bridge'
 import { mcpToolsBridge } from '@seuoffice/electron-utils/mcp-tools-bridge'
@@ -15,7 +16,6 @@ import { SPLIT_PANE_BRIDGE_KEY, splitPaneBridge } from '@seuoffice/electron-util
 import type { Lang } from '@seuoffice/i18n'
 import type { AiStreamChunk } from '@seuoffice/ai-provider'
 import { SUBSCRIPTION_IPC_CHANNELS } from '@seuoffice/ai-provider/browser'
-import type { ProjectApi } from '@seuoffice/project-store'
 import { installDropOpenBridge } from '@seuoffice/electron-utils/drop-open'
 import { AI_CHANNELS, APP_CHANNELS, MINDMAP_CHANNELS } from '../shared/ipc'
 import type {
@@ -42,15 +42,8 @@ import {
 } from '../shared/subscription-api'
 import type { MindmapSubscriptionApi } from '../shared/subscription-api'
 
-/** Subscribes to a channel the main process sends on; returns the way to stop. */
-function listen<Args extends unknown[]>(
-  channel: string,
-  handler: (...args: Args) => void,
-): () => void {
-  const listener = (_e: Electron.IpcRendererEvent, ...args: unknown[]) => handler(...(args as Args))
-  ipcRenderer.on(channel, listener)
-  return () => ipcRenderer.removeListener(channel, listener)
-}
+/** Subscribes to a channel the main process sends on; the handler call returns the way to stop. */
+const { listen } = createPreloadHelpers(ipcRenderer)
 
 // ---- the editor itself: open, save, links, menu commands, the shell's settings ----
 
@@ -62,30 +55,29 @@ const core: MindmapCoreApi = {
   save: (request) => ipcRenderer.invoke(MINDMAP_CHANNELS.save, request),
   saveIntoProject: (request) => ipcRenderer.invoke(MINDMAP_CHANNELS.saveIntoProject, request),
   setDirty: (dirty) => ipcRenderer.send(MINDMAP_CHANNELS.dirtyChanged, dirty),
-  onSaveRequest: (handler) => listen<[SaveMode, string?]>(MINDMAP_CHANNELS.saveRequest, handler),
+  onSaveRequest: listen<[SaveMode, string?]>(MINDMAP_CHANNELS.saveRequest),
   sendSaveRequestAck: (ok, requestId, error) =>
     ipcRenderer.send(MINDMAP_CHANNELS.saveRequestAck, ok, requestId, error),
-  onCloseSaveRequest: (handler) => listen<[]>(MINDMAP_CHANNELS.closeSaveRequest, handler),
+  onCloseSaveRequest: listen<[]>(MINDMAP_CHANNELS.closeSaveRequest),
   sendCloseSaveResult: (ok) => ipcRenderer.send(MINDMAP_CHANNELS.closeSaveResult, ok),
-  onFileRenamed: (handler) => listen<[string]>(MINDMAP_CHANNELS.fileRenamed, handler),
+  onFileRenamed: listen<[string]>(MINDMAP_CHANNELS.fileRenamed),
   openLink: (url) => ipcRenderer.invoke(MINDMAP_CHANNELS.openLink, url),
   readLinkPreview: (url) => ipcRenderer.invoke(MINDMAP_CHANNELS.readLinkPreview, url),
-  onMenuCommand: (handler) => listen<[MindmapMenuCommand]>(MINDMAP_CHANNELS.menuCommand, handler),
+  onMenuCommand: listen<[MindmapMenuCommand]>(MINDMAP_CHANNELS.menuCommand),
   getLanguage: () => ipcRenderer.invoke(APP_CHANNELS.getLanguage),
-  onLanguageChanged: (handler) => listen<[Lang]>(APP_CHANNELS.languageChanged, handler),
+  onLanguageChanged: listen<[Lang]>(APP_CHANNELS.languageChanged),
   getTheme: () => ipcRenderer.invoke(APP_CHANNELS.getTheme),
-  onThemeChanged: (handler) => listen<[UiTheme]>(APP_CHANNELS.themeChanged, handler),
+  onThemeChanged: listen<[UiTheme]>(APP_CHANNELS.themeChanged),
   getAutoSaveDefault: () => ipcRenderer.invoke(APP_CHANNELS.getAutoSaveDefault),
-  onAutoSaveDefaultChanged: (handler) =>
-    listen<[AutoSaveDefault]>(APP_CHANNELS.autoSaveDefaultChanged, handler),
-  onChromePressed: (handler) => listen<[]>(APP_CHANNELS.chromePressed, handler),
+  onAutoSaveDefaultChanged: listen<[AutoSaveDefault]>(APP_CHANNELS.autoSaveDefaultChanged),
+  onChromePressed: listen<[]>(APP_CHANNELS.chromePressed),
 }
 
 // ---- export and print: the main handlers and the renderer side are T10's ----
 
 const exporting: MindmapExportApi = {
-  onExportRequest: (handler) => listen<[ExportFormat]>(MINDMAP_CHANNELS.exportRequest, handler),
-  onPrintRequest: (handler) => listen<[]>(MINDMAP_CHANNELS.printRequest, handler),
+  onExportRequest: listen<[ExportFormat]>(MINDMAP_CHANNELS.exportRequest),
+  onPrintRequest: listen<[]>(MINDMAP_CHANNELS.printRequest),
   exportPng: (request) => ipcRenderer.invoke(MINDMAP_CHANNELS.exportPng, request),
   exportSvg: (request) => ipcRenderer.invoke(MINDMAP_CHANNELS.exportSvg, request),
   exportPdf: (request) => ipcRenderer.invoke(MINDMAP_CHANNELS.exportPdf, request),
@@ -132,7 +124,7 @@ const subscription: MindmapSubscriptionApi = {
       await ipcRenderer.invoke(SUBSCRIPTION_IPC_CHANNELS.metered, { provider, accepted }),
     ),
   onChanged: (handler) =>
-    listen<[unknown]>(SUBSCRIPTION_IPC_CHANNELS.changed, (statuses) =>
+    listen<[unknown]>(SUBSCRIPTION_IPC_CHANNELS.changed)((statuses) =>
       handler(subscriptionStatusMapOf(statuses)),
     ),
   openInstallHelp: async (provider) => {
@@ -153,16 +145,15 @@ const ai: MindmapAiApi = {
   openSourcePath: (path) => ipcRenderer.invoke(APP_CHANNELS.openSourcePath, path),
   getAiPanelPrefs: () => ipcRenderer.invoke(APP_CHANNELS.getAiPanelPrefs),
   setAiPanelPrefs: (patch) => ipcRenderer.invoke(APP_CHANNELS.setAiPanelPrefs, patch),
-  onAiPanelPrefsChanged: (handler) =>
-    listen<[AiPanelPrefs]>(APP_CHANNELS.aiPanelPrefsChanged, handler),
+  onAiPanelPrefsChanged: listen<[AiPanelPrefs]>(APP_CHANNELS.aiPanelPrefsChanged),
   getAiSettings: () => ipcRenderer.invoke(AI_CHANNELS.getSettings),
   setAiSettings: (settings) => ipcRenderer.invoke(AI_CHANNELS.setSettings, settings),
-  onAiSettingsChanged: (handler) => listen<[]>(AI_CHANNELS.settingsChanged, handler),
+  onAiSettingsChanged: listen<[]>(AI_CHANNELS.settingsChanged),
   openAiModelSettings: () => ipcRenderer.invoke(AI_CHANNELS.openModelSettings),
   subscription,
   aiStream: (request) => ipcRenderer.invoke(AI_CHANNELS.stream, request),
   aiStreamCancel: (requestId) => ipcRenderer.invoke(AI_CHANNELS.streamCancel, requestId),
-  onAiStream: (handler) => listen<[AiStreamChunk]>(AI_CHANNELS.streamChunk, handler),
+  onAiStream: listen<[AiStreamChunk]>(AI_CHANNELS.streamChunk),
   webSearch: (query, maxResults) => ipcRenderer.invoke(AI_CHANNELS.webSearch, query, maxResults),
   readUrl: (url, offset) => ipcRenderer.invoke(AI_CHANNELS.readUrl, url, offset),
   imageSearch: (query, maxResults) =>
@@ -175,9 +166,9 @@ const ai: MindmapAiApi = {
 // ---- questions from the in-app MCP server: the renderer answers; T13 asks from the main process ----
 
 const queries: MindmapQueryApi = {
-  onOutlineRequest: (handler) => listen<[]>(MINDMAP_CHANNELS.outlineRequest, handler),
+  onOutlineRequest: listen<[]>(MINDMAP_CHANNELS.outlineRequest),
   sendOutlineResult: (reply) => ipcRenderer.send(MINDMAP_CHANNELS.outlineResult, reply),
-  onBytesRequest: (handler) => listen<[]>(MINDMAP_CHANNELS.bytesRequest, handler),
+  onBytesRequest: listen<[]>(MINDMAP_CHANNELS.bytesRequest),
   sendBytesResult: (reply) => ipcRenderer.send(MINDMAP_CHANNELS.bytesResult, reply),
 }
 
@@ -204,10 +195,10 @@ const makeFrom: MindmapMakeFromApi = {
 
 const recovery: MindmapRecoveryApi = {
   writeRecoveryCopy: (request) => ipcRenderer.invoke(MINDMAP_CHANNELS.recoveryCopy, request),
-  onRecoveryCopyNow: (handler) => listen<[number]>(MINDMAP_CHANNELS.recoveryCopyNow, handler),
+  onRecoveryCopyNow: listen<[number]>(MINDMAP_CHANNELS.recoveryCopyNow),
   sendRecoveryCopyNowDone: (generation, error) =>
     ipcRenderer.send(MINDMAP_CHANNELS.recoveryCopyNowDone, generation, error),
-  onRecoveryReset: (handler) => listen<[]>(MINDMAP_CHANNELS.recoveryReset, handler),
+  onRecoveryReset: listen<[]>(MINDMAP_CHANNELS.recoveryReset),
 }
 
 const api: MindmapApi = {
@@ -219,14 +210,6 @@ const api: MindmapApi = {
   ...seed,
   ...makeFrom,
   ...recovery,
-}
-
-/** Chat persistence: the shared project:* handlers are registered once by the shell (docs-main registerProjectIpc) */
-const projectApi: Pick<ProjectApi, 'resolveChat' | 'appendChat' | 'loadChat' | 'rebindChat'> = {
-  resolveChat: (args) => ipcRenderer.invoke('project:resolveChat', args),
-  appendChat: (args) => ipcRenderer.invoke('project:appendChat', args),
-  loadChat: (args) => ipcRenderer.invoke('project:loadChat', args),
-  rebindChat: (args) => ipcRenderer.invoke('project:rebindChat', args),
 }
 
 contextBridge.exposeInMainWorld('mindmapApi', api)
@@ -241,7 +224,8 @@ contextBridge.exposeInMainWorld(USER_SKILLS_BRIDGE_KEY, userSkillsBridge())
 contextBridge.exposeInMainWorld(DOC_ATTACH_BRIDGE_KEY, docAttachBridge())
 // The shell's split panes: this view's pane role, and its way to ask for focus
 contextBridge.exposeInMainWorld(SPLIT_PANE_BRIDGE_KEY, splitPaneBridge(ipcRenderer))
-contextBridge.exposeInMainWorld('projectApi', projectApi)
+// chat persistence: the shell registers the shared project:* handlers once
+contextBridge.exposeInMainWorld('projectApi', projectChatBridge(ipcRenderer))
 // project folders (decision 0088): main identifies this window, the bridge forwards ids only
 contextBridge.exposeInMainWorld(PROJECT_FOLDER_BRIDGE_KEY, projectFolderBridge(ipcRenderer))
 

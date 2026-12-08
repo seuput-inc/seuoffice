@@ -1,5 +1,6 @@
 import type { AiPanelPrefs } from '@seuoffice/ui'
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron'
+import { projectChatBridge } from '@seuoffice/electron-utils/preload-bridge'
 import { driveAiBridge } from '@seuoffice/electron-utils/drive-ai-bridge'
 import { mcpToolsBridge } from '@seuoffice/electron-utils/mcp-tools-bridge'
 import { outboundBridge } from '@seuoffice/electron-utils/outbound-bridge'
@@ -16,7 +17,6 @@ import { splitPaneBridge } from '@seuoffice/electron-utils/split-pane-bridge'
 import type { AiChatResponse, AiSettings, AiStreamChunk } from '@seuoffice/ai-provider'
 import { SUBSCRIPTION_IPC_CHANNELS } from '@seuoffice/ai-provider/browser'
 import type { AiToolCapabilities } from '@seuoffice/ai-search'
-import type { ProjectApi } from '@seuoffice/project-store'
 import type {
   AttachmentAddResult,
   AttachmentImageResult,
@@ -1093,26 +1093,6 @@ function parseAttachmentAddResult(input: unknown): AttachmentAddResult {
   return { accepted, rejected: input.rejected as string[] }
 }
 
-/**
- * Model file naming: the transport half of `suggestFileName`.
- *
- * Inlined rather than imported — a preload entry must stay a single-file bundle,
- * or the sandbox drops every global it exposed. The one `ai:` channel is
- * registered app-wide by the shell rather than by this app, the same arrangement
- * the `project:*` bridge below already depends on.
- *
- * `content` crosses this bridge verbatim and the main process cannot see what
- * this editor withheld, so what the caller hands over is exactly what the model
- * sees. A caller that passed raw document text would undo its own redactions.
- *
- * The global is `aiNamingApi`, not `aiOffice`: `aiOffice` is the shell's home
- * API, and a partial one in an editor window would shadow it there.
- */
-const aiNamingApi = {
-  suggestFileName: (input: { content: string }) =>
-    ipcRenderer.invoke('ai:suggest-file-name', input),
-}
-
 contextBridge.exposeInMainWorld('desktopApi', desktopApi)
 // Google Drive for this editor's AI: search and read only (decision 0033)
 contextBridge.exposeInMainWorld('aiOfficeDriveAi', driveAiBridge())
@@ -1135,15 +1115,15 @@ contextBridge.exposeInMainWorld('nativeSpell', {
   getWordSuggestions: (word: unknown): string[] =>
     typeof word === 'string' ? webFrame.getWordSuggestions(word) : [],
 })
-contextBridge.exposeInMainWorld('aiNamingApi', aiNamingApi)
+// model file naming; `content` reaches the model verbatim, so callers pass only what they
+// already redacted. Not `aiOffice`: that is the shell's home API and would be shadowed.
+contextBridge.exposeInMainWorld('aiNamingApi', {
+  suggestFileName: (input: { content: string }) =>
+    ipcRenderer.invoke('ai:suggest-file-name', input),
+})
 
-const projectApi: ProjectApi = {
-  resolveChat: (args) => ipcRenderer.invoke('project:resolveChat', args),
-  appendChat: (args) => ipcRenderer.invoke('project:appendChat', args),
-  loadChat: (args) => ipcRenderer.invoke('project:loadChat', args),
-  rebindChat: (args) => ipcRenderer.invoke('project:rebindChat', args),
-}
-contextBridge.exposeInMainWorld('projectApi', projectApi)
+// chat persistence: the shell registers the shared project:* handlers once
+contextBridge.exposeInMainWorld('projectApi', projectChatBridge(ipcRenderer))
 // project folders (decision 0088): main identifies this window, the bridge forwards ids only
 contextBridge.exposeInMainWorld(PROJECT_FOLDER_BRIDGE_KEY, projectFolderBridge(ipcRenderer))
 // The shell's split panes: which pane this view is, and focus requests for it
