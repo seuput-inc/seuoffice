@@ -1,14 +1,10 @@
 import type { en } from './en'
 
 export const ko = {
-  loading: '불러오는 중…',
   noBook: '열린 책이 없습니다',
   tabFile: '파일',
   tabHome: '홈',
   tabView: '보기',
-  save: '저장',
-  saveAs: '다른 이름으로 저장…',
-  saving: '저장 중…',
   saved: '저장했습니다',
   savedUnchanged: '바뀐 것이 없어 파일을 그대로 두었습니다',
   saveFailed: '저장하지 못했습니다',
@@ -22,7 +18,6 @@ export const ko = {
   findTruncated: '너무 많아 처음 {count}곳만 보입니다',
   findUnreadable: '{count}개 장을 읽지 못했습니다',
   chapterLabel: '{n}장',
-  close: '닫기',
   fontSmaller: '글자 작게',
   fontLarger: '글자 크게',
   lineSpacing: '줄 간격',
