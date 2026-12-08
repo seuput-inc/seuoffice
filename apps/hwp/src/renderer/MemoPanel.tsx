@@ -18,9 +18,11 @@ import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import { isRtlLang, PRODUCT_NAME, type Params } from '@seuoffice/i18n'
 import type { AgentMemo, AgentMemoAnchor } from '../../studio-plugin/agent-plugin.mjs'
-import { MEMO_NOT_COPIED_EVENT, MEMO_REMOVED_EVENT } from '../../studio-plugin/agent-plugin.mjs'
 import type { AgentBridge } from './ai/agent-bridge'
 import { useI18n, type StringKey } from './i18n/locale'
+import { MEMO_INSERT_EVENT, memoNoticeOf, type MemoNotice } from './memo-shell'
+
+export { MEMO_INSERT_EVENT, memoNoticeOf, type MemoNotice }
 
 /** The longest memo body the engine takes, in UTF-16 units (spec 3.3). */
 export const MAX_MEMO_TEXT = 100_000
@@ -28,8 +30,6 @@ export const MAX_MEMO_TEXT = 100_000
 export const MEMO_LOCK_CHANNEL = 'ieum:hwp-memo-lock'
 /** How often a tab locked by another one asks main whether that modal is still open. */
 export const MEMO_LOCK_RECHECK_MS = 5000
-/** The editor's own Insert > Memo menu (T4) asks the app to open the memo editor. */
-export const MEMO_INSERT_EVENT = 'ieum:memo-insert'
 /** A document change is followed after this pause: typing does not re-read the list per key. */
 export const MEMO_DOC_CHANGE_DEBOUNCE_MS = 350
 /**
@@ -41,14 +41,6 @@ export const MEMO_FALLBACK_AUTHOR = PRODUCT_NAME
 export const MAX_MEMO_AUTHOR = 64
 
 export type MemoMode = 'insert' | 'edit'
-
-/** A notice the app shows once, outside the panel. */
-export interface MemoNotice {
-  key: StringKey
-  params?: Params
-  /** a refused action is an error; news from the document is information */
-  tone?: 'info' | 'error'
-}
 
 /** What the panel and the modal show about a memo's read-only state. */
 export function memoReadOnlyKey(reason: AgentMemo['readOnlyReason']): StringKey | null {
@@ -228,19 +220,6 @@ export function memoSelectionAfterDelete(
   if (at < 0) return null
   const next = memos[at + 1] ?? memos[at - 1]
   return next ? next.id : null
-}
-
-/** The two events the plugin fires on the editor's window, as one app notice. */
-export function memoNoticeOf(
-  name: string,
-  detail: unknown,
-): { key: StringKey; params?: Params } | null {
-  const value = (detail ?? {}) as { count?: unknown }
-  const raw = typeof value.count === 'number' && Number.isFinite(value.count) ? value.count : 1
-  const count = Math.max(1, Math.floor(raw))
-  if (name === MEMO_REMOVED_EVENT) return { key: 'memoRemoved', params: { count } }
-  if (name === MEMO_NOT_COPIED_EVENT) return { key: 'memoNotCopied' }
-  return null
 }
 
 /** One lock message another HWP editor instance (or this tab) sent. */

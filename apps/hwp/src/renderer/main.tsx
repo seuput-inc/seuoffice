@@ -29,15 +29,15 @@ void (async () => {
   const [lang, theme] = await Promise.all([
     window.hwpApi.getLanguage().catch(() => 'en' as const),
     window.hwpApi.getTheme().catch(() => 'system' as const),
+    window.hwpApi
+      .getAiPanelPrefs()
+      .then(applyAiPanelPrefs)
+      .catch(() => {}),
   ])
   document.documentElement.lang = htmlLang(lang as Lang)
   document.documentElement.dir = htmlDir(lang)
   applyTheme(theme)
   window.hwpApi.onThemeChanged(applyTheme)
-  await window.hwpApi
-    .getAiPanelPrefs()
-    .then(applyAiPanelPrefs)
-    .catch(() => {})
   window.hwpApi.onAiPanelPrefsChanged(applyAiPanelPrefs)
   createRoot(document.getElementById('root')!).render(
     <LocaleProvider initial={lang}>
