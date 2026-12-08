@@ -1,14 +1,6 @@
 // the engine starts before any module that calls it evaluates
 import './engine-init'
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join, relative, resolve } from 'node:path'
@@ -47,9 +39,9 @@ import {
   rendererUrl,
   printHtmlDocument,
   type PrintDialogOutcome,
-  assertFileSaved,
 } from '@seuoffice/electron-utils'
 import { fetchImageBytes } from '@seuoffice/electron-utils/fetch-image-bytes'
+import { createAiAttachmentService } from '@seuoffice/electron-utils/ai-attachments'
 import { createI18n, getUiLang } from '@seuoffice/i18n'
 import {
   sharedSubscriptionStatuses,
@@ -101,7 +93,7 @@ import { planMarkedExport } from './marked-html'
 import { inlineImagesForSingleFile, singleFileExportBaseName } from './single-file-html'
 import { registerHtmlHandoffIpc } from './generate-handoff-ipc'
 import { registerHtmlSeedIpc } from './seed-main'
-import { createTextRecovery } from './recovery'
+import { createTextRecovery } from '@seuoffice/electron-utils/recovery-text'
 import { registerHtmlAiSearchIpc } from './ai-search-ipc'
 import {
   assetBaseHref,
@@ -113,7 +105,6 @@ import { HTML_CHANNELS } from '../shared/ipc'
 import type {
   AttachmentAddResult,
   AttachmentImageResult,
-  AttachmentMeta,
   AttachmentReadResult,
   ExportDocxRequest,
   ExportHtmlRequest,
@@ -143,17 +134,6 @@ const tDlg = createI18n({
     btnSave: 'Save',
     btnDontSave: "Don't Save",
     btnCancel: 'Cancel',
-    dlgAddAttachment: 'Add Attachments',
-    filterSupported: 'Supported Files',
-    filterAll: 'All Files',
-    errUnsupportedExt: '.{ext} files are not supported',
-    errNotFile: 'not a file',
-    errTooLarge: 'exceeds the {mb}MB limit',
-    errImageTooLarge: 'image exceeds the 5MB limit',
-    errUnreadable: 'cannot be read',
-    errFileTooLarge: 'File exceeds the size limit',
-    errParseFailed: 'Failed to parse file',
-    errImageNoText: 'Image attachments have no text; the image is sent along with the user message',
     errNotImage: 'not a supported image type',
   },
   ko: {
@@ -169,18 +149,6 @@ const tDlg = createI18n({
     btnSave: '저장',
     btnDontSave: '저장 안 함',
     btnCancel: '취소',
-    dlgAddAttachment: '첨부 파일 추가',
-    filterSupported: '지원되는 파일',
-    filterAll: '모든 파일',
-    errUnsupportedExt: '.{ext} 형식은 지원되지 않습니다',
-    errNotFile: '파일이 아닙니다',
-    errTooLarge: '{mb}MB 제한을 초과했습니다',
-    errImageTooLarge: '이미지가 5MB 제한을 초과했습니다',
-    errUnreadable: '읽을 수 없습니다',
-    errFileTooLarge: '파일이 크기 제한을 초과했습니다',
-    errParseFailed: '파일을 분석하지 못했습니다',
-    errImageNoText:
-      '이미지 첨부 파일은 텍스트를 제공하지 않으며, 이미지 형태로 사용자 메시지와 함께 전송되므로 이미지를 직접 확인하면 됩니다',
     errNotImage: '지원되지 않는 이미지 형식입니다',
   },
 })
@@ -197,65 +165,25 @@ type DlgKey =
   | 'btnSave'
   | 'btnDontSave'
   | 'btnCancel'
-  | 'dlgAddAttachment'
-  | 'filterSupported'
-  | 'filterAll'
-  | 'errUnsupportedExt'
-  | 'errNotFile'
-  | 'errTooLarge'
-  | 'errImageTooLarge'
-  | 'errUnreadable'
-  | 'errFileTooLarge'
-  | 'errParseFailed'
-  | 'errImageNoText'
   | 'errNotImage'
 const tm = (key: DlgKey, vars?: Record<string, string | number>) => tDlg(getUiLang(), key, vars)
 
 // ---- chat attachments: local files parsed for the agent (same contract as the docs panel) ----
 
-const ATTACHMENT_IMAGE_MIME: Record<string, string> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-}
-
-/** extracted text cache keyed by path; invalidated by mtime+size */
-const attachmentTextCache = new Map<string, { stamp: string; text: string }>()
-
-function statAttachment(filePath: string): { meta?: AttachmentMeta; error?: string } {
-  const name = basename(filePath)
-  // a draw.io picture that holds its diagram is read as diagram text
-  const ext = diagramPictureExtOf(filePath) ?? name.split('.').pop()?.toLowerCase() ?? ''
-  if (!ATTACHABLE_EXTS.has(ext)) return { error: `${name}: ${tm('errUnsupportedExt', { ext })}` }
-  try {
-    const stat = statSync(filePath)
-    if (!stat.isFile()) return { error: `${name}: ${tm('errNotFile')}` }
-    if (!ATTACHABLE_IMAGE_EXTS.has(ext) && stat.size > attachableMaxBytes(ext)) {
-      return {
-        error: `${name}: ${tm('errTooLarge', { mb: Math.round(ATTACHABLE_MAX_BYTES / 1024 / 1024) })}`,
-      }
-    }
-    if (ATTACHABLE_IMAGE_EXTS.has(ext) && stat.size > ATTACHABLE_IMAGE_MAX_BYTES) {
-      return { error: `${name}: ${tm('errImageTooLarge')}` }
-    }
-    return { meta: { path: filePath, name, ext, sizeBytes: stat.size } }
-  } catch {
-    return { error: `${name}: ${tm('errUnreadable')}` }
-  }
-}
-
-function collectAttachments(paths: string[]): AttachmentAddResult {
-  const accepted: AttachmentMeta[] = []
-  const rejected: string[] = []
-  for (const p of paths) {
-    const { meta, error } = statAttachment(p)
-    if (meta) accepted.push(meta)
-    else if (error) rejected.push(error)
-  }
-  return { accepted, rejected }
-}
+const attachments = createAiAttachmentService({
+  parser: {
+    attachableExts: ATTACHABLE_EXTS,
+    attachableImageExts: ATTACHABLE_IMAGE_EXTS,
+    defaultMaxBytes: ATTACHABLE_MAX_BYTES,
+    imageMaxBytes: ATTACHABLE_IMAGE_MAX_BYTES,
+    maxBytesForExt: attachableMaxBytes,
+    diagramPictureExtOf,
+    diagramPictureExtOfName,
+    parseFileToText: (path) => parseFileToText(path),
+  },
+  tempDir: () => app.getPath('temp'),
+  getLang: getUiLang,
+})
 
 let pastedImageSeq = 0
 let pastedDirPruned = false
@@ -297,28 +225,6 @@ function savePastedImage(data: unknown, ext: unknown): string | null {
   const filePath = join(dir, `pasted-${stamp}-${++pastedImageSeq}.${cleanExt}`)
   writeFileSync(filePath, bytes)
   return filePath
-}
-
-async function extractAttachmentText(filePath: string): Promise<string> {
-  // a file open with unsaved changes is not read (before the cache): a
-  // withholding mark only reaches the file on save
-  await assertFileSaved(filePath)
-  const stat = statSync(filePath)
-  const stamp = `${stat.mtimeMs}:${stat.size}`
-  const cached = attachmentTextCache.get(filePath)
-  if (cached && cached.stamp === stamp) return cached.text
-  const capExt = diagramPictureExtOfName(filePath) ?? extname(filePath)
-  if (stat.size > attachableMaxBytes(capExt)) throw new Error(tm('errFileTooLarge'))
-  const parsed = await parseFileToText(filePath)
-  if (!parsed.ok || parsed.kind !== 'text' || parsed.text == null) {
-    throw new Error((!parsed.damaged && parsed.error) || tm('errParseFailed'))
-  }
-  attachmentTextCache.set(filePath, { stamp, text: parsed.text })
-  if (attachmentTextCache.size > 8) {
-    const oldest = attachmentTextCache.keys().next().value
-    if (oldest) attachmentTextCache.delete(oldest)
-  }
-  return parsed.text
 }
 
 interface RuntimePaths {
@@ -408,7 +314,7 @@ function forgetDiskState(wcId: number, path: string): void {
 
 // ── Crash-recovery copies (spec "work is not lost"): the renderer pushes the
 // text a save would write; the copy lives in <userData>/html-autosave.
-const recovery = createTextRecovery({
+const recovery = createTextRecovery<WebContents>({
   kind: 'html',
   untitledExt: '.html',
   userDataDir: () => app.getPath('userData'),
@@ -1392,19 +1298,16 @@ function registerHtmlIpc(): void {
     const win =
       BrowserWindow.fromWebContents(e.sender) ?? BrowserWindow.getFocusedWindow() ?? undefined
     const picked = await showOpenDialogWithMemory(dialog, win, {
-      title: tm('dlgAddAttachment'),
-      filters: [
-        { name: tm('filterSupported'), extensions: [...ATTACHABLE_EXTS] },
-        { name: tm('filterAll'), extensions: ['*'] },
-      ],
+      title: attachments.dialogTitle(),
+      filters: attachments.dialogFilters(),
       properties: ['openFile', 'multiSelections'],
     })
     if (picked.canceled || picked.filePaths.length === 0) return null
-    return collectAttachments(picked.filePaths)
+    return attachments.collectAttachments(picked.filePaths)
   })
 
   ipcMain.handle(HTML_CHANNELS.filesAdd, (_e, paths: unknown) =>
-    collectAttachments(Array.isArray(paths) ? paths.filter((p) => typeof p === 'string') : []),
+    attachments.collectAttachments(Array.isArray(paths) ? paths : []),
   )
 
   ipcMain.handle(
@@ -1412,55 +1315,20 @@ function registerHtmlIpc(): void {
     (_e, data: unknown, ext: unknown): AttachmentAddResult => {
       const filePath = savePastedImage(data, ext)
       return filePath
-        ? collectAttachments([filePath])
+        ? attachments.collectAttachments([filePath])
         : { accepted: [], rejected: [tm('errNotImage')] }
     },
   )
 
   ipcMain.handle(
     HTML_CHANNELS.filesRead,
-    async (
-      _e,
-      filePath: string,
-      offset: number,
-      maxChars: number,
-    ): Promise<AttachmentReadResult> => {
-      const name = basename(filePath)
-      const ext = diagramPictureExtOf(filePath) ?? name.split('.').pop()?.toLowerCase() ?? ''
-      if (!ATTACHABLE_EXTS.has(ext)) return { ok: false, error: tm('errUnsupportedExt', { ext }) }
-      if (ATTACHABLE_IMAGE_EXTS.has(ext)) return { ok: false, error: tm('errImageNoText') }
-      try {
-        const text = await extractAttachmentText(filePath)
-        const start = Math.max(0, Math.floor(offset) || 0)
-        const size = Math.min(Math.max(1, Math.floor(maxChars) || 1), 48_000)
-        return {
-          ok: true,
-          name,
-          totalChars: text.length,
-          offset: start,
-          text: text.slice(start, start + size),
-        }
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) }
-      }
-    },
+    (_e, filePath: unknown, offset: unknown, maxChars: unknown): Promise<AttachmentReadResult> =>
+      attachments.readAttachmentPage(filePath, offset, maxChars),
   )
 
-  ipcMain.handle(HTML_CHANNELS.filesReadImage, (_e, filePath: string): AttachmentImageResult => {
-    const name = basename(filePath)
-    const ext = name.split('.').pop()?.toLowerCase() ?? ''
-    const mime = ATTACHMENT_IMAGE_MIME[ext]
-    if (!mime) return { ok: false, error: `${name}: ${tm('errNotImage')}` }
-    try {
-      const stat = statSync(filePath)
-      if (stat.size > ATTACHABLE_IMAGE_MAX_BYTES) {
-        return { ok: false, error: `${name}: ${tm('errImageTooLarge')}` }
-      }
-      return { ok: true, base64: readFileSync(filePath).toString('base64'), mime }
-    } catch {
-      return { ok: false, error: `${name}: ${tm('errUnreadable')}` }
-    }
-  })
+  ipcMain.handle(HTML_CHANNELS.filesReadImage, (_e, filePath: unknown): AttachmentImageResult =>
+    attachments.readAttachmentImage(filePath),
+  )
 
   ipcMain.handle(HTML_CHANNELS.pickImage, async (e): Promise<string | null> => {
     const docPath = savePathByWc.get(e.sender.id)

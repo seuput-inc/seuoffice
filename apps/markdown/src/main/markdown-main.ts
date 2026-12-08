@@ -65,7 +65,7 @@ import { normalizeMarkdownTheme, type MarkdownTheme } from '../shared/markdown-t
 import { askMarkedExport, confirmOdtReport, exportOdt, odtFilterName } from './odt-export'
 import { registerMarkdownSeedIpc } from './seed-main'
 import { registerMarkdownNoteAppendIpc } from './note-append'
-import { createTextRecovery } from './recovery'
+import { createTextRecovery } from '@seuoffice/electron-utils/recovery-text'
 import { MARKDOWN_CHANNELS, MAX_PASTED_IMAGE_BYTES } from '../shared/ipc'
 import type {
   ImageHostConfig,
@@ -246,7 +246,7 @@ function forgetDiskState(wcId: number, path: string): void {
 
 // ── Crash-recovery copies (spec "work is not lost"): the renderer pushes the
 // text a save would write; the copy lives in <userData>/markdown-autosave.
-const recovery = createTextRecovery({
+const recovery = createTextRecovery<WebContents>({
   kind: 'markdown',
   untitledExt: '.md',
   userDataDir: () => app.getPath('userData'),
