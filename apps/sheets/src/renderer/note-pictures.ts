@@ -8,8 +8,6 @@
  * note in the workbook that has one, which is also the only view that stays
  * useful when the notes themselves are dozens of cells apart.
  */
-import { useSyncExternalStore } from 'react'
-
 import type { WorkbookFile } from '../shared/desktop-api'
 
 type Listener = () => void
@@ -44,10 +42,6 @@ class NotePicturesPaneController {
 }
 
 export const notePicturesPane = new NotePicturesPaneController()
-
-export function useNotePicturesPaneOpen(): boolean {
-  return useSyncExternalStore(notePicturesPane.subscribe, notePicturesPane.getState).open
-}
 
 /** One note that is showing a picture. */
 export interface NotePicture {

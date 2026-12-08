@@ -423,10 +423,6 @@ function newGuid(): string {
 export const threadStore = new ThreadStore()
 
 /// The thread body as the sidecar / CLI display it: root then replies.
-export function threadBodyText(thread: CellThread): string {
-  return [thread.text, ...thread.replies.map((reply) => reply.text)].join('\n\n')
-}
-
 /// Pane visibility and the cell whose composer should open, shared between
 /// the ribbon / context menu (writers) and the pane component (reader).
 export interface ThreadPaneState {

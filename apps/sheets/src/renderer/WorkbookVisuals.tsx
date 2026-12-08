@@ -730,11 +730,6 @@ export function selectedVisualIds(): readonly string[] {
   return selectedVisualId === null ? [] : [...extraSelectedIds, selectedVisualId]
 }
 
-export function subscribeVisualSelection(notify: () => void): () => void {
-  selectionSubscribers.add(notify)
-  return () => selectionSubscribers.delete(notify)
-}
-
 /// Clears the selection; with `onlyId`, only when that visual is selected
 /// (deleting one visual must not deselect another).
 export function clearVisualSelection(onlyId?: string): void {
@@ -2140,6 +2135,18 @@ function ChartVisual({
     titleColor: categoryAxisSide?.titleColor,
   }
   const plotAreaFill = chart.plotAreaFill
+  const sharedAxisProps: Omit<SharedCartesianProps, 'seriesList'> = {
+    axisTitles: effectiveAxisTitles,
+    dataLabels: chart.dataLabels,
+    gridlines: chart.gridlines,
+    valueAxis: valueScaleInput,
+    categoryFormat,
+    textBox,
+    categoryAxis: categoryAxisText,
+    plotAreaFill,
+    onElement: selectElement,
+    selectedEl,
+  }
   return (
     <figure
       className="xlsx-chart"
@@ -2233,80 +2240,44 @@ function ChartVisual({
         ) : isScatter ? (
           <ScatterChart
             seriesList={populated}
-            axisTitles={effectiveAxisTitles}
-            dataLabels={chart.dataLabels}
-            gridlines={chart.gridlines}
-            valueAxis={valueScaleInput}
+            {...sharedAxisProps}
             xAxis={chart.xAxis}
             scatterStyle={chart.scatterStyle}
-            categoryFormat={categoryFormat}
-            textBox={textBox}
-            categoryAxis={categoryAxisText}
-            plotAreaFill={plotAreaFill}
-            onElement={selectElement}
-            selectedEl={selectedEl}
           />
         ) : isArea ? (
           <AreaChart
             seriesList={populated}
-            axisTitles={effectiveAxisTitles}
-            dataLabels={chart.dataLabels}
+            {...sharedAxisProps}
             grouping={chart.grouping}
-            gridlines={chart.gridlines}
-            valueAxis={valueScaleInput}
-            categoryFormat={categoryFormat}
             categoryHidden={categoryAxisHidden}
-            textBox={textBox}
-            categoryAxis={categoryAxisText}
-            plotAreaFill={plotAreaFill}
-            onElement={selectElement}
-            selectedEl={selectedEl}
           />
         ) : isLine ? (
           <LineChart
             seriesList={populated}
-            axisTitles={effectiveAxisTitles}
-            dataLabels={chart.dataLabels}
+            {...sharedAxisProps}
             grouping={chart.grouping}
-            gridlines={chart.gridlines}
-            valueAxis={valueScaleInput}
-            categoryFormat={categoryFormat}
             categoryHidden={categoryAxisHidden}
             lineMarkers={chart.lineMarkers}
             dispBlanksAs={chart.dispBlanksAs}
-            textBox={textBox}
-            categoryAxis={categoryAxisText}
-            plotAreaFill={plotAreaFill}
-            onElement={selectElement}
-            selectedEl={selectedEl}
           />
         ) : (
           <BarChart
             seriesList={isCombo ? comboBars : populated}
+            {...sharedAxisProps}
             seriesIndices={barSeriesIdx}
             categorySeries={isCombo ? comboCategorySeries(populated) : undefined}
             isHorizontal={chart.barDirection === 'bar'}
             lineSeriesList={isCombo ? comboLines : undefined}
-            axisTitles={effectiveAxisTitles}
-            dataLabels={chart.dataLabels}
             dataLabelPosition={chart.dataLabelPosition}
             dataLabelFormat={chart.dataLabelFormat}
             dataLabelStyle={chart.dataLabelStyle}
             grouping={chart.grouping}
-            gridlines={chart.gridlines}
-            valueAxis={valueScaleInput}
             secondaryAxis={chart.secondaryYAxis}
             gapWidthPct={chart.gapWidthPct}
-            categoryFormat={categoryFormat}
             categoryReversed={(isHorizontalBar ? chart.yAxis : chart.xAxis)?.reversed === true}
             categoryHidden={categoryAxisHidden}
             lineMarkers={chart.lineMarkers}
             dispBlanksAs={chart.dispBlanksAs}
-            textBox={textBox}
-            categoryAxis={categoryAxisText}
-            plotAreaFill={plotAreaFill}
-            onElement={selectElement}
-            selectedEl={selectedEl}
           />
         )}
         {!isPie &&
@@ -2385,9 +2356,9 @@ function visualMenuItems(
     ...(isChart
       ? []
       : [
-          { label: t('appVisualCut'), action: command('visual:cut') },
-          { label: t('appVisualCopy'), action: command('visual:copy') },
-          { label: t('appVisualPaste'), action: command('visual:paste') },
+          { label: t('cut'), action: command('visual:cut') },
+          { label: t('copy'), action: command('visual:copy') },
+          { label: t('paste'), action: command('visual:paste') },
           'separator' as const,
         ]),
     { label: t('appVisualEditAltText'), action: command('visual:alt-text') },
@@ -2413,7 +2384,7 @@ function visualMenuItems(
       ? [{ label: t('appVisualEmbedInCell'), action: command('visual:embed-in-cell') }]
       : []),
     'separator',
-    { label: t(isChart ? 'appDeleteChart' : 'appVisualDelete'), action: onDelete },
+    { label: t(isChart ? 'appDeleteChart' : 'delete'), action: onDelete },
   ]
 }
 
@@ -2794,91 +2765,84 @@ function ChartEditor({
           />
         </label>
       )}
-      {!isPie &&
-        chart.series.slice(0, 6).map((series, index) => (
-          <label key={index}>
-            {truncateLabel(series.name || t('appSeriesN', { n: index + 1 }), 14)}
-            <ColorDropdown
-              label={series.name || t('appSeriesN', { n: index + 1 })}
-              value={colors[String(index)] ?? seriesColor(series, index)}
-              portal
-              onPick={(hex) => {
-                if (hex) setColors((previous) => ({ ...previous, [String(index)]: hex }))
-              }}
-            />
-          </label>
-        ))}
-      {isPie &&
-        chart.series[0]?.categories.slice(0, 12).map((category, index) => (
-          <label key={`slice-${index}`}>
-            {truncateLabel(category || t('appSliceN', { n: index + 1 }), 14)}
-            <ColorDropdown
-              label={category || t('appSliceN', { n: index + 1 })}
-              value={sliceColors[String(index)] ?? pieSliceColor(chart.series[0] ?? {}, index)}
-              portal
-              onPick={(hex) => {
-                if (hex) setSliceColors((previous) => ({ ...previous, [String(index)]: hex }))
-              }}
-            />
-          </label>
-        ))}
+      {!isPie
+        ? chart.series.slice(0, 6).map((series, index) => {
+            const name = series.name || t('appSeriesN', { n: index + 1 })
+            return (
+              <label key={index}>
+                {truncateLabel(name, 14)}
+                <ColorDropdown
+                  label={name}
+                  value={colors[String(index)] ?? seriesColor(series, index)}
+                  portal
+                  onPick={(hex) => hex && setColors((prev) => ({ ...prev, [String(index)]: hex }))}
+                />
+              </label>
+            )
+          })
+        : chart.series[0]?.categories.slice(0, 12).map((category, index) => {
+            const name = category || t('appSliceN', { n: index + 1 })
+            return (
+              <label key={`slice-${index}`}>
+                {truncateLabel(name, 14)}
+                <ColorDropdown
+                  label={name}
+                  value={sliceColors[String(index)] ?? pieSliceColor(chart.series[0] ?? {}, index)}
+                  portal
+                  onPick={(hex) =>
+                    hex && setSliceColors((prev) => ({ ...prev, [String(index)]: hex }))
+                  }
+                />
+              </label>
+            )
+          })}
       {readVector &&
-        chart.series.slice(0, 6).map((series, index) => (
-          <div className="chart-editor-series" key={`ranges-${index}`}>
-            <span className="chart-editor-series-name">
-              {t('appSeriesData', {
-                name: truncateLabel(series.name || t('appSeriesN', { n: index + 1 }), 20),
-              })}
-            </span>
-            <input
-              className="chart-editor-range"
-              placeholder={series.valuesRef ?? t('appValuesPlaceholder')}
-              data-tip={t('appValuesRangeTitle', {
-                name: series.name || t('appSeriesN', { n: index + 1 }),
-              })}
-              value={ranges[String(index)]?.values ?? ''}
-              onChange={(event) =>
-                setRanges((previous) => ({
-                  ...previous,
-                  [String(index)]: {
-                    categories: '',
-                    ...previous[String(index)],
-                    values: event.target.value,
-                  },
-                }))
-              }
-            />
-            <input
-              className="chart-editor-range"
-              placeholder={series.categoriesRef ?? t('appLabelsPlaceholder')}
-              data-tip={t('appCategoriesRangeTitle', {
-                name: series.name || t('appSeriesN', { n: index + 1 }),
-              })}
-              value={ranges[String(index)]?.categories ?? ''}
-              onChange={(event) =>
-                setRanges((previous) => ({
-                  ...previous,
-                  [String(index)]: {
-                    values: '',
-                    ...previous[String(index)],
-                    categories: event.target.value,
-                  },
-                }))
-              }
-            />
-          </div>
-        ))}
+        chart.series.slice(0, 6).map((series, index) => {
+          const name = series.name || t('appSeriesN', { n: index + 1 })
+          const key = String(index)
+          const setField = (field: 'values' | 'categories', value: string): void =>
+            setRanges((prev) => ({
+              ...prev,
+              [key]: { values: '', categories: '', ...prev[key], [field]: value },
+            }))
+          return (
+            <div className="chart-editor-series" key={`ranges-${index}`}>
+              <span className="chart-editor-series-name">
+                {t('appSeriesData', { name: truncateLabel(name, 20) })}
+              </span>
+              {(
+                [
+                  ['values', series.valuesRef ?? t('appValuesPlaceholder'), 'appValuesRangeTitle'],
+                  [
+                    'categories',
+                    series.categoriesRef ?? t('appLabelsPlaceholder'),
+                    'appCategoriesRangeTitle',
+                  ],
+                ] as const
+              ).map(([field, placeholder, tipKey]) => (
+                <input
+                  key={field}
+                  className="chart-editor-range"
+                  placeholder={placeholder}
+                  data-tip={t(tipKey, { name })}
+                  value={ranges[key]?.[field] ?? ''}
+                  onChange={(event) => setField(field, event.target.value)}
+                />
+              ))}
+            </div>
+          )
+        })}
       {rangeError && <div className="chart-editor-error">{rangeError}</div>}
       <div className="chart-editor-actions">
         <button className="chart-editor-cancel" onClick={onCancel}>
-          {t('appCancel')}
+          {t('cancel')}
         </button>
         <button
           className="chart-editor-apply"
           disabled={isReading}
           onClick={() => void handleApply()}
         >
-          {isReading ? t('appReading') : t('appApply')}
+          {isReading ? t('appReading') : t('apply')}
         </button>
       </div>
     </div>
@@ -2921,6 +2885,201 @@ function SeriesLegend({
   )
 }
 
+interface SharedCartesianProps extends ChartElementProps {
+  readonly seriesList: readonly ChartSeries[]
+  readonly axisTitles?: ChartAxisTitles | undefined
+  readonly dataLabels?: ChartDataLabels | undefined
+  readonly gridlines?: boolean | undefined
+  readonly valueAxis?: ChartValueAxis | undefined
+  readonly categoryFormat?: string | undefined
+  readonly textBox?: ChartTextBox | undefined
+  readonly categoryAxis?: ChartAxisText | undefined
+  readonly plotAreaFill?: string | undefined
+}
+
+function selectElementClick(
+  onElement: ((ref: ChartElementRef) => void) | undefined,
+  ref: ChartElementRef,
+): ((event: React.MouseEvent) => void) | undefined {
+  return onElement
+    ? (event) => {
+        event.stopPropagation()
+        onElement(ref)
+      }
+    : undefined
+}
+
+function resolveMarkerSymbol(
+  series: ChartSeries,
+  index: number,
+  lineMarkers: boolean | undefined,
+): Exclude<ChartSeries['marker'], 'none' | 'auto' | undefined> | null {
+  if (series.marker === 'none') return null
+  if (lineMarkers !== true && series.marker === undefined) return null
+  return series.marker !== undefined && series.marker !== 'auto'
+    ? series.marker
+    : (AUTO_MARKER_SYMBOLS[index % AUTO_MARKER_SYMBOLS.length] ?? 'circle')
+}
+
+function stackedSeriesMetrics(
+  seriesList: readonly ChartSeries[],
+  primary: ChartSeries,
+  grouping: ChartGrouping | undefined,
+  valueAxis: ChartValueAxis | undefined,
+) {
+  const isStacked =
+    (grouping === 'stacked' || grouping === 'percentStacked') && seriesList.length > 1
+  const isPercent = grouping === 'percentStacked' && seriesList.length > 1
+  const stackTotals = isStacked
+    ? seriesList.reduce<number[][]>((totals, series) => {
+        const previous = totals[totals.length - 1] ?? primary.values.map(() => 0)
+        totals.push(previous.map((base, index) => base + Math.max(0, series.values[index] ?? 0)))
+        return totals
+      }, [])
+    : []
+  const percentTotals = isPercent
+    ? primary.values.map(
+        (_, index) =>
+          seriesList.reduce((sum, series) => sum + Math.max(0, series.values[index] ?? 0), 0) || 1,
+      )
+    : []
+  const bounds = isPercent
+    ? { min: 0, max: 1, ticks: [0, 0.25, 0.5, 0.75, 1] }
+    : axisBounds(
+        isStacked
+          ? Math.max(...(stackTotals[stackTotals.length - 1] ?? [0]), 0)
+          : Math.max(...seriesList.flatMap((series) => [...series.values]), 0),
+        isStacked ? undefined : valueAxis,
+        isStacked ? 0 : Math.min(...seriesList.flatMap((series) => [...series.values])),
+      )
+  return { isStacked, isPercent, stackTotals, percentTotals, bounds }
+}
+
+function cartesianLayout({
+  textBox,
+  boundsTicks,
+  numberFormat,
+  valueAxis,
+  categoryAxis,
+  axisTitles,
+  categories,
+  visibleCount,
+  slotWidth,
+  shiftBottomTitle = false,
+}: {
+  textBox: ChartTextBox | undefined
+  boundsTicks: readonly number[]
+  numberFormat: string | undefined
+  valueAxis: ChartValueAxis | undefined
+  categoryAxis: ChartAxisText | undefined
+  axisTitles: ChartAxisTitles | undefined
+  categories?: readonly string[]
+  visibleCount?: number
+  slotWidth?: number
+  shiftBottomTitle?: boolean
+}) {
+  const labelEm = valueLabelEm(
+    boundsTicks,
+    valueAxis?.displayUnit,
+    numberFormat,
+    valueAxis?.hidden === true,
+  )
+  const sideReserve = axisSideReservePt(
+    axisTitles?.value,
+    valueAxis?.displayUnitLabel,
+    valueAxis?.titleSize ?? AXIS_TITLE_PT,
+    valueAxis?.labelSize ?? AXIS_LABEL_PT,
+  )
+  const layoutFor = (viewBoxHeight: number) =>
+    valueAxisLayout(
+      textBox,
+      viewBoxHeight,
+      labelEm,
+      valueAxis?.labelSize ?? AXIS_LABEL_PT,
+      sideReserve,
+    )
+  const catPt = categoryAxis?.labelSize ?? AXIS_LABEL_PT
+  const bottom =
+    categories && visibleCount !== undefined && slotWidth !== undefined
+      ? bottomAxisLayout(
+          categoryTicksWrap(
+            categories,
+            visibleCount,
+            slotWidth,
+            CHAR_EM * catPt * layoutFor(320).unit,
+          ),
+          Boolean(axisTitles?.category),
+          shiftBottomTitle,
+          catPt * layoutFor(320).unit,
+          (categoryAxis?.titleSize ?? AXIS_TITLE_PT) * layoutFor(320).unit,
+        )
+      : { viewBoxHeight: 320, bottomY: undefined }
+  const { unit, extra } = layoutFor(bottom.viewBoxHeight)
+  return {
+    unit,
+    extra,
+    viewBoxHeight: bottom.viewBoxHeight,
+    bottomY: bottom.bottomY,
+    catFont: catPt * unit,
+    textStyle: chartTextStyle(unit, categoryAxis, valueAxis),
+  }
+}
+
+function CartesianChartSvg({
+  layout,
+  bounds,
+  isPercent = false,
+  numberFormat,
+  gridlines,
+  valueAxis,
+  axisTitles,
+  plotAreaFill,
+  onSelectValueAxis,
+  children,
+}: {
+  readonly layout: ReturnType<typeof cartesianLayout>
+  readonly bounds: { readonly min: number; readonly max: number; readonly ticks: readonly number[] }
+  readonly isPercent?: boolean
+  readonly numberFormat: string | undefined
+  readonly gridlines: boolean | undefined
+  readonly valueAxis: ChartValueAxis | undefined
+  readonly axisTitles: ChartAxisTitles | undefined
+  readonly plotAreaFill: string | undefined
+  readonly onSelectValueAxis: ((event: React.MouseEvent) => void) | undefined
+  readonly children: React.ReactNode
+}): React.JSX.Element {
+  return (
+    <svg
+      className="chart-svg"
+      viewBox={`${-layout.extra} 0 ${600 + layout.extra} ${layout.viewBoxHeight}`}
+      role="img"
+      style={layout.textStyle}
+    >
+      {plotAreaFill && <rect x="58" y="40" width="522" height="240" fill={plotAreaFill} />}
+      <VerticalAxis
+        minimum={bounds.min}
+        maximum={bounds.max}
+        ticks={isPercent ? undefined : bounds.ticks}
+        numberFormat={numberFormat}
+        showGridlines={gridlines !== false}
+        hideLabels={valueAxis?.hidden === true}
+        displayUnit={valueAxis?.displayUnit}
+        onSelect={onSelectValueAxis}
+      />
+      {children}
+      <AxisTitleTexts
+        bottom={axisTitles?.category}
+        left={axisTitles?.value}
+        {...(layout.bottomY !== undefined ? { bottomY: layout.bottomY } : {})}
+        leftEdge={-layout.extra}
+        leftUnits={valueAxis?.displayUnitLabel}
+        titleFont={(valueAxis?.titleSize ?? AXIS_TITLE_PT) * layout.unit}
+        labelFont={(valueAxis?.labelSize ?? AXIS_LABEL_PT) * layout.unit}
+      />
+    </svg>
+  )
+}
+
 export function BarChart({
   seriesList,
   seriesIndices,
@@ -2947,13 +3106,9 @@ export function BarChart({
   plotAreaFill,
   onElement,
   selectedEl,
-}: {
-  readonly seriesList: readonly ChartSeries[]
+}: SharedCartesianProps & {
   /// chart.series index of each seriesList entry (selection targets).
   readonly seriesIndices?: readonly number[] | undefined
-  readonly textBox?: ChartTextBox | undefined
-  readonly categoryAxis?: ChartAxisText | undefined
-  readonly plotAreaFill?: string | undefined
   /// Series whose cached categories label the axis; defaults to seriesList[0].
   readonly categorySeries?: ChartSeries | undefined
   readonly lineSeriesList?: readonly ChartSeries[] | undefined
@@ -2965,14 +3120,10 @@ export function BarChart({
   /// right-to-left (column) instead of Excel's minMax default.
   readonly categoryReversed?: boolean | undefined
   readonly categoryHidden?: boolean | undefined
-  readonly axisTitles?: ChartAxisTitles
-  readonly dataLabels?: ChartDataLabels
   readonly dataLabelPosition?: ChartLabelPosition
   readonly dataLabelFormat?: string | undefined
   readonly dataLabelStyle?: ChartMetadata['dataLabelStyle']
   readonly grouping?: ChartGrouping
-  readonly gridlines?: boolean | undefined
-  readonly valueAxis?: ChartValueAxis
   readonly secondaryAxis?:
     | {
         min?: number | undefined
@@ -2984,8 +3135,7 @@ export function BarChart({
       }
     | undefined
   readonly gapWidthPct?: number | undefined
-  readonly categoryFormat?: string | undefined
-} & ChartElementProps): React.JSX.Element {
+}): React.JSX.Element {
   const primary = categorySeries ?? seriesList[0]
   if (!primary || seriesList.length === 0) return <></>
   const categories = primary.categories.map((value) =>
@@ -3048,18 +3198,8 @@ export function BarChart({
     isSelectedPoint(selectedEl, chartIndex(seriesIndex), pointIndex)
       ? { stroke: '#107C41', strokeWidth: '2' }
       : {}
-  const selectCategoryAxis = onElement
-    ? (event: React.MouseEvent): void => {
-        event.stopPropagation()
-        onElement({ kind: 'category-axis' })
-      }
-    : undefined
-  const selectValueAxis = onElement
-    ? (event: React.MouseEvent): void => {
-        event.stopPropagation()
-        onElement({ kind: 'value-axis' })
-      }
-    : undefined
+  const selectCategoryAxis = selectElementClick(onElement, { kind: 'category-axis' })
+  const selectValueAxis = selectElementClick(onElement, { kind: 'value-axis' })
   // Excel resolves labels per series (own dLbls, else the plot's), and a
   // per-point showVal/delete overrides both; a layout-only dLbl inherits.
   // Single-series charts with no dLbls at all keep the auto labels.
@@ -3338,14 +3478,7 @@ export function BarChart({
       280 -
       Math.max(0, Math.min(1, ((series.values[index] ?? 0) - (lineScale?.min ?? 0)) / lineSpan)) *
         240
-    const symbol =
-      series.marker === 'none'
-        ? null
-        : lineMarkers !== true && series.marker === undefined
-          ? null
-          : series.marker !== undefined && series.marker !== 'auto'
-            ? series.marker
-            : (AUTO_MARKER_SYMBOLS[paletteIndex % AUTO_MARKER_SYMBOLS.length] ?? 'circle')
+    const symbol = resolveMarkerSymbol(series, paletteIndex, lineMarkers)
     return {
       stroke,
       width: series.lineWidth ?? 3,
@@ -3363,58 +3496,36 @@ export function BarChart({
     categoryHidden ? undefined : primary.categoryGroups,
     visibleCount,
   )
-  // The group band occupies y 284-314; a bottom axis title moves below it
-  // on an extended canvas instead of overprinting.
-  const shiftBottomTitle = columnGroups.length > 0 && Boolean(axisTitles?.category)
-  const layoutFor = (viewBoxHeight: number): { unit: number; extra: number } =>
-    valueAxisLayout(
-      textBox,
-      viewBoxHeight,
-      valueLabelEm(
-        bounds.ticks,
-        valueAxis?.displayUnit,
-        axisNumberFormat,
-        valueAxis?.hidden === true,
-      ),
-      valueAxis?.labelSize ?? AXIS_LABEL_PT,
-      axisSideReservePt(
-        axisTitles?.value,
-        valueAxis?.displayUnitLabel,
-        valueAxis?.titleSize ?? AXIS_TITLE_PT,
-        valueAxis?.labelSize ?? AXIS_LABEL_PT,
-      ),
-    )
-  const catPt = categoryAxis?.labelSize ?? AXIS_LABEL_PT
-  const bottom = bottomAxisLayout(
-    categoryTicksWrap(categories, visibleCount, columnWidth, CHAR_EM * catPt * layoutFor(320).unit),
-    Boolean(axisTitles?.category),
-    shiftBottomTitle,
-    catPt * layoutFor(320).unit,
-    (categoryAxis?.titleSize ?? AXIS_TITLE_PT) * layoutFor(320).unit,
+  const layout = cartesianLayout({
+    textBox,
+    boundsTicks: bounds.ticks,
+    numberFormat: axisNumberFormat,
+    valueAxis,
+    categoryAxis,
+    axisTitles,
+    categories,
+    visibleCount,
+    slotWidth: columnWidth,
+    shiftBottomTitle: columnGroups.length > 0 && Boolean(axisTitles?.category),
+  })
+  const tickStride = categoryTickStride(
+    categories,
+    visibleCount,
+    columnWidth,
+    CHAR_EM * layout.catFont,
   )
-  const viewBoxHeight = bottom.viewBoxHeight
-  const { unit, extra } = layoutFor(viewBoxHeight)
-  const catFont = catPt * unit
-  const tickStride = categoryTickStride(categories, visibleCount, columnWidth, CHAR_EM * catFont)
-  const textStyle = chartTextStyle(unit, categoryAxis, valueAxis)
   return (
-    <svg
-      className="chart-svg"
-      viewBox={`${-extra} 0 ${600 + extra} ${viewBoxHeight}`}
-      role="img"
-      style={textStyle}
+    <CartesianChartSvg
+      layout={layout}
+      bounds={bounds}
+      isPercent={isPercent}
+      numberFormat={axisNumberFormat}
+      gridlines={gridlines}
+      valueAxis={valueAxis}
+      axisTitles={axisTitles}
+      plotAreaFill={plotAreaFill}
+      onSelectValueAxis={selectValueAxis}
     >
-      {plotAreaFill && <rect x="58" y="40" width="522" height="240" fill={plotAreaFill} />}
-      <VerticalAxis
-        minimum={bounds.min}
-        maximum={bounds.max}
-        ticks={isPercent ? undefined : bounds.ticks}
-        numberFormat={axisNumberFormat}
-        showGridlines={gridlines !== false}
-        hideLabels={valueAxis?.hidden === true}
-        displayUnit={valueAxis?.displayUnit}
-        onSelect={selectValueAxis}
-      />
       {Array.from({ length: visibleCount }, (_, index) => {
         let cursor = 0
         return (
@@ -3485,7 +3596,7 @@ export function BarChart({
                 slotWidth={columnWidth}
                 stride={tickStride}
                 index={index}
-                fontUnits={catFont}
+                fontUnits={layout.catFont}
                 onClick={selectCategoryAxis}
               />
             )}
@@ -3541,7 +3652,7 @@ export function BarChart({
             xEnd: 62 + columnWidth * (Math.max(first, last) + 1),
           }
         })}
-        charUnits={CHAR_EM * catFont}
+        charUnits={CHAR_EM * layout.catFont}
         onClick={selectCategoryAxis}
       />
       {lineScale &&
@@ -3562,16 +3673,7 @@ export function BarChart({
           </text>
         ))}
       <TruncationNote shown={visibleCount} total={pointCount} />
-      <AxisTitleTexts
-        bottom={axisTitles?.category}
-        left={axisTitles?.value}
-        bottomY={bottom.bottomY}
-        leftEdge={-extra}
-        leftUnits={valueAxis?.displayUnitLabel}
-        titleFont={(valueAxis?.titleSize ?? AXIS_TITLE_PT) * unit}
-        labelFont={(valueAxis?.labelSize ?? AXIS_LABEL_PT) * unit}
-      />
-    </svg>
+    </CartesianChartSvg>
   )
 }
 
@@ -4113,63 +4215,30 @@ export function LineChart({
   plotAreaFill,
   onElement,
   selectedEl,
-}: {
-  readonly seriesList: readonly ChartSeries[]
-  readonly axisTitles?: ChartAxisTitles
-  readonly dataLabels?: ChartDataLabels
+}: SharedCartesianProps & {
   readonly grouping?: ChartGrouping
-  readonly gridlines?: boolean | undefined
-  readonly valueAxis?: ChartValueAxis
-  readonly categoryFormat?: string | undefined
   readonly categoryHidden?: boolean | undefined
   readonly lineMarkers?: boolean | undefined
   readonly dispBlanksAs?: ChartMetadata['dispBlanksAs']
-  readonly textBox?: ChartTextBox | undefined
-  readonly categoryAxis?: ChartAxisText | undefined
-  readonly plotAreaFill?: string | undefined
-} & ChartElementProps): React.JSX.Element {
+}): React.JSX.Element {
   const primary = seriesList[0]
   if (!primary) return <></>
-  const isStacked =
-    (grouping === 'stacked' || grouping === 'percentStacked') && seriesList.length > 1
-  const isPercent = grouping === 'percentStacked' && seriesList.length > 1
-  // Running per-category totals; each line rides on the ones below it
-  // (negatives clamp to 0, matching AreaChart).
-  const stackTotals = isStacked
-    ? seriesList.reduce<number[][]>((totals, series) => {
-        const previous = totals[totals.length - 1] ?? primary.values.map(() => 0)
-        totals.push(previous.map((base, index) => base + Math.max(0, series.values[index] ?? 0)))
-        return totals
-      }, [])
-    : []
-  const percentTotals = isPercent
-    ? primary.values.map(
-        (_, index) =>
-          seriesList.reduce((sum, series) => sum + Math.max(0, series.values[index] ?? 0), 0) || 1,
-      )
-    : []
+  const { isStacked, isPercent, stackTotals, percentTotals, bounds } = stackedSeriesMetrics(
+    seriesList,
+    primary,
+    grouping,
+    valueAxis,
+  )
   const displayValues = (seriesIndex: number): number[] => {
     if (!isStacked) return [...(seriesList[seriesIndex]?.values ?? [])]
     const totals = stackTotals[seriesIndex] ?? []
     return isPercent ? totals.map((value, index) => value / (percentTotals[index] ?? 1)) : totals
   }
-  const bounds = isPercent
-    ? { min: 0, max: 1, ticks: [0, 0.25, 0.5, 0.75, 1] }
-    : axisBounds(
-        isStacked
-          ? Math.max(...(stackTotals[stackTotals.length - 1] ?? [0]), 0)
-          : Math.max(...seriesList.flatMap((series) => [...series.values]), 0),
-        isStacked ? undefined : valueAxis,
-        // Stack totals clamp negatives to 0; only the plain branch goes below.
-        isStacked ? 0 : Math.min(...seriesList.flatMap((series) => [...series.values])),
-      )
   const span = bounds.max - bounds.min
   const categories = primary.categories.map((value) =>
     formatCategoryLabel(value, categoryFormat, numfmtLocale()),
   )
   const count = Math.max(1, primary.values.length - 1)
-  // Stacked lines keep the 0 fillers (a blank contributes nothing to the
-  // stack); only flat lines honor gap/span.
   const seriesSegments = (series: ChartSeries): number[][] =>
     lineSegments(series.values.length, isStacked ? undefined : series.blanks, dispBlanksAs)
   const isSkippedBlank = (series: ChartSeries, index: number): boolean =>
@@ -4180,71 +4249,39 @@ export function LineChart({
     categoryHidden ? undefined : primary.categoryGroups,
     primary.values.length,
   )
-  // The group band occupies y 284-314; a bottom axis title moves below it
-  // on an extended canvas instead of overprinting.
-  const shiftBottomTitle = categoryGroups.length > 0 && Boolean(axisTitles?.category)
   const lineNumberFormat = isPercent ? '0%' : (valueAxis?.numFmt ?? primary.numberFormat)
-  const layoutFor = (viewBoxHeight: number): { unit: number; extra: number } =>
-    valueAxisLayout(
-      textBox,
-      viewBoxHeight,
-      valueLabelEm(
-        bounds.ticks,
-        valueAxis?.displayUnit,
-        lineNumberFormat,
-        valueAxis?.hidden === true,
-      ),
-      valueAxis?.labelSize ?? AXIS_LABEL_PT,
-      axisSideReservePt(
-        axisTitles?.value,
-        valueAxis?.displayUnitLabel,
-        valueAxis?.titleSize ?? AXIS_TITLE_PT,
-        valueAxis?.labelSize ?? AXIS_LABEL_PT,
-      ),
-    )
-  const catPt = categoryAxis?.labelSize ?? AXIS_LABEL_PT
   const slotWidth = 500 / Math.max(1, count)
-  const bottom = bottomAxisLayout(
-    categoryTicksWrap(
-      categories,
-      primary.values.length,
-      slotWidth,
-      CHAR_EM * catPt * layoutFor(320).unit,
-    ),
-    Boolean(axisTitles?.category),
-    shiftBottomTitle,
-    catPt * layoutFor(320).unit,
-    (categoryAxis?.titleSize ?? AXIS_TITLE_PT) * layoutFor(320).unit,
+  const layout = cartesianLayout({
+    textBox,
+    boundsTicks: bounds.ticks,
+    numberFormat: lineNumberFormat,
+    valueAxis,
+    categoryAxis,
+    axisTitles,
+    categories,
+    visibleCount: primary.values.length,
+    slotWidth,
+    shiftBottomTitle: categoryGroups.length > 0 && Boolean(axisTitles?.category),
+  })
+  const selectCategoryAxis = selectElementClick(onElement, { kind: 'category-axis' })
+  const tickStride = categoryTickStride(
+    categories,
+    primary.values.length,
+    slotWidth,
+    CHAR_EM * layout.catFont,
   )
-  const viewBoxHeight = bottom.viewBoxHeight
-  const { unit, extra } = layoutFor(viewBoxHeight)
-  const catFont = catPt * unit
-  const textStyle = chartTextStyle(unit, categoryAxis, valueAxis)
   return (
-    <svg
-      className="chart-svg"
-      viewBox={`${-extra} 0 ${600 + extra} ${viewBoxHeight}`}
-      role="img"
-      style={textStyle}
+    <CartesianChartSvg
+      layout={layout}
+      bounds={bounds}
+      isPercent={isPercent}
+      numberFormat={lineNumberFormat}
+      gridlines={gridlines}
+      valueAxis={valueAxis}
+      axisTitles={axisTitles}
+      plotAreaFill={plotAreaFill}
+      onSelectValueAxis={selectElementClick(onElement, { kind: 'value-axis' })}
     >
-      {plotAreaFill && <rect x="58" y="40" width="522" height="240" fill={plotAreaFill} />}
-      <VerticalAxis
-        minimum={bounds.min}
-        maximum={bounds.max}
-        ticks={isPercent ? undefined : bounds.ticks}
-        numberFormat={isPercent ? '0%' : (valueAxis?.numFmt ?? primary.numberFormat)}
-        showGridlines={gridlines !== false}
-        hideLabels={valueAxis?.hidden === true}
-        displayUnit={valueAxis?.displayUnit}
-        onSelect={
-          onElement
-            ? (event) => {
-                event.stopPropagation()
-                onElement({ kind: 'value-axis' })
-              }
-            : undefined
-        }
-      />
       {seriesList.map((series, seriesIndex) => {
         const stroke = lineStroke(series, seriesIndex)
         if (stroke === null) return null
@@ -4266,29 +4303,15 @@ export function LineChart({
                 ? Math.max(5, width + 2)
                 : width
             }
-            onClick={
-              onElement
-                ? (event) => {
-                    event.stopPropagation()
-                    onElement({ kind: 'series', seriesIndex })
-                  }
-                : undefined
-            }
+            onClick={selectElementClick(onElement, { kind: 'series', seriesIndex })}
           />
         ))
       })}
       {seriesList.map((series, seriesIndex) => {
-        // Plot flag on or explicit symbol; a series-level "none" always wins.
-        if (series.marker === 'none') return null
-        if (lineMarkers !== true && series.marker === undefined) return null
-        const symbol =
-          series.marker !== undefined && series.marker !== 'auto'
-            ? series.marker
-            : (AUTO_MARKER_SYMBOLS[seriesIndex % AUTO_MARKER_SYMBOLS.length] ?? 'circle')
+        const symbol = resolveMarkerSymbol(series, seriesIndex, lineMarkers)
+        if (symbol === null) return null
         const values = displayValues(seriesIndex)
         const pointCount = Math.max(1, values.length - 1)
-        // Markers match the polyline stroke; an explicit noFill line keeps
-        // its markers in the series color.
         const color = lineStroke(series, seriesIndex) ?? seriesColor(series, seriesIndex)
         return (
           <g key={`markers-${seriesIndex}`}>
@@ -4324,23 +4347,11 @@ export function LineChart({
             key={index}
             x={60 + (index / count) * 500}
             label={categories[index] ?? String(index + 1)}
-            slotWidth={500 / Math.max(1, count)}
-            stride={categoryTickStride(
-              categories,
-              primary.values.length,
-              500 / Math.max(1, count),
-              CHAR_EM * catFont,
-            )}
+            slotWidth={slotWidth}
+            stride={tickStride}
             index={index}
-            fontUnits={catFont}
-            onClick={
-              onElement
-                ? (event) => {
-                    event.stopPropagation()
-                    onElement({ kind: 'category-axis' })
-                  }
-                : undefined
-            }
+            fontUnits={layout.catFont}
+            onClick={selectCategoryAxis}
           />
         ))}
       {dataLabels === 'value' &&
@@ -4360,8 +4371,6 @@ export function LineChart({
       <CategoryGroupBand
         spans={categoryGroups.map((group) => {
           const xAt = (index: number): number => 60 + (index / count) * 500
-          // Group edges fall midway between the last point of one group
-          // and the first point of the next (plot edges at the ends).
           return {
             label: group.label,
             xStart: group.start === 0 ? 60 : (xAt(group.start - 1) + xAt(group.start)) / 2,
@@ -4369,26 +4378,10 @@ export function LineChart({
               group.end >= primary.values.length ? 560 : (xAt(group.end - 1) + xAt(group.end)) / 2,
           }
         })}
-        charUnits={CHAR_EM * catFont}
-        onClick={
-          onElement
-            ? (event) => {
-                event.stopPropagation()
-                onElement({ kind: 'category-axis' })
-              }
-            : undefined
-        }
+        charUnits={CHAR_EM * layout.catFont}
+        onClick={selectCategoryAxis}
       />
-      <AxisTitleTexts
-        bottom={axisTitles?.category}
-        left={axisTitles?.value}
-        bottomY={bottom.bottomY}
-        leftEdge={-extra}
-        leftUnits={valueAxis?.displayUnitLabel}
-        titleFont={(valueAxis?.titleSize ?? AXIS_TITLE_PT) * unit}
-        labelFont={(valueAxis?.labelSize ?? AXIS_LABEL_PT) * unit}
-      />
-    </svg>
+    </CartesianChartSvg>
   )
 }
 
@@ -4406,123 +4399,60 @@ function AreaChart({
   plotAreaFill,
   onElement,
   selectedEl,
-}: {
-  readonly seriesList: readonly ChartSeries[]
-  readonly axisTitles?: ChartAxisTitles
-  readonly dataLabels?: ChartDataLabels
+}: SharedCartesianProps & {
   readonly grouping?: ChartGrouping
-  readonly gridlines?: boolean | undefined
-  readonly valueAxis?: ChartValueAxis
-  readonly categoryFormat?: string | undefined
   readonly categoryHidden?: boolean | undefined
-  readonly textBox?: ChartTextBox | undefined
-  readonly categoryAxis?: ChartAxisText | undefined
-  readonly plotAreaFill?: string | undefined
-} & ChartElementProps): React.JSX.Element {
+}): React.JSX.Element {
   const primary = seriesList[0]
   if (!primary) return <></>
   const categories = primary.categories.map((value) =>
     formatCategoryLabel(value, categoryFormat, numfmtLocale()),
   )
   const count = Math.max(1, primary.values.length - 1)
-  const isStacked =
-    (grouping === 'stacked' || grouping === 'percentStacked') && seriesList.length > 1
-  const isPercent = grouping === 'percentStacked' && seriesList.length > 1
-  // Cumulative per-category boundaries: series N fills between the running
-  // total below it and the one including it.
-  const stackBounds = isStacked
-    ? seriesList.reduce<number[][]>((bounds, series) => {
-        const previous = bounds[bounds.length - 1] ?? primary.values.map(() => 0)
-        bounds.push(previous.map((base, index) => base + Math.max(0, series.values[index] ?? 0)))
-        return bounds
-      }, [])
-    : []
-  const percentTotals = isPercent
-    ? primary.values.map(
-        (_, index) =>
-          seriesList.reduce((sum, series) => sum + Math.max(0, series.values[index] ?? 0), 0) || 1,
-      )
-    : []
-  const bounds = isPercent
-    ? { min: 0, max: 1, ticks: [0, 0.25, 0.5, 0.75, 1] }
-    : axisBounds(
-        isStacked
-          ? Math.max(...(stackBounds[stackBounds.length - 1] ?? [0]), 0)
-          : Math.max(...seriesList.flatMap((series) => [...series.values]), 0),
-        isStacked ? undefined : valueAxis,
-        // Stack bounds clamp negatives to 0; only the plain branch goes below.
-        isStacked ? 0 : Math.min(...seriesList.flatMap((series) => [...series.values])),
-      )
+  const {
+    isStacked,
+    isPercent,
+    stackTotals: stackBounds,
+    percentTotals,
+    bounds,
+  } = stackedSeriesMetrics(seriesList, primary, grouping, valueAxis)
   const axisSpan = bounds.max - bounds.min
   const stackY = (raw: number, index: number): number =>
     280 - (isPercent ? raw / (percentTotals[index] ?? 1) : raw / (bounds.max || 1)) * 240
-  const selectSeries = onElement
-    ? (event: React.MouseEvent, seriesIndex: number): void => {
-        event.stopPropagation()
-        onElement({ kind: 'series', seriesIndex })
-      }
-    : undefined
   const areaNumberFormat = isPercent ? '0%' : (valueAxis?.numFmt ?? primary.numberFormat)
-  const layoutFor = (viewBoxHeight: number): { unit: number; extra: number } =>
-    valueAxisLayout(
-      textBox,
-      viewBoxHeight,
-      valueLabelEm(
-        bounds.ticks,
-        valueAxis?.displayUnit,
-        areaNumberFormat,
-        valueAxis?.hidden === true,
-      ),
-      valueAxis?.labelSize ?? AXIS_LABEL_PT,
-      axisSideReservePt(
-        axisTitles?.value,
-        valueAxis?.displayUnitLabel,
-        valueAxis?.titleSize ?? AXIS_TITLE_PT,
-        valueAxis?.labelSize ?? AXIS_LABEL_PT,
-      ),
-    )
-  const catPt = categoryAxis?.labelSize ?? AXIS_LABEL_PT
-  const bottom = bottomAxisLayout(
-    categoryTicksWrap(
-      categories,
-      primary.values.length,
-      500 / Math.max(1, count),
-      CHAR_EM * catPt * layoutFor(320).unit,
-    ),
-    Boolean(axisTitles?.category),
-    false,
-    catPt * layoutFor(320).unit,
-    (categoryAxis?.titleSize ?? AXIS_TITLE_PT) * layoutFor(320).unit,
+  const slotWidth = 500 / Math.max(1, count)
+  const layout = cartesianLayout({
+    textBox,
+    boundsTicks: bounds.ticks,
+    numberFormat: areaNumberFormat,
+    valueAxis,
+    categoryAxis,
+    axisTitles,
+    categories,
+    visibleCount: primary.values.length,
+    slotWidth,
+  })
+  const tickStride = categoryTickStride(
+    categories,
+    primary.values.length,
+    slotWidth,
+    CHAR_EM * layout.catFont,
   )
-  const { unit, extra } = layoutFor(bottom.viewBoxHeight)
-  const catFont = catPt * unit
   return (
-    <svg
-      className="chart-svg"
-      viewBox={`${-extra} 0 ${600 + extra} ${bottom.viewBoxHeight}`}
-      role="img"
-      style={chartTextStyle(unit, categoryAxis, valueAxis)}
+    <CartesianChartSvg
+      layout={layout}
+      bounds={bounds}
+      isPercent={isPercent}
+      numberFormat={areaNumberFormat}
+      gridlines={gridlines}
+      valueAxis={valueAxis}
+      axisTitles={axisTitles}
+      plotAreaFill={plotAreaFill}
+      onSelectValueAxis={selectElementClick(onElement, { kind: 'value-axis' })}
     >
-      {plotAreaFill && <rect x="58" y="40" width="522" height="240" fill={plotAreaFill} />}
-      <VerticalAxis
-        minimum={bounds.min}
-        maximum={bounds.max}
-        ticks={isPercent ? undefined : bounds.ticks}
-        numberFormat={isPercent ? '0%' : (valueAxis?.numFmt ?? primary.numberFormat)}
-        showGridlines={gridlines !== false}
-        hideLabels={valueAxis?.hidden === true}
-        displayUnit={valueAxis?.displayUnit}
-        onSelect={
-          onElement
-            ? (event) => {
-                event.stopPropagation()
-                onElement({ kind: 'value-axis' })
-              }
-            : undefined
-        }
-      />
       {seriesList.map((series, seriesIndex) => {
         const isSel = selectedEl?.kind === 'series' && selectedEl.seriesIndex === seriesIndex
+        const onClick = selectElementClick(onElement, { kind: 'series', seriesIndex })
         if (isStacked) {
           const upper = stackBounds[seriesIndex] ?? []
           const lower =
@@ -4533,10 +4463,7 @@ function AreaChart({
             .map((value, index) => `${xFor(index)},${stackY(value, index)}`)
             .reverse()
           return (
-            <g
-              key={seriesIndex}
-              onClick={selectSeries ? (event) => selectSeries(event, seriesIndex) : undefined}
-            >
+            <g key={seriesIndex} onClick={onClick}>
               <polygon
                 points={[...upperPoints, ...lowerPoints].join(' ')}
                 fill={seriesColor(series, seriesIndex)}
@@ -4555,10 +4482,7 @@ function AreaChart({
         const lastX = 60 + (Math.max(0, series.values.length - 1) / count) * 500
         const baseY = 280 - Math.max(0, Math.min(1, -bounds.min / (axisSpan || 1))) * 240
         return (
-          <g
-            key={seriesIndex}
-            onClick={selectSeries ? (event) => selectSeries(event, seriesIndex) : undefined}
-          >
+          <g key={seriesIndex} onClick={onClick}>
             <polygon
               points={`60,${baseY} ${points} ${lastX},${baseY}`}
               fill={seriesColor(series, seriesIndex)}
@@ -4579,15 +4503,10 @@ function AreaChart({
             key={index}
             x={60 + (index / count) * 500}
             label={categories[index] ?? String(index + 1)}
-            slotWidth={500 / Math.max(1, count)}
-            stride={categoryTickStride(
-              categories,
-              primary.values.length,
-              500 / Math.max(1, count),
-              CHAR_EM * catFont,
-            )}
+            slotWidth={slotWidth}
+            stride={tickStride}
             index={index}
-            fontUnits={catFont}
+            fontUnits={layout.catFont}
           />
         ))}
       {dataLabels === 'value' &&
@@ -4602,16 +4521,7 @@ function AreaChart({
             {formatAxisValue(value, primary.numberFormat)}
           </text>
         ))}
-      <AxisTitleTexts
-        bottom={axisTitles?.category}
-        left={axisTitles?.value}
-        bottomY={bottom.bottomY}
-        leftEdge={-extra}
-        leftUnits={valueAxis?.displayUnitLabel}
-        titleFont={(valueAxis?.titleSize ?? AXIS_TITLE_PT) * unit}
-        labelFont={(valueAxis?.labelSize ?? AXIS_LABEL_PT) * unit}
-      />
-    </svg>
+    </CartesianChartSvg>
   )
 }
 
@@ -4752,15 +4662,7 @@ export function ScatterChart({
   plotAreaFill,
   onElement,
   selectedEl,
-}: {
-  readonly seriesList: readonly ChartSeries[]
-  readonly axisTitles?: ChartAxisTitles
-  readonly dataLabels?: ChartDataLabels
-  readonly gridlines?: boolean | undefined
-  readonly valueAxis?: ChartValueAxis
-  readonly textBox?: ChartTextBox | undefined
-  readonly categoryAxis?: ChartAxisText | undefined
-  readonly plotAreaFill?: string | undefined
+}: SharedCartesianProps & {
   readonly xAxis?:
     | {
         min?: number | undefined
@@ -4773,14 +4675,12 @@ export function ScatterChart({
       }
     | undefined
   readonly scatterStyle?: string | undefined
-  readonly categoryFormat?: string | undefined
-} & ChartElementProps): React.JSX.Element {
+}): React.JSX.Element {
   const points = seriesList.map((series) => {
     const xValues = series.categories.map((value, index) => {
       const parsed = Number.parseFloat(value)
       return Number.isFinite(parsed) ? parsed : index
     })
-    // Blank cache slots are 0 fillers, not data — Excel plots no point.
     const blankSet = new Set(series.blanks ?? [])
     return { series, xValues, blankSet }
   })
@@ -4793,8 +4693,6 @@ export function ScatterChart({
   if (allY.length === 0) return <></>
   const boundsX = scatterAxisBounds(allX, xAxis)
   const boundsY = scatterAxisBounds(allY, valueAxis)
-  // lineMarker / smoothMarker / line / smooth connect the points; a series
-  // whose spPr line is an explicit noFill stays marker-only.
   const styleWantsLines = scatterStyle !== undefined && scatterStyle !== 'marker'
   const xFormat = xAxis?.numFmt ?? categoryFormat
   const plotX = (value: number): number =>
@@ -4802,43 +4700,26 @@ export function ScatterChart({
   const plotY = (value: number): number =>
     280 - Math.max(0, Math.min(1, (value - boundsY.min) / (boundsY.max - boundsY.min))) * 240
   const yNumberFormat = valueAxis?.numFmt ?? seriesList[0]?.numberFormat
-  const { unit, extra } = valueAxisLayout(
+  const layout = cartesianLayout({
     textBox,
-    320,
-    valueLabelEm(boundsY.ticks, valueAxis?.displayUnit, yNumberFormat, valueAxis?.hidden === true),
-    valueAxis?.labelSize ?? AXIS_LABEL_PT,
-    axisSideReservePt(
-      axisTitles?.value,
-      valueAxis?.displayUnitLabel,
-      valueAxis?.titleSize ?? AXIS_TITLE_PT,
-      valueAxis?.labelSize ?? AXIS_LABEL_PT,
-    ),
-  )
+    boundsTicks: boundsY.ticks,
+    numberFormat: yNumberFormat,
+    valueAxis,
+    categoryAxis,
+    axisTitles,
+  })
+  const selectCategoryAxis = selectElementClick(onElement, { kind: 'category-axis' })
   return (
-    <svg
-      className="chart-svg"
-      viewBox={`${-extra} 0 ${600 + extra} 320`}
-      role="img"
-      style={chartTextStyle(unit, categoryAxis, valueAxis)}
+    <CartesianChartSvg
+      layout={layout}
+      bounds={boundsY}
+      numberFormat={yNumberFormat}
+      gridlines={gridlines}
+      valueAxis={valueAxis}
+      axisTitles={axisTitles}
+      plotAreaFill={plotAreaFill}
+      onSelectValueAxis={selectElementClick(onElement, { kind: 'value-axis' })}
     >
-      {plotAreaFill && <rect x="58" y="40" width="522" height="240" fill={plotAreaFill} />}
-      <VerticalAxis
-        minimum={boundsY.min}
-        maximum={boundsY.max}
-        ticks={boundsY.ticks}
-        numberFormat={yNumberFormat}
-        showGridlines={gridlines !== false}
-        hideLabels={valueAxis?.hidden === true}
-        displayUnit={valueAxis?.displayUnit}
-        onSelect={
-          onElement
-            ? (event) => {
-                event.stopPropagation()
-                onElement({ kind: 'value-axis' })
-              }
-            : undefined
-        }
-      />
       {boundsX.ticks.map((tick, index) => (
         <g key={index}>
           {xAxis?.majorGridlines && (
@@ -4857,14 +4738,7 @@ export function ScatterChart({
               y="296"
               textAnchor="middle"
               className="axis-label"
-              onClick={
-                onElement
-                  ? (event) => {
-                      event.stopPropagation()
-                      onElement({ kind: 'category-axis' })
-                    }
-                  : undefined
-              }
+              onClick={selectCategoryAxis}
             >
               {formatScatterTick(xAxis?.displayUnit ? tick / xAxis.displayUnit : tick, xFormat)}
             </text>
@@ -4930,15 +4804,7 @@ export function ScatterChart({
             )}
         </g>
       ))}
-      <AxisTitleTexts
-        bottom={axisTitles?.category}
-        left={axisTitles?.value}
-        leftEdge={-extra}
-        leftUnits={valueAxis?.displayUnitLabel}
-        titleFont={(valueAxis?.titleSize ?? AXIS_TITLE_PT) * unit}
-        labelFont={(valueAxis?.labelSize ?? AXIS_LABEL_PT) * unit}
-      />
-    </svg>
+    </CartesianChartSvg>
   )
 }
 

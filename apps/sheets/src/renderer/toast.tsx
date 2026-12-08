@@ -105,7 +105,7 @@ export function ToastHost() {
         <button
           type="button"
           className="app-toast-close"
-          aria-label={t('appClose')}
+          aria-label={t('close')}
           onClick={() => controls.current?.dismiss()}
         >
           ×

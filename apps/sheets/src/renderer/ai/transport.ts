@@ -24,7 +24,7 @@ export function createElectronTransport(
     start: (request) => window.desktopApi.aiStream(request),
     cancel: (requestId) => void window.desktopApi.aiStreamCancel(requestId),
     getSettings,
-    unknownErrorText: () => t('aiUnknownError'),
+    unknownErrorText: () => t('errUnknown'),
     timeoutErrorText: () => t('aiTimeoutError'),
     networkErrorText: () => t('aiNetworkError'),
     overloadedErrorText: () => t('aiOverloadedError'),

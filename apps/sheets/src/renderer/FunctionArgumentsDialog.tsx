@@ -272,7 +272,7 @@ export function FunctionArgumentsDialog({
                       className="secondary"
                       onClick={() => insertTypedRange(pickTarget)}
                     >
-                      {t('dlgFnArgsInsert')}
+                      {t('appTabInsert')}
                     </button>
                   </span>
                 )}
@@ -301,10 +301,10 @@ export function FunctionArgumentsDialog({
             )}
             <div className="dialog-actions">
               <button className="secondary" onClick={onCancel}>
-                {t('dlgCancel')}
+                {t('cancel')}
               </button>
               <button className="primary-action" disabled={!complete} onClick={() => onOk(args)}>
-                {t('dlgOk')}
+                {t('ok')}
               </button>
             </div>
           </>

@@ -227,7 +227,7 @@ export function SpellingDialog({
     >
       <header>
         {t('appSpellTitle')}
-        <button type="button" className="fr-close" aria-label={t('dlgClose')} onClick={onClose}>
+        <button type="button" className="fr-close" aria-label={t('close')} onClick={onClose}>
           ×
         </button>
       </header>
@@ -241,7 +241,7 @@ export function SpellingDialog({
           <table>
             <thead>
               <tr>
-                <th>{t('dlgFrResultCell')}</th>
+                <th>{t('appWatchCell')}</th>
                 <th>{t('dlgFrResultValue')}</th>
                 <th>{t('appSpellColWord')}</th>
               </tr>
@@ -316,7 +316,7 @@ export function SpellingDialog({
           {t('appSpellRecheck')}
         </button>
         <button type="button" onClick={onClose}>
-          {t('dlgClose')}
+          {t('close')}
         </button>
       </div>
     </div>

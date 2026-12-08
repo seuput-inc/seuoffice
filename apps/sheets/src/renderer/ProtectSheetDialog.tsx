@@ -1,8 +1,3 @@
-/**
- * Review > Protect Sheet / Unprotect Sheet (Excel's dialogs): an optional
- * password plus the list of actions that stay allowed while protected, or
- * the password prompt that lifts a password-protected sheet.
- */
 import { useState } from 'react'
 
 import {
@@ -12,11 +7,10 @@ import {
   type SheetProtectionPermission,
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-protection'
 
-import { useI18n } from './i18n/locale'
-import type { en } from './i18n/dialogs/en'
-import { useModalDialog } from './modal-dialog'
+import { DialogFrame } from './DialogFrame'
+import { useI18n, type StringKey } from './i18n/locale'
 
-const PERMISSION_LABELS: Record<SheetProtectionPermission, keyof typeof en> = {
+const PERMISSION_LABELS: Record<SheetProtectionPermission, StringKey> = {
   selectLockedCells: 'dlgProtAllowSelectLockedCells',
   selectUnlockedCells: 'dlgProtAllowSelectUnlockedCells',
   formatCells: 'dlgProtAllowFormatCells',
@@ -27,7 +21,7 @@ const PERMISSION_LABELS: Record<SheetProtectionPermission, keyof typeof en> = {
   insertHyperlinks: 'dlgProtAllowInsertHyperlinks',
   deleteColumns: 'dlgProtAllowDeleteColumns',
   deleteRows: 'dlgProtAllowDeleteRows',
-  sort: 'dlgProtAllowSort',
+  sort: 'appSort',
   autoFilter: 'dlgProtAllowAutoFilter',
   pivotTables: 'dlgProtAllowPivotTables',
   objects: 'dlgProtAllowObjects',
@@ -54,13 +48,12 @@ export function ProtectSheetDialog({
   const [allow, setAllow] = useState<SheetProtectionAllow>(DEFAULT_SHEET_PROTECTION_ALLOW)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const modal = useModalDialog(onClose)
-  const title = t(mode === 'protect' ? 'dlgProtectSheetTitle' : 'dlgUnprotectSheetTitle')
+  const title = t(mode === 'protect' ? 'appProtectSheet' : 'appUnprotectSheet')
 
   const apply = (): void => {
     if (busy) return
     if (mode === 'protect' && password !== confirm) {
-      setError(t('dlgProtectSheetMismatch'))
+      setError(t('appPasswordsMismatch'))
       return
     }
     setBusy(true)
@@ -84,75 +77,56 @@ export function ProtectSheetDialog({
   }
 
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={title}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{title}</header>
-        <section className="dialog-body">
-          <div className="dialog-grid">
-            <label>
-              {t(mode === 'protect' ? 'dlgProtectSheetPassword' : 'dlgUnprotectSheetPrompt')}
-              <input
-                autoFocus
-                type="password"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                onKeyDown={onEnter}
-              />
-            </label>
-            {mode === 'protect' && (
-              <label>
-                {t('dlgProtectSheetConfirm')}
-                <input
-                  type="password"
-                  value={confirm}
-                  onChange={(event) => setConfirm(event.target.value)}
-                  onKeyDown={onEnter}
-                />
-              </label>
-            )}
-          </div>
-          {mode === 'protect' && (
-            <>
-              <p className="dialog-note">{t('dlgProtectSheetAllow')}</p>
-              <ul className="protect-sheet-allow">
-                {SHEET_PROTECTION_PERMISSIONS.map((permission) => (
-                  <li key={permission}>
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={allow[permission]}
-                        onChange={(event) =>
-                          setAllow({ ...allow, [permission]: event.target.checked })
-                        }
-                      />
-                      {t(PERMISSION_LABELS[permission])}
-                    </label>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-          {error && (
-            <p className="dialog-note dialog-error" role="alert">
-              {error}
-            </p>
-          )}
-        </section>
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgCancel')}
-          </button>
-          <button className="primary-action" disabled={busy} onClick={apply}>
-            {t('dlgOk')}
-          </button>
-        </div>
+    <DialogFrame
+      title={title}
+      actionVariant="primary-action"
+      onClose={onClose}
+      onConfirm={apply}
+      confirmDisabled={busy}
+      error={error}
+    >
+      <div className="dialog-grid">
+        <label>
+          {t(mode === 'protect' ? 'dlgProtectSheetPassword' : 'dlgUnprotectSheetPrompt')}
+          <input
+            autoFocus
+            type="password"
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            onKeyDown={onEnter}
+          />
+        </label>
+        {mode === 'protect' && (
+          <label>
+            {t('dlgProtectSheetConfirm')}
+            <input
+              type="password"
+              value={confirm}
+              onChange={(event) => setConfirm(event.target.value)}
+              onKeyDown={onEnter}
+            />
+          </label>
+        )}
       </div>
-    </div>
+      {mode === 'protect' && (
+        <>
+          <p className="dialog-note">{t('dlgProtectSheetAllow')}</p>
+          <ul className="protect-sheet-allow">
+            {SHEET_PROTECTION_PERMISSIONS.map((permission) => (
+              <li key={permission}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={allow[permission]}
+                    onChange={(event) => setAllow({ ...allow, [permission]: event.target.checked })}
+                  />
+                  {t(PERMISSION_LABELS[permission])}
+                </label>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </DialogFrame>
   )
 }

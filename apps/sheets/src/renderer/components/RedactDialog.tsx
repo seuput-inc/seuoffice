@@ -60,15 +60,7 @@ export function RedactDialog({ seed, rangeLabel, onSubmit, onCancel }: Props) {
           maxLength={field.maxLength}
           placeholder={t('redactDialogPlaceholder')}
           onChange={(e) => field.setValue(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && field.label) {
-              e.preventDefault()
-              onSubmit(field.label)
-            } else if (e.key === 'Escape') {
-              e.preventDefault()
-              onCancel()
-            }
-          }}
+          onKeyDown={field.onKeyDown}
         />
         <div className="modal-actions">
           <button className="btn-ghost" onClick={onCancel}>

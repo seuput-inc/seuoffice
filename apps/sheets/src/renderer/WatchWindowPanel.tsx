@@ -51,7 +51,7 @@ export function WatchWindowPanel({
         <button className="watch-add" onClick={onAddSelection}>
           {t('appWatchAdd')}
         </button>
-        <button className="watch-close" data-tip={t('appClose')} onClick={onClose}>
+        <button className="watch-close" data-tip={t('close')} onClick={onClose}>
           ✕
         </button>
       </header>
@@ -63,7 +63,7 @@ export function WatchWindowPanel({
             <tr>
               <th>{t('appWatchSheet')}</th>
               <th>{t('appWatchCell')}</th>
-              <th>{t('appWatchValue')}</th>
+              <th>{t('appLabelValue')}</th>
               <th>{t('appWatchFormula')}</th>
               <th />
             </tr>
@@ -80,7 +80,7 @@ export function WatchWindowPanel({
                   <td>
                     <button
                       className="watch-remove"
-                      data-tip={t('appDeleteLabel')}
+                      data-tip={t('delete')}
                       onClick={() => onRemove(watchKey(cell))}
                     >
                       ✕

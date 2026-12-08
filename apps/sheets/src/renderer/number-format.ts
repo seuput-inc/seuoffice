@@ -13,15 +13,15 @@ import type { StringKey } from './i18n/locale'
 export const NUMBER_FORMAT_LABEL: Record<string, StringKey> = {
   General: 'dlgFcNumGeneral',
   Number: 'dlgFcNumNumber',
-  Currency: 'dlgFcNumCurrency',
+  Currency: 'appCurrency',
   Accounting: 'appNumFmtAccounting',
   'Short Date': 'appNumFmtShortDate',
   'Long Date': 'appNumFmtLongDate',
-  Time: 'dlgFcNumTime',
-  Percentage: 'dlgFcNumPercent',
+  Time: 'dlgHfTime',
+  Percentage: 'appLabelPercent',
   Fraction: 'appNumFmtFraction',
   Scientific: 'dlgFcNumScientific',
-  Text: 'dlgFcNumText',
+  Text: 'dlgFnCatText',
 }
 
 const pattern = (overrides: Partial<NumfmtOptions>, lang: string): string =>

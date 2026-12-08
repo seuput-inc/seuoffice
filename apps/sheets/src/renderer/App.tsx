@@ -997,6 +997,30 @@ export function App({
   const autoSaveRef = useRef(autoSave)
   autoSaveRef.current = autoSave
   const saveGateRef = useRef(createSaveGate())
+  const queueVisuals = (runtime: UniverRuntime): void =>
+    queueVisualInstall(
+      runtime,
+      lazyWorkbookRef,
+      visualDisposablesRef,
+      visualInstallTimerRef,
+      chartEditRef,
+      chartVectorRef,
+      shapeEditRef,
+    )
+  const canRunSaveTick = (state: LazyWorkbookState, kind: 'save' | 'recovery'): boolean =>
+    shouldRunSaveTick({
+      saveInFlight: saveGateRef.current.busy,
+      hasWorkbook: true,
+      journalEmpty: journalSize(state.editJournal) === 0,
+      redactionsPendingSave: redactionsPendingSave(),
+      editingCell: editingCellRef.current,
+      needsSaveAsNotUnsavedNew: Boolean(state.file.needsSaveAs) && !state.file.unsavedNew,
+      isCsv: state.file.csvPath !== undefined,
+      kind,
+      automaticRecoveryDisabled:
+        kind === 'recovery' && state.file.automaticRecoveryDisabled === true,
+    })
+
   // AutoSave tick (docs/slides parity): every 30 s and on window blur, flush
   // pending edits of the open workbook. The journal is read at tick time so
   // the interval stays stable; demo mode has no backing file and is skipped.
@@ -1004,26 +1028,7 @@ export function App({
     if (!autoSave) return
     const tick = () => {
       const state = lazyWorkbookRef.current
-      // Never while the in-cell editor is open (saving reloads the workbook
-      // and would wipe the edit), never for converted .xls imports whose
-      // first save opens a Save As dialog (a new unsaved workbook saves its
-      // backing file quietly instead), and never for CSV sessions —
-      // AutoSave would silently flatten the user's file.
-      if (
-        !state ||
-        !shouldRunSaveTick({
-          saveInFlight: saveGateRef.current.busy,
-          hasWorkbook: true,
-          journalEmpty: journalSize(state.editJournal) === 0,
-          redactionsPendingSave: redactionsPendingSave(),
-          editingCell: editingCellRef.current,
-          needsSaveAsNotUnsavedNew: Boolean(state.file.needsSaveAs) && !state.file.unsavedNew,
-          isCsv: state.file.csvPath !== undefined,
-          kind: 'save',
-          automaticRecoveryDisabled: false,
-        })
-      )
-        return
+      if (!state || !canRunSaveTick(state, 'save')) return
       void handleSaveRef.current('save', true)
     }
     const id = window.setInterval(tick, 30_000)
@@ -1042,25 +1047,10 @@ export function App({
   useEffect(() => {
     const writeCopy = async (strict = false): Promise<void> => {
       const state = lazyWorkbookRef.current
-      // The in-cell editor's pending text is not in the journal yet. Which copy
-      // a session writes (if any) is the main process's call: a CSV or
-      // converted import writes an untitled one.
       if (!state) return
       const dirty =
         journalSize(state.editJournal) !== 0 || redactionsPendingSave() || editingCellRef.current
-      if (
-        !shouldRunSaveTick({
-          saveInFlight: saveGateRef.current.busy,
-          hasWorkbook: true,
-          journalEmpty: journalSize(state.editJournal) === 0,
-          redactionsPendingSave: redactionsPendingSave(),
-          editingCell: editingCellRef.current,
-          needsSaveAsNotUnsavedNew: Boolean(state.file.needsSaveAs) && !state.file.unsavedNew,
-          isCsv: state.file.csvPath !== undefined,
-          kind: 'recovery',
-          automaticRecoveryDisabled: state.file.automaticRecoveryDisabled === true,
-        })
-      ) {
+      if (!canRunSaveTick(state, 'recovery')) {
         if (strict && dirty) throw new Error('The workbook recovery copy could not be written now')
         return
       }
@@ -1439,16 +1429,7 @@ export function App({
       refreshPageBreakPreview,
       requestVisualInstall: () => {
         const runtime = univerRef.current
-        if (!runtime) return
-        queueVisualInstall(
-          runtime,
-          lazyWorkbookRef,
-          visualDisposablesRef,
-          visualInstallTimerRef,
-          chartEditRef,
-          chartVectorRef,
-          shapeEditRef,
-        )
+        if (runtime) queueVisuals(runtime)
       },
       redactions: currentRedactions,
       requestSaveAs: () => void handleSaveRef.current('save-as'),
@@ -3286,15 +3267,7 @@ export function App({
           : worksheet.getSheetId()
         if (visualViewportKeyRef.current === viewportKey) return
         visualViewportKeyRef.current = viewportKey
-        queueVisualInstall(
-          runtime,
-          lazyWorkbookRef,
-          visualDisposablesRef,
-          visualInstallTimerRef,
-          chartEditRef,
-          chartVectorRef,
-          shapeEditRef,
-        )
+        queueVisuals(runtime)
         queueSparklineInstall(runtime, lazyWorkbookRef, sparklineDisposablesRef, sparklineTimerRef)
       },
     )
@@ -3344,15 +3317,7 @@ export function App({
         if (!lazyWorkbookRef.current) {
           queueDemoVisualInstall(runtime)
         }
-        queueVisualInstall(
-          runtime,
-          lazyWorkbookRef,
-          visualDisposablesRef,
-          visualInstallTimerRef,
-          chartEditRef,
-          chartVectorRef,
-          shapeEditRef,
-        )
+        queueVisuals(runtime)
         queueSparklineInstall(runtime, lazyWorkbookRef, sparklineDisposablesRef, sparklineTimerRef)
       },
     )
@@ -6127,15 +6092,7 @@ export function App({
         // apply the opening sheet's formula view (sheetView/@showFormulas)
         applyShowFormulasView(runtime, state, worksheet.getSheetId())
         setActiveSheetId(worksheet.getSheetId())
-        queueVisualInstall(
-          runtime,
-          lazyWorkbookRef,
-          visualDisposablesRef,
-          visualInstallTimerRef,
-          chartEditRef,
-          chartVectorRef,
-          shapeEditRef,
-        )
+        queueVisuals(runtime)
         // A post-save reinstall lands back where the user was; anything else
         // (fresh opens) starts at the first sheet's origin. Falls back to the
         // origin when the stashed sheet no longer exists.
@@ -6593,15 +6550,7 @@ export function App({
     if (!runtime || lazyWorkbookRef.current !== state) return
     setPendingEdits(journalSize(state.editJournal))
     setVisualEditTick((tick) => tick + 1)
-    queueVisualInstall(
-      runtime,
-      lazyWorkbookRef,
-      visualDisposablesRef,
-      visualInstallTimerRef,
-      chartEditRef,
-      chartVectorRef,
-      shapeEditRef,
-    )
+    queueVisuals(runtime)
   }
 
   function refreshDemoVisuals(): void {
@@ -6776,7 +6725,7 @@ export function App({
             </section>
             <div className="dialog-actions">
               <button className="secondary" onClick={() => setFullLoadPrompt(null)}>
-                {t('appDialogCancel')}
+                {t('cancel')}
               </button>
               {fullLoadPrompt === 'ask' && (
                 <button
@@ -6833,12 +6782,12 @@ export function App({
           src={viewImage}
           lang={getLang()}
           labels={{
-            zoomIn: t('appZoomIn'),
-            zoomOut: t('appZoomOut'),
+            zoomIn: t('zoomIn'),
+            zoomOut: t('zoomOut'),
             actualSize: t('appImgActualSize'),
             fitToWindow: t('appImgFitWindow'),
             save: t('appImgSaveAs'),
-            close: t('appImgClose'),
+            close: t('closeEsc'),
           }}
           onClose={() => setViewImage(null)}
         />
@@ -7037,7 +6986,7 @@ export function App({
           <ImportProgressCard
             progress={importProgress}
             label={t('appOpeningWorkbook')}
-            cancelLabel={t('appDialogCancel')}
+            cancelLabel={t('cancel')}
             onCancel={() => {
               // the open ends with nothing opened, but it is the user's own
               // doing: it is not a failed open and not a cancelled selection
@@ -7374,7 +7323,7 @@ export function App({
         name: defined.getName(),
         ref: defined.getFormulaOrRefString(),
         scopeSheetId: scoped ? localSheetId : null,
-        scopeLabel: scoped ? (sheetNames.get(localSheetId) ?? localSheetId) : t('appScopeWorkbook'),
+        scopeLabel: scoped ? (sheetNames.get(localSheetId) ?? localSheetId) : t('dlgNmWorkbook'),
       }
     })
     return { names, sheets, activeSheetId }
