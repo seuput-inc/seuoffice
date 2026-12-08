@@ -31,7 +31,7 @@ export interface BinaryViewRecoveryOptions {
   /** File extension for untitled copies (e.g. `'.xmind'`, `'.drawio'`). */
   readonly untitledExt: string
   readonly userDataDir: () => string
-  readonly dialog: RecoveryMessageBox
+  readonly dialog: RecoveryMessageBox | (() => RecoveryMessageBox)
   readonly lang: () => string
   readonly dontSaveHoldMs?: number
   /** Skip writes and open prompts during headless export (default `true`). */
@@ -233,7 +233,7 @@ export function createBinaryViewRecovery(options: BinaryViewRecoveryOptions): Bi
         const result = await resolveRecoveryOnOpen({
           store: recovery,
           identity,
-          dialog: options.dialog,
+          dialog: typeof options.dialog === 'function' ? options.dialog() : options.dialog,
           parent,
           lang: options.lang(),
         })

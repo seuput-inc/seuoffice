@@ -36,7 +36,7 @@ const recovery = createBinaryViewRecovery({
   kind: 'mindmap',
   untitledExt: '.xmind',
   userDataDir: () => app.getPath('userData'),
-  dialog,
+  dialog: () => dialog,
   lang: getUiLang,
   respectHeadlessMode: false,
 })
