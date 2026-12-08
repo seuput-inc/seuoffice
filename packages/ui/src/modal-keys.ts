@@ -31,6 +31,19 @@ export function useModalKeys(onClose: () => void, options?: { restoreFocus?: boo
     }
   }, [restoreFocus])
 
+  // Clicking a canvas or image inside the modal blurs focus to body, where the React handler never sees Esc.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      const active = document.activeElement
+      if (active && active !== document.body && ref.current?.contains(active)) return
+      e.preventDefault()
+      onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
   const onKeyDown = (e: ReactKeyboardEvent) => {
     if (e.key === 'Escape') {
       e.preventDefault()
