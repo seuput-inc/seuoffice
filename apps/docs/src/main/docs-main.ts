@@ -25,7 +25,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, extname, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   BrowserWindow,
@@ -73,7 +73,7 @@ import {
   MAX_REMOTE_IMAGE_BYTES,
   readBodyCapped,
   writeJsonAtomic,
-  assertFileSaved,
+  createAiAttachmentService,
   createRecoveryStore,
   registerRecoveryEditor,
   type RecoveryEditorContract,
@@ -192,7 +192,6 @@ import type {
   AiDocContent,
   AttachmentAddResult,
   AttachmentImageResult,
-  AttachmentMeta,
   AttachmentReadResult,
   ContextMenuRequest,
   CreateDocumentRequest,
@@ -346,9 +345,7 @@ const tMain = createI18n({
     filterImages: 'Images',
     dlgMergeDataSource: 'Select Recipient List',
     filterMergeDataSource: 'Excel or CSV',
-    dlgAddAttachment: 'Add Attachments',
     filterSupported: 'Supported Files',
-    filterAll: 'All Files',
     dlgExportPdf: 'Export as PDF',
     dlgExportHtml: 'Export as HTML',
     dlgExportHwp: 'Export as HWP Document',
@@ -360,14 +357,8 @@ const tMain = createI18n({
     filterPageImages: 'Page Images (PNG)',
     filterHwp: 'HWP Documents (HWP)',
     filterHwpx: 'HWP Documents (HWPX)',
-    errUnsupportedExt: '.{ext} files are not supported',
-    errNotFile: 'not a file',
     errTooLarge: 'exceeds the {mb}MB limit',
-    errImageTooLarge: 'image exceeds the 5MB limit',
     errUnreadable: 'cannot be read',
-    errFileTooLarge: 'File exceeds the size limit',
-    errParseFailed: 'Failed to parse file',
-    errImageNoText: 'Image attachments have no text; the image is sent along with the user message',
     errNotImage: 'not a supported image type',
     errNoApiKey: 'No API key configured for {provider}',
     errAiBusy: 'The AI service is busy right now — please try again in a moment',
@@ -501,9 +492,7 @@ const tMain = createI18n({
     filterImages: '그림',
     dlgMergeDataSource: '받는 사람 목록 선택',
     filterMergeDataSource: 'Excel 또는 CSV',
-    dlgAddAttachment: '첨부 파일 추가',
     filterSupported: '지원되는 파일',
-    filterAll: '모든 파일',
     dlgExportPdf: 'PDF로 내보내기',
     dlgExportHtml: 'HTML로 내보내기',
     dlgExportHwp: '한글 문서로 내보내기',
@@ -515,15 +504,8 @@ const tMain = createI18n({
     filterPageImages: '쪽 이미지(PNG)',
     filterHwp: '한글 문서 (HWP)',
     filterHwpx: '한글 문서 (HWPX)',
-    errUnsupportedExt: '.{ext} 형식은 지원되지 않습니다',
-    errNotFile: '파일이 아닙니다',
     errTooLarge: '{mb}MB 제한을 초과했습니다',
-    errImageTooLarge: '이미지가 5MB 제한을 초과했습니다',
     errUnreadable: '읽을 수 없습니다',
-    errFileTooLarge: '파일이 크기 제한을 초과했습니다',
-    errParseFailed: '파일을 분석하지 못했습니다',
-    errImageNoText:
-      '이미지 첨부 파일은 텍스트를 제공하지 않으며, 이미지 형태로 사용자 메시지와 함께 전송되므로 이미지를 직접 확인하면 됩니다',
     errNotImage: '지원되지 않는 이미지 형식입니다',
     errNoApiKey: '{provider}의 API 키가 설정되지 않았습니다',
     errAiBusy: 'AI 서비스가 혼잡합니다. 잠시 후 다시 시도해 주세요',
@@ -1605,48 +1587,20 @@ const IMAGE_MIME: Record<string, 'image/png' | 'image/jpeg' | 'image/gif'> = {
 
 // ---- chat attachments: local files parsed for the agent ----
 
-const ATTACHMENT_IMAGE_MIME: Record<string, string> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-}
-/** extracted text cache keyed by path; invalidated by mtime+size */
-const attachmentTextCache = new Map<string, { stamp: string; text: string }>()
-
-function statAttachment(filePath: string): { meta?: AttachmentMeta; error?: string } {
-  const name = basename(filePath)
-  // a draw.io picture that holds its diagram is read as diagram text
-  const ext = diagramPictureExtOf(filePath) ?? name.split('.').pop()?.toLowerCase() ?? ''
-  if (!ATTACHABLE_EXTS.has(ext)) return { error: `${name}: ${tm('errUnsupportedExt', { ext })}` }
-  try {
-    const stat = statSync(filePath)
-    if (!stat.isFile()) return { error: `${name}: ${tm('errNotFile')}` }
-    if (!ATTACHABLE_IMAGE_EXTS.has(ext) && stat.size > attachableMaxBytes(ext)) {
-      return {
-        error: `${name}: ${tm('errTooLarge', { mb: Math.round(ATTACHABLE_MAX_BYTES / 1024 / 1024) })}`,
-      }
-    }
-    if (ATTACHABLE_IMAGE_EXTS.has(ext) && stat.size > ATTACHABLE_IMAGE_MAX_BYTES) {
-      return { error: `${name}: ${tm('errImageTooLarge')}` }
-    }
-    return { meta: { path: filePath, name, ext, sizeBytes: stat.size } }
-  } catch {
-    return { error: `${name}: ${tm('errUnreadable')}` }
-  }
-}
-
-function collectAttachments(paths: string[]): AttachmentAddResult {
-  const accepted: AttachmentMeta[] = []
-  const rejected: string[] = []
-  for (const p of paths) {
-    const { meta, error } = statAttachment(p)
-    if (meta) accepted.push(meta)
-    else if (error) rejected.push(error)
-  }
-  return { accepted, rejected }
-}
+const attachments = createAiAttachmentService({
+  parser: {
+    attachableExts: ATTACHABLE_EXTS,
+    attachableImageExts: ATTACHABLE_IMAGE_EXTS,
+    defaultMaxBytes: ATTACHABLE_MAX_BYTES,
+    imageMaxBytes: ATTACHABLE_IMAGE_MAX_BYTES,
+    maxBytesForExt: attachableMaxBytes,
+    diagramPictureExtOf,
+    diagramPictureExtOfName,
+    parseFileToText: (path) => parseFileToText(path),
+  },
+  tempDir: () => app.getPath('temp'),
+  getLang: getUiLang,
+})
 
 /** save clipboard-pasted image bytes to a temp file (screenshots/bitmaps with no local path); returns null for non-images or empty data */
 let pastedImageSeq = 0
@@ -1687,30 +1641,6 @@ function savePastedImage(data: unknown, ext: unknown): string | null {
   const filePath = join(dir, `pasted-${stamp}-${++pastedImageSeq}.${cleanExt}`)
   writeFileSync(filePath, bytes)
   return filePath
-}
-
-/** parse an attachment to text via @seuoffice/file-parse (docx/pdf/pptx/xlsx/plain text) */
-async function extractAttachmentText(filePath: string): Promise<string> {
-  // a file open with unsaved changes is not read (before the cache): a
-  // withholding mark only reaches the file on save
-  await assertFileSaved(filePath)
-  const stat = statSync(filePath)
-  const stamp = `${stat.mtimeMs}:${stat.size}`
-  const cached = attachmentTextCache.get(filePath)
-  if (cached && cached.stamp === stamp) return cached.text
-  const capExt = diagramPictureExtOfName(filePath) ?? extname(filePath)
-  if (stat.size > attachableMaxBytes(capExt)) throw new Error(tm('errFileTooLarge'))
-  const parsed = await parseFileToText(filePath)
-  if (!parsed.ok || parsed.kind !== 'text' || parsed.text == null) {
-    throw new Error((!parsed.damaged && parsed.error) || tm('errParseFailed'))
-  }
-  attachmentTextCache.set(filePath, { stamp, text: parsed.text })
-  // keep the cache bounded (a handful of recent files is plenty)
-  if (attachmentTextCache.size > 8) {
-    const oldest = attachmentTextCache.keys().next().value
-    if (oldest) attachmentTextCache.delete(oldest)
-  }
-  return parsed.text
 }
 
 // ---- print / export PDF ----
@@ -3418,66 +3348,32 @@ export function registerDocsIpc(): void {
 
   ipcMain.handle('files:pick', async (event): Promise<AttachmentAddResult | null> => {
     const result = await openDialog(event, {
-      title: tm('dlgAddAttachment'),
-      filters: [
-        { name: tm('filterSupported'), extensions: [...ATTACHABLE_EXTS] },
-        { name: tm('filterAll'), extensions: ['*'] },
-      ],
+      title: attachments.dialogTitle(),
+      filters: attachments.dialogFilters(),
       properties: ['openFile', 'multiSelections'],
     })
     if (result.canceled || result.filePaths.length === 0) return null
-    return collectAttachments(result.filePaths)
+    return attachments.collectAttachments(result.filePaths)
   })
 
-  ipcMain.handle('files:add', (_event, paths: string[]) => collectAttachments(paths))
+  ipcMain.handle('files:add', (_event, paths: unknown) =>
+    attachments.collectAttachments(Array.isArray(paths) ? paths : []),
+  )
 
   ipcMain.handle(
     'files:read',
-    async (
+    (
       _event,
-      filePath: string,
-      offset: number,
-      maxChars: number,
-    ): Promise<AttachmentReadResult> => {
-      const name = basename(filePath)
-      const ext = diagramPictureExtOf(filePath) ?? name.split('.').pop()?.toLowerCase() ?? ''
-      if (!ATTACHABLE_EXTS.has(ext)) return { ok: false, error: tm('errUnsupportedExt', { ext }) }
-      if (ATTACHABLE_IMAGE_EXTS.has(ext)) {
-        return { ok: false, error: tm('errImageNoText') }
-      }
-      try {
-        const text = await extractAttachmentText(filePath)
-        const start = Math.max(0, Math.floor(offset) || 0)
-        const size = Math.min(Math.max(1, Math.floor(maxChars) || 1), 48_000)
-        return {
-          ok: true,
-          name,
-          totalChars: text.length,
-          offset: start,
-          text: text.slice(start, start + size),
-        }
-      } catch (e) {
-        return { ok: false, error: e instanceof Error ? e.message : String(e) }
-      }
-    },
+      filePath: unknown,
+      offset: unknown,
+      maxChars: unknown,
+    ): Promise<AttachmentReadResult> => attachments.readAttachmentPage(filePath, offset, maxChars),
   )
 
   // image attachments read raw bytes → base64; AiPanel puts them into the user message's images for multimodal
-  ipcMain.handle('files:read-image', (_event, filePath: string): AttachmentImageResult => {
-    const name = basename(filePath)
-    const ext = name.split('.').pop()?.toLowerCase() ?? ''
-    const mime = ATTACHMENT_IMAGE_MIME[ext]
-    if (!mime) return { ok: false, error: `${name}: ${tm('errNotImage')}` }
-    try {
-      const stat = statSync(filePath)
-      if (stat.size > ATTACHABLE_IMAGE_MAX_BYTES) {
-        return { ok: false, error: `${name}: ${tm('errImageTooLarge')}` }
-      }
-      return { ok: true, base64: readFileSync(filePath).toString('base64'), mime }
-    } catch {
-      return { ok: false, error: `${name}: ${tm('errUnreadable')}` }
-    }
-  })
+  ipcMain.handle('files:read-image', (_event, filePath: unknown): AttachmentImageResult =>
+    attachments.readAttachmentImage(filePath),
+  )
 
   // clipboard-pasted images (screenshots and other bitmaps with no local path): saved to a temp file then use the regular attachment path
   ipcMain.handle(
@@ -3485,7 +3381,7 @@ export function registerDocsIpc(): void {
     (_event, data: unknown, ext: unknown): AttachmentAddResult => {
       const filePath = savePastedImage(data, ext)
       return filePath
-        ? collectAttachments([filePath])
+        ? attachments.collectAttachments([filePath])
         : { accepted: [], rejected: [tm('errNotImage')] }
     },
   )
