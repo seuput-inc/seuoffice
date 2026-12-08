@@ -26,7 +26,6 @@ import {
 } from '@seuoffice/web-platform'
 import {
   saveEditsChunkArraySchema,
-  workbookFileSchema,
   workbookRecalcRequestSchema,
   workbookSaveRequestSchema,
   type DesktopApi,
@@ -55,7 +54,9 @@ let client: WasmSidecarClient | undefined
 const engine = (): WasmSidecarClient => (client ??= new WasmSidecarClient())
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(bytes))
+  const input =
+    bytes.buffer instanceof ArrayBuffer ? (bytes as Uint8Array<ArrayBuffer>) : new Uint8Array(bytes)
+  const digest = await crypto.subtle.digest('SHA-256', input)
   return hex(new Uint8Array(digest))
 }
 
@@ -122,7 +123,8 @@ function adopt(
     sheetNames: new Map(opened.sheets.map((sheet) => [sheet.id, sheet.name])),
     recalcFits: recalcFits(opened, identity.fileBytes),
   }
-  return workbookFileSchema.parse({
+  // `opened` was already validated by `sidecarOpenResultSchema` in WasmSidecarClient.open().
+  return {
     ...opened,
     // the renderer-facing name and path are the host's: the engine's /work file is an implementation detail
     name: names.fileName,
@@ -133,7 +135,7 @@ function adopt(
     restoredFromRecovery: false,
     // no recovery copies on the web: nothing is written back
     automaticRecoveryDisabled: true,
-  })
+  }
 }
 
 // The queued document is handed out once: the renderer asks hasQueuedWorkbook at boot and again after mount.
@@ -164,17 +166,24 @@ async function openQueuedDocument(): Promise<WorkbookFile | null> {
     // digest only names this open to the renderer (nothing saves or compares it), so a random id
     // stands in for hashing the whole file.
     const showOnly = !editMode() && !collab
-    const identity = {
-      sha256: showOnly ? hex(crypto.getRandomValues(new Uint8Array(32))) : await sha256Hex(bytes),
-      fileBytes: bytes.length,
-    }
-    const enginePath = await engine().put(engineName, bytes, showOnly)
-    const opened = await engine().open(enginePath, documentLocaleFor(navigator.language))
-    return adopt(opened, showOnly ? null : bytes, identity, {
-      fileName: doc.fileName,
-      virtualPath: doc.virtualPath,
-      engineName,
-    })
+    const fileBytes = bytes.length
+    const hashPromise = showOnly
+      ? Promise.resolve(hex(crypto.getRandomValues(new Uint8Array(32))))
+      : sha256Hex(bytes)
+    const openPromise = engine()
+      .put(engineName, bytes, showOnly)
+      .then((enginePath) => engine().open(enginePath, documentLocaleFor(navigator.language)))
+    const [sha256, opened] = await Promise.all([hashPromise, openPromise])
+    return adopt(
+      opened,
+      showOnly ? null : bytes,
+      { sha256, fileBytes },
+      {
+        fileName: doc.fileName,
+        virtualPath: doc.virtualPath,
+        engineName,
+      },
+    )
   } catch (error) {
     reportError('open_failed', error instanceof Error ? error.message : String(error))
     throw error
@@ -226,6 +235,7 @@ async function saveWorkbookEdits(input: WorkbookSaveRequest): Promise<WorkbookSa
       target,
       resolveWorkbookSave(session.sheetNames, request),
     )
+    const hashPromise = sha256Hex(saved.bytes)
     let opened: SidecarOpenResult
     try {
       opened = await engine().open(`/work/${target}`, documentLocaleFor(navigator.language))
@@ -236,15 +246,20 @@ async function saveWorkbookEdits(input: WorkbookSaveRequest): Promise<WorkbookSa
     try {
       await saveToHost(session.fileName, saved.bytes, reason)
     } catch (error) {
-      await engine().close(opened.sessionId).catch(noop)
-      await engine().drop(target).catch(noop)
+      await Promise.all([
+        engine().close(opened.sessionId).catch(noop),
+        engine().drop(target).catch(noop),
+      ])
       throw error
     }
     deliveredCount += 1
-    await engine().close(session.sessionId).catch(noop)
-    await engine().drop(session.engineName).catch(noop)
+    const [sha256] = await Promise.all([
+      hashPromise,
+      engine().close(session.sessionId).catch(noop),
+      engine().drop(session.engineName).catch(noop),
+    ])
     transfers.discardSession(session.sessionId)
-    const identity = { sha256: await sha256Hex(saved.bytes), fileBytes: saved.bytes.length }
+    const identity = { sha256, fileBytes: saved.bytes.length }
     const file = adopt(opened, saved.bytes, identity, { ...session, engineName: target })
     return { canceled: false, file, touchedEntries: [...saved.touchedEntries] }
   } catch (error) {
@@ -501,4 +516,7 @@ export function installBridges(): void {
   installWebBridge('__seuofficeDebugHooks', createWebBridge('__seuofficeDebugHooks', {}))
   // aiNamingApi stays absent: suggestFileName reads a missing one as "no shell" and offers no name
   if (editMode()) onHostSaveRequest(saveForHost)
+  // Prewarm the WASM worker immediately so fetch + WebAssembly.instantiateStreaming overlaps
+  // with downloading/evaluating the renderer bundle, loading fonts, and waiting for host bytes.
+  if (typeof Worker !== 'undefined') engine()
 }

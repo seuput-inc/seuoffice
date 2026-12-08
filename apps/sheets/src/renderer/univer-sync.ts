@@ -3433,7 +3433,10 @@ async function remeasureWrapRowsAcrossSheet(
   // them, and a merged label measured at its anchor column's width would
   // invent a multi-line height this row then keeps.
   keepActiveSheet(worksheet, () => {
-    for (const { mapped } of reads) applyMerges(worksheet, state, sheetId, mapped.screen.merges)
+    const runtime = wrapMeasureGate.runtime ?? undefined
+    for (const { mapped } of reads) {
+      applyMerges(worksheet, state, sheetId, mapped.screen.merges, runtime)
+    }
   })
   suppressed(() => {
     for (const { range, mapped } of reads) {
@@ -3484,6 +3487,17 @@ async function remeasureWrapRowsAcrossSheet(
   coverWrapRows(coverage, rows, 0, lastColumn)
 }
 
+const NOOP_CELL: ICellData = Object.freeze({})
+const EMPTY_WIPE_CELL: ICellData = Object.freeze({
+  v: null,
+  f: null,
+  si: null,
+  p: null,
+  s: null,
+  t: null,
+  custom: null,
+})
+
 function wipeUnpinnedRange(
   worksheet: UniverWorksheet,
   startRow: number,
@@ -3492,13 +3506,24 @@ function wipeUnpinnedRange(
   columns: number,
   pinnedKeys: ReadonlySet<string> | undefined,
 ): void {
-  const wipe: ICellData[][] = Array.from({ length: rows }, (_unused, rowOffset) =>
-    Array.from({ length: columns }, (_unusedColumn, columnOffset) =>
-      pinnedKeys?.has(`${startRow + rowOffset}:${startColumn + columnOffset}`)
-        ? {}
-        : { v: null, f: null, si: null, p: null, s: null, t: null, custom: null },
-    ),
-  )
+  const hasPinned = pinnedKeys !== undefined && pinnedKeys.size > 0
+  const wipe: ICellData[][] = new Array(rows)
+  if (!hasPinned) {
+    for (let rowOffset = 0; rowOffset < rows; rowOffset += 1) {
+      wipe[rowOffset] = new Array<ICellData>(columns).fill(EMPTY_WIPE_CELL)
+    }
+  } else {
+    for (let rowOffset = 0; rowOffset < rows; rowOffset += 1) {
+      const rowArray = new Array<ICellData>(columns)
+      const row = startRow + rowOffset
+      for (let columnOffset = 0; columnOffset < columns; columnOffset += 1) {
+        rowArray[columnOffset] = pinnedKeys.has(`${row}:${startColumn + columnOffset}`)
+          ? NOOP_CELL
+          : EMPTY_WIPE_CELL
+      }
+      wipe[rowOffset] = rowArray
+    }
+  }
   worksheet.getRange(startRow, startColumn, rows, columns).setValues(wipe)
 }
 
@@ -3627,7 +3652,14 @@ async function loadRange(
     // Merges before cells: shrinkToFit measures its budget from Univer's
     // merge data, so a merged label patched first would shrink to its
     // anchor column.
-    keepActiveSheet(worksheet, () => applyMerges(worksheet, state, sheetId, mapped.screen.merges))
+    keepActiveSheet(worksheet, () =>
+      applyMerges(worksheet, state, sheetId, mapped.screen.merges, runtime),
+    )
+    const inheritedWrap = inheritedWrapLookup(
+      state.file.styles,
+      mapped.screen.rows,
+      sheetMeta.columnWidths,
+    )
     let patchedRange: IRange | undefined
     if (availableEndRow !== null && availableEndRow >= range.startRow) {
       const availableRange = { ...range, endRow: availableEndRow }
@@ -3655,7 +3687,7 @@ async function loadRange(
           state.recalc.overlay.get(sheetId),
           undefined,
           sheetRowColStyleKeys(state, sheetId),
-          inheritedWrapLookup(state.file.styles, mapped.screen.rows, sheetMeta.columnWidths),
+          inheritedWrap,
           hiddenRowsInfo(state, sheetId),
         )
         if (!state.flags.preloadRunning) state.loadedRanges.set(sheetId, availableRange)
@@ -3697,6 +3729,7 @@ async function loadRange(
         resolveDefaultRowHeightPt(state.file, sheetMeta),
         wrapWindow,
         mapped.screen.merges,
+        inheritedWrap,
       )
       const qualifying = [...qualifyingCells.keys()].sort((a, b) => a - b)
       // Measure each row once per column span: streamed windows re-patch the
@@ -3712,11 +3745,6 @@ async function loadRange(
       // through Univer's own auto-height path.
       const coverage = wrapCoverage(state, sheetId)
       const freshRows = patchedRange ? wrapRowsOutsideCoverage(coverage, qualifyingCells) : []
-      const inheritedWrap = inheritedWrapLookup(
-        state.file.styles,
-        mapped.screen.rows,
-        sheetMeta.columnWidths,
-      )
       if (freshRows.length > 0) {
         measureWrapRowsFromCells(worksheet, freshRows, {
           cells: mapped.screen.cells,
@@ -4222,6 +4250,9 @@ export function applyRowProperties(
     // hidden="1" rows inside a restored filter's data span belong to the
     // filter model, not the row model (see restoreFilterCriteria).
     const claimedFilterRows: number[] = []
+    const defaultPx = defaultRowHeightPx(state, sheetId)
+    const restoredSpan = state.restoredFilterSpans.get(sheetId)
+    const sheetObj = worksheet.getSheet()
     for (const row of rows) {
       if (row.outlineLevel !== undefined || row.collapsed) {
         const outline = sheetOutline(state, sheetId)
@@ -4247,9 +4278,9 @@ export function applyRowProperties(
         // each chunk repaints the range.
         const style = state.file.styles[row.styleIndex]
         if (style) {
-          worksheet.getSheet().setRowStyle(row.row, toUniverStyle(style))
+          sheetObj.setRowStyle(row.row, cachedUniverStyle(style))
           const custom = protectionCustom(style).custom
-          if (custom) worksheet.getSheet().getRowManager().getRowOrCreate(row.row).custom = custom
+          if (custom) sheetObj.getRowManager().getRowOrCreate(row.row).custom = custom
         }
       }
       if (row.height !== undefined) {
@@ -4258,7 +4289,7 @@ export function applyRowProperties(
         // (wrapAutoFitRows) re-fits auto-mode wrap rows afterwards, matching
         // Excel's own open-time re-measure of cached heights.
         heights.push({ row: row.row, px })
-        if (!row.customHeight && px >= defaultRowHeightPx(state, sheetId)) {
+        if (!row.customHeight && px >= defaultPx) {
           // Without customHeight the row is still in Excel's auto mode: a
           // later USER edit in the row must re-fit it. setRowHeightsForced
           // locked ia=0; flip it back — the suppression flag raised above
@@ -4269,8 +4300,7 @@ export function applyRowProperties(
         }
       }
       if (row.hidden) {
-        const span = state.restoredFilterSpans.get(sheetId)
-        if (span && row.row >= span.startRow && row.row <= span.endRow) {
+        if (restoredSpan && row.row >= restoredSpan.startRow && row.row <= restoredSpan.endRow) {
           // An evaluated large filter owns the span: its hidden set already
           // decided these rows, so the file flag must not re-hide them.
           if (!largeFilterOwnsSpan(state, sheetId)) claimedFilterRows.push(row.row)
@@ -4392,11 +4422,21 @@ export function sheetOutline(state: LazyWorkbookState, sheetId: string): SheetOu
   return outline
 }
 
+function rangesOverlap(a: IRange, b: IRange): boolean {
+  return (
+    a.startRow <= b.endRow &&
+    a.endRow >= b.startRow &&
+    a.startColumn <= b.endColumn &&
+    a.endColumn >= b.startColumn
+  )
+}
+
 function applyMerges(
   worksheet: UniverWorksheet,
   state: LazyWorkbookState,
   sheetId: string,
   merges: WorkbookRangeResult['merges'],
+  runtime?: UniverRuntime,
 ): void {
   if (merges.length === 0) return
   let applied = state.appliedMerges.get(sheetId)
@@ -4404,6 +4444,67 @@ function applyMerges(
     applied = new Set()
     state.appliedMerges.set(sheetId, applied)
   }
+  const fresh: IRange[] = []
+  for (const merge of merges) {
+    const key = `${merge.startRow}:${merge.startColumn}:${merge.endRow}:${merge.endColumn}`
+    if (applied.has(key)) continue
+    applied.add(key)
+    fresh.push({
+      startRow: merge.startRow,
+      startColumn: merge.startColumn,
+      endRow: merge.endRow,
+      endColumn: merge.endColumn,
+    })
+  }
+  if (fresh.length === 0) return
+
+  // Batch into a single AddWorksheetMergeMutation when a real Univer sheet is
+  // available: calling .merge() per range rebuilds the span model (O(M^2)) and
+  // rewrites selection on every merge.
+  const sheet = (
+    worksheet as {
+      getSheet?: () => {
+        getUnitId?: () => string
+        getConfig?: () => { mergeData?: IRange[] }
+      }
+    }
+  ).getSheet?.()
+  const existingMerges = sheet?.getConfig?.()?.mergeData
+  const unitId = sheet?.getUnitId?.()
+  if (runtime?.univerAPI?.syncExecuteCommand && existingMerges && unitId) {
+    const toAdd: IRange[] = []
+    for (const candidate of fresh) {
+      let overlaps = false
+      for (let i = 0; i < existingMerges.length; i += 1) {
+        if (rangesOverlap(candidate, existingMerges[i] as IRange)) {
+          overlaps = true
+          break
+        }
+      }
+      if (!overlaps) {
+        for (let i = 0; i < toAdd.length; i += 1) {
+          if (rangesOverlap(candidate, toAdd[i] as IRange)) {
+            overlaps = true
+            break
+          }
+        }
+      }
+      if (!overlaps) toAdd.push(candidate)
+    }
+    if (toAdd.length === 0) return
+    journalSuppression.active = true
+    try {
+      runtime.univerAPI.syncExecuteCommand('sheet.mutation.add-worksheet-merge', {
+        unitId,
+        subUnitId: sheetId,
+        ranges: toAdd,
+      })
+    } finally {
+      journalSuppression.active = false
+    }
+    return
+  }
+
   journalSuppression.active = true
   // .merge() re-selects each merged range (AddMergeRedoSelectionsOperation),
   // so a file load would leave a phantom selection highlight on whichever
@@ -4416,10 +4517,7 @@ function applyMerges(
   }
   let appliedAny = false
   try {
-    for (const merge of merges) {
-      const key = `${merge.startRow}:${merge.startColumn}:${merge.endRow}:${merge.endColumn}`
-      if (applied.has(key)) continue
-      applied.add(key)
+    for (const merge of fresh) {
       try {
         worksheet
           .getRange(
@@ -4969,22 +5067,33 @@ export function inheritedWrapLookup(
     if (row.styleIndex === undefined) continue
     rowWrap.set(row.row, styles[row.styleIndex]?.wrapText === true)
   }
-  const columnSpans = columnWidths
-    .filter((span) => span.styleIndex !== undefined)
-    .map((span) => ({
+  const columnSpans: Array<{ start: number; end: number; wrap: boolean }> = []
+  for (const span of columnWidths) {
+    if (span.styleIndex === undefined) continue
+    columnSpans.push({
       start: span.startColumn,
       end: span.endColumn,
-      wrap: styles[span.styleIndex as number]?.wrapText === true,
-    }))
+      wrap: styles[span.styleIndex]?.wrapText === true,
+    })
+  }
+  if (columnSpans.length === 0) {
+    if (rowWrap.size === 0) return () => false
+    return (row) => rowWrap.get(row) ?? false
+  }
+  const colCache = new Map<number, boolean>()
   return (row, column) => {
     const fromRow = rowWrap.get(row)
     if (fromRow !== undefined) return fromRow
+    const cachedCol = colCache.get(column)
+    if (cachedCol !== undefined) return cachedCol
     // Match createColumnData: overlapping <col> spans apply in file order, so
     // the last styled span covering the column decides.
     let wrap = false
-    for (const span of columnSpans) {
+    for (let i = 0; i < columnSpans.length; i += 1) {
+      const span = columnSpans[i] as { start: number; end: number; wrap: boolean }
       if (column >= span.start && column <= span.end) wrap = span.wrap
     }
+    colCache.set(column, wrap)
     return wrap
   }
 }
@@ -5006,6 +5115,7 @@ export function wrapAutoFitRows(
   defaultRowHeight: number | null | undefined,
   range: IRange,
   merges?: WorkbookRangeResult['merges'],
+  precomputedInheritedWrap?: (row: number, column: number) => boolean,
 ): number[] {
   return [
     ...wrapAutoFitCells(
@@ -5017,6 +5127,7 @@ export function wrapAutoFitRows(
       defaultRowHeight,
       range,
       merges,
+      precomputedInheritedWrap,
     ).keys(),
   ].sort((a, b) => a - b)
 }
@@ -5031,18 +5142,21 @@ export function wrapAutoFitCells(
   defaultRowHeight: number | null | undefined,
   range: IRange,
   merges?: WorkbookRangeResult['merges'],
+  precomputedInheritedWrap?: (row: number, column: number) => boolean,
 ): Map<number, number[]> {
   const qualifying = new Map<number, number[]>()
   if (defaultRowHeightFixed) return qualifying
-  const inheritedWrap = inheritedWrapLookup(styles, rows, columnWidths)
+  const inheritedWrap = precomputedInheritedWrap ?? inheritedWrapLookup(styles, rows, columnWidths)
   // Excel never grows a row for a merged wrap cell, and measuring one at its
   // anchor column's width invents multi-line heights (a label anchored in a
   // hair-width column measures one character per line). Merge-covered cells
   // must not qualify their row.
   const mergedIntervals = new Map<number, Array<readonly [number, number]>>()
   for (const merge of merges ?? []) {
-    for (let row = merge.startRow; row <= merge.endRow; row += 1) {
-      if (row < range.startRow || row > range.endRow) continue
+    const startRow = Math.max(merge.startRow, range.startRow)
+    const endRow = Math.min(merge.endRow, range.endRow)
+    if (startRow > endRow) continue
+    for (let row = startRow; row <= endRow; row += 1) {
       let intervals = mergedIntervals.get(row)
       if (!intervals) {
         intervals = []
@@ -5051,10 +5165,15 @@ export function wrapAutoFitCells(
       intervals.push([merge.startColumn, merge.endColumn])
     }
   }
+  const hasMerges = mergedIntervals.size > 0
   const inMerge = (row: number, column: number): boolean => {
     const intervals = mergedIntervals.get(row)
     if (!intervals) return false
-    return intervals.some(([start, end]) => column >= start && column <= end)
+    for (let i = 0; i < intervals.length; i += 1) {
+      const interval = intervals[i] as readonly [number, number]
+      if (column >= interval[0] && column <= interval[1]) return true
+    }
+    return false
   }
   const lockedHeights = new Set<number>()
   const defaultPt = defaultRowHeight ?? 15
@@ -5067,12 +5186,12 @@ export function wrapAutoFitCells(
     if (cell.row < range.startRow || cell.row > range.endRow) continue
     if (cell.column < range.startColumn || cell.column > range.endColumn) continue
     if (lockedHeights.has(cell.row)) continue
-    if (inMerge(cell.row, cell.column)) continue
     const style = cell.styleIndex === undefined ? undefined : styles[cell.styleIndex]
     const wraps = style ? style.wrapText === true : inheritedWrap(cell.row, cell.column)
     if (!wraps) continue
     const value = cell.value ?? ''
     if (typeof value !== 'string' || value === '') continue
+    if (hasMerges && inMerge(cell.row, cell.column)) continue
     let columns = qualifying.get(cell.row)
     if (!columns) qualifying.set(cell.row, (columns = []))
     columns.push(cell.column)
@@ -5459,23 +5578,102 @@ export function patchWorksheetRangeInner(
   }
   const rows = range.endRow - range.startRow + 1
   const columns = range.endColumn - range.startColumn + 1
-  const matrix: ICellData[][] = Array.from({ length: rows }, () =>
-    Array.from({ length: columns }, () => ({})),
-  )
-  const overrideCells: Array<[number, number]> = []
+  const hasBanding = tables.length > 0 || pivotTables.length > 0
+  const hasBleedKeys = Boolean(rowColStyleKeys?.size)
+  const hasPinned = Boolean(pinnedKeys?.size)
+  const hasArrayFollowers = Boolean(useFormulas && arrayFollowers?.size)
+  const matrix: ICellData[][] = new Array(rows)
+  if (!hasBanding) {
+    for (let r = 0; r < rows; r += 1) {
+      matrix[r] = new Array<ICellData>(columns).fill(NOOP_CELL)
+    }
+  } else {
+    for (let r = 0; r < rows; r += 1) {
+      const rowArray = new Array<ICellData>(columns)
+      for (let c = 0; c < columns; c += 1) rowArray[c] = {}
+      matrix[r] = rowArray
+    }
+  }
+  // Per-call style lookup tables indexed by styleIndex (typically <=500 unique
+  // xfs shared across up to 100k cells), avoiding per-cell object reconstruction.
+  const styleCount = styles.length
+  const baseStyleCache = new Array<IStyleData | undefined>(styleCount)
+  const clipStyleCache = new Array<IStyleData | undefined>(styleCount)
+  const bleedBaseCache = hasBleedKeys ? new Array<IStyleData | undefined>(styleCount) : undefined
+  const bleedClipCache = hasBleedKeys ? new Array<IStyleData | undefined>(styleCount) : undefined
+  const protCustomCache = new Array<Record<string, boolean> | null | undefined>(styleCount)
+  const normalStyle = styles[0]
+  const clipOnlyStyle: IStyleData = { tb: WrapStrategy.CLIP }
+
+  const getBaseStyle = (idx: number, style: WorkbookCellStyle): IStyleData => {
+    let s = baseStyleCache[idx]
+    if (s === undefined) {
+      s = cachedUniverStyle(style)
+      baseStyleCache[idx] = s
+    }
+    return s
+  }
+  const getClipStyle = (idx: number, style: WorkbookCellStyle): IStyleData => {
+    let s = clipStyleCache[idx]
+    if (s === undefined) {
+      s = { ...getBaseStyle(idx, style), tb: WrapStrategy.CLIP }
+      clipStyleCache[idx] = s
+    }
+    return s
+  }
+  const getBleedBaseStyle = (idx: number, style: WorkbookCellStyle): IStyleData => {
+    const cache = bleedBaseCache as Array<IStyleData | undefined>
+    let s = cache[idx]
+    if (s === undefined) {
+      s = withRowColOverrides({ ...getBaseStyle(idx, style) }, rowColStyleKeys, normalStyle)
+      cache[idx] = s
+    }
+    return s
+  }
+  const getBleedClipStyle = (idx: number, style: WorkbookCellStyle): IStyleData => {
+    const cache = bleedClipCache as Array<IStyleData | undefined>
+    let s = cache[idx]
+    if (s === undefined) {
+      s = withRowColOverrides({ ...getClipStyle(idx, style) }, rowColStyleKeys, normalStyle)
+      cache[idx] = s
+    }
+    return s
+  }
+  const getProtCustom = (
+    idx: number,
+    style: WorkbookCellStyle,
+  ): Record<string, boolean> | undefined => {
+    let p = protCustomCache[idx]
+    if (p === undefined) {
+      p = protectionCustom(style).custom ?? null
+      protCustomCache[idx] = p
+    }
+    return p ?? undefined
+  }
+
+  // Only needed when both banding AND row/col bleed keys are active: banding
+  // must see raw xfs first, then overrides apply to cells with their own xf.
+  const overrideCells: Array<[number, number, number, boolean]> | undefined =
+    hasBleedKeys && hasBanding ? [] : undefined
   const centerAcrossEnds = centerContinuousRunEnds(cells, range, styles)
-  for (const cell of cells) {
+  const startRow = range.startRow
+  const endRow = range.endRow
+  const startColumn = range.startColumn
+  const endColumn = range.endColumn
+
+  for (let i = 0; i < cells.length; i += 1) {
+    const cell = cells[i] as WorkbookRangeResult['cells'][number]
     if (
-      cell.row < range.startRow ||
-      cell.row > range.endRow ||
-      cell.column < range.startColumn ||
-      cell.column > range.endColumn
+      cell.row < startRow ||
+      cell.row > endRow ||
+      cell.column < startColumn ||
+      cell.column > endColumn
     ) {
       continue
     }
     // Engine-owned closure cell: leave the {} merge no-op in the matrix —
     // rewriting the formula would re-dirty its dependency web (r141).
-    if (pinnedKeys?.has(`${cell.row}:${cell.column}`)) continue
+    if (hasPinned && pinnedKeys!.has(`${cell.row}:${cell.column}`)) continue
     const keepsCache = useFormulas && formulaCellKeepsCache(cell)
     // A formula cell with no cached value must show blank — falling back to
     // the formula string would print it as literal text (r141 reopen: cache
@@ -5483,30 +5681,41 @@ export function patchWorksheetRangeInner(
     // only for engine-installed cells, where displayValue is never painted.
     const displayValue =
       cell.value ?? (cell.formula ? (useFormulas && !keepsCache ? cell.formula : '') : '') ?? ''
-    const row = matrix[cell.row - range.startRow]
-    const style = cell.styleIndex === undefined ? undefined : styles[cell.styleIndex]
+    const rowIdx = cell.row - startRow
+    const colIdx = cell.column - startColumn
+    const row = matrix[rowIdx]
+    const styleIdx = cell.styleIndex
+    const style = styleIdx === undefined ? undefined : styles[styleIdx]
     // CSE array follower: its dead cached value would block the master's
     // spill with #SPILL!; keep the style, let the engine fill the content.
     // Clear explicitly — an earlier viewport install may have put the
     // cached value there, and a bare style patch would leave it.
-    if (useFormulas && arrayFollowers?.has(`${cell.row}:${cell.column}`)) {
+    if (hasArrayFollowers && arrayFollowers!.has(`${cell.row}:${cell.column}`)) {
       if (row) {
-        row[cell.column - range.startColumn] = {
+        const followerCell: ICellData = {
           v: null,
           f: null,
           si: null,
           p: null,
           t: null,
-          s: style ? toUniverStyle(style) : null,
-          ...(style ? protectionCustom(style) : {}),
+          s:
+            style && styleIdx !== undefined
+              ? hasBleedKeys && !hasBanding
+                ? getBleedBaseStyle(styleIdx, style)
+                : getBaseStyle(styleIdx, style)
+              : null,
         }
-        if (style && rowColStyleKeys?.size) {
-          overrideCells.push([cell.row - range.startRow, cell.column - range.startColumn])
+        if (style && styleIdx !== undefined) {
+          const prot = getProtCustom(styleIdx, style)
+          if (prot) followerCell.custom = prot
+          if (overrideCells) overrideCells.push([rowIdx, colIdx, styleIdx, false])
         }
+        row[colIdx] = followerCell
       }
       continue
     }
-    const multiline = typeof displayValue === 'string' && displayValue.includes('\n')
+    const isStringDisplay = typeof displayValue === 'string'
+    const multiline = isStringDisplay && displayValue.includes('\n')
     // Excel honors manual line breaks only when the cell wraps; with wrap off
     // it renders the lines joined on a single line at the stored row height.
     // A cell xf is complete, so it alone decides; only xf-less cells inherit
@@ -5523,15 +5732,17 @@ export function patchWorksheetRangeInner(
     // text like Excel (#### is only for cells without shrink). Formula cells
     // are skipped in formula mode — their display text isn't known until
     // the engine evaluates.
-    const shrinkText =
-      typeof displayValue === 'string'
+    let shrinkScale = 1
+    let shrinks = false
+    if (style?.shrinkToFit && !style.wrapText && !(useFormulas && cell.formula)) {
+      const shrinkText = isStringDisplay
         ? displayValue
         : typeof displayValue === 'number'
-          ? formatForMeasure(style?.numberFormat, displayValue)
+          ? formatForMeasure(style.numberFormat, displayValue)
           : ''
-    const shrinks = shrinkToFitApplies(style, shrinkText, Boolean(useFormulas && cell.formula))
-    const shrinkScale = shrinks
-      ? shrinkScaleFor(
+      shrinks = shrinkToFitApplies(style, shrinkText, false)
+      if (shrinks) {
+        shrinkScale = shrinkScaleFor(
           worksheet,
           cell.row,
           cell.column,
@@ -5542,122 +5753,141 @@ export function patchWorksheetRangeInner(
           cell.rich,
           centerAcrossEnds.get(cell.row)?.get(cell.column),
         )
-      : 1
-    const effectiveStyle =
-      shrinkScale >= 1 || !style
-        ? style
-        : { ...style, fontSize: scaledFontSize(style.fontSize ?? 11, shrinkScale) }
+      }
+    }
+    const isShrunkStyle = shrinkScale < 1 && style !== undefined
+    const effectiveStyle = isShrunkStyle
+      ? { ...style, fontSize: scaledFontSize(style.fontSize ?? 11, shrinkScale) }
+      : style
     if (row) {
-      row[cell.column - range.startColumn] = {
-        // Explicit string typing: bare `v` lets Univer coerce numeric-looking
-        // text ("007", phone numbers) into numbers.
-        ...(cell.rich && typeof displayValue === 'string'
-          ? {
-              p: toRichTextDocument(
-                joinLines ? joinManualBreaks(displayValue) : displayValue,
-                joinLines
-                  ? cell.rich.map((run) => ({ ...run, text: joinManualBreaks(run.text) }))
-                  : cell.rich,
-                cellFontTextStyle(effectiveStyle),
-                shrinkScale,
-              ),
-              // Excel joins manual breaks only visually — CHAR(10) stays in
-              // the stored value; keep v raw so formulas and copies see it.
-              ...(joinLines ? { v: displayValue, t: CellValueType.STRING } : {}),
-            }
-          : useFormulas && cell.formula && !keepsCache
-            ? // No cached value: leave v unset so the engine computes instead
-              // of showing the formula text as a literal. An error-literal
-              // cache means the last writer could not evaluate the formula
-              // (LibreOffice caches #NAME? for functions it lacks) — drop it
-              // too, so the engine recomputes like Excel does on open.
-              // Plain-arithmetic formulas also recompute: the engine handles
-              // them at full parity, and Excel's own recalc-on-open shows
-              // #VALUE! where a stale cache still holds a number (comma-
-              // decimal text summed before the cells went text). Array
-              // masters with a usable cache never reach here (keepsCache).
-              cell.value === null ||
-              cell.value === undefined ||
-              (typeof cell.value === 'string' && EXCEL_ERROR_LITERALS.has(cell.value)) ||
-              isPlainArithmeticFormula(cell.formula)
-              ? { f: cell.formula }
-              : cachedFormulaCellData(cell.formula, cell.value)
-            : typeof displayValue === 'string' && joinLines
-              ? // Excel joins manual breaks only visually — CHAR(10) stays in
-                // the stored value. Render the joined line through the doc
-                // model and keep v raw for formulas, edits, and copies.
-                {
-                  v: displayValue,
-                  t: CellValueType.STRING,
-                  p: toRichTextDocument(
-                    joinManualBreaks(displayValue),
-                    [],
-                    cellFontTextStyle(effectiveStyle),
-                  ),
-                }
-              : typeof displayValue === 'string' && multiline
-                ? // Bare `v` renders only the first line; the doc model keeps all.
-                  { p: toRichTextDocument(displayValue, [], cellFontTextStyle(effectiveStyle)) }
-                : typeof displayValue === 'string' && displayValue !== ''
-                  ? { v: displayValue, t: CellValueType.STRING }
-                  : displayValue === ''
-                    ? cell.value === ''
-                      ? // A real empty-string value (shared string / inlineStr
-                        // ''): keep it a STRING so copies and saves carry it —
-                        // Excel keeps such cells non-blank (=ref returns '',
-                        // =ref+1 is #VALUE!, COUNTA counts it).
-                        { v: '', t: CellValueType.STRING }
-                      : // Style-only cells (`<c r="B3" s="170"/>`, value null):
-                        // `v: ''` would make them empty STRINGS, and a formula
-                        // referencing one then returns '' where Excel returns 0
-                        // (a serial-0 date shows 1900/1/0, a plain 0 shows 0 —
-                        // not blank). `v: null` clears any earlier value and
-                        // keeps them value-less.
-                        { v: null }
-                    : { v: displayValue }),
-        ...(effectiveStyle || numericNoWrap
-          ? {
-              s: {
-                // Hyperlinked cells keep the file's own font: Excel styles a
-                // link via the cell xf, so injecting blue/underline here
-                // overrode plain-styled links.
-                ...(effectiveStyle ? toUniverStyle(effectiveStyle) : {}),
-                ...(numericNoWrap ? { tb: WrapStrategy.CLIP } : {}),
-              },
-            }
-          : {}),
-        // A formula installed without its formula (cache mode, or a cache kept in formula
-        // mode such as an array master's) holds its cached error as a constant: a formula
-        // passing it on caches that error too.
-        ...installCustom(
-          shrinks && typeof displayValue === 'number',
-          effectiveStyle,
-          cell.isError === true && !(useFormulas && cell.formula && !keepsCache),
-        ),
+      let cellData: ICellData
+      // Explicit string typing: bare `v` lets Univer coerce numeric-looking
+      // text ("007", phone numbers) into numbers.
+      if (cell.rich && isStringDisplay) {
+        const p = toRichTextDocument(
+          joinLines ? joinManualBreaks(displayValue) : displayValue,
+          joinLines
+            ? cell.rich.map((run) => ({ ...run, text: joinManualBreaks(run.text) }))
+            : cell.rich,
+          cellFontTextStyle(effectiveStyle),
+          shrinkScale,
+        )
+        // Excel joins manual breaks only visually — CHAR(10) stays in
+        // the stored value; keep v raw so formulas and copies see it.
+        cellData = joinLines ? { p, v: displayValue, t: CellValueType.STRING } : { p }
+      } else if (useFormulas && cell.formula && !keepsCache) {
+        cellData =
+          cell.value === null ||
+          cell.value === undefined ||
+          (typeof cell.value === 'string' && EXCEL_ERROR_LITERALS.has(cell.value)) ||
+          isPlainArithmeticFormula(cell.formula)
+            ? { f: cell.formula }
+            : cachedFormulaCellData(cell.formula, cell.value)
+      } else if (isStringDisplay && joinLines) {
+        cellData = {
+          v: displayValue,
+          t: CellValueType.STRING,
+          p: toRichTextDocument(
+            joinManualBreaks(displayValue),
+            [],
+            cellFontTextStyle(effectiveStyle),
+          ),
+        }
+      } else if (isStringDisplay && multiline) {
+        cellData = {
+          p: toRichTextDocument(displayValue, [], cellFontTextStyle(effectiveStyle)),
+        }
+      } else if (isStringDisplay && displayValue !== '') {
+        cellData = { v: displayValue, t: CellValueType.STRING }
+      } else if (displayValue === '') {
+        cellData = cell.value === '' ? { v: '', t: CellValueType.STRING } : { v: null }
+      } else {
+        cellData = { v: displayValue }
       }
-      // Only cells with their own xf override row/col defaults.
-      if (effectiveStyle && rowColStyleKeys?.size) {
-        overrideCells.push([cell.row - range.startRow, cell.column - range.startColumn])
+
+      if (effectiveStyle) {
+        if (!isShrunkStyle && styleIdx !== undefined) {
+          if (hasBleedKeys && !hasBanding) {
+            cellData.s = numericNoWrap
+              ? getBleedClipStyle(styleIdx, effectiveStyle)
+              : getBleedBaseStyle(styleIdx, effectiveStyle)
+          } else {
+            cellData.s = numericNoWrap
+              ? getClipStyle(styleIdx, effectiveStyle)
+              : getBaseStyle(styleIdx, effectiveStyle)
+          }
+        } else {
+          const s = toUniverStyle(effectiveStyle)
+          if (numericNoWrap) s.tb = WrapStrategy.CLIP
+          if (hasBleedKeys && !hasBanding) {
+            withRowColOverrides(s, rowColStyleKeys, normalStyle)
+          }
+          cellData.s = s
+        }
+        if (overrideCells) {
+          overrideCells.push([rowIdx, colIdx, isShrunkStyle ? -1 : (styleIdx ?? -1), numericNoWrap])
+        }
+      } else if (numericNoWrap) {
+        cellData.s = clipOnlyStyle
       }
+
+      // A formula installed without its formula (cache mode, or a cache kept in formula
+      // mode such as an array master's) holds its cached error as a constant: a formula
+      // passing it on caches that error too.
+      const shrinkNum = shrinks && typeof displayValue === 'number'
+      const errorConst = cell.isError === true && !(useFormulas && cell.formula && !keepsCache)
+      const prot =
+        effectiveStyle && !isShrunkStyle && styleIdx !== undefined
+          ? getProtCustom(styleIdx, effectiveStyle)
+          : effectiveStyle
+            ? protectionCustom(effectiveStyle).custom
+            : undefined
+      if (shrinkNum || errorConst) {
+        const custom: Record<string, boolean> = prot ? { ...prot } : {}
+        if (shrinkNum) custom[SHRINK_TO_FIT_KEY] = true
+        if (errorConst) custom[CELL_ERROR_KEY] = true
+        cellData.custom = custom
+      } else if (prot) {
+        cellData.custom = prot
+      }
+      row[colIdx] = cellData
     }
   }
   // Mark the run end on the anchor so the render patch (center-continuous.ts)
   // can widen the centering/clip box.
   for (const [rowIndex, rowEnds] of centerAcrossEnds) {
     for (const [columnIndex, end] of rowEnds) {
-      const anchor = matrix[rowIndex - range.startRow]?.[columnIndex - range.startColumn]
+      const anchor = matrix[rowIndex - startRow]?.[columnIndex - startColumn]
       if (anchor) anchor.custom = { ...anchor.custom, [CENTER_ACROSS_END_KEY]: end }
     }
   }
-  applyTableBanding(matrix, range, tables, hiddenRows)
-  applyPivotStyling(matrix, range, pivotTables)
+  if (tables.length > 0) applyTableBanding(matrix, range, tables, hiddenRows)
+  if (pivotTables.length > 0) applyPivotStyling(matrix, range, pivotTables)
   // Bake the row/col-default overrides only after banding: the table/pivot
   // stripes treat any present bg/cl as the cell's own and must see the raw
   // xf, and a stripe fill they add counts as explicit (never overridden).
-  for (const [rowIndex, columnIndex] of overrideCells) {
-    const s = matrix[rowIndex]?.[columnIndex]?.s
-    if (s && typeof s === 'object') {
-      withRowColOverrides(s as IStyleData, rowColStyleKeys, styles[0])
+  if (overrideCells) {
+    for (let i = 0; i < overrideCells.length; i += 1) {
+      const [rowIndex, columnIndex, styleIdx, numericNoWrap] = overrideCells[i] as [
+        number,
+        number,
+        number,
+        boolean,
+      ]
+      const cell = matrix[rowIndex]?.[columnIndex]
+      const s = cell?.s
+      if (!cell || !s || typeof s !== 'object') continue
+      if (styleIdx >= 0) {
+        const rawStyle = styles[styleIdx]
+        const rawUniver = numericNoWrap ? clipStyleCache[styleIdx] : baseStyleCache[styleIdx]
+        if (rawStyle && s === rawUniver) {
+          cell.s = numericNoWrap
+            ? getBleedClipStyle(styleIdx, rawStyle)
+            : getBleedBaseStyle(styleIdx, rawStyle)
+          continue
+        }
+      }
+      withRowColOverrides(s as IStyleData, rowColStyleKeys, normalStyle)
     }
   }
   // No blanket auto-height sweep here: rows with a stored ht (or a fixed
@@ -5665,7 +5895,7 @@ export function patchWorksheetRangeInner(
   // loadAutoHeightSuppression so the SetRangeValues interceptor stays quiet.
   // The one measure Excel really performs on open — auto rows with wrapped
   // text — runs afterwards via measureWrapAutoFitRows.
-  worksheet.getRange(range.startRow, range.startColumn, rows, columns).setValues(matrix)
+  worksheet.getRange(startRow, startColumn, rows, columns).setValues(matrix)
 }
 
 /// True only for a real fill: unfilled xfs carry the bg empty-rgb sentinel
@@ -6125,6 +6355,23 @@ export function shrinkToFitFontSize(
   return Math.max(1, Math.floor((fontSize * availablePx) / widest))
 }
 
+const centerContinuousStylesCache = new WeakMap<readonly WorkbookCellStyle[], boolean>()
+
+function stylesHaveCenterContinuous(styles: readonly WorkbookCellStyle[]): boolean {
+  let has = centerContinuousStylesCache.get(styles)
+  if (has === undefined) {
+    has = false
+    for (let i = 0; i < styles.length; i += 1) {
+      if (styles[i]?.horizontalAlignment === 'centerContinuous') {
+        has = true
+        break
+      }
+    }
+    centerContinuousStylesCache.set(styles, has)
+  }
+  return has
+}
+
 /// centerContinuous anchors (content cells) → last column of their run: the
 /// trailing BLANK cells sharing the alignment, up to the next content cell
 /// or differently-aligned cell. Excel centers the anchor text across that
@@ -6134,6 +6381,8 @@ export function centerContinuousRunEnds(
   range: IRange,
   styles: readonly WorkbookCellStyle[],
 ): Map<number, Map<number, number>> {
+  const ends = new Map<number, Map<number, number>>()
+  if (!stylesHaveCenterContinuous(styles)) return ends
   const content = new Map<number, Map<number, boolean>>()
   for (const cell of cells) {
     if (
@@ -6150,7 +6399,6 @@ export function centerContinuousRunEnds(
     if (!rowRuns) content.set(cell.row, (rowRuns = new Map()))
     rowRuns.set(cell.column, (cell.value != null && cell.value !== '') || Boolean(cell.formula))
   }
-  const ends = new Map<number, Map<number, number>>()
   for (const [row, rowRuns] of content) {
     for (const [column, hasContent] of rowRuns) {
       if (!hasContent) continue
@@ -6410,7 +6658,10 @@ async function preloadEntireWorkbookInner(
         sheet.pivotTables,
       )
       // Merges before cells (see loadRange): shrinkToFit budgets read them.
-      keepActiveSheet(worksheet, () => applyMerges(worksheet, state, sheetId, screen.merges))
+      keepActiveSheet(worksheet, () =>
+        applyMerges(worksheet, state, sheetId, screen.merges, runtime),
+      )
+      const inheritedWrap = inheritedWrapLookup(state.file.styles, screen.rows, sheet.columnWidths)
       if (installRange) {
         patchWorksheetRange(
           worksheet,
@@ -6428,7 +6679,7 @@ async function preloadEntireWorkbookInner(
           state.recalc.overlay.get(sheetId),
           state.formulaMode ? arrayFollowers : undefined,
           sheetRowColStyleKeys(state, sheetId),
-          inheritedWrapLookup(state.file.styles, screen.rows, sheet.columnWidths),
+          inheritedWrap,
           hiddenRowsInfo(state, sheetId),
         )
       }
@@ -6451,8 +6702,8 @@ async function preloadEntireWorkbookInner(
         resolveDefaultRowHeightPt(state.file, sheet),
         screenRange,
         screen.merges,
+        inheritedWrap,
       )
-      const inheritedWrap = inheritedWrapLookup(state.file.styles, screen.rows, sheet.columnWidths)
       measureWrapRowsFromCells(worksheet, qualifying, {
         cells: screen.cells,
         styles: state.file.styles,
@@ -6470,6 +6721,8 @@ async function preloadEntireWorkbookInner(
           sheet.defaultRowHeightFixed,
           resolveDefaultRowHeightPt(state.file, sheet),
           screenRange,
+          undefined,
+          inheritedWrap,
         )
         const stale = takeContaminatedRows(
           sheetKey,
@@ -8247,19 +8500,6 @@ export function clearErrorConstantsBeforeWrite(
   )
 }
 
-function installCustom(
-  shrink: boolean,
-  style: WorkbookCellStyle | undefined,
-  errorConstant = false,
-): { custom?: Record<string, boolean> } {
-  const custom = {
-    ...(shrink ? { [SHRINK_TO_FIT_KEY]: true } : {}),
-    ...protectionCustom(style).custom,
-    ...(errorConstant ? { [CELL_ERROR_KEY]: true } : {}),
-  }
-  return Object.keys(custom).length > 0 ? { custom } : {}
-}
-
 /// xf protection flags ride along in ICellData.custom (Univer has no model).
 export function protectionCustom(style: WorkbookCellStyle | undefined): {
   custom?: Record<string, boolean>
@@ -8273,24 +8513,12 @@ export function protectionCustom(style: WorkbookCellStyle | undefined): {
   }
 }
 
-export function toUniverStyle(style: WorkbookCellStyle): IStyleData {
-  const diagonal = style.borderDiagonal ? toUniverBorder(style.borderDiagonal) : undefined
-  const borders = {
-    ...(style.borderTop ? { t: toUniverBorder(style.borderTop) } : {}),
-    ...(style.borderBottom ? { b: toUniverBorder(style.borderBottom) } : {}),
-    ...(style.borderLeft ? { l: toUniverBorder(style.borderLeft) } : {}),
-    ...(style.borderRight ? { r: toUniverBorder(style.borderRight) } : {}),
-    ...(diagonal && style.diagonalDown ? { tl_br: diagonal } : {}),
-    ...(diagonal && style.diagonalUp ? { bl_tr: diagonal } : {}),
-  }
-  return {
-    ...(style.fontFamily ? { ff: escapeCssLeadingDigit(style.fontFamily) } : {}),
-    ...(style.fontSize ? { fs: style.fontSize } : {}),
+const univerStyleCache = new WeakMap<WorkbookCellStyle, IStyleData>()
+
+function buildUniverStyle(style: WorkbookCellStyle): IStyleData {
+  const result: IStyleData = {
     bl: style.bold ? BooleanNumber.TRUE : BooleanNumber.FALSE,
     it: style.italic ? BooleanNumber.TRUE : BooleanNumber.FALSE,
-    ...(style.underline ? { ul: { s: BooleanNumber.TRUE } } : {}),
-    ...(style.strikethrough ? { st: { s: BooleanNumber.TRUE } } : {}),
-    ...(style.vertAlign ? { va: baselineOffsetOf(style.vertAlign) } : {}),
     // xf alignment is fully resolved in the file: an explicit non-wrap cell
     // must override a WRAP column/row style at compose time.
     // centerContinuous rides on the overflow machinery (center-continuous.ts),
@@ -8300,26 +8528,80 @@ export function toUniverStyle(style: WorkbookCellStyle): IStyleData {
       style.wrapText && style.horizontalAlignment !== 'centerContinuous'
         ? WrapStrategy.WRAP
         : WrapStrategy.OVERFLOW,
-    ...(style.fontColor ? { cl: { rgb: style.fontColor } } : {}),
     // Like tb above: an explicit xf without a fill must BLOCK a filled
     // column/row style at compose time — Univer merges styles by key, so a
     // missing bg lets a <col style=> fill bleed through explicitly-styled
     // cells (Excel treats each xf as complete, never a merge). See
     // NO_FILL_STYLE for why the sentinel rather than bg: null.
-    ...(style.fillColor ? { bg: { rgb: style.fillColor } } : { bg: { ...NO_FILL_STYLE } }),
-    ...(style.numberFormat ? { n: { pattern: style.numberFormat } } : {}),
-    ...(Object.keys(borders).length > 0 ? { bd: borders } : {}),
-    ...(mapHorizontalAlignment(style.horizontalAlignment) === undefined
-      ? {}
-      : { ht: mapHorizontalAlignment(style.horizontalAlignment) }),
-    ...(mapVerticalAlignment(style.verticalAlignment) === undefined
-      ? {}
-      : { vt: mapVerticalAlignment(style.verticalAlignment) }),
-    ...(style.indent ? { pd: { l: style.indent * INDENT_STEP_PX } } : {}),
-    ...(style.textRotation
-      ? { tr: ooxmlTextRotationToUniver(style.textRotation) ?? undefined }
-      : {}),
+    bg: style.fillColor ? { rgb: style.fillColor } : { ...NO_FILL_STYLE },
   }
+  if (style.fontFamily) result.ff = escapeCssLeadingDigit(style.fontFamily)
+  if (style.fontSize) result.fs = style.fontSize
+  if (style.underline) result.ul = { s: BooleanNumber.TRUE }
+  if (style.strikethrough) result.st = { s: BooleanNumber.TRUE }
+  if (style.vertAlign) result.va = baselineOffsetOf(style.vertAlign)
+  if (style.fontColor) result.cl = { rgb: style.fontColor }
+  if (style.numberFormat) result.n = { pattern: style.numberFormat }
+  if (
+    style.borderTop ||
+    style.borderBottom ||
+    style.borderLeft ||
+    style.borderRight ||
+    style.borderDiagonal
+  ) {
+    const borders: NonNullable<IStyleData['bd']> = {}
+    let hasBorder = false
+    if (style.borderTop) {
+      borders.t = toUniverBorder(style.borderTop)
+      hasBorder = true
+    }
+    if (style.borderBottom) {
+      borders.b = toUniverBorder(style.borderBottom)
+      hasBorder = true
+    }
+    if (style.borderLeft) {
+      borders.l = toUniverBorder(style.borderLeft)
+      hasBorder = true
+    }
+    if (style.borderRight) {
+      borders.r = toUniverBorder(style.borderRight)
+      hasBorder = true
+    }
+    if (style.borderDiagonal) {
+      const diagonal = toUniverBorder(style.borderDiagonal)
+      if (style.diagonalDown) {
+        borders.tl_br = diagonal
+        hasBorder = true
+      }
+      if (style.diagonalUp) {
+        borders.bl_tr = diagonal
+        hasBorder = true
+      }
+    }
+    if (hasBorder) result.bd = borders
+  }
+  const ht = mapHorizontalAlignment(style.horizontalAlignment)
+  if (ht !== undefined) result.ht = ht
+  const vt = mapVerticalAlignment(style.verticalAlignment)
+  if (vt !== undefined) result.vt = vt
+  if (style.indent) result.pd = { l: style.indent * INDENT_STEP_PX }
+  if (style.textRotation) {
+    result.tr = ooxmlTextRotationToUniver(style.textRotation) ?? undefined
+  }
+  return result
+}
+
+function cachedUniverStyle(style: WorkbookCellStyle): IStyleData {
+  let cached = univerStyleCache.get(style)
+  if (cached === undefined) {
+    cached = buildUniverStyle(style)
+    univerStyleCache.set(style, cached)
+  }
+  return cached
+}
+
+export function toUniverStyle(style: WorkbookCellStyle): IStyleData {
+  return { ...cachedUniverStyle(style) }
 }
 
 function toUniverBorder(edge: NonNullable<WorkbookCellStyle['borderTop']>): {

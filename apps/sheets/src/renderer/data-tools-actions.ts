@@ -31,8 +31,15 @@ import { clearOutline, toggleOutlineGroup, type OutlineAxis } from './outline-ac
 import { groupLevelOps, outlineGroups } from './outline-model'
 import { resolveGoToRef, type GoToNameEntry } from './goto'
 import { t } from './i18n/locale'
-import { appendSymbol } from './SymbolDialog'
 import { inferContinuousRegion } from './table-actions'
+
+function appendSymbol(
+  existing: string | number | boolean | null | undefined,
+  char: string,
+): string {
+  if (existing === null || existing === undefined || existing === '') return char
+  return `${String(existing)}${char}`
+}
 import {
   a1RangeRef,
   a1RowRangeRef,

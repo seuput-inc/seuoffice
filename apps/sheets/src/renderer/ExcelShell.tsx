@@ -1,5 +1,5 @@
 import type { IFunctionInfo } from '@univerjs/engine-formula'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { platformShortcuts } from '@seuoffice/i18n'
 import {
   AiMark,
@@ -47,17 +47,27 @@ import { odsConversionNoticeText, type OdsConversionNotice } from './ods-import'
 import { useAiDock } from './ai/use-ai-dock'
 
 import { ColorDropdown } from './ColorDropdown'
-import { FormatCellsDialog } from './FormatCellsDialog'
+const FormatCellsDialog = lazy(() =>
+  import('./FormatCellsDialog').then((m) => ({ default: m.FormatCellsDialog })),
+)
 import type { SheetPasswordHash } from '@seuoffice/xlsx-gateway/gateway/xlsx-protection-hash'
 
-import { AllowEditRangesDialog } from './AllowEditRangesDialog'
-import { ProtectSheetDialog } from './ProtectSheetDialog'
+const AllowEditRangesDialog = lazy(() =>
+  import('./AllowEditRangesDialog').then((m) => ({ default: m.AllowEditRangesDialog })),
+)
+const ProtectSheetDialog = lazy(() =>
+  import('./ProtectSheetDialog').then((m) => ({ default: m.ProtectSheetDialog })),
+)
 import type { SheetProtectionAllow } from '@seuoffice/xlsx-gateway/gateway/xlsx-protection'
-import { GoToDialog } from './GoToDialog'
-import { QueriesDialog } from './QueriesDialog'
+const GoToDialog = lazy(() => import('./GoToDialog').then((m) => ({ default: m.GoToDialog })))
+const QueriesDialog = lazy(() =>
+  import('./QueriesDialog').then((m) => ({ default: m.QueriesDialog })),
+)
 import { SheetTabContextMenu } from './SheetTabContextMenu'
 import type { SheetTabActions } from './sheet-tab-actions'
-import { PasteSpecialDialog } from './PasteSpecialDialog'
+const PasteSpecialDialog = lazy(() =>
+  import('./PasteSpecialDialog').then((m) => ({ default: m.PasteSpecialDialog })),
+)
 import {
   PASTE_SPECIAL_OPEN_SHELL_COMMAND,
   type PasteSpecialOptions,
@@ -66,7 +76,10 @@ import {
 import { COLOR_SCHEMES, FONT_SCHEMES, THEME_PRESETS } from './themes'
 import { getLang, useI18n, type StringKey } from './i18n/locale'
 import { RibbonScrollCues } from './ribbon-scroll-cues'
-import { NameManagerDialog, type DefinedNameAction, type DefinedNameRow } from './NameManagerDialog'
+import type { DefinedNameAction, DefinedNameRow } from './NameManagerDialog'
+const NameManagerDialog = lazy(() =>
+  import('./NameManagerDialog').then((m) => ({ default: m.NameManagerDialog })),
+)
 import {
   NUMBER_FORMAT_LABEL,
   categoryOptionForPattern,
@@ -99,20 +112,18 @@ import type {
   WorkbookConnection as QueryConnection,
   WorkbookQueriesResult,
 } from '../shared/desktop-api'
-import {
-  AiChatPanel,
-  type AiChatMessage,
-  type AiProposalPanel,
-  type AiPanelProject,
-  type AiPanelSubscription,
+import type {
+  AiChatMessage,
+  AiProposalPanel,
+  AiPanelProject,
+  AiPanelSubscription,
 } from './ai/AiChatPanel'
-import {
-  PivotDialog,
-  type PivotCreateRequest,
-  type PivotField,
-  type OoXmlPivotConfig,
-} from './PivotDialog'
-import { PivotFieldPane } from './PivotFieldPane'
+const AiChatPanel = lazy(() => import('./ai/AiChatPanel').then((m) => ({ default: m.AiChatPanel })))
+import type { PivotCreateRequest, PivotField, OoXmlPivotConfig } from './PivotDialog'
+const PivotDialog = lazy(() => import('./PivotDialog').then((m) => ({ default: m.PivotDialog })))
+const PivotFieldPane = lazy(() =>
+  import('./PivotFieldPane').then((m) => ({ default: m.PivotFieldPane })),
+)
 import type { PivotEditSeed } from './pivot-actions'
 import {
   modelToConfig,
@@ -121,24 +132,40 @@ import {
   type PivotModelError,
 } from './pivot-field-model'
 import type { GoalSeekResult } from './goal-seek'
-import { GoalSeekDialog } from './GoalSeekDialog'
+const GoalSeekDialog = lazy(() =>
+  import('./GoalSeekDialog').then((m) => ({ default: m.GoalSeekDialog })),
+)
 import type { DataTableInput, DataTableOutcome } from './data-table'
-import { DataTableDialog } from './DataTableDialog'
+const DataTableDialog = lazy(() =>
+  import('./DataTableDialog').then((m) => ({ default: m.DataTableDialog })),
+)
 import type { FillSeriesOptions, FillSeriesType } from './fill-series'
 import type { FillSeriesContext } from './fill-series-apply'
-import { FillSeriesDialog } from './FillSeriesDialog'
+const FillSeriesDialog = lazy(() =>
+  import('./FillSeriesDialog').then((m) => ({ default: m.FillSeriesDialog })),
+)
 import {
   registerFxButtonOpener,
   type FunctionArgumentsHost,
   type FunctionTarget,
 } from './function-arguments-runtime'
-import { InsertFunctionFlow } from './InsertFunctionFlow'
-import { SubtotalDialog, type SubtotalConfig } from './SubtotalDialog'
-import { ConsolidateDialog } from './ConsolidateDialog'
+const InsertFunctionFlow = lazy(() =>
+  import('./InsertFunctionFlow').then((m) => ({ default: m.InsertFunctionFlow })),
+)
+import type { SubtotalConfig } from './SubtotalDialog'
+const SubtotalDialog = lazy(() =>
+  import('./SubtotalDialog').then((m) => ({ default: m.SubtotalDialog })),
+)
+const ConsolidateDialog = lazy(() =>
+  import('./ConsolidateDialog').then((m) => ({ default: m.ConsolidateDialog })),
+)
 import type { ConsolidateConfig } from './consolidate'
-import { HeaderFooterDialog, type HeaderFooterResult } from './HeaderFooterDialog'
+import type { HeaderFooterResult } from './HeaderFooterDialog'
+const HeaderFooterDialog = lazy(() =>
+  import('./HeaderFooterDialog').then((m) => ({ default: m.HeaderFooterDialog })),
+)
 import type { PrintPreviewHost } from './page-layout-actions'
-import { PrintDialog } from './PrintDialog'
+const PrintDialog = lazy(() => import('./PrintDialog').then((m) => ({ default: m.PrintDialog })))
 import type { HeaderFooterParts } from './edit-journal'
 import { DialogFrame } from './DialogFrame'
 import type { SelectedTableRibbon } from './table-design-actions'
@@ -161,7 +188,7 @@ import {
   type QuickAccessBuiltin,
 } from './quick-access'
 import { SHEET_ZOOM_MAX, SHEET_ZOOM_MIN, clampZoomPercent } from './zoom-range'
-import { ZoomDialog } from './ZoomDialog'
+const ZoomDialog = lazy(() => import('./ZoomDialog').then((m) => ({ default: m.ZoomDialog })))
 import { blockEditingInput } from './web-view-input'
 import type { NoticeData } from './toast-bus'
 
@@ -1188,51 +1215,53 @@ export function ExcelShell({
         className={`sheet-body${(!aiSidebarEnabled && !aiDock.open) || WEB_AI_OFF ? ' ai-dock-off' : ''}`}
       >
         {!WEB_AI_OFF && (
-          <AiChatPanel
-            isOpen={aiDock.open}
-            focusRequest={openAiRequest}
-            hideRail={!aiSidebarEnabled}
-            hasContent={sheetHasContent}
-            chat={chat}
-            {...(historicChat !== undefined ? { historicChat } : {})}
-            renderSkillCard={renderSkillCard}
-            skillNotes={skillNotes}
-            onTemplateSkill={onTemplateSkill}
-            attachments={attachments}
-            attachNotice={attachNotice}
-            onPickAttachments={onPickAttachments}
-            onDrivePicked={onDrivePicked}
-            docMention={docMention}
-            onAddAttachmentPaths={onAddAttachmentPaths}
-            onAddPastedImage={onAddPastedImage}
-            onRemoveAttachment={onRemoveAttachment}
-            prompt={prompt}
-            preview={preview}
-            proposalPanel={aiProposal}
-            aiBusy={aiBusy}
-            sessionUsage={sessionUsage}
-            subscription={aiSubscription}
-            onPromptChange={onPromptChange}
-            onSend={onSend}
-            onSendQueued={(text, atts, skillUse) => {
-              // the panel asks the send gate first: a message stays queued while it asks to
-              // connect or shows the first-use notice
-              if (aiBusy || aiProposal.proposal.kind === 'pending') return false
-              onSend(text, atts, undefined, skillUse)
-              return true
-            }}
-            onStop={onStop}
-            onNewChat={onNewChat}
-            onUndo={onUndo}
-            scopeRange={aiScopeRange}
-            scopeColumns={aiScopeColumns}
-            scopeLocked={aiScopeLocked}
-            onScopeDismiss={onAiScopeDismiss}
-            onCitation={onAiCitation}
-            onExpand={aiDock.onExpand}
-            onCollapse={() => setIsCopilotOpen(false)}
-            project={aiProject}
-          />
+          <Suspense fallback={null}>
+            <AiChatPanel
+              isOpen={aiDock.open}
+              focusRequest={openAiRequest}
+              hideRail={!aiSidebarEnabled}
+              hasContent={sheetHasContent}
+              chat={chat}
+              {...(historicChat !== undefined ? { historicChat } : {})}
+              renderSkillCard={renderSkillCard}
+              skillNotes={skillNotes}
+              onTemplateSkill={onTemplateSkill}
+              attachments={attachments}
+              attachNotice={attachNotice}
+              onPickAttachments={onPickAttachments}
+              onDrivePicked={onDrivePicked}
+              docMention={docMention}
+              onAddAttachmentPaths={onAddAttachmentPaths}
+              onAddPastedImage={onAddPastedImage}
+              onRemoveAttachment={onRemoveAttachment}
+              prompt={prompt}
+              preview={preview}
+              proposalPanel={aiProposal}
+              aiBusy={aiBusy}
+              sessionUsage={sessionUsage}
+              subscription={aiSubscription}
+              onPromptChange={onPromptChange}
+              onSend={onSend}
+              onSendQueued={(text, atts, skillUse) => {
+                // the panel asks the send gate first: a message stays queued while it asks to
+                // connect or shows the first-use notice
+                if (aiBusy || aiProposal.proposal.kind === 'pending') return false
+                onSend(text, atts, undefined, skillUse)
+                return true
+              }}
+              onStop={onStop}
+              onNewChat={onNewChat}
+              onUndo={onUndo}
+              scopeRange={aiScopeRange}
+              scopeColumns={aiScopeColumns}
+              scopeLocked={aiScopeLocked}
+              onScopeDismiss={onAiScopeDismiss}
+              onCitation={onAiCitation}
+              onExpand={aiDock.onExpand}
+              onCollapse={() => setIsCopilotOpen(false)}
+              project={aiProject}
+            />
+          </Suspense>
         )}
         <div className="sheet-main">
           <section className="workbook-area">
@@ -1387,237 +1416,241 @@ export function ExcelShell({
           )}
         </div>
       </div>
-      {activeModal === 'formatCells' && (
-        <FormatCellsDialog
-          selectionFormat={selectionFormat}
-          anchorValue={onGetAnchorValue()}
-          onCommand={onCommand}
-          onClose={closeModal}
-        />
-      )}
-      {axisSizeTarget && (
-        <AxisSizeDialog
-          axis={axisSizeTarget}
-          onCommand={onCommand}
-          onClose={() => setAxisSizeTarget(null)}
-        />
-      )}
-      {activeModal === 'link' && (
-        <LinkDialog
-          currentTarget={selectionFormat?.link ?? null}
-          onCommand={onCommand}
-          onClose={closeModal}
-        />
-      )}
-      {chartTextTarget && selectedChart && (
-        <ChartTextDialog
-          target={chartTextTarget}
-          initial={
-            chartTextTarget === 'title'
-              ? selectedChart.title
-              : ((chartTextTarget === 'axis-category'
-                  ? selectedChart.axisTitles?.category
-                  : selectedChart.axisTitles?.value) ?? '')
-          }
-          onCommand={onCommand}
-          onClose={() => setChartTextTarget(null)}
-        />
-      )}
-      {activeModal === 'sort' && (
-        <SortDialog columns={onGetSortColumns()} onCommand={onCommand} onClose={closeModal} />
-      )}
-      {activeModal === 'dedupe' && (
-        <RemoveDuplicatesDialog onCommand={onCommand} onClose={closeModal} />
-      )}
-      {activeModal === 'createTable' && (
-        <TableRangeDialog
-          title={t('appCreateTable')}
-          note={t('appCreateTableWhere')}
-          initialRange={onGetCreateTableRange()}
-          headersOption
-          onSubmit={(range, headers) => dispatchCommand(`table-create:${range}:${headers ? 1 : 0}`)}
-          onClose={closeModal}
-        />
-      )}
-      {activeModal === 'resizeTable' && selectedTable && (
-        <TableRangeDialog
-          title={t('appResizeTable')}
-          note={t('appResizeTableNote')}
-          initialRange={selectedTable.rangeA1}
-          onSubmit={(range) => onCommand(`table-resize:${range}`)}
-          onClose={closeModal}
-        />
-      )}
-      {activeModal === 'nameManager' &&
-        (() => {
-          const data = onGetDefinedNames()
-          return (
-            <NameManagerDialog
-              names={data.names}
-              sheets={data.sheets}
-              onAction={onDefinedNameAction}
-              onClose={closeModal}
-            />
-          )
-        })()}
-      {activeModal === 'pivot' &&
-        (() => {
-          const sourceRange = onGetSourceRange()
-          return (
-            <PivotDialog
-              hasFields={onGetPivotFields(sourceRange).length > 0}
-              sourceRange={sourceRange}
-              onCreate={(request) => {
-                const failure = onCreatePivot(request)
-                if (failure === null) openPivotPane()
-                return failure
-              }}
-              onClose={closeModal}
-            />
-          )
-        })()}
-      {pivotPane && (
-        <PivotFieldPane
-          fields={pivotPane.seed.fields}
-          model={pivotPane.model}
-          deferred={pivotPane.deferred}
-          dirty={pivotPane.dirty}
-          error={pivotPane.error}
-          onModelChange={(model) =>
-            setPivotPane(
-              pivotPane.deferred
-                ? { ...pivotPane, model, dirty: true, error: null }
-                : applyPivotModel(pivotPane, model),
+      <Suspense fallback={null}>
+        {activeModal === 'formatCells' && (
+          <FormatCellsDialog
+            selectionFormat={selectionFormat}
+            anchorValue={onGetAnchorValue()}
+            onCommand={onCommand}
+            onClose={closeModal}
+          />
+        )}
+        {axisSizeTarget && (
+          <AxisSizeDialog
+            axis={axisSizeTarget}
+            onCommand={onCommand}
+            onClose={() => setAxisSizeTarget(null)}
+          />
+        )}
+        {activeModal === 'link' && (
+          <LinkDialog
+            currentTarget={selectionFormat?.link ?? null}
+            onCommand={onCommand}
+            onClose={closeModal}
+          />
+        )}
+        {chartTextTarget && selectedChart && (
+          <ChartTextDialog
+            target={chartTextTarget}
+            initial={
+              chartTextTarget === 'title'
+                ? selectedChart.title
+                : ((chartTextTarget === 'axis-category'
+                    ? selectedChart.axisTitles?.category
+                    : selectedChart.axisTitles?.value) ?? '')
+            }
+            onCommand={onCommand}
+            onClose={() => setChartTextTarget(null)}
+          />
+        )}
+        {activeModal === 'sort' && (
+          <SortDialog columns={onGetSortColumns()} onCommand={onCommand} onClose={closeModal} />
+        )}
+        {activeModal === 'dedupe' && (
+          <RemoveDuplicatesDialog onCommand={onCommand} onClose={closeModal} />
+        )}
+        {activeModal === 'createTable' && (
+          <TableRangeDialog
+            title={t('appCreateTable')}
+            note={t('appCreateTableWhere')}
+            initialRange={onGetCreateTableRange()}
+            headersOption
+            onSubmit={(range, headers) =>
+              dispatchCommand(`table-create:${range}:${headers ? 1 : 0}`)
+            }
+            onClose={closeModal}
+          />
+        )}
+        {activeModal === 'resizeTable' && selectedTable && (
+          <TableRangeDialog
+            title={t('appResizeTable')}
+            note={t('appResizeTableNote')}
+            initialRange={selectedTable.rangeA1}
+            onSubmit={(range) => onCommand(`table-resize:${range}`)}
+            onClose={closeModal}
+          />
+        )}
+        {activeModal === 'nameManager' &&
+          (() => {
+            const data = onGetDefinedNames()
+            return (
+              <NameManagerDialog
+                names={data.names}
+                sheets={data.sheets}
+                onAction={onDefinedNameAction}
+                onClose={closeModal}
+              />
             )
-          }
-          onDeferredChange={(deferred) =>
-            setPivotPane(
-              !deferred && pivotPane.dirty
-                ? { ...applyPivotModel(pivotPane, pivotPane.model), deferred }
-                : { ...pivotPane, deferred },
+          })()}
+        {activeModal === 'pivot' &&
+          (() => {
+            const sourceRange = onGetSourceRange()
+            return (
+              <PivotDialog
+                hasFields={onGetPivotFields(sourceRange).length > 0}
+                sourceRange={sourceRange}
+                onCreate={(request) => {
+                  const failure = onCreatePivot(request)
+                  if (failure === null) openPivotPane()
+                  return failure
+                }}
+                onClose={closeModal}
+              />
             )
-          }
-          onUpdate={() => setPivotPane(applyPivotModel(pivotPane, pivotPane.model))}
-          onGetFieldMembers={onGetPivotFieldMembers}
-          onClose={() => {
-            dismissedPivotRef.current = pivotPane.seed.key
-            setPivotPane(null)
-          }}
-        />
-      )}
-      {activeModal === 'fillSeries' && (
-        <FillSeriesDialog
-          context={onGetFillSeriesContext()}
-          defaultType={fillSeriesDefaultType(selectionFormat?.numberFormat)}
-          onApply={onFillSeries}
-          onClose={closeModal}
-        />
-      )}
-      {activeModal === 'goalSeek' && (
-        <GoalSeekDialog
-          initialSetCell={onGetActiveCell()}
-          onSolve={onGoalSeek}
-          onClose={closeModal}
-        />
-      )}
-      {activeModal === 'dataTable' && (
-        <DataTableDialog
-          initialRange={onGetDataTableRange()}
-          onApply={onDataTable}
-          onClose={closeModal}
-        />
-      )}
-      {insertFunction !== null && (
-        <InsertFunctionFlow
-          functions={liveFunctions}
-          target={insertFunction.target}
-          initialCategory={insertFunction.category}
-          host={functionArguments}
-          onClose={() => setInsertFunction(null)}
-        />
-      )}
-      {activeModal === 'subtotal' && (
-        <SubtotalDialog
-          fields={onGetPivotFields()}
-          onCreate={onCreateSubtotal}
-          onClose={closeModal}
-        />
-      )}
-      {activeModal === 'consolidate' && (
-        <ConsolidateDialog
-          defaultReference={onGetConsolidateDefault()}
-          targetLabel={onGetActiveCell()}
-          onCreate={onCreateConsolidate}
-          onClose={closeModal}
-        />
-      )}
-      {activeModal === 'zoom' && (
-        <ZoomDialog zoomPercent={zoomPercent} onCommand={onCommand} onClose={closeModal} />
-      )}
-      {pasteSpecialSource && (
-        <PasteSpecialDialog
-          source={pasteSpecialSource}
-          onApply={(options) => onPasteSpecial(pasteSpecialSource, options)}
-          onClose={() => setPasteSpecialSource(null)}
-        />
-      )}
-      {activeModal === 'queries' && (
-        <QueriesDialog load={onReadWorkbookQueries} onGo={onGoToReference} onClose={closeModal} />
-      )}
-      {activeModal === 'goTo' && (
-        <GoToDialog names={onListDefinedNames()} onGo={onGoToReference} onClose={closeModal} />
-      )}
-      {protectSheetMode && (
-        <ProtectSheetDialog
-          mode={protectSheetMode}
-          onProtect={onProtectSheet}
-          onUnprotect={onUnprotectSheet}
-          onClose={() => setProtectSheetMode(null)}
-        />
-      )}
-      {activeModal === 'allowEditRanges' &&
-        (() => {
-          const snapshot = onGetProtectedRanges()
-          return (
-            <AllowEditRangesDialog
-              ranges={
-                snapshot.error === null
-                  ? snapshot.ranges.map((range) => ({
-                      name: range.name,
-                      sqref: range.sqref,
-                      hasPassword: range.hasPassword,
-                      locked: range.hasPassword && range.password === undefined,
-                    }))
-                  : []
-              }
-              defaultRef={activeCellA1}
-              onApply={(ranges) => {
-                const failed = snapshot.error ?? onApplyProtectedRanges(ranges)
-                return failed instanceof Promise ? failed : Promise.resolve(failed)
-              }}
-              onClose={closeModal}
-            />
-          )
-        })()}
-      {printHost && (
-        <PrintDialog
-          host={printHost}
-          onClose={onClosePrint}
-          onPageSetup={() => setShowHeaderFooter(true)}
-          revision={printRevision}
-        />
-      )}
-      {showHeaderFooter && (
-        <HeaderFooterDialog
-          initialHeader={pageLayout.header ?? null}
-          initialFooter={pageLayout.footer ?? null}
-          onApply={onApplyHeaderFooter}
-          onClose={() => {
-            setShowHeaderFooter(false)
-            setPrintRevision((value) => value + 1)
-          }}
-        />
-      )}
+          })()}
+        {pivotPane && (
+          <PivotFieldPane
+            fields={pivotPane.seed.fields}
+            model={pivotPane.model}
+            deferred={pivotPane.deferred}
+            dirty={pivotPane.dirty}
+            error={pivotPane.error}
+            onModelChange={(model) =>
+              setPivotPane(
+                pivotPane.deferred
+                  ? { ...pivotPane, model, dirty: true, error: null }
+                  : applyPivotModel(pivotPane, model),
+              )
+            }
+            onDeferredChange={(deferred) =>
+              setPivotPane(
+                !deferred && pivotPane.dirty
+                  ? { ...applyPivotModel(pivotPane, pivotPane.model), deferred }
+                  : { ...pivotPane, deferred },
+              )
+            }
+            onUpdate={() => setPivotPane(applyPivotModel(pivotPane, pivotPane.model))}
+            onGetFieldMembers={onGetPivotFieldMembers}
+            onClose={() => {
+              dismissedPivotRef.current = pivotPane.seed.key
+              setPivotPane(null)
+            }}
+          />
+        )}
+        {activeModal === 'fillSeries' && (
+          <FillSeriesDialog
+            context={onGetFillSeriesContext()}
+            defaultType={fillSeriesDefaultType(selectionFormat?.numberFormat)}
+            onApply={onFillSeries}
+            onClose={closeModal}
+          />
+        )}
+        {activeModal === 'goalSeek' && (
+          <GoalSeekDialog
+            initialSetCell={onGetActiveCell()}
+            onSolve={onGoalSeek}
+            onClose={closeModal}
+          />
+        )}
+        {activeModal === 'dataTable' && (
+          <DataTableDialog
+            initialRange={onGetDataTableRange()}
+            onApply={onDataTable}
+            onClose={closeModal}
+          />
+        )}
+        {insertFunction !== null && (
+          <InsertFunctionFlow
+            functions={liveFunctions}
+            target={insertFunction.target}
+            initialCategory={insertFunction.category}
+            host={functionArguments}
+            onClose={() => setInsertFunction(null)}
+          />
+        )}
+        {activeModal === 'subtotal' && (
+          <SubtotalDialog
+            fields={onGetPivotFields()}
+            onCreate={onCreateSubtotal}
+            onClose={closeModal}
+          />
+        )}
+        {activeModal === 'consolidate' && (
+          <ConsolidateDialog
+            defaultReference={onGetConsolidateDefault()}
+            targetLabel={onGetActiveCell()}
+            onCreate={onCreateConsolidate}
+            onClose={closeModal}
+          />
+        )}
+        {activeModal === 'zoom' && (
+          <ZoomDialog zoomPercent={zoomPercent} onCommand={onCommand} onClose={closeModal} />
+        )}
+        {pasteSpecialSource && (
+          <PasteSpecialDialog
+            source={pasteSpecialSource}
+            onApply={(options) => onPasteSpecial(pasteSpecialSource, options)}
+            onClose={() => setPasteSpecialSource(null)}
+          />
+        )}
+        {activeModal === 'queries' && (
+          <QueriesDialog load={onReadWorkbookQueries} onGo={onGoToReference} onClose={closeModal} />
+        )}
+        {activeModal === 'goTo' && (
+          <GoToDialog names={onListDefinedNames()} onGo={onGoToReference} onClose={closeModal} />
+        )}
+        {protectSheetMode && (
+          <ProtectSheetDialog
+            mode={protectSheetMode}
+            onProtect={onProtectSheet}
+            onUnprotect={onUnprotectSheet}
+            onClose={() => setProtectSheetMode(null)}
+          />
+        )}
+        {activeModal === 'allowEditRanges' &&
+          (() => {
+            const snapshot = onGetProtectedRanges()
+            return (
+              <AllowEditRangesDialog
+                ranges={
+                  snapshot.error === null
+                    ? snapshot.ranges.map((range) => ({
+                        name: range.name,
+                        sqref: range.sqref,
+                        hasPassword: range.hasPassword,
+                        locked: range.hasPassword && range.password === undefined,
+                      }))
+                    : []
+                }
+                defaultRef={activeCellA1}
+                onApply={(ranges) => {
+                  const failed = snapshot.error ?? onApplyProtectedRanges(ranges)
+                  return failed instanceof Promise ? failed : Promise.resolve(failed)
+                }}
+                onClose={closeModal}
+              />
+            )
+          })()}
+        {printHost && (
+          <PrintDialog
+            host={printHost}
+            onClose={onClosePrint}
+            onPageSetup={() => setShowHeaderFooter(true)}
+            revision={printRevision}
+          />
+        )}
+        {showHeaderFooter && (
+          <HeaderFooterDialog
+            initialHeader={pageLayout.header ?? null}
+            initialFooter={pageLayout.footer ?? null}
+            onApply={onApplyHeaderFooter}
+            onClose={() => {
+              setShowHeaderFooter(false)
+              setPrintRevision((value) => value + 1)
+            }}
+          />
+        )}
+      </Suspense>
       {!WEB_VIEW && (
         <SheetTabContextMenu
           actions={sheetTabActions}

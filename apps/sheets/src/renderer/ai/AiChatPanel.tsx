@@ -58,6 +58,8 @@ import type { ChangePlan } from '@seuoffice/xlsx-gateway/domain/workbook.types'
 import { proposalPreview, type TurnProposal } from './turn-proposal'
 import { ATTACHMENT_IMAGE_EXTS, type AttachmentMeta } from '../../shared/desktop-api'
 import { useI18n, type TFunc } from '../i18n/locale'
+import { scopeLabel } from './selection-scope'
+export { scopeLabel }
 import { SHEET_NAV_SCHEME } from './sheet-nav'
 import sendEnterOn from '../assets/send-enter-on.png'
 import sendEnterOff from '../assets/send-enter-off.png'
@@ -71,16 +73,6 @@ const PASTE_MIME_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/gif': 'gif',
   'image/webp': 'webp',
-}
-
-/** Name the scope the way the user thinks of it: by column header when the
- *  selection covers whole columns, by range only when it cannot be named. */
-export function scopeLabel(range: string, columns: readonly string[] | null, t: TFunc): string {
-  if (columns?.length === 1) return t('aiScopeColumn', { name: columns[0] ?? '' })
-  if (columns && columns.length > 1) {
-    return t('aiScopeColumns', { names: columns.join(', '), count: columns.length })
-  }
-  return t('aiScopeRange', { range })
 }
 
 /** Resizable panel width: persisted, clamped to min/max, drives the .sheet-body grid column via --copilot-width */
