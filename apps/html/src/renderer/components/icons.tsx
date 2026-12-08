@@ -1,10 +1,9 @@
 /**
- * Icon set for the html app: everything shared re-exports from the docs
- * ribbon library so glyph style stays uniform across the suite; the html-only
- * glyphs below follow the same 16-grid / pinned-stroke contract.
+ * Icon set for the html app: shared suite glyphs re-export from `@seuoffice/ui`;
+ * html-only glyphs below use `RibbonIconSvg` on the same 16-grid / pinned-stroke contract.
  */
 
-import type { ReactNode } from 'react'
+import { RibbonIconSvg as Svg, type IconProps } from '@seuoffice/ui'
 
 export {
   IconAlignCenter,
@@ -12,6 +11,7 @@ export {
   IconAlignLeft,
   IconAlignRight,
   IconBullets,
+  IconChevronDown,
   IconCopy,
   IconCrop,
   IconFlipH,
@@ -21,6 +21,8 @@ export {
   IconPalette,
   IconPicture,
   IconPilcrow,
+  IconPlay,
+  IconPlus,
   IconRedo,
   IconRemoveBg,
   IconReplacePicture,
@@ -33,42 +35,7 @@ export {
   IconTrash,
   IconUndo,
   IconWand,
-} from '../../../../docs/src/renderer/components/icons'
-
-interface IconProps {
-  size?: number
-}
-
-function pinnedStroke(size: number): number {
-  const painted = size >= 20 ? 1.5 : size >= 13 ? 1.25 : 1.1
-  return (painted * 16) / size
-}
-
-function Svg({ size = 20, children }: IconProps & { children: ReactNode }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={pinnedStroke(size)}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      {children}
-    </svg>
-  )
-}
-
-export function IconPlus(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <path d="M8 3v10M3 8h10" />
-    </Svg>
-  )
-}
+} from '@seuoffice/ui'
 
 /** insert: heading (an H letterform) */
 export function IconHeading(props: IconProps) {
@@ -170,26 +137,10 @@ export function IconSliders(props: IconProps) {
   )
 }
 
-export function IconChevronDown(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
-    </Svg>
-  )
-}
-
 export function IconExpand(props: IconProps) {
   return (
     <Svg {...props}>
       <path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" />
-    </Svg>
-  )
-}
-
-export function IconPlay(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <path d="M4.5 3.2v9.6L12.5 8z" />
     </Svg>
   )
 }
