@@ -9,7 +9,7 @@ import {
   useSyncExternalStore,
 } from 'react'
 import { handlePdfControl, type ControlRequest } from './control'
-import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
+import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 // legacy build: the modern build relies on new APIs like Math.sumPrecise that the current
 // Electron V8 lacks, making embedded font parsing fail and whole pages render as garbled raw char codes
 import { GlobalWorkerOptions, getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
@@ -312,6 +312,10 @@ import {
   templateDocumentOf,
   RibbonTabStrip,
   webAiOff,
+  IconChevronLeft,
+  IconChevronRight,
+  IconComment,
+  IconSparkle,
   webEmbedded,
   webViewMode,
   whenLoaded,
@@ -524,6 +528,7 @@ import {
   IconCutout,
   IconOpacity,
   IconAiSummarize,
+  Icon,
   IconAiKeyPoints,
   IconAiReadPages,
   IconAiTranslate,
@@ -589,6 +594,146 @@ type MarkupMenu =
       y: number
     }
   | { kind: 'saved'; annot: SavedMarkupAnnot; x: number; y: number }
+
+function RbBig({
+  icon,
+  label,
+  tip,
+  active,
+  disabled,
+  ai,
+  pressed,
+  action,
+  onClick,
+}: {
+  icon: ReactNode
+  label: ReactNode
+  tip?: string
+  active?: boolean
+  disabled?: boolean
+  ai?: boolean
+  pressed?: boolean
+  action?: string
+  onClick: () => void
+}) {
+  return (
+    <button
+      className={`rb-big${ai ? ' ai-entry' : ''}${active ? ' active' : ''}`}
+      disabled={disabled}
+      data-tip={tip}
+      data-action={action}
+      aria-pressed={pressed}
+      onClick={onClick}
+    >
+      <span className="rb-big-icon">
+        {ai ? (
+          <span className="ai-feature-icon" aria-hidden="true">
+            {icon}
+          </span>
+        ) : (
+          icon
+        )}
+      </span>
+      <span>{label}</span>
+    </button>
+  )
+}
+
+function RbGroup({
+  children,
+  onMouseDown,
+}: {
+  children: ReactNode
+  onMouseDown?: React.MouseEventHandler<HTMLDivElement>
+}) {
+  return (
+    <div className="ribbon-group" onMouseDown={onMouseDown}>
+      <div className="ribbon-group-items">{children}</div>
+    </div>
+  )
+}
+
+function PdfModal({
+  title,
+  hint,
+  cancelLabel,
+  confirmLabel,
+  onCancel,
+  onConfirm,
+  children,
+}: {
+  title: string
+  hint?: string
+  cancelLabel: string
+  confirmLabel?: string
+  onCancel: () => void
+  onConfirm?: () => void
+  children?: ReactNode
+}) {
+  return (
+    <div className="pdf-modal-mask" onClick={onCancel}>
+      <div className="pdf-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="pdf-modal-title">{title}</div>
+        {hint && <div className="pdf-modal-hint">{hint}</div>}
+        {children}
+        <div className="pdf-modal-actions">
+          <button className="pdf-modal-btn" onClick={onCancel}>
+            {cancelLabel}
+          </button>
+          {onConfirm && confirmLabel && (
+            <button className="pdf-modal-btn primary" onClick={onConfirm}>
+              {confirmLabel}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function RangeModal({
+  title,
+  value,
+  placeholder,
+  invalid,
+  cancelLabel,
+  confirmLabel,
+  onChange,
+  onCancel,
+  onConfirm,
+}: {
+  title: string
+  value: string
+  placeholder: string
+  invalid: boolean
+  cancelLabel: string
+  confirmLabel: string
+  onChange: (value: string) => void
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  return (
+    <PdfModal
+      title={title}
+      cancelLabel={cancelLabel}
+      confirmLabel={confirmLabel}
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    >
+      <input
+        className={`pdf-modal-input${invalid ? ' invalid' : ''}`}
+        value={value}
+        placeholder={placeholder}
+        autoFocus
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') onConfirm()
+          else if (e.key === 'Escape') onCancel()
+        }}
+      />
+    </PdfModal>
+  )
+}
 
 export default function App() {
   const { lang, t } = useI18n()
@@ -9770,79 +9915,60 @@ export default function App() {
   // ── shared ribbon groups (rendered on more than one tab) ──
   // mousedown preventDefault: the browser clears the text selection the instant the button is pressed, so applyMarkup would lose it
   const markupGroup = (
-    <div className="ribbon-group" onMouseDown={(e) => e.preventDefault()}>
-      <div className="ribbon-group-items">
-        <div
-          ref={highlightWrapRef}
-          className="rb-drop-wrap rb-highlight-drop-wrap rb-highlight-split"
+    <RbGroup onMouseDown={(e) => e.preventDefault()}>
+      <div
+        ref={highlightWrapRef}
+        className="rb-drop-wrap rb-highlight-drop-wrap rb-highlight-split"
+      >
+        <button
+          className="rb-big rb-highlight-main"
+          disabled={readOnly}
+          data-tip={t('highlight')}
+          onClick={() => applyMarkup('highlight')}
         >
-          <button
-            className="rb-big rb-highlight-main"
-            disabled={readOnly}
-            data-tip={t('highlight')}
-            onClick={() => applyMarkup('highlight')}
-          >
-            <span className="rb-big-icon">
-              <span className="rb-big-icon-colored">
-                <IconHighlight />
-                <span className="rb-color-bar" style={{ background: cssRgb(highlightColor) }} />
-              </span>
+          <span className="rb-big-icon">
+            <span className="rb-big-icon-colored">
+              <IconHighlight />
+              <span className="rb-color-bar" style={{ background: cssRgb(highlightColor) }} />
             </span>
-            <span>{t('highlight')}</span>
-          </button>
-          <button
-            className={`rb-highlight-caret${highlightColorOpen ? ' active' : ''}`}
-            disabled={readOnly}
-            aria-label={t('drawColor')}
-            data-tip={t('drawColor')}
-            onClick={() => setHighlightColorOpen((open) => !open)}
-          >
-            <RbCaret />
-          </button>
-          {highlightColorOpen && (
-            <ColorPickerPopover
-              className="rb-drop"
-              value={rgbToHex(highlightColor)}
-              onPick={(hex) => setHighlightColor(hexToRgb(hex))}
-              onClose={() => setHighlightColorOpen(false)}
-            />
-          )}
-        </div>
-        <button
-          className="rb-big"
-          disabled={readOnly}
-          data-tip={t('underline')}
-          onClick={() => applyMarkup('underline')}
-        >
-          <span className="rb-big-icon">
-            <IconUnderline />
           </span>
-          <span>{t('underline')}</span>
+          <span>{t('highlight')}</span>
         </button>
         <button
-          className="rb-big"
+          className={`rb-highlight-caret${highlightColorOpen ? ' active' : ''}`}
           disabled={readOnly}
-          data-tip={t('squiggly')}
-          onClick={() => applyMarkup('squiggly')}
+          aria-label={t('drawColor')}
+          data-tip={t('drawColor')}
+          onClick={() => setHighlightColorOpen((open) => !open)}
         >
-          <span className="rb-big-icon">
-            <IconSquiggly />
-          </span>
-          <span>{t('squiggly')}</span>
+          <RbCaret />
         </button>
-        <button
-          className="rb-big"
-          disabled={readOnly}
-          data-tip={t('strikeout')}
-          onClick={() => applyMarkup('strikeout')}
-        >
-          <span className="rb-big-icon">
-            <IconStrike />
-          </span>
-          <span>{t('strikeout')}</span>
-        </button>
+        {highlightColorOpen && (
+          <ColorPickerPopover
+            className="rb-drop"
+            value={rgbToHex(highlightColor)}
+            onPick={(hex) => setHighlightColor(hexToRgb(hex))}
+            onClose={() => setHighlightColorOpen(false)}
+          />
+        )}
       </div>
-    </div>
+      {(
+        [
+          ['underline', IconUnderline],
+          ['squiggly', IconSquiggly],
+          ['strikeout', IconStrike],
+        ] as const
+      ).map(([kind, IconComp]) => (
+        <RbBig
+          key={kind}
+          icon={<IconComp />}
+          label={t(kind)}
+          tip={t(kind)}
+          disabled={readOnly}
+          onClick={() => applyMarkup(kind)}
+        />
+      ))}
+    </RbGroup>
   )
 
   const defaultViewLabel = (view: DefaultView): string =>
@@ -9853,130 +9979,110 @@ export default function App() {
         : `${defaultViewPercent(view)}%`
 
   const pageZoomGroup = (showDefaultView = false) => (
-    <div className="ribbon-group">
-      <div className="ribbon-group-items">
-        <div className="rb-col">
-          <div className="rb-row">
-            <input
-              className="tb-page-input"
-              value={pageInput}
-              onChange={(e) => setPageInput(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && commitPageInput()}
-              onBlur={commitPageInput}
-            />
-            <span className="tb-page-total">{t('pageOf', { total: pageCount })}</span>
-          </div>
-          <div className="rb-row">
-            <button
-              className="rb-icon"
-              data-tip={t('zoomOut')}
-              aria-label={t('zoomOut')}
-              onClick={zoomOut}
-            >
-              −
-            </button>
-            <span className="tb-zoom">{Math.round(scale * 100)}%</span>
-            <button
-              className="rb-icon"
-              data-tip={t('zoomIn')}
-              aria-label={t('zoomIn')}
-              onClick={zoomIn}
-            >
-              +
-            </button>
-          </div>
+    <RbGroup>
+      <div className="rb-col">
+        <div className="rb-row">
+          <input
+            className="tb-page-input"
+            value={pageInput}
+            onChange={(e) => setPageInput(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && commitPageInput()}
+            onBlur={commitPageInput}
+          />
+          <span className="tb-page-total">{t('pageOf', { total: pageCount })}</span>
         </div>
-        <button className="rb-big" onClick={() => chooseFit('width')}>
-          <span className="rb-big-icon">
-            <IconFitWidth />
-          </span>
-          <span>{t('fitWidth')}</span>
-        </button>
-        <button className="rb-big" onClick={() => chooseFit('page')}>
-          <span className="rb-big-icon">
-            <IconFitPage />
-          </span>
-          <span>{t('fitPage')}</span>
-        </button>
-        <button
-          className={`rb-big${handTool ? ' active' : ''}`}
-          data-tip={t('handToolTip')}
-          aria-pressed={handTool}
-          onClick={() => {
-            if (!handTool) {
-              setDrawTool(null)
-              setEditTextMode(false)
-              setEditImageMode(false)
-              setPendingSign(null)
-              setImagePick(null)
-              setPendingTextInsert(null)
-              setTextDraft(null)
-              setPendingStaticFill(null)
-              setFormDesignTool(null)
-            }
-            setHandTool((v) => !v)
-          }}
-        >
-          <span className="rb-big-icon">
-            <IconHand />
-          </span>
-          <span>{t('handTool')}</span>
-        </button>
-        {showDefaultView && (
-          <div className="rb-col rb-open-view">
-            <span className="rb-open-view-label">{t('defaultFit')}</span>
-            <select
-              className="rb-select"
-              aria-label={t('defaultFit')}
-              data-tip={t('defaultFit')}
-              data-tip-detail={t('defaultFitTip')}
-              value={defaultView}
-              onChange={(e) => setDefaultView(parseDefaultView(e.target.value))}
-            >
-              {DEFAULT_VIEWS.map((view) => (
-                <option key={view} value={view}>
-                  {defaultViewLabel(view)}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+        <div className="rb-row">
+          <button
+            className="rb-icon"
+            data-tip={t('zoomOut')}
+            aria-label={t('zoomOut')}
+            onClick={zoomOut}
+          >
+            −
+          </button>
+          <span className="tb-zoom">{Math.round(scale * 100)}%</span>
+          <button
+            className="rb-icon"
+            data-tip={t('zoomIn')}
+            aria-label={t('zoomIn')}
+            onClick={zoomIn}
+          >
+            +
+          </button>
+        </div>
       </div>
-    </div>
+      <RbBig icon={<IconFitWidth />} label={t('fitWidth')} onClick={() => chooseFit('width')} />
+      <RbBig icon={<IconFitPage />} label={t('fitPage')} onClick={() => chooseFit('page')} />
+      <RbBig
+        icon={<IconHand />}
+        label={t('handTool')}
+        tip={t('handToolTip')}
+        active={handTool}
+        pressed={handTool}
+        onClick={() => {
+          if (!handTool) {
+            setDrawTool(null)
+            setEditTextMode(false)
+            setEditImageMode(false)
+            setPendingSign(null)
+            setImagePick(null)
+            setPendingTextInsert(null)
+            setTextDraft(null)
+            setPendingStaticFill(null)
+            setFormDesignTool(null)
+          }
+          setHandTool((v) => !v)
+        }}
+      />
+      {showDefaultView && (
+        <div className="rb-col rb-open-view">
+          <span className="rb-open-view-label">{t('defaultFit')}</span>
+          <select
+            className="rb-select"
+            aria-label={t('defaultFit')}
+            data-tip={t('defaultFit')}
+            data-tip-detail={t('defaultFitTip')}
+            value={defaultView}
+            onChange={(e) => setDefaultView(parseDefaultView(e.target.value))}
+          >
+            {DEFAULT_VIEWS.map((view) => (
+              <option key={view} value={view}>
+                {defaultViewLabel(view)}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+    </RbGroup>
   )
 
   const searchBtn = (
-    <button
-      className={`rb-big${searchOpen ? ' active' : ''}`}
-      data-tip={`${t('search')} (${platformShortcuts('⌘F')})`}
+    <RbBig
+      icon={<IconSearch />}
+      label={t('search')}
+      tip={`${t('search')} (${platformShortcuts('⌘F')})`}
+      active={searchOpen}
       onClick={() => (searchOpen ? closeSearch() : openSearch())}
-    >
-      <span className="rb-big-icon">
-        <IconSearch />
-      </span>
-      <span>{t('search')}</span>
-    </button>
+    />
   )
 
   const printBtn = (
-    <button
-      className="rb-big"
-      data-tip={`${t('print')} (${platformShortcuts('⌘P')})`}
+    <RbBig
+      icon={<IconPrint />}
+      label={printing ? t('printPreparing') : t('print')}
+      tip={`${t('print')} (${platformShortcuts('⌘P')})`}
       disabled={printing}
       onClick={openPrintDlg}
-    >
-      <span className="rb-big-icon">
-        <IconPrint />
-      </span>
-      <span>{printing ? t('printPreparing') : t('print')}</span>
-    </button>
+    />
   )
 
   const editTextBtn = (
-    <button
-      className={`rb-big${editTextMode ? ' active' : ''}`}
+    <RbBig
+      icon={<IconEditText />}
+      label={t('editText')}
+      tip={t('editTextHint')}
+      active={editTextMode}
       disabled={readOnly}
-      data-tip={t('editTextHint')}
       onClick={() => {
         setTextDraft(null)
         setPendingTextInsert(null)
@@ -9986,19 +10092,16 @@ export default function App() {
         setEditImageMode(false)
         setEditTextMode((v) => !v)
       }}
-    >
-      <span className="rb-big-icon">
-        <IconEditText />
-      </span>
-      <span>{t('editText')}</span>
-    </button>
+    />
   )
 
   const insertTextBtn = (
-    <button
-      className={`rb-big${pendingTextInsert ? ' active' : ''}`}
+    <RbBig
+      icon={<IconFormText />}
+      label={t('insertText')}
+      tip={t('insertTextHint')}
+      active={Boolean(pendingTextInsert)}
       disabled={readOnly}
-      data-tip={t('insertTextHint')}
       onClick={() => {
         if (pendingTextInsert) {
           setPendingTextInsert(null)
@@ -10017,12 +10120,7 @@ export default function App() {
         setStaticText('')
         setStaticTextDialog(true)
       }}
-    >
-      <span className="rb-big-icon">
-        <IconFormText />
-      </span>
-      <span>{t('insertText')}</span>
-    </button>
+    />
   )
 
   const activeFormWidget = activeFormIndex >= 0 ? formWidgets[activeFormIndex]! : null
@@ -10129,139 +10227,93 @@ export default function App() {
   }
 
   const viewNavGroup = (
-    <div className="ribbon-group">
-      <div className="ribbon-group-items">
-        <button
-          className={`rb-big${sidebar === 'thumbs' ? ' active' : ''}`}
-          onClick={() => setSidebar((v) => (v === 'thumbs' ? null : 'thumbs'))}
-        >
-          <span className="rb-big-icon">
-            <IconThumbs />
-          </span>
-          <span>{t('thumbs')}</span>
-        </button>
-        <button
-          className={`rb-big${sidebar === 'outline' ? ' active' : ''}`}
-          disabled={!outline}
-          onClick={() => setSidebar((v) => (v === 'outline' ? null : 'outline'))}
-        >
-          <span className="rb-big-icon">
-            <IconOutline />
-          </span>
-          <span>{t('outline')}</span>
-        </button>
-        <button
-          className={`rb-big${sidebar === 'notes' ? ' active' : ''}`}
-          data-tip={t('apPanelTip')}
-          aria-pressed={sidebar === 'notes'}
-          onClick={() => setSidebar((v) => (v === 'notes' ? null : 'notes'))}
-        >
-          <span className="rb-big-icon">
-            <IconNote />
-          </span>
-          <span>{t('apPanel')}</span>
-        </button>
-        <NoteOpenRibbonButton actions={noteActions} t={t} />
-        <button
-          className={`rb-big${sidebar === 'compare' ? ' active' : ''}`}
-          disabled={status !== 'ready'}
-          onClick={() => setSidebar((v) => (v === 'compare' ? null : 'compare'))}
-        >
-          <span className="rb-big-icon">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <rect x="4" y="4" width="9" height="16" rx="1" />
-              <path d="M16 6.5 L20 6.5 M16 12 L20 12 M16 17.5 L20 17.5" />
-            </svg>
-          </span>
-          <span>{t('compare')}</span>
-        </button>
-        <button
-          className={`rb-big${sidebar === 'attachments' ? ' active' : ''}`}
-          disabled={status !== 'ready'}
-          onClick={() => setSidebar((v) => (v === 'attachments' ? null : 'attachments'))}
-        >
-          <span className="rb-big-icon">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M20 11.5 12.3 19.2 a4.6 4.6 0 0 1-6.5-6.5 L13.6 5 a3.1 3.1 0 0 1 4.4 4.4 L10.6 16.8 a1.6 1.6 0 0 1-2.2-2.2 L15 8" />
-            </svg>
-          </span>
-          <span>{t('attachments')}</span>
-        </button>
-        {searchBtn}
-        <button
-          className={`rb-big${spread === 2 ? ' active' : ''}`}
-          data-tip={spread === 2 ? t('singlePage') : t('twoPage')}
-          onClick={() => applyViewMode(toggleSpread(spread === 1 ? 2 : 1, bilingualOn))}
-        >
-          <span className="rb-big-icon">{spread === 2 ? <IconSinglePage /> : <IconSpread />}</span>
-          <span>{spread === 2 ? t('singlePage') : t('twoPage')}</span>
-        </button>
-        <button
-          className={`rb-big${bilingualOn ? ' active' : ''}`}
-          data-tip={t('blToggleTip')}
-          aria-pressed={bilingualOn}
-          onClick={() => applyViewMode(toggleBilingual(!bilingualOn, spread))}
-        >
-          <span className="rb-big-icon">
-            <IconAiTranslate />
-          </span>
-          <span>{t('blToggle')}</span>
-        </button>
-        <button
-          className={`rb-big${nightMode ? ' active' : ''}`}
-          data-tip={t('nightMode')}
-          onClick={() => setNightMode((v) => !v)}
-        >
-          <span className="rb-big-icon">
-            <IconNight />
-          </span>
-          <span>{t('nightMode')}</span>
-        </button>
-        <button
-          className={`rb-big${passageMarks ? ' active' : ''}`}
-          data-tip={t('rdUnderlinesTip')}
-          aria-pressed={passageMarks}
-          onClick={() => setPassageMarks((v) => !v)}
-        >
-          <span className="rb-big-icon">
-            <IconPassageMarks />
-          </span>
-          <span>{t('rdUnderlines')}</span>
-        </button>
-        <button
-          className={`rb-big${highlightPreview ? ' active' : ''}`}
-          data-tip={t('hlPreviewTip')}
-          data-action="highlight-preview"
-          aria-pressed={highlightPreview}
-          onClick={() => setHighlightPreviewSwitch(togglePreview)}
-        >
-          <span className="rb-big-icon">
-            <IconHighlightPreview />
-          </span>
-          <span>{t('hlPreview')}</span>
-        </button>
-      </div>
-    </div>
+    <RbGroup>
+      <RbBig
+        icon={<IconThumbs />}
+        label={t('thumbs')}
+        active={sidebar === 'thumbs'}
+        onClick={() => setSidebar((v) => (v === 'thumbs' ? null : 'thumbs'))}
+      />
+      <RbBig
+        icon={<IconOutline />}
+        label={t('outline')}
+        active={sidebar === 'outline'}
+        disabled={!outline}
+        onClick={() => setSidebar((v) => (v === 'outline' ? null : 'outline'))}
+      />
+      <RbBig
+        icon={<IconNote />}
+        label={t('apPanel')}
+        tip={t('apPanelTip')}
+        active={sidebar === 'notes'}
+        pressed={sidebar === 'notes'}
+        onClick={() => setSidebar((v) => (v === 'notes' ? null : 'notes'))}
+      />
+      <NoteOpenRibbonButton actions={noteActions} t={t} />
+      <RbBig
+        icon={
+          <Icon size={20}>
+            <rect x="4" y="4" width="9" height="16" rx="1" />
+            <path d="M16 6.5 L20 6.5 M16 12 L20 12 M16 17.5 L20 17.5" />
+          </Icon>
+        }
+        label={t('compare')}
+        active={sidebar === 'compare'}
+        disabled={status !== 'ready'}
+        onClick={() => setSidebar((v) => (v === 'compare' ? null : 'compare'))}
+      />
+      <RbBig
+        icon={
+          <Icon size={20}>
+            <path d="M20 11.5 12.3 19.2 a4.6 4.6 0 0 1-6.5-6.5 L13.6 5 a3.1 3.1 0 0 1 4.4 4.4 L10.6 16.8 a1.6 1.6 0 0 1-2.2-2.2 L15 8" />
+          </Icon>
+        }
+        label={t('attachments')}
+        active={sidebar === 'attachments'}
+        disabled={status !== 'ready'}
+        onClick={() => setSidebar((v) => (v === 'attachments' ? null : 'attachments'))}
+      />
+      {searchBtn}
+      <RbBig
+        icon={spread === 2 ? <IconSinglePage /> : <IconSpread />}
+        label={spread === 2 ? t('singlePage') : t('twoPage')}
+        tip={spread === 2 ? t('singlePage') : t('twoPage')}
+        active={spread === 2}
+        onClick={() => applyViewMode(toggleSpread(spread === 1 ? 2 : 1, bilingualOn))}
+      />
+      <RbBig
+        icon={<IconAiTranslate />}
+        label={t('blToggle')}
+        tip={t('blToggleTip')}
+        active={bilingualOn}
+        pressed={bilingualOn}
+        onClick={() => applyViewMode(toggleBilingual(!bilingualOn, spread))}
+      />
+      <RbBig
+        icon={<IconNight />}
+        label={t('nightMode')}
+        tip={t('nightMode')}
+        active={nightMode}
+        onClick={() => setNightMode((v) => !v)}
+      />
+      <RbBig
+        icon={<IconPassageMarks />}
+        label={t('rdUnderlines')}
+        tip={t('rdUnderlinesTip')}
+        active={passageMarks}
+        pressed={passageMarks}
+        onClick={() => setPassageMarks((v) => !v)}
+      />
+      <RbBig
+        icon={<IconHighlightPreview />}
+        label={t('hlPreview')}
+        tip={t('hlPreviewTip')}
+        active={highlightPreview}
+        pressed={highlightPreview}
+        action="highlight-preview"
+        onClick={() => setHighlightPreviewSwitch(togglePreview)}
+      />
+    </RbGroup>
   )
 
   return (
@@ -10407,38 +10459,28 @@ export default function App() {
                         </span>
                         <span>{aiSubscriptionText(lang, 'aiAssistant')}</span>
                       </button>
-                      <button
-                        className="rb-big ai-entry"
-                        data-tip={t('aiSummarizeBtn')}
+                      <RbBig
+                        ai
+                        icon={<IconAiSummarize />}
+                        label={t('aiSummarizeBtn')}
+                        tip={t('aiSummarizeBtn')}
                         onClick={() =>
                           runAiPreset(
                             t(aiSelection ? 'aiQuickSummarySelPrompt' : 'aiQuickSummaryPrompt'),
                           )
                         }
-                      >
-                        <span className="rb-big-icon">
-                          <span className="ai-feature-icon" aria-hidden="true">
-                            <IconAiSummarize />
-                          </span>
-                        </span>
-                        <span>{t('aiSummarizeBtn')}</span>
-                      </button>
-                      <button
-                        className="rb-big ai-entry"
-                        data-tip={t('aiKeyPointsBtn')}
+                      />
+                      <RbBig
+                        ai
+                        icon={<IconAiKeyPoints />}
+                        label={t('aiKeyPointsBtn')}
+                        tip={t('aiKeyPointsBtn')}
                         onClick={() =>
                           runAiPreset(
                             t(aiSelection ? 'aiQuickKeyPointsSelPrompt' : 'aiQuickKeyPointsPrompt'),
                           )
                         }
-                      >
-                        <span className="rb-big-icon">
-                          <span className="ai-feature-icon" aria-hidden="true">
-                            <IconAiKeyPoints />
-                          </span>
-                        </span>
-                        <span>{t('aiKeyPointsBtn')}</span>
-                      </button>
+                      />
                       <div className="rb-drop-wrap" ref={aiReadWrapRef}>
                         <button
                           className={`rb-big ai-entry${aiReadMenuOpen ? ' active' : ''}`}
@@ -10481,10 +10523,12 @@ export default function App() {
                           </div>
                         )}
                       </div>
-                      <button
-                        className="rb-big ai-entry"
-                        data-tip={t('trButtonTip')}
-                        data-action="translate-open"
+                      <RbBig
+                        ai
+                        icon={<IconAiTranslate />}
+                        label={t('trButton')}
+                        tip={t('trButtonTip')}
+                        action="translate-open"
                         onClick={() => {
                           const answer = translateRef.current?.requestOpen({
                             lang: null,
@@ -10494,33 +10538,20 @@ export default function App() {
                           else if (!answer || 'unavailable' in answer)
                             showNotice(t('trUnavailable'))
                         }}
-                      >
-                        <span className="rb-big-icon">
-                          <span className="ai-feature-icon" aria-hidden="true">
-                            <IconAiTranslate />
-                          </span>
-                        </span>
-                        <span>{t('trButton')}</span>
-                      </button>
-                      <button
-                        className="rb-big ai-entry"
-                        data-tip={readOnly ? t('hlReadOnly') : t('hlButtonTip')}
-                        data-action="highlight-open"
+                      />
+                      <RbBig
+                        ai
+                        icon={<IconHighlightPreview />}
+                        label={t('hlButton')}
+                        tip={readOnly ? t('hlReadOnly') : t('hlButtonTip')}
+                        action="highlight-open"
                         onClick={() => {
-                          // opens the start window only; a read-only document shows why it cannot start
                           const answer = highlightRef.current?.requestOpen()
                           if (answer && 'running' in answer) showNotice(t('arBusy', answer.running))
                           else if (!answer || 'unavailable' in answer)
                             showNotice(t('hlUnavailable'))
                         }}
-                      >
-                        <span className="rb-big-icon">
-                          <span className="ai-feature-icon" aria-hidden="true">
-                            <IconHighlightPreview />
-                          </span>
-                        </span>
-                        <span>{t('hlButton')}</span>
-                      </button>
+                      />
                     </div>
                   </div>
                   <div className="ribbon-sep" />
@@ -10529,818 +10560,597 @@ export default function App() {
               {markupGroup}
               <div className="ribbon-sep" />
               {/* Edit entries lead; Search moved after page/zoom (⌘F is the common path) */}
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  {editTextBtn}
-                  {insertTextBtn}
-                </div>
-              </div>
+              <RbGroup>
+                {editTextBtn}
+                {insertTextBtn}
+              </RbGroup>
               <div className="ribbon-sep" />
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <ConvertMenu
-                    t={t}
-                    busy={convertBusy || exporting !== null}
-                    label={
-                      exporting
-                        ? imagesProgress && imagesProgress.total > 0
-                          ? t('imgExportProgress', imagesProgress)
-                          : t('exporting')
-                        : t('convertPdf')
-                    }
-                    onConvert={(format) => void convertTo(format)}
-                    onReflow={openConvertDialog}
-                    onPageImages={(allPages, format) => void exportImages(allPages, format)}
-                    onEmbedded={exportPagePictures}
-                  />
-                </div>
-              </div>
+              <RbGroup>
+                <ConvertMenu
+                  t={t}
+                  busy={convertBusy || exporting !== null}
+                  label={
+                    exporting
+                      ? imagesProgress && imagesProgress.total > 0
+                        ? t('imgExportProgress', imagesProgress)
+                        : t('exporting')
+                      : t('convertPdf')
+                  }
+                  onConvert={(format) => void convertTo(format)}
+                  onReflow={openConvertDialog}
+                  onPageImages={(allPages, format) => void exportImages(allPages, format)}
+                  onEmbedded={exportPagePictures}
+                />
+              </RbGroup>
               <div className="ribbon-sep" />
               {pageZoomGroup()}
               <div className="ribbon-sep" />
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  {searchBtn}
-                  {printBtn}
-                  <button
-                    className="rb-big"
-                    data-tip={t('propsTitle')}
-                    onClick={() => setPropsDlg(true)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconProps />
-                    </span>
-                    <span>{t('props')}</span>
-                  </button>
-                </div>
-              </div>
+              <RbGroup>
+                {searchBtn}
+                {printBtn}
+                <RbBig
+                  icon={<IconProps />}
+                  label={t('props')}
+                  tip={t('propsTitle')}
+                  onClick={() => setPropsDlg(true)}
+                />
+              </RbGroup>
             </>
           )}
           {ribbonTab === 'annotate' && (
             <>
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <button
-                    className="rb-big ai-entry"
-                    data-tip={t('aiReviewSummaryBtn')}
-                    onClick={() => runAiPreset(t('aiReviewSummaryPrompt'))}
-                  >
-                    <span className="rb-big-icon">
-                      <span className="ai-feature-icon" aria-hidden="true">
-                        <IconAiSummarize />
-                      </span>
-                    </span>
-                    <span>{t('aiReviewSummaryBtn')}</span>
-                  </button>
-                  <button
-                    className="rb-big ai-entry"
-                    disabled={readOnly}
-                    data-tip={t('aiProcessNotesBtn')}
-                    onClick={() => runAiPreset(t('aiProcessNotesPrompt'))}
-                  >
-                    <span className="rb-big-icon">
-                      <span className="ai-feature-icon" aria-hidden="true">
-                        <AiMark size={20} />
-                      </span>
-                    </span>
-                    <span>{t('aiProcessNotesBtn')}</span>
-                  </button>
-                </div>
-              </div>
+              <RbGroup>
+                <RbBig
+                  ai
+                  icon={<IconAiSummarize />}
+                  label={t('aiReviewSummaryBtn')}
+                  tip={t('aiReviewSummaryBtn')}
+                  onClick={() => runAiPreset(t('aiReviewSummaryPrompt'))}
+                />
+                <RbBig
+                  ai
+                  icon={<AiMark size={20} />}
+                  label={t('aiProcessNotesBtn')}
+                  tip={t('aiProcessNotesBtn')}
+                  disabled={readOnly}
+                  onClick={() => runAiPreset(t('aiProcessNotesPrompt'))}
+                />
+              </RbGroup>
               <div className="ribbon-sep" />
               {markupGroup}
               <div className="ribbon-sep" />
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  {DRAW_TOOLS.map(({ tool, icon: DrawIcon, key }) => (
-                    <button
-                      key={tool}
-                      className={`rb-big${drawTool === tool ? ' active' : ''}`}
-                      disabled={readOnly}
-                      data-tip={t(key)}
-                      onClick={() => {
-                        setEditTextMode(false)
-                        setTextDraft(null)
-                        setPendingTextInsert(null)
-                        setImagePick(null)
-                        setEditImageMode(false)
-                        if (tool === 'measure' && drawTool === 'measure') {
-                          // a second click disarms the tool like every other
-                          // one and asks the next measure line to re-open the
-                          // scale dialog, so a wrong first entry is never
-                          // stuck for the session
-                          measureRecalibrateRef.current = true
-                          keepMeasureRecalibrateRef.current = true
-                        }
-                        setDrawTool((v) => (v === tool ? null : tool))
-                      }}
-                    >
-                      <span className="rb-big-icon">
-                        <DrawIcon />
-                      </span>
-                      <span>{t(key)}</span>
-                    </button>
-                  ))}
-                  <button
-                    className={`rb-big${drawTool === 'redact' ? ' active' : ''}`}
+              <RbGroup>
+                {DRAW_TOOLS.map(({ tool, icon: DrawIcon, key }) => (
+                  <RbBig
+                    key={tool}
+                    icon={<DrawIcon />}
+                    label={t(key)}
+                    tip={t(key)}
+                    active={drawTool === tool}
                     disabled={readOnly}
-                    data-tip={t('redactHint')}
                     onClick={() => {
                       setEditTextMode(false)
                       setTextDraft(null)
+                      setPendingTextInsert(null)
+                      setImagePick(null)
                       setEditImageMode(false)
-                      setDrawTool((tool) => (tool === 'redact' ? null : 'redact'))
+                      if (tool === 'measure' && drawTool === 'measure') {
+                        measureRecalibrateRef.current = true
+                        keepMeasureRecalibrateRef.current = true
+                      }
+                      setDrawTool((v) => (v === tool ? null : tool))
                     }}
-                  >
-                    <span className="rb-big-icon">
-                      <IconRect />
-                    </span>
-                    <span>{t('redact')}</span>
-                  </button>
-                  {redactions.length > 0 && (
-                    <>
-                      <button
-                        className="rb-big"
-                        data-tip={t('redactClear')}
-                        onClick={() => setRedactions([])}
-                      >
-                        {t('redactClear')}
-                      </button>
-                      <button
-                        className="rb-big"
-                        data-tip={t('redactApply')}
-                        onClick={requestRedactionSaveAs}
-                      >
-                        {t('redactApply')}
-                      </button>
-                    </>
-                  )}
-                  <button
-                    className={`rb-big${pendingSign ? ' active' : ''}`}
-                    disabled={readOnly}
-                    data-tip={t('signTitle')}
-                    onClick={() => {
-                      if (pendingSign) setPendingSign(null)
-                      else openSignatureDialog(null)
-                    }}
-                  >
-                    <span className="rb-big-icon">
-                      <IconSign />
-                    </span>
-                    <span>{t('sign')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={readOnly || status !== 'ready'}
-                    data-tip={t('certSignHint')}
-                    onClick={openCertSignDialog}
-                  >
-                    <span className="rb-big-icon">
-                      <IconCertSign />
-                    </span>
-                    <span>{t('certSign')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={!protectionEditable || status !== 'ready'}
-                    data-tip={t('protectHint')}
-                    onClick={() => setProtectionDlg(true)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconProtect />
-                    </span>
-                    <span>{t('protect')}</span>
-                  </button>
-                  {digitalSignatures.length > 0 && (
+                  />
+                ))}
+                <RbBig
+                  icon={<IconRect />}
+                  label={t('redact')}
+                  tip={t('redactHint')}
+                  active={drawTool === 'redact'}
+                  disabled={readOnly}
+                  onClick={() => {
+                    setEditTextMode(false)
+                    setTextDraft(null)
+                    setEditImageMode(false)
+                    setDrawTool((tool) => (tool === 'redact' ? null : 'redact'))
+                  }}
+                />
+                {redactions.length > 0 && (
+                  <>
                     <button
                       className="rb-big"
-                      data-tip={t('sigPanelHint')}
-                      onClick={() => setSignaturesDlg(true)}
+                      data-tip={t('redactClear')}
+                      onClick={() => setRedactions([])}
                     >
-                      <span className="rb-big-icon">
-                        <IconSignatures />
-                      </span>
-                      <span>{t('sigPanel')}</span>
+                      {t('redactClear')}
                     </button>
-                  )}
-                  <div ref={drawColorWrapRef} className="rb-drop-wrap">
                     <button
-                      className={`rb-big${colorOpen ? ' active' : ''}`}
-                      disabled={readOnly}
-                      data-tip={t('drawColor')}
-                      onClick={() => setColorOpen((v) => !v)}
+                      className="rb-big"
+                      data-tip={t('redactApply')}
+                      onClick={requestRedactionSaveAs}
                     >
-                      <span className="rb-big-icon">
-                        <span className="rb-big-icon-colored">
-                          <IconDrawColor />
-                          <span
-                            className="rb-color-bar"
-                            style={{ background: cssRgb(drawColor) }}
-                          />
-                        </span>
-                        <RbCaret />
-                      </span>
-                      <span>{t('drawColor')}</span>
+                      {t('redactApply')}
                     </button>
-                    {colorOpen && (
-                      <ColorPickerPopover
-                        className="rb-drop"
-                        value={rgbToHex(drawColor)}
-                        onPick={(hex) => setDrawColor(hexToRgb(hex))}
-                        onClose={() => setColorOpen(false)}
-                      />
-                    )}
-                  </div>
+                  </>
+                )}
+                <RbBig
+                  icon={<IconSign />}
+                  label={t('sign')}
+                  tip={t('signTitle')}
+                  active={Boolean(pendingSign)}
+                  disabled={readOnly}
+                  onClick={() => (pendingSign ? setPendingSign(null) : openSignatureDialog(null))}
+                />
+                <RbBig
+                  icon={<IconCertSign />}
+                  label={t('certSign')}
+                  tip={t('certSignHint')}
+                  disabled={readOnly || status !== 'ready'}
+                  onClick={openCertSignDialog}
+                />
+                <RbBig
+                  icon={<IconProtect />}
+                  label={t('protect')}
+                  tip={t('protectHint')}
+                  disabled={!protectionEditable || status !== 'ready'}
+                  onClick={() => setProtectionDlg(true)}
+                />
+                {digitalSignatures.length > 0 && (
+                  <RbBig
+                    icon={<IconSignatures />}
+                    label={t('sigPanel')}
+                    tip={t('sigPanelHint')}
+                    onClick={() => setSignaturesDlg(true)}
+                  />
+                )}
+                <div ref={drawColorWrapRef} className="rb-drop-wrap">
+                  <button
+                    className={`rb-big${colorOpen ? ' active' : ''}`}
+                    disabled={readOnly}
+                    data-tip={t('drawColor')}
+                    onClick={() => setColorOpen((v) => !v)}
+                  >
+                    <span className="rb-big-icon">
+                      <span className="rb-big-icon-colored">
+                        <IconDrawColor />
+                        <span className="rb-color-bar" style={{ background: cssRgb(drawColor) }} />
+                      </span>
+                      <RbCaret />
+                    </span>
+                    <span>{t('drawColor')}</span>
+                  </button>
+                  {colorOpen && (
+                    <ColorPickerPopover
+                      className="rb-drop"
+                      value={rgbToHex(drawColor)}
+                      onPick={(hex) => setDrawColor(hexToRgb(hex))}
+                      onClose={() => setColorOpen(false)}
+                    />
+                  )}
                 </div>
-              </div>
+              </RbGroup>
             </>
           )}
           {ribbonTab === 'edit' && (
             <>
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  {editTextBtn}
-                  {insertTextBtn}
-                  <button
-                    className={`rb-big${imagePick && !pendingStaticFill ? ' active' : ''}`}
-                    disabled={readOnly}
-                    data-tip={t('insertImageHint')}
-                    onClick={() => (imagePick ? setImagePick(null) : pickInsertImage())}
-                  >
-                    <span className="rb-big-icon">
-                      <IconInsertImage />
-                    </span>
-                    <span>{t('insertImage')}</span>
-                  </button>
-                  <button
-                    className={`rb-big${editImageMode ? ' active' : ''}`}
-                    disabled={readOnly}
-                    data-tip={t('editImageHint')}
-                    onClick={() => {
-                      setEditTextMode(false)
-                      setTextDraft(null)
-                      setDrawTool(null)
-                      setPendingSign(null)
-                      setImagePick(null)
-                      setPendingTextInsert(null)
-                      setEditImageMode((v) => !v)
-                    }}
-                  >
-                    <span className="rb-big-icon">
-                      <IconEditImage />
-                    </span>
-                    <span>{t('editImage')}</span>
-                  </button>
-                  <button
-                    className={`rb-big${drawTool === 'link' ? ' active' : ''}`}
-                    disabled={readOnly}
-                    data-tip={t('editLinkHint')}
-                    onClick={() => {
-                      setEditTextMode(false)
-                      setTextDraft(null)
-                      setPendingTextInsert(null)
-                      setPendingSign(null)
-                      setImagePick(null)
-                      setEditImageMode(false)
-                      setDrawTool((tool) => (tool === 'link' ? null : 'link'))
-                    }}
-                  >
-                    <span className="rb-big-icon">
-                      <IconLink />
-                    </span>
-                    <span>{t('editLink')}</span>
-                  </button>
-                </div>
-              </div>
+              <RbGroup>
+                {editTextBtn}
+                {insertTextBtn}
+                <RbBig
+                  icon={<IconInsertImage />}
+                  label={t('insertImage')}
+                  tip={t('insertImageHint')}
+                  active={Boolean(imagePick && !pendingStaticFill)}
+                  disabled={readOnly}
+                  onClick={() => (imagePick ? setImagePick(null) : pickInsertImage())}
+                />
+                <RbBig
+                  icon={<IconEditImage />}
+                  label={t('editImage')}
+                  tip={t('editImageHint')}
+                  active={editImageMode}
+                  disabled={readOnly}
+                  onClick={() => {
+                    setEditTextMode(false)
+                    setTextDraft(null)
+                    setDrawTool(null)
+                    setPendingSign(null)
+                    setImagePick(null)
+                    setPendingTextInsert(null)
+                    setEditImageMode((v) => !v)
+                  }}
+                />
+                <RbBig
+                  icon={<IconLink />}
+                  label={t('editLink')}
+                  tip={t('editLinkHint')}
+                  active={drawTool === 'link'}
+                  disabled={readOnly}
+                  onClick={() => {
+                    setEditTextMode(false)
+                    setTextDraft(null)
+                    setPendingTextInsert(null)
+                    setPendingSign(null)
+                    setImagePick(null)
+                    setEditImageMode(false)
+                    setDrawTool((tool) => (tool === 'link' ? null : 'link'))
+                  }}
+                />
+              </RbGroup>
               <div className="ribbon-sep" />
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <button
-                    className="rb-big"
-                    disabled={readOnly}
-                    data-tip={t('stampTitle')}
-                    onClick={() => setStampDlg(true)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconWatermark />
-                    </span>
-                    <span>{t('watermark')}</span>
-                  </button>
-                </div>
-              </div>
+              <RbGroup>
+                <RbBig
+                  icon={<IconWatermark />}
+                  label={t('watermark')}
+                  tip={t('stampTitle')}
+                  disabled={readOnly}
+                  onClick={() => setStampDlg(true)}
+                />
+              </RbGroup>
             </>
           )}
           {ribbonTab === 'fillForm' && (
             <>
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <button
-                    className="rb-big ai-entry"
-                    disabled={readOnly}
-                    data-tip={t('aiFillFormBtn')}
-                    onClick={() => runAiPreset(t('aiFillFormPrompt'))}
-                  >
-                    <span className="rb-big-icon">
-                      <IconFormAiFill />
-                    </span>
-                    <span>{t('aiFillFormBtn')}</span>
-                  </button>
-                  <button
-                    className={`rb-big${pendingStaticFill === 'text' ? ' active' : ''}`}
-                    disabled={readOnly}
-                    data-tip={t('formAddTextHint')}
-                    onClick={() => {
-                      setImagePick(null)
-                      setPendingTextInsert(null)
-                      setStaticTextEditTarget(null)
-                      setStaticTextPurpose('form')
-                      setStaticText('')
-                      setStaticTextDialog(true)
-                    }}
-                  >
-                    <span className="rb-big-icon">
-                      <IconFormText />
-                    </span>
-                    <span>{t('formAddText')}</span>
-                  </button>
-                  <button
-                    className={`rb-big${pendingStaticFill === 'check' ? ' active' : ''}`}
-                    disabled={readOnly}
-                    data-tip={t('formAddCheckHint')}
-                    onClick={() => startStaticFormMark('check')}
-                  >
-                    <span className="rb-big-icon">
-                      <IconFormCheck />
-                    </span>
-                    <span>{t('formAddCheck')}</span>
-                  </button>
-                  <button
-                    className={`rb-big${pendingStaticFill === 'cross' ? ' active' : ''}`}
-                    disabled={readOnly}
-                    data-tip={t('formAddCrossHint')}
-                    onClick={() => startStaticFormMark('cross')}
-                  >
-                    <span className="rb-big-icon">
-                      <IconFormCross />
-                    </span>
-                    <span>{t('formAddCross')}</span>
-                  </button>
-                </div>
-              </div>
+              <RbGroup>
+                <button
+                  className="rb-big ai-entry"
+                  disabled={readOnly}
+                  data-tip={t('aiFillFormBtn')}
+                  onClick={() => runAiPreset(t('aiFillFormPrompt'))}
+                >
+                  <span className="rb-big-icon">
+                    <IconFormAiFill />
+                  </span>
+                  <span>{t('aiFillFormBtn')}</span>
+                </button>
+                <RbBig
+                  icon={<IconFormText />}
+                  label={t('formAddText')}
+                  tip={t('formAddTextHint')}
+                  active={pendingStaticFill === 'text'}
+                  disabled={readOnly}
+                  onClick={() => {
+                    setImagePick(null)
+                    setPendingTextInsert(null)
+                    setStaticTextEditTarget(null)
+                    setStaticTextPurpose('form')
+                    setStaticText('')
+                    setStaticTextDialog(true)
+                  }}
+                />
+                <RbBig
+                  icon={<IconFormCheck />}
+                  label={t('formAddCheck')}
+                  tip={t('formAddCheckHint')}
+                  active={pendingStaticFill === 'check'}
+                  disabled={readOnly}
+                  onClick={() => startStaticFormMark('check')}
+                />
+                <RbBig
+                  icon={<IconFormCross />}
+                  label={t('formAddCross')}
+                  tip={t('formAddCrossHint')}
+                  active={pendingStaticFill === 'cross'}
+                  disabled={readOnly}
+                  onClick={() => startStaticFormMark('cross')}
+                />
+              </RbGroup>
               <div className="ribbon-sep" />
               {hasFillableForm && (
                 <>
-                  <div className="ribbon-group">
-                    <div className="ribbon-group-items">
-                      <button
-                        className="rb-big"
-                        data-tip={t('formPreviousField')}
-                        onClick={() => stepFormWidget(-1)}
-                      >
-                        <span className="rb-big-icon">
-                          <IconPreviousField />
-                        </span>
-                        <span>{t('formPreviousField')}</span>
-                      </button>
-                      <button
-                        className="rb-big"
-                        data-tip={t('formNextField')}
-                        onClick={() => stepFormWidget(1)}
-                      >
-                        <span className="rb-big-icon">
-                          <IconNextField />
-                        </span>
-                        <span>{t('formNextField')}</span>
-                      </button>
-                      <span className="form-ribbon-progress">
-                        {t('formFieldProgress', {
-                          current: activeFormIndex >= 0 ? activeFormIndex + 1 : 0,
-                          total: formWidgets.length,
-                        })}
-                      </span>
-                    </div>
-                  </div>
+                  <RbGroup>
+                    <RbBig
+                      icon={<IconPreviousField />}
+                      label={t('formPreviousField')}
+                      tip={t('formPreviousField')}
+                      onClick={() => stepFormWidget(-1)}
+                    />
+                    <RbBig
+                      icon={<IconNextField />}
+                      label={t('formNextField')}
+                      tip={t('formNextField')}
+                      onClick={() => stepFormWidget(1)}
+                    />
+                    <span className="form-ribbon-progress">
+                      {t('formFieldProgress', {
+                        current: activeFormIndex >= 0 ? activeFormIndex + 1 : 0,
+                        total: formWidgets.length,
+                      })}
+                    </span>
+                  </RbGroup>
                   <div className="ribbon-sep" />
                 </>
               )}
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <button
-                    className="rb-big"
-                    disabled={readOnly}
-                    data-tip={t('signTitle')}
-                    onClick={() =>
-                      openSignatureDialog(
-                        activeFormWidget?.kind === 'signature' &&
-                          !formWidgetSigned(activeFormWidget)
-                          ? activeFormWidget
-                          : firstSignatureWidget,
-                      )
-                    }
-                  >
-                    <span className="rb-big-icon">
-                      <IconSign />
-                    </span>
-                    <span>{t('sign')}</span>
-                  </button>
-                  <button
-                    className={`rb-big${imagePick && !pendingStaticFill ? ' active' : ''}`}
-                    disabled={readOnly}
-                    data-tip={t('insertImageHint')}
-                    onClick={() => (imagePick ? setImagePick(null) : pickInsertImage())}
-                  >
-                    <span className="rb-big-icon">
-                      <IconInsertImage />
-                    </span>
-                    <span>{t('insertImage')}</span>
-                  </button>
-                </div>
-              </div>
+              <RbGroup>
+                <RbBig
+                  icon={<IconSign />}
+                  label={t('sign')}
+                  tip={t('signTitle')}
+                  disabled={readOnly}
+                  onClick={() =>
+                    openSignatureDialog(
+                      activeFormWidget?.kind === 'signature' && !formWidgetSigned(activeFormWidget)
+                        ? activeFormWidget
+                        : firstSignatureWidget,
+                    )
+                  }
+                />
+                <RbBig
+                  icon={<IconInsertImage />}
+                  label={t('insertImage')}
+                  tip={t('insertImageHint')}
+                  active={Boolean(imagePick && !pendingStaticFill)}
+                  disabled={readOnly}
+                  onClick={() => (imagePick ? setImagePick(null) : pickInsertImage())}
+                />
+              </RbGroup>
               <div className="ribbon-sep" />
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <button className="rb-big" onClick={completeForm}>
-                    <span className="rb-big-icon">
-                      <IconCompleteForm />
-                    </span>
-                    <span>{t('formComplete')}</span>
-                  </button>
-                </div>
-              </div>
+              <RbGroup>
+                <RbBig
+                  icon={<IconCompleteForm />}
+                  label={t('formComplete')}
+                  onClick={completeForm}
+                />
+              </RbGroup>
             </>
           )}
           {ribbonTab === 'formDesign' && (
             <>
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  {(
+              <RbGroup>
+                {(
+                  [
+                    ['text', IconFieldText, 'formDesignText', 'formDesignTextHint'],
+                    ['date', IconFieldDate, 'formDesignDate', 'formDesignDateHint'],
+                    ['checkbox', IconFieldCheckbox, 'formDesignCheckbox', 'formDesignCheckboxHint'],
+                    ['radio', IconFieldRadio, 'formDesignRadio', 'formDesignRadioHint'],
+                    ['choice', IconFieldChoice, 'formDesignChoice', 'formDesignChoiceHint'],
                     [
-                      ['text', IconFieldText, 'formDesignText', 'formDesignTextHint'],
-                      ['date', IconFieldDate, 'formDesignDate', 'formDesignDateHint'],
-                      [
-                        'checkbox',
-                        IconFieldCheckbox,
-                        'formDesignCheckbox',
-                        'formDesignCheckboxHint',
-                      ],
-                      ['radio', IconFieldRadio, 'formDesignRadio', 'formDesignRadioHint'],
-                      ['choice', IconFieldChoice, 'formDesignChoice', 'formDesignChoiceHint'],
-                      [
-                        'signature',
-                        IconFieldSignature,
-                        'formDesignSignature',
-                        'formDesignSignatureHint',
-                      ],
-                    ] as const
-                  ).map(([kind, FieldIcon, labelKey, hintKey]) => (
-                    <button
-                      key={kind}
-                      className={`rb-big${formDesignTool === kind ? ' active' : ''}`}
-                      disabled={readOnly}
-                      data-tip={t(hintKey)}
-                      aria-pressed={formDesignTool === kind}
-                      onClick={() => startFormDesignTool(kind)}
-                    >
-                      <span className="rb-big-icon">
-                        <FieldIcon />
-                      </span>
-                      <span>{t(labelKey)}</span>
-                    </button>
+                      'signature',
+                      IconFieldSignature,
+                      'formDesignSignature',
+                      'formDesignSignatureHint',
+                    ],
+                  ] as const
+                ).map(([kind, FieldIcon, labelKey, hintKey]) => (
+                  <RbBig
+                    key={kind}
+                    icon={<FieldIcon />}
+                    label={t(labelKey)}
+                    tip={t(hintKey)}
+                    active={formDesignTool === kind}
+                    pressed={formDesignTool === kind}
+                    disabled={readOnly}
+                    onClick={() => startFormDesignTool(kind)}
+                  />
+                ))}
+              </RbGroup>
+              <div className="ribbon-sep" />
+              <RbGroup>
+                <RbBig
+                  icon={<IconFieldKeep />}
+                  label={t('formDesignKeepTool')}
+                  tip={t('formDesignKeepToolHint')}
+                  active={formDesignKeepTool}
+                  pressed={formDesignKeepTool}
+                  disabled={readOnly}
+                  onClick={() => setFormDesignKeepTool((v) => !v)}
+                />
+                <RbBig
+                  icon={<IconFieldPreview />}
+                  label={t('formDesignPreview')}
+                  tip={t('formDesignPreviewHint')}
+                  active={formDesignPreview}
+                  pressed={formDesignPreview}
+                  disabled={readOnly}
+                  onClick={() => {
+                    setFormDesignTool(null)
+                    setSelectedFormFieldId(null)
+                    setFreshFormFieldId(null)
+                    setFormDesignPreview((v) => !v)
+                  }}
+                />
+                <RbBig
+                  icon={<IconFieldDetect />}
+                  label={detectingFields ? t('formDesignDetecting') : t('formDesignDetect')}
+                  tip={t('formDesignDetectHint')}
+                  disabled={readOnly || detectingFields || !doc}
+                  onClick={() => void detectFields()}
+                />
+                <div className="rb-drop-wrap" ref={arrangeWrapRef}>
+                  <button
+                    className={`rb-big${arrangeOpen ? ' active' : ''}`}
+                    disabled={selectedFormFieldIds.length < 2}
+                    data-tip={t('formDesignArrangeHint')}
+                    onClick={() => setArrangeOpen((v) => !v)}
+                  >
+                    <span className="rb-big-icon">
+                      <IconFieldArrange />
+                      <RbCaret />
+                    </span>
+                    <span>{t('formDesignArrange')}</span>
+                  </button>
+                  {arrangeOpen && (
+                    <div className="rb-drop rb-menu">
+                      {arrangeItems.map(([how, label, min]) => (
+                        <button
+                          key={how}
+                          disabled={selectedFormFieldIds.length < min}
+                          onClick={() => {
+                            setArrangeOpen(false)
+                            arrangeSelected(how)
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <RbBig
+                  icon={<IconTrash />}
+                  label={t('formDesignDelete')}
+                  tip={t('formDesignDelete')}
+                  disabled={selectedFormFieldIds.length === 0}
+                  onClick={deleteSelectedFormFields}
+                />
+                <span className="form-ribbon-progress">
+                  {formDesignPreview
+                    ? t('formDesignPreviewOn')
+                    : formDesignTool
+                      ? t('formDesignPlaceHint')
+                      : formFields.length + formWidgetEdits.size > 0
+                        ? t('formDesignPending', {
+                            count: formFields.length + formWidgetEdits.size,
+                          })
+                        : t('formDesignEmptyHint')}
+                </span>
+              </RbGroup>
+            </>
+          )}
+          {ribbonTab === 'page' &&
+            (() => {
+              const noCur = curOrigIdx < 0 || readOnly
+              const noDoc = pageCount === 0 || readOnly
+              const onePage = pageCount <= 1 || readOnly
+              const groups: Array<
+                Array<readonly [string, ReactNode, string, () => void, boolean, string?]>
+              > = [
+                [
+                  [
+                    'rotL',
+                    <IconRotateL />,
+                    t('rotateLeft'),
+                    () => rotatePages(ribbonPages, -90),
+                    noCur,
+                  ],
+                  [
+                    'rotR',
+                    <IconRotateR />,
+                    t('rotateRight'),
+                    () => rotatePages(ribbonPages, 90),
+                    noCur,
+                  ],
+                  ['rotA', <IconRotateAll />, t('rotateAllPages'), () => rotateAllPages(90), noDoc],
+                ],
+                [
+                  [
+                    'del',
+                    <IconDeletePage />,
+                    ribbonPages.length > 1
+                      ? t('pageSelDelete', { n: ribbonPages.length })
+                      : t('deletePage'),
+                    () => deletePages(ribbonPages),
+                    noCur || ribbonPages.length >= pageCount,
+                  ],
+                  ['ext', <IconExtract />, t('extractPage'), openExtractDlg, noCur],
+                  [
+                    'ins',
+                    <IconInsertPdf />,
+                    t('insertPdf'),
+                    () => void insertPdf(curOrigIdx),
+                    readOnly,
+                  ],
+                  [
+                    'red',
+                    <Icon size={20}>
+                      <path d="M15.5 4.5 A 8.5 8.5 0 1 0 19.5 11 M15.5 2.5 L15.5 7.5 L10.5 7.5" />
+                    </Icon>,
+                    t('reduce'),
+                    () => void reduceFileSize(),
+                    status !== 'ready' || readOnly,
+                    t('reduceHint'),
+                  ],
+                  [
+                    'blk',
+                    <IconInsertBlank />,
+                    t('insertBlankPage'),
+                    () => insertBlankPage(curOrigIdx),
+                    readOnly,
+                  ],
+                  [
+                    'bat',
+                    <IconBates />,
+                    t('bates'),
+                    () => setBatesDlg(true),
+                    noDoc,
+                    t('batesHint'),
+                  ],
+                  ['rep', <IconReplacePages />, t('replacePages'), openReplaceDlg, noCur],
+                ],
+                [
+                  [
+                    'crp',
+                    <IconCropPages />,
+                    t('cropPages'),
+                    () => void openPageCrop(curOrigIdx),
+                    noCur,
+                  ],
+                  ['siz', <IconPageSize />, t('pageSize'), () => setPageSizeDlg(true), noDoc],
+                ],
+              ]
+              const tail: Array<readonly [string, ReactNode, string, () => void, boolean]> = [
+                ['rev', <IconReverse />, t('reversePages'), reversePages, onePage],
+                ['spl', <IconSplitPdf />, t('splitPdf'), openSplitDlg, onePage],
+                ['mrg', <IconMergePdf />, t('mergePdf'), () => void mergePdf(), readOnly],
+                ['mpg', <IconMergePages />, t('mergePages'), openMergePagesDlg, onePage],
+                ['spg', <IconSplitPages />, t('splitPages'), () => setSplitPagesDlg(true), noDoc],
+              ]
+              return (
+                <>
+                  {groups.map((items, gi) => (
+                    <Fragment key={gi}>
+                      <RbGroup>
+                        {items.map(([k, icon, label, onClick, disabled, tip]) => (
+                          <RbBig
+                            key={k}
+                            icon={icon}
+                            label={label}
+                            tip={tip}
+                            disabled={disabled}
+                            onClick={onClick}
+                          />
+                        ))}
+                      </RbGroup>
+                      <div className="ribbon-sep" />
+                    </Fragment>
                   ))}
-                </div>
-              </div>
-              <div className="ribbon-sep" />
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <button
-                    className={`rb-big${formDesignKeepTool ? ' active' : ''}`}
-                    disabled={readOnly}
-                    data-tip={t('formDesignKeepToolHint')}
-                    aria-pressed={formDesignKeepTool}
-                    onClick={() => setFormDesignKeepTool((v) => !v)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconFieldKeep />
-                    </span>
-                    <span>{t('formDesignKeepTool')}</span>
-                  </button>
-                  <button
-                    className={`rb-big${formDesignPreview ? ' active' : ''}`}
-                    disabled={readOnly}
-                    data-tip={t('formDesignPreviewHint')}
-                    aria-pressed={formDesignPreview}
-                    onClick={() => {
-                      setFormDesignTool(null)
-                      setSelectedFormFieldId(null)
-                      setFreshFormFieldId(null)
-                      setFormDesignPreview((v) => !v)
-                    }}
-                  >
-                    <span className="rb-big-icon">
-                      <IconFieldPreview />
-                    </span>
-                    <span>{t('formDesignPreview')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={readOnly || detectingFields || !doc}
-                    data-tip={t('formDesignDetectHint')}
-                    onClick={() => void detectFields()}
-                  >
-                    <span className="rb-big-icon">
-                      <IconFieldDetect />
-                    </span>
-                    <span>
-                      {detectingFields ? t('formDesignDetecting') : t('formDesignDetect')}
-                    </span>
-                  </button>
-                  <div className="rb-drop-wrap" ref={arrangeWrapRef}>
-                    <button
-                      className={`rb-big${arrangeOpen ? ' active' : ''}`}
-                      disabled={selectedFormFieldIds.length < 2}
-                      data-tip={t('formDesignArrangeHint')}
-                      onClick={() => setArrangeOpen((v) => !v)}
-                    >
-                      <span className="rb-big-icon">
-                        <IconFieldArrange />
-                        <RbCaret />
-                      </span>
-                      <span>{t('formDesignArrange')}</span>
-                    </button>
-                    {arrangeOpen && (
-                      <div className="rb-drop rb-menu">
-                        {arrangeItems.map(([how, label, min]) => (
-                          <button
-                            key={how}
-                            disabled={selectedFormFieldIds.length < min}
-                            onClick={() => {
-                              setArrangeOpen(false)
-                              arrangeSelected(how)
-                            }}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <button
-                    className="rb-big"
-                    disabled={selectedFormFieldIds.length === 0}
-                    data-tip={t('formDesignDelete')}
-                    onClick={deleteSelectedFormFields}
-                  >
-                    <span className="rb-big-icon">
-                      <IconTrash />
-                    </span>
-                    <span>{t('formDesignDelete')}</span>
-                  </button>
-                  <span className="form-ribbon-progress">
-                    {formDesignPreview
-                      ? t('formDesignPreviewOn')
-                      : formDesignTool
-                        ? t('formDesignPlaceHint')
-                        : formFields.length + formWidgetEdits.size > 0
-                          ? t('formDesignPending', {
-                              count: formFields.length + formWidgetEdits.size,
-                            })
-                          : t('formDesignEmptyHint')}
-                  </span>
-                </div>
-              </div>
-            </>
-          )}
-          {ribbonTab === 'page' && (
-            <>
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <button
-                    className="rb-big"
-                    disabled={curOrigIdx < 0 || readOnly}
-                    onClick={() => rotatePages(ribbonPages, -90)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconRotateL />
-                    </span>
-                    <span>{t('rotateLeft')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={curOrigIdx < 0 || readOnly}
-                    onClick={() => rotatePages(ribbonPages, 90)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconRotateR />
-                    </span>
-                    <span>{t('rotateRight')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={pageCount === 0 || readOnly}
-                    onClick={() => rotateAllPages(90)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconRotateAll />
-                    </span>
-                    <span>{t('rotateAllPages')}</span>
-                  </button>
-                </div>
-              </div>
-              <div className="ribbon-sep" />
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <button
-                    className="rb-big"
-                    disabled={curOrigIdx < 0 || ribbonPages.length >= pageCount || readOnly}
-                    onClick={() => deletePages(ribbonPages)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconDeletePage />
-                    </span>
-                    <span>
-                      {ribbonPages.length > 1
-                        ? t('pageSelDelete', { n: ribbonPages.length })
-                        : t('deletePage')}
-                    </span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={curOrigIdx < 0 || readOnly}
-                    onClick={openExtractDlg}
-                  >
-                    <span className="rb-big-icon">
-                      <IconExtract />
-                    </span>
-                    <span>{t('extractPage')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={readOnly}
-                    onClick={() => void insertPdf(curOrigIdx)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconInsertPdf />
-                    </span>
-                    <span>{t('insertPdf')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={status !== 'ready' || readOnly}
-                    data-tip={t('reduceHint')}
-                    onClick={() => void reduceFileSize()}
-                  >
-                    <span className="rb-big-icon">
-                      <svg
-                        width="20"
-                        height="20"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.5"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
+                  <RbGroup>
+                    {tail.map(([k, icon, label, onClick, disabled]) => (
+                      <RbBig
+                        key={k}
+                        icon={icon}
+                        label={label}
+                        disabled={disabled}
+                        onClick={onClick}
+                      />
+                    ))}
+                    <div className="rb-drop-wrap" ref={pdfToolsWrapRef}>
+                      <button
+                        className={`rb-big${pdfToolsOpen ? ' active' : ''}`}
+                        disabled={pageCount === 0 || readOnly || !filePath}
+                        data-tip={t('pdfToolsMenuHint')}
+                        onClick={() => setPdfToolsOpen((v) => !v)}
                       >
-                        <path d="M15.5 4.5 A 8.5 8.5 0 1 0 19.5 11" />
-                        <path d="M15.5 2.5 L15.5 7.5 L10.5 7.5" />
-                      </svg>
-                    </span>
-                    <span>{t('reduce')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={readOnly}
-                    onClick={() => insertBlankPage(curOrigIdx)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconInsertBlank />
-                    </span>
-                    <span>{t('insertBlankPage')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={readOnly || pageCount === 0}
-                    data-tip={t('batesHint')}
-                    onClick={() => setBatesDlg(true)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconBates />
-                    </span>
-                    <span>{t('bates')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={curOrigIdx < 0 || readOnly}
-                    onClick={openReplaceDlg}
-                  >
-                    <span className="rb-big-icon">
-                      <IconReplacePages />
-                    </span>
-                    <span>{t('replacePages')}</span>
-                  </button>
-                </div>
-              </div>
-              <div className="ribbon-sep" />
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <button
-                    className="rb-big"
-                    disabled={curOrigIdx < 0 || readOnly}
-                    onClick={() => void openPageCrop(curOrigIdx)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconCropPages />
-                    </span>
-                    <span>{t('cropPages')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={pageCount === 0 || readOnly}
-                    onClick={() => setPageSizeDlg(true)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconPageSize />
-                    </span>
-                    <span>{t('pageSize')}</span>
-                  </button>
-                </div>
-              </div>
-              <div className="ribbon-sep" />
-              <div className="ribbon-group">
-                <div className="ribbon-group-items">
-                  <button
-                    className="rb-big"
-                    disabled={pageCount <= 1 || readOnly}
-                    onClick={reversePages}
-                  >
-                    <span className="rb-big-icon">
-                      <IconReverse />
-                    </span>
-                    <span>{t('reversePages')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={pageCount <= 1 || readOnly}
-                    onClick={openSplitDlg}
-                  >
-                    <span className="rb-big-icon">
-                      <IconSplitPdf />
-                    </span>
-                    <span>{t('splitPdf')}</span>
-                  </button>
-                  <button className="rb-big" disabled={readOnly} onClick={() => void mergePdf()}>
-                    <span className="rb-big-icon">
-                      <IconMergePdf />
-                    </span>
-                    <span>{t('mergePdf')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={pageCount <= 1 || readOnly}
-                    onClick={openMergePagesDlg}
-                  >
-                    <span className="rb-big-icon">
-                      <IconMergePages />
-                    </span>
-                    <span>{t('mergePages')}</span>
-                  </button>
-                  <button
-                    className="rb-big"
-                    disabled={pageCount === 0 || readOnly}
-                    onClick={() => setSplitPagesDlg(true)}
-                  >
-                    <span className="rb-big-icon">
-                      <IconSplitPages />
-                    </span>
-                    <span>{t('splitPages')}</span>
-                  </button>
-                  <div className="rb-drop-wrap" ref={pdfToolsWrapRef}>
-                    <button
-                      className={`rb-big${pdfToolsOpen ? ' active' : ''}`}
-                      disabled={pageCount === 0 || readOnly || !filePath}
-                      data-tip={t('pdfToolsMenuHint')}
-                      onClick={() => setPdfToolsOpen((v) => !v)}
-                    >
-                      <span className="rb-big-icon">
-                        <IconPdfTools />
-                        <RbCaret />
-                      </span>
-                      <span>{t('pdfToolsMenu')}</span>
-                    </button>
-                    {pdfToolsOpen && (
-                      <div className="rb-drop rb-menu">
-                        {PDF_TOOLS_MENU.map(([tool, label]) => (
-                          <button key={tool} onClick={() => void openInPdfTools(tool)}>
-                            {t(label)}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </>
-          )}
+                        <span className="rb-big-icon">
+                          <IconPdfTools />
+                          <RbCaret />
+                        </span>
+                        <span>{t('pdfToolsMenu')}</span>
+                      </button>
+                      {pdfToolsOpen && (
+                        <div className="rb-drop rb-menu">
+                          {PDF_TOOLS_MENU.map(([tool, label]) => (
+                            <button key={tool} onClick={() => void openInPdfTools(tool)}>
+                              {t(label)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </RbGroup>
+                </>
+              )
+            })()}
           {ribbonTab === 'view' && (
             <>
               {viewNavGroup}
@@ -11581,19 +11391,7 @@ export default function App() {
                     data-tip={t('aiCollapsePanel')}
                     onClick={() => setSidebar(null)}
                   >
-                    <svg
-                      width="16"
-                      height="16"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="m14 6-6 6 6 6" />
-                    </svg>
+                    <IconChevronLeft size={16} />
                   </button>
                 </div>
                 <OutlinePanel
@@ -11777,19 +11575,7 @@ export default function App() {
                     data-tip={t('aiCollapsePanel')}
                     onClick={() => setSidebar(null)}
                   >
-                    <svg
-                      width="16"
-                      height="16"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="m14 6-6 6 6 6" />
-                    </svg>
+                    <IconChevronLeft size={16} />
                   </button>
                 </div>
                 {visList.map((origIdx, v) => {
@@ -11942,19 +11728,7 @@ export default function App() {
                 data-tip={t('thumbs')}
                 onClick={() => setSidebar('thumbs')}
               >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="m10 6 6 6-6 6" />
-                </svg>
+                <IconChevronRight size={14} />
               </button>
             )}
             <div
@@ -13512,20 +13286,7 @@ export default function App() {
                         aria-label={labelWithKey(t, t('noteTitle'), 'note')}
                         onClick={() => runSelectionBarAction('note')}
                       >
-                        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden>
-                          <path
-                            d="M3.5 4.5h13v8h-7l-3.6 2.9V12.5H3.5z"
-                            stroke="currentColor"
-                            strokeWidth="1.5"
-                            strokeLinejoin="round"
-                          />
-                          <path
-                            d="M6.5 7.5h7M6.5 10h4.5"
-                            stroke="currentColor"
-                            strokeWidth="1.2"
-                            strokeLinecap="round"
-                          />
-                        </svg>
+                        <IconComment size={15} />
                         {t('drawNote')}
                       </button>
                       <span className="pdf-sel-popup-sep" aria-hidden />
@@ -13539,12 +13300,7 @@ export default function App() {
                       aria-label={labelWithKey(t, t('aiAskBtn'), 'ask')}
                       onClick={openAskPopover}
                     >
-                      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" aria-hidden>
-                        <path
-                          d="M12 3l1.7 4.6L18 9.3l-4.3 1.7L12 15.6l-1.7-4.6L6 9.3l4.3-1.7L12 3zM19 15l.85 2.3L22 18.15l-2.15.85L19 21.3l-.85-2.3-2.15-.85 2.15-.85L19 15z"
-                          fill="currentColor"
-                        />
-                      </svg>
+                      <IconSparkle size={15} />
                       {t('aiAskBtn')}
                     </button>
                   )}
@@ -14291,271 +14047,196 @@ export default function App() {
               </div>
             )}
             {extractDlg && (
-              <div className="pdf-modal-mask" onClick={() => setExtractDlg(false)}>
-                <div className="pdf-modal" onClick={(e) => e.stopPropagation()}>
-                  <div className="pdf-modal-title">{t('extractRangeTitle')}</div>
-                  <input
-                    className={`pdf-modal-input${extractInvalid ? ' invalid' : ''}`}
-                    value={extractInput}
-                    placeholder={t('extractRangeHint', { total: pageCount })}
-                    autoFocus
-                    onChange={(e) => {
-                      setExtractInput(e.target.value)
-                      setExtractInvalid(false)
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') confirmExtract()
-                      else if (e.key === 'Escape') setExtractDlg(false)
-                    }}
-                  />
-                  <div className="pdf-modal-actions">
-                    <button className="pdf-modal-btn" onClick={() => setExtractDlg(false)}>
-                      {t('cancel')}
-                    </button>
-                    <button className="pdf-modal-btn primary" onClick={confirmExtract}>
-                      {t('ok')}
-                    </button>
-                  </div>
-                </div>
-              </div>
+              <RangeModal
+                title={t('extractRangeTitle')}
+                value={extractInput}
+                placeholder={t('extractRangeHint', { total: pageCount })}
+                invalid={extractInvalid}
+                cancelLabel={t('cancel')}
+                confirmLabel={t('ok')}
+                onChange={(v) => {
+                  setExtractInput(v)
+                  setExtractInvalid(false)
+                }}
+                onCancel={() => setExtractDlg(false)}
+                onConfirm={confirmExtract}
+              />
             )}
             {splitDlg && (
-              <div className="pdf-modal-mask" onClick={() => setSplitDlg(false)}>
-                <div className="pdf-modal" onClick={(e) => e.stopPropagation()}>
-                  <div className="pdf-modal-title">{t('splitDlgTitle')}</div>
-                  <input
-                    className={`pdf-modal-input${splitInvalid ? ' invalid' : ''}`}
-                    value={splitInput}
-                    placeholder={t('splitDlgHint', { total: pageCount })}
-                    autoFocus
-                    onChange={(e) => {
-                      setSplitInput(e.target.value)
-                      setSplitInvalid(false)
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') confirmSplit()
-                      else if (e.key === 'Escape') setSplitDlg(false)
-                    }}
-                  />
-                  <div className="pdf-modal-actions">
-                    <button className="pdf-modal-btn" onClick={() => setSplitDlg(false)}>
-                      {t('cancel')}
-                    </button>
-                    <button className="pdf-modal-btn primary" onClick={confirmSplit}>
-                      {t('ok')}
-                    </button>
-                  </div>
-                </div>
-              </div>
+              <RangeModal
+                title={t('splitDlgTitle')}
+                value={splitInput}
+                placeholder={t('splitDlgHint', { total: pageCount })}
+                invalid={splitInvalid}
+                cancelLabel={t('cancel')}
+                confirmLabel={t('ok')}
+                onChange={(v) => {
+                  setSplitInput(v)
+                  setSplitInvalid(false)
+                }}
+                onCancel={() => setSplitDlg(false)}
+                onConfirm={confirmSplit}
+              />
             )}
             {printDlg && (
-              <div className="pdf-modal-mask" onClick={() => setPrintDlg(false)}>
-                <div className="pdf-modal" onClick={(e) => e.stopPropagation()}>
-                  <div className="pdf-modal-title">{t('print')}</div>
-                  <label className="pdf-modal-row">
+              <PdfModal
+                title={t('print')}
+                cancelLabel={t('cancel')}
+                confirmLabel={t('print')}
+                onCancel={() => setPrintDlg(false)}
+                onConfirm={confirmPrint}
+              >
+                {(
+                  [
+                    ['all', t('printRangeAll')],
+                    ['current', `${t('printRangeCurrent')} (${printCurrentPage})`],
+                    ['custom', t('printRangeCustom')],
+                  ] as const
+                ).map(([mode, label]) => (
+                  <label key={mode} className="pdf-modal-row">
                     <input
                       type="radio"
                       name="print-range"
-                      checked={printMode === 'all'}
-                      onChange={() => setPrintMode('all')}
+                      checked={printMode === mode}
+                      onChange={() => setPrintMode(mode)}
                     />
-                    <span>{t('printRangeAll')}</span>
+                    <span>{label}</span>
                   </label>
-                  <label className="pdf-modal-row">
-                    <input
-                      type="radio"
-                      name="print-range"
-                      checked={printMode === 'current'}
-                      onChange={() => setPrintMode('current')}
-                    />
-                    <span>
-                      {t('printRangeCurrent')} ({printCurrentPage})
-                    </span>
-                  </label>
-                  <label className="pdf-modal-row">
-                    <input
-                      type="radio"
-                      name="print-range"
-                      checked={printMode === 'custom'}
-                      onChange={() => setPrintMode('custom')}
-                    />
-                    <span>{t('printRangeCustom')}</span>
-                  </label>
-                  {printMode === 'custom' && (
-                    <input
-                      className={`pdf-modal-input${printInvalid ? ' invalid' : ''}`}
-                      value={printInput}
-                      placeholder={t('printRangeHint')}
-                      autoFocus
-                      onChange={(e) => {
-                        setPrintInput(e.target.value)
-                        setPrintInvalid(false)
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') confirmPrint()
-                        else if (e.key === 'Escape') setPrintDlg(false)
-                      }}
-                    />
-                  )}
-                  <label className="pdf-modal-row">
-                    <input
-                      type="checkbox"
-                      checked={printAnnots}
-                      onChange={(e) => setPrintAnnots(e.target.checked)}
-                    />
-                    <span>{t('printIncludeAnnots')}</span>
-                  </label>
-                  <div className="pdf-modal-actions">
-                    <button className="pdf-modal-btn" onClick={() => setPrintDlg(false)}>
-                      {t('cancel')}
-                    </button>
-                    <button className="pdf-modal-btn primary" onClick={confirmPrint}>
-                      {t('print')}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-            {saveCopyDlg && (
-              <div className="pdf-modal-mask" onClick={cancelSaveCopy}>
-                <div className="pdf-modal" onClick={(e) => e.stopPropagation()}>
-                  <div className="pdf-modal-title">{t('saveCopyTitle')}</div>
-                  <div className="pdf-modal-hint">{t('saveCopyHint')}</div>
-                  <label className="pdf-modal-row">
-                    <input
-                      type="radio"
-                      name="save-copy-annotations"
-                      checked={saveCopyMode === 'keep'}
-                      onChange={() => setSaveCopyMode('keep')}
-                    />
-                    <span>{t('saveCopyKeep')}</span>
-                  </label>
-                  <label className="pdf-modal-row">
-                    <input
-                      type="radio"
-                      name="save-copy-annotations"
-                      checked={saveCopyMode === 'flatten'}
-                      onChange={() => setSaveCopyMode('flatten')}
-                    />
-                    <span>{t('saveCopyFlatten')}</span>
-                  </label>
-                  <label className="pdf-modal-row">
-                    <input
-                      type="radio"
-                      name="save-copy-annotations"
-                      checked={saveCopyMode === 'strip'}
-                      onChange={() => setSaveCopyMode('strip')}
-                    />
-                    <span>{t('saveCopyStrip')}</span>
-                  </label>
-                  <div className="pdf-modal-actions">
-                    <button className="pdf-modal-btn" onClick={cancelSaveCopy}>
-                      {t('cancel')}
-                    </button>
-                    <button className="pdf-modal-btn primary" onClick={confirmSaveCopy}>
-                      {t('save')}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-            {mergePagesDlg && (
-              <div className="pdf-modal-mask" onClick={() => setMergePagesDlg(false)}>
-                <div className="pdf-modal" onClick={(e) => e.stopPropagation()}>
-                  <div className="pdf-modal-title">{t('mergePages')}</div>
-                  <div className="pdf-modal-hint">{t('mergePagesHint', { total: pageCount })}</div>
-                  <label className="pdf-modal-row">
-                    <span>{t('mergePagesCount')}</span>
-                    <input
-                      className={`pdf-modal-input${mergeCountInvalid ? ' invalid' : ''}`}
-                      value={mergeCount}
-                      autoFocus
-                      onChange={(e) => {
-                        setMergeCount(e.target.value)
-                        setMergeCountInvalid(false)
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') confirmMergePages()
-                        else if (e.key === 'Escape') setMergePagesDlg(false)
-                      }}
-                    />
-                  </label>
-                  <div className="pdf-modal-row">
-                    <span>{t('mergePagesSeq')}</span>
-                    <label className="pdf-modal-check">
-                      <input
-                        type="radio"
-                        name="merge-seq"
-                        checked={mergeDirection === 'horizontal'}
-                        onChange={() => setMergeDirection('horizontal')}
-                      />
-                      {t('seqHorizontal')}
-                    </label>
-                    <label className="pdf-modal-check">
-                      <input
-                        type="radio"
-                        name="merge-seq"
-                        checked={mergeDirection === 'vertical'}
-                        onChange={() => setMergeDirection('vertical')}
-                      />
-                      {t('seqVertical')}
-                    </label>
-                  </div>
-                  <label className="pdf-modal-check">
-                    <input
-                      type="checkbox"
-                      checked={mergeSeparator}
-                      onChange={(e) => setMergeSeparator(e.target.checked)}
-                    />
-                    {t('mergePagesSeparator')}
-                  </label>
-                  <div className="pdf-modal-actions">
-                    <button className="pdf-modal-btn" onClick={() => setMergePagesDlg(false)}>
-                      {t('cancel')}
-                    </button>
-                    <button className="pdf-modal-btn primary" onClick={confirmMergePages}>
-                      {t('ok')}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-            {replaceDlg && (
-              <div className="pdf-modal-mask" onClick={() => setReplaceDlg(false)}>
-                <div className="pdf-modal" onClick={(e) => e.stopPropagation()}>
-                  <div className="pdf-modal-title">{t('replacePages')}</div>
+                ))}
+                {printMode === 'custom' && (
                   <input
-                    className={`pdf-modal-input${replaceInvalid ? ' invalid' : ''}`}
-                    value={replaceInput}
-                    placeholder={t('replaceRangeHint', { total: pageCount })}
+                    className={`pdf-modal-input${printInvalid ? ' invalid' : ''}`}
+                    value={printInput}
+                    placeholder={t('printRangeHint')}
                     autoFocus
                     onChange={(e) => {
-                      setReplaceInput(e.target.value)
-                      setReplaceInvalid(false)
+                      setPrintInput(e.target.value)
+                      setPrintInvalid(false)
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') confirmReplace()
-                      else if (e.key === 'Escape') setReplaceDlg(false)
+                      if (e.key === 'Enter') confirmPrint()
+                      else if (e.key === 'Escape') setPrintDlg(false)
                     }}
                   />
-                  <div className="pdf-modal-actions">
-                    <button className="pdf-modal-btn" onClick={() => setReplaceDlg(false)}>
-                      {t('cancel')}
-                    </button>
-                    <button className="pdf-modal-btn primary" onClick={confirmReplace}>
-                      {t('ok')}
-                    </button>
-                  </div>
+                )}
+                <label className="pdf-modal-row">
+                  <input
+                    type="checkbox"
+                    checked={printAnnots}
+                    onChange={(e) => setPrintAnnots(e.target.checked)}
+                  />
+                  <span>{t('printIncludeAnnots')}</span>
+                </label>
+              </PdfModal>
+            )}
+            {saveCopyDlg && (
+              <PdfModal
+                title={t('saveCopyTitle')}
+                hint={t('saveCopyHint')}
+                cancelLabel={t('cancel')}
+                confirmLabel={t('save')}
+                onCancel={cancelSaveCopy}
+                onConfirm={confirmSaveCopy}
+              >
+                {(
+                  [
+                    ['keep', t('saveCopyKeep')],
+                    ['flatten', t('saveCopyFlatten')],
+                    ['strip', t('saveCopyStrip')],
+                  ] as const
+                ).map(([mode, label]) => (
+                  <label key={mode} className="pdf-modal-row">
+                    <input
+                      type="radio"
+                      name="save-copy-annotations"
+                      checked={saveCopyMode === mode}
+                      onChange={() => setSaveCopyMode(mode)}
+                    />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </PdfModal>
+            )}
+            {mergePagesDlg && (
+              <PdfModal
+                title={t('mergePages')}
+                hint={t('mergePagesHint', { total: pageCount })}
+                cancelLabel={t('cancel')}
+                confirmLabel={t('ok')}
+                onCancel={() => setMergePagesDlg(false)}
+                onConfirm={confirmMergePages}
+              >
+                <label className="pdf-modal-row">
+                  <span>{t('mergePagesCount')}</span>
+                  <input
+                    className={`pdf-modal-input${mergeCountInvalid ? ' invalid' : ''}`}
+                    value={mergeCount}
+                    autoFocus
+                    onChange={(e) => {
+                      setMergeCount(e.target.value)
+                      setMergeCountInvalid(false)
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') confirmMergePages()
+                      else if (e.key === 'Escape') setMergePagesDlg(false)
+                    }}
+                  />
+                </label>
+                <div className="pdf-modal-row">
+                  <span>{t('mergePagesSeq')}</span>
+                  {(
+                    [
+                      ['horizontal', t('seqHorizontal')],
+                      ['vertical', t('seqVertical')],
+                    ] as const
+                  ).map(([dir, label]) => (
+                    <label key={dir} className="pdf-modal-check">
+                      <input
+                        type="radio"
+                        name="merge-seq"
+                        checked={mergeDirection === dir}
+                        onChange={() => setMergeDirection(dir)}
+                      />
+                      {label}
+                    </label>
+                  ))}
                 </div>
-              </div>
+                <label className="pdf-modal-check">
+                  <input
+                    type="checkbox"
+                    checked={mergeSeparator}
+                    onChange={(e) => setMergeSeparator(e.target.checked)}
+                  />
+                  {t('mergePagesSeparator')}
+                </label>
+              </PdfModal>
+            )}
+            {replaceDlg && (
+              <RangeModal
+                title={t('replacePages')}
+                value={replaceInput}
+                placeholder={t('replaceRangeHint', { total: pageCount })}
+                invalid={replaceInvalid}
+                cancelLabel={t('cancel')}
+                confirmLabel={t('ok')}
+                onChange={(v) => {
+                  setReplaceInput(v)
+                  setReplaceInvalid(false)
+                }}
+                onCancel={() => setReplaceDlg(false)}
+                onConfirm={confirmReplace}
+              />
             )}
             {pageSizeDlg && (
-              <div className="pdf-modal-mask" onClick={() => setPageSizeDlg(false)}>
-                <div className="pdf-modal" onClick={(e) => e.stopPropagation()}>
-                  <div className="pdf-modal-title">{t('pageSize')}</div>
-                  <div className="pdf-modal-hint">{t('pageSizeHint', { total: pageCount })}</div>
-                  <div className="pdf-modal-actions merge-pages-options">
-                    {PAPER_SIZES.slice(0, 3).map((p) => (
+              <PdfModal
+                title={t('pageSize')}
+                hint={t('pageSizeHint', { total: pageCount })}
+                cancelLabel={t('cancel')}
+                onCancel={() => setPageSizeDlg(false)}
+              >
+                {[PAPER_SIZES.slice(0, 3), PAPER_SIZES.slice(3)].map((row, idx) => (
+                  <div key={idx} className="pdf-modal-actions merge-pages-options">
+                    {row.map((p) => (
                       <button
                         key={p.label}
                         className="pdf-modal-btn"
@@ -14565,44 +14246,24 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                  <div className="pdf-modal-actions merge-pages-options">
-                    {PAPER_SIZES.slice(3).map((p) => (
-                      <button
-                        key={p.label}
-                        className="pdf-modal-btn"
-                        onClick={() => applyPageSize(p.w, p.h)}
-                      >
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="pdf-modal-actions">
-                    <button className="pdf-modal-btn" onClick={() => setPageSizeDlg(false)}>
-                      {t('cancel')}
-                    </button>
-                  </div>
-                </div>
-              </div>
+                ))}
+              </PdfModal>
             )}
             {splitPagesDlg && (
-              <div className="pdf-modal-mask" onClick={() => setSplitPagesDlg(false)}>
-                <div className="pdf-modal" onClick={(e) => e.stopPropagation()}>
-                  <div className="pdf-modal-title">{t('splitPages')}</div>
-                  <div className="pdf-modal-hint">{t('splitPagesHint', { total: pageCount })}</div>
-                  <div className="pdf-modal-actions merge-pages-options">
-                    {([2, 4, 9] as const).map((n) => (
-                      <button key={n} className="pdf-modal-btn" onClick={() => runSplitPages(n)}>
-                        {t('splitNLabel', { n })}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="pdf-modal-actions">
-                    <button className="pdf-modal-btn" onClick={() => setSplitPagesDlg(false)}>
-                      {t('cancel')}
+              <PdfModal
+                title={t('splitPages')}
+                hint={t('splitPagesHint', { total: pageCount })}
+                cancelLabel={t('cancel')}
+                onCancel={() => setSplitPagesDlg(false)}
+              >
+                <div className="pdf-modal-actions merge-pages-options">
+                  {([2, 4, 9] as const).map((n) => (
+                    <button key={n} className="pdf-modal-btn" onClick={() => runSplitPages(n)}>
+                      {t('splitNLabel', { n })}
                     </button>
-                  </div>
+                  ))}
                 </div>
-              </div>
+              </PdfModal>
             )}
             {pageCropDlg && (
               <CropDialog

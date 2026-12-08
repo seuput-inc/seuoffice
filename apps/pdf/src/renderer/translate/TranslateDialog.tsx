@@ -41,7 +41,6 @@ import {
   AiModelPicker,
   aiProviderDisplayName,
   useAiSendGate,
-  type AiModelPickerBridge,
 } from '@seuoffice/ui'
 import { applyStoredAiReadings } from '../../../../../packages/pdf-structure/src/ai-read'
 import {
@@ -61,7 +60,11 @@ import type { PdfStoreApi, PdfStructureApi, PdfStructureProgress } from '../../s
 import type { TFunc } from '../i18n/locale'
 import { useModalDialog } from '../modal-dialog'
 import { parsePageRange } from '../convert/page-range'
-import { useSubscriptionConnection } from '../ai/useSubscriptionConnection'
+import {
+  useSubscriptionConnection,
+  PDF_AI_SETTINGS_BRIDGE,
+  pdfConnectPromptProps,
+} from '../ai/useSubscriptionConnection'
 import { createIpcJobStore } from '../doc-jobs/ipc-store'
 import { JobProviderSelect } from '../doc-jobs/JobProviderSelect'
 import { documentJobRoute, routeLabel, sameRoute, type DocumentJobRoute } from '../doc-jobs/route'
@@ -135,13 +138,6 @@ export interface TranslateDialogProps {
   /** open the AI page-reading window (scanned documents) */
   onOpenAiRead?: () => void
   onClose: () => void
-}
-
-const SETTINGS_BRIDGE: AiModelPickerBridge = {
-  getSettings: () => window.pdfApi.getAiSettings(),
-  setSettings: (settings) => window.pdfApi.setAiSettings(settings),
-  onSettingsChanged: (handler) => window.pdfApi.onAiSettingsChanged(handler),
-  openModelSettings: () => window.pdfApi.openAiModelSettings().catch(() => {}),
 }
 
 let jobSeq = 0
@@ -728,7 +724,7 @@ function TranslateConfirm({
   const sendGate = useAiSendGate<number>({
     settings,
     statuses: connection.statuses,
-    store: SETTINGS_BRIDGE,
+    store: PDF_AI_SETTINGS_BRIDGE,
     start: () => void runRef.current(),
     onSettingsSaved: (next) => setSettings(next),
   })
@@ -798,7 +794,7 @@ function TranslateConfirm({
         {!nothingToSend && route.state !== 'checking' && settings && (
           <li className="pdf-ai-read-ai" data-model-picker>
             <JobProviderSelect
-              bridge={SETTINGS_BRIDGE}
+              bridge={PDF_AI_SETTINGS_BRIDGE}
               settings={settings}
               statuses={connection.statuses}
               lang={lang}
@@ -808,7 +804,7 @@ function TranslateConfirm({
             />
             {route.state === 'ready' && (
               <AiModelPicker
-                bridge={SETTINGS_BRIDGE}
+                bridge={PDF_AI_SETTINGS_BRIDGE}
                 lang={lang}
                 subscriptionStatuses={connection.statuses}
                 showLabel
@@ -846,19 +842,7 @@ function TranslateConfirm({
       )}
       {!nothingToSend && connectChoice && (
         <AiConnectPrompt
-          choice={connectChoice}
-          statuses={connection.statuses}
-          lang={lang}
-          disabled={connection.busy}
-          attention={sendGate.connectAttention}
-          onOpenSettings={() => void window.pdfApi.openAiModelSettings().catch(() => {})}
-          onInstall={connection.install}
-          onUpdate={connection.update}
-          onCancelLogin={connection.cancelLogin}
-          onLogin={connection.login}
-          onRecheck={connection.recheck}
-          onAcceptMetered={connection.acceptMetered}
-          onOpenInstallHelp={connection.openInstallHelp}
+          {...pdfConnectPromptProps(connectChoice, connection, lang, sendGate.connectAttention)}
         />
       )}
       {!nothingToSend && sendGate.noticeDue && (

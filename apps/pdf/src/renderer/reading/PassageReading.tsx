@@ -37,7 +37,6 @@ import {
   aiHoldReason,
   useAiSendGate,
   type AiHeldReason,
-  type AiModelPickerBridge,
 } from '@seuoffice/ui'
 import type { PassageCard } from '../../../../../packages/pdf-structure/src/store/reading'
 import { defaultTargetLanguage } from '../../../../../packages/pdf-structure/src/translate/language'
@@ -46,7 +45,11 @@ import type { TFunc } from '../i18n/locale'
 import type { NoteInput } from '../note-threads'
 import type { AiBlockedRun } from '../ai/ai-connection'
 import { modelCallFailure } from '../ai/model-call-failure'
-import { useSubscriptionConnection } from '../ai/useSubscriptionConnection'
+import {
+  useSubscriptionConnection,
+  PDF_AI_SETTINGS_BRIDGE,
+  pdfConnectPromptProps,
+} from '../ai/useSubscriptionConnection'
 import { createModelCall } from '../doc-jobs/model-call'
 import { documentJobRoute } from '../doc-jobs/route'
 import { passageHeading, passageNoteDrawing } from './passage-cards'
@@ -54,13 +57,6 @@ import type { PassageAsk, PassageCards, PassageSource, PreparedPassage } from '.
 import type { PassageKind } from './passage-prompt'
 import { PassageCardView, type PassageCardBody, type PassageNoteState } from './PassageCard'
 import type { SaveConfirmations } from './save-confirmations'
-
-const SETTINGS_BRIDGE: AiModelPickerBridge = {
-  getSettings: () => window.pdfApi.getAiSettings(),
-  setSettings: (settings) => window.pdfApi.setAiSettings(settings),
-  onSettingsChanged: (handler) => window.pdfApi.onAiSettingsChanged(handler),
-  openModelSettings: () => window.pdfApi.openAiModelSettings().catch(() => {}),
-}
 
 /** a passage selected on one page */
 export interface PassageSelection {
@@ -252,7 +248,7 @@ export const PassageReading = forwardRef<PassageReadingHandle, PassageReadingPro
     const sendGate = useAiSendGate<Job>({
       settings,
       statuses: connection.statuses,
-      store: SETTINGS_BRIDGE,
+      store: PDF_AI_SETTINGS_BRIDGE,
       start: (job) => startRef.current(job),
       onSettingsSaved: (next) => setSettings(next),
     })
@@ -533,19 +529,12 @@ export const PassageReading = forwardRef<PassageReadingHandle, PassageReadingPro
                 kind: 'connect',
                 prompt: sendGate.connectChoice && (
                   <AiConnectPrompt
-                    choice={sendGate.connectChoice}
-                    statuses={connection.statuses}
-                    lang={lang}
-                    disabled={connection.busy}
-                    attention={sendGate.connectAttention}
-                    onOpenSettings={() => void window.pdfApi.openAiModelSettings().catch(() => {})}
-                    onInstall={connection.install}
-                    onUpdate={connection.update}
-                    onCancelLogin={connection.cancelLogin}
-                    onLogin={connection.login}
-                    onRecheck={connection.recheck}
-                    onAcceptMetered={connection.acceptMetered}
-                    onOpenInstallHelp={connection.openInstallHelp}
+                    {...pdfConnectPromptProps(
+                      sendGate.connectChoice,
+                      connection,
+                      lang,
+                      sendGate.connectAttention,
+                    )}
                   />
                 ),
               }

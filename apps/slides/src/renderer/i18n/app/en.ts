@@ -1,13 +1,6 @@
 export const en = {
-  redactMenuLabel: 'Hide the selection from AI',
   redactDialogDesc:
     'The selection stays in the document and in the file; the model sees the placeholder below instead. Name it so the model knows what it stands for.',
-  redactDialogScope:
-    "Hiding covers this app's AI. The CLI, MCP tools and headless export read the file directly, and they still see these words.",
-  redactDialogPlaceholder: 'Placeholder name, e.g. client phone',
-  redactCancel: 'Cancel',
-  redactInsert: 'Hide',
-  redactEnable: 'Right-click a selection to hide it from the model.',
 
   appPhPromptTitle: 'Click to add title',
   appPhPromptSubtitle: 'Click to add subtitle',
@@ -253,7 +246,6 @@ export const en = {
   appNotesShow: 'Show notes',
   appNotesHide: 'Hide notes',
   appAiRailExpand: 'Expand AI assistant',
-  appAiRailText: 'AI',
   appStatusBarSlide: 'Slide {current} of {total}',
   appStatusBarReady: 'Ready',
   appMediaCloseTitle: 'Close (Esc)',
@@ -269,11 +261,7 @@ export const en = {
   appStatusRecordSaved: 'Narration saved on {count} slides (PowerPoint plays it too)',
   appStatusRecordFailed: 'The recording could not be saved',
   appStatusNarrationCleared: 'Narration cleared',
-  appSettingsTitle: 'AI Settings',
-  appSettingsModel: 'Model',
   appSettingsCancel: 'Cancel',
-  appSettingsSave: 'Save',
-  appCropHint: 'Enter to confirm · Esc to cancel · Click outside to confirm',
   appStatusZoomsInserted:
     '{count} zooms inserted: click during a slide show to jump to their slides',
   appStatusSummaryZoomInserted: 'Summary Zoom slide inserted with {count} tiles',
