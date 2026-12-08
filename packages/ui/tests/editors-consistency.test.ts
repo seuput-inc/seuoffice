@@ -110,6 +110,16 @@ describe('the AI entry label', () => {
 
   it.each(Object.keys(EDITORS))('%s: the panel title and its resizer label use it', (name) => {
     const panel = source(EDITORS[name]!.panel)
+    if (panel.includes('<OfficeAiPanel')) {
+      const shell = source('packages/ui/src/OfficeAiPanel.tsx')
+      expect(shell).toContain(`const titleText = ${LABEL_CALL}`)
+      const title = shell.match(/className="ai-panel-title">[\s\S]{0,160}?<\/span>/)
+      expect(title?.[0], 'shared panel title').toContain('{titleText}')
+      const resizer = shell.match(/className="ai-panel-resizer"[\s\S]{0,260}?\/>/)
+      expect(resizer?.[0], 'shared resizer label').toContain('aria-label={titleText}')
+      expect(panel).toMatch(/<OfficeAiPanel[\s\S]{0,240}\blang=\{lang\}/)
+      return
+    }
     const title = panel.match(/className="ai-panel-title">[\s\S]{0,160}?<\/span>/)
     expect(title?.[0], 'panel title').toContain(LABEL_CALL)
     const resizer = panel.match(/className="ai-panel-resizer"[\s\S]{0,260}?\/>/)

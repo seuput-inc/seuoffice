@@ -238,7 +238,7 @@ export function RbBig({
     .filter(Boolean)
     .join(' ')
   return (
-    <button {...rest} className={cls} data-tip={tip} data-tip-kbd={kbd}>
+    <button data-tip={tip} data-tip-kbd={kbd} {...rest} className={cls}>
       <span className={iconClassName ? `rb-big-icon ${iconClassName}` : 'rb-big-icon'}>
         {icon}
         {caret && <RbCaret />}
@@ -263,7 +263,7 @@ export function RbIcon({
 }) {
   const cls = ['rb-icon', active && 'active', on && 'on', className].filter(Boolean).join(' ')
   return (
-    <button {...rest} className={cls} data-tip={tip} aria-label={rest['aria-label'] ?? tip}>
+    <button data-tip={tip} aria-label={rest['aria-label'] ?? tip} {...rest} className={cls}>
       {children}
     </button>
   )

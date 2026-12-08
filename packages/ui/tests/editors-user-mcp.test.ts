@@ -14,13 +14,13 @@ const REPO = fileURLToPath(new URL('../../..', import.meta.url))
 const source = (path: string): string => readFileSync(join(REPO, path), 'utf8')
 
 /** where a panel builds its loop, and where it renders its chat and composer */
-const PANELS: Record<string, { loop: string; view: string }> = {
+const PANELS: Record<string, { loop: string | readonly string[]; view: string }> = {
   docs: {
     loop: 'apps/docs/src/renderer/ai/AiPanel.tsx',
     view: 'apps/docs/src/renderer/ai/AiPanel.tsx',
   },
   sheets: {
-    loop: 'apps/sheets/src/renderer/App.tsx',
+    loop: ['apps/sheets/src/renderer/App.tsx', 'apps/sheets/src/renderer/ai/agent-runtime.ts'],
     view: 'apps/sheets/src/renderer/ai/AiChatPanel.tsx',
   },
   slides: {
@@ -65,7 +65,8 @@ const LOOP_CALL = /\b(?:loopRef\.current|agentLoopRef\.current|loop)\?\.(reset|r
 const COMPONENT_FUNCTION = /^ {2}(?:const \w+ = |function \w+\(|async function \w+\()/
 
 describe.each(Object.entries(PANELS))('%s AI panel', (_name, panel) => {
-  const loop = source(panel.loop)
+  const loopFiles = Array.isArray(panel.loop) ? panel.loop : [panel.loop]
+  const loop = loopFiles.map(source).join('\n')
   const view = source(panel.view)
 
   it('shows the permission card once, after the chat’s messages', () => {
@@ -87,11 +88,15 @@ describe.each(Object.entries(PANELS))('%s AI panel', (_name, panel) => {
   it('hands the usable servers to the skill chips and to use_skill', () => {
     expect(view).toContain('const mcpWindow = useMcpWindow()')
     expect(view).toContain('usableMcpServers: mcpWindow.state?.usableServers()')
-    const userSkills = loop.match(/\.\.\.panelUserSkills\(\{[\s\S]*?\n {8}\}\),/)?.[0] ?? ''
+    const userSkills = loop.match(/\.\.\.panelUserSkills\(\{[\s\S]*?\n +\}\),/)?.[0] ?? ''
     expect(userSkills).toContain('mcpServerUsable: (name) => windowMcpUsableServers().has(name)')
   })
 
   it('starts the MCP state over wherever the chat is cleared or a stored one is opened', () => {
+    const hasResetMcpHelper =
+      /resetMcpConversation:\s*\(\)\s*=>\s*\{\s*windowMcpState\(\)\?\.newConversation\(\)/.test(
+        loop,
+      )
     const lines = loop.split('\n')
     const calls = lines.flatMap((line, i) => (line.match(LOOP_CALL) ? [i] : []))
     expect(calls.length).toBeGreaterThan(0)
@@ -100,7 +105,10 @@ describe.each(Object.entries(PANELS))('%s AI panel', (_name, panel) => {
       let start = at
       while (start > 0 && !COMPONENT_FUNCTION.test(lines[start]!)) start -= 1
       const scope = lines.slice(start + 1, at + 4).join('\n')
-      const clean = scope.includes(NEW_CONVERSATION) || /\bresetConversation\(\)/.test(scope)
+      const clean =
+        scope.includes(NEW_CONVERSATION) ||
+        /\bresetConversation\(\)/.test(scope) ||
+        (hasResetMcpHelper && /\bresetMcpConversation\(\)/.test(scope))
       expect(clean, `line ${at + 1}: ${lines[at]!.trim()}`).toBe(true)
     }
   })

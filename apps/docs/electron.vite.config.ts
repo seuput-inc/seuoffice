@@ -62,6 +62,9 @@ export default defineConfig({
   renderer: {
     plugins: [react()],
     resolve: { alias: localAlias },
+    // parse-worker.ts dynamically imports @seuoffice/odt-engine, which code-splits
+    // the worker bundle and requires ES module output (matching `{ type: 'module' }`).
+    worker: { format: 'es' },
     server: {
       // Overridable so multiple seuoffice dev instances can coexist (default 5173).
       port: Number(process.env.DOCS_DEV_PORT) || 5173,

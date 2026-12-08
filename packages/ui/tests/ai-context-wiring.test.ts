@@ -31,7 +31,7 @@ const TRANSPORTS = [
 /** every AgentLoop call site: the panels, the home question panel, and the slide QC pass */
 const LOOPS = [
   'apps/docs/src/renderer/ai/AiPanel.tsx',
-  'apps/sheets/src/renderer/App.tsx',
+  'apps/sheets/src/renderer/ai/agent-runtime.ts',
   'apps/slides/src/renderer/ai/AiPanel.tsx',
   'apps/slides/src/renderer/ai/slide-qc.ts',
   'apps/pdf/src/renderer/ai/AiPanel.tsx',
