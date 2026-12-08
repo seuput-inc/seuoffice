@@ -327,6 +327,12 @@ const binDataOf = (opened: OpenedHwp): string[] =>
     path.slice(path.lastIndexOf('/') + 1).toLowerCase(),
   )
 
+/** An already-inflated section stream and its parsed record table. */
+export interface ParsedHwpSection {
+  data: Buffer
+  records: HwpRecord[]
+}
+
 /**
  * The section tails of a file as it was opened; null when it has none to keep (the common
  * case), is not an HWP 5 file, or cannot be read here. Never throws: opening a document
@@ -343,13 +349,25 @@ export function sectionTailsOf(file: Uint8Array): SectionTails | null {
 }
 
 /** Unlike the desktop's best-effort read, reject a tail that cannot be accounted for. */
-export function scanSectionTails(opened: OpenedHwp, strict = true): SectionTails | null {
+export function scanSectionTails(
+  opened: OpenedHwp,
+  strict = true,
+  readSection?: (index: number) => ParsedHwpSection | null,
+): SectionTails | null {
   const sections = sectionCount(opened)
   const tails = new Map<number, TailList[]>()
   const captions = new Map<string, Caption>()
   for (let index = 0; index < sections; index++) {
-    const data = streamOf(opened, SECTION(index))
-    const records = data ? recordsOf(data) : null
+    let data: Buffer | null
+    let records: HwpRecord[] | null
+    if (readSection) {
+      const parsed = readSection(index)
+      data = parsed?.data ?? null
+      records = parsed?.records ?? null
+    } else {
+      data = streamOf(opened, SECTION(index))
+      records = data ? recordsOf(data) : null
+    }
     if (!data || !records) throw new Error('unreadable HWP section')
     const tail = tailOf(data, records)
     if (!tail && strict) throw new Error('unrecognized HWP section tail')
@@ -397,6 +415,70 @@ function mergeLists(
   return { lists: [...lists, ...left], missing }
 }
 
+export type SectionTailPlan =
+  | { ok: true; due: { index: number; data: Buffer }[]; restored: number }
+  | { ok: false; skipped: RestoreSkip }
+
+/**
+ * Computes which sections need captions or tails restored against an already-opened HWP5
+ * container and section cache, without rewriting the container yet.
+ */
+export function planSectionTailsRestore(
+  opened: OpenedHwp,
+  kept: SectionTails,
+  readSection: (index: number) => ParsedHwpSection | null,
+  readSectionBytes: (index: number) => Buffer | null,
+): SectionTailPlan {
+  const count = sectionCount(opened)
+  const due: { index: number; data: Buffer }[] = []
+  let restored = 0
+  // the memos that still have their field, looked up in every section the first time asked
+  let anchored: Set<number> | null = null
+  const memosAnchored = (): Set<number> => {
+    if (anchored) return anchored
+    anchored = new Set<number>()
+    for (let index = 0; index < count; index++) {
+      const section = readSectionBytes(index)
+      if (section) memosAnchoredIn(section, anchored)
+    }
+    return anchored
+  }
+  for (let index = 0; index < count; index++) {
+    const lists = kept.tails.get(index)
+    if (!lists && kept.captions.size === 0) continue
+    const parsed = readSection(index)
+    if (!parsed) return { ok: false, skipped: 'unreadable' }
+    // the captions first: they go inside the body, the tail after it
+    const captioned = withCaptions(parsed.data, parsed.records, kept.captions)
+    if (!captioned) return { ok: false, skipped: 'unreadable' }
+    restored += captioned.added
+    const data = captioned.data
+    let next = captioned.added > 0 ? data : null
+    if (lists) {
+      const records = captioned.added > 0 ? recordsOf(data) : parsed.records
+      const tail = records ? tailOf(data, records) : null
+      if (!tail) return { ok: false, skipped: 'unreadable' }
+      const merged = mergeLists(lists, tail.lists, memosAnchored)
+      if (merged.missing > 0) {
+        restored += merged.missing
+        next = Buffer.concat([
+          data.subarray(0, tail.bodyEnd),
+          ...merged.lists.map((list) => list.bytes),
+        ])
+      }
+    }
+    if (next) due.push({ index, data: next })
+  }
+  if (due.length === 0) return { ok: true, due, restored: 0 }
+  if (count !== kept.sections) return { ok: false, skipped: 'sections' }
+  const ids = idsOf(opened)
+  if (!ids) return { ok: false, skipped: 'unreadable' }
+  if (!idsKept(kept.ids, ids)) return { ok: false, skipped: 'ids' }
+  const binData = new Set(binDataOf(opened))
+  if (!kept.binData.every((name) => binData.has(name))) return { ok: false, skipped: 'bin-data' }
+  return { ok: true, due, restored }
+}
+
 /**
  * The saved bytes with the kept lists put back in the sections that lack them. The saved
  * bytes come back untouched when no section lacks one, and when putting them back cannot
@@ -411,66 +493,36 @@ export function restoreSectionTails(saved: Uint8Array, kept: SectionTails): Rest
   try {
     const opened = openHwp(saved)
     if (!opened) return untouched('unreadable')
-    const due: { index: number; data: Buffer }[] = []
-    let restored = 0
-    // the memos that still have their field, looked up in every section the first time asked
-    let anchored: Set<number> | null = null
-    const memosAnchored = (): Set<number> => {
-      if (anchored) return anchored
-      anchored = new Set<number>()
-      const count = sectionCount(opened)
-      for (let index = 0; index < count; index++) {
-        const section = streamOf(opened, SECTION(index))
-        if (section) memosAnchoredIn(section, anchored)
-      }
-      return anchored
+    const rawCache = new Map<number, Buffer | null>()
+    const parsedCache = new Map<number, ParsedHwpSection | null>()
+    const readSectionBytes = (index: number): Buffer | null => {
+      if (rawCache.has(index)) return rawCache.get(index)!
+      const data = streamOf(opened, SECTION(index))
+      rawCache.set(index, data)
+      return data
     }
-    const count = sectionCount(opened)
-    for (let index = 0; index < count; index++) {
-      const lists = kept.tails.get(index)
-      if (!lists && kept.captions.size === 0) continue
-      const saved = streamOf(opened, SECTION(index))
-      const savedRecords = saved ? recordsOf(saved) : null
-      if (!saved || !savedRecords) return untouched('unreadable')
-      // the captions first: they go inside the body, the tail after it
-      const captioned = withCaptions(saved, savedRecords, kept.captions)
-      if (!captioned) return untouched('unreadable')
-      restored += captioned.added
-      const data = captioned.data
-      let next = captioned.added > 0 ? data : null
-      if (lists) {
-        const records = recordsOf(data)
-        const tail = records ? tailOf(data, records) : null
-        if (!tail) return untouched('unreadable')
-        const merged = mergeLists(lists, tail.lists, memosAnchored)
-        if (merged.missing > 0) {
-          restored += merged.missing
-          next = Buffer.concat([
-            data.subarray(0, tail.bodyEnd),
-            ...merged.lists.map((list) => list.bytes),
-          ])
-        }
-      }
-      if (next) due.push({ index, data: next })
+    const readSection = (index: number): ParsedHwpSection | null => {
+      if (parsedCache.has(index)) return parsedCache.get(index)!
+      const data = readSectionBytes(index)
+      const records = data ? recordsOf(data) : null
+      const entry = data && records ? { data, records } : null
+      parsedCache.set(index, entry)
+      return entry
     }
-    if (due.length === 0) return untouched()
-    if (sectionCount(opened) !== kept.sections) return untouched('sections')
-    const ids = idsOf(opened)
-    if (!ids) return untouched('unreadable')
-    if (!idsKept(kept.ids, ids)) return untouched('ids')
-    const binData = new Set(binDataOf(opened))
-    if (!kept.binData.every((name) => binData.has(name))) return untouched('bin-data')
+    const plan = planSectionTailsRestore(opened, kept, readSection, readSectionBytes)
+    if (!plan.ok) return untouched(plan.skipped)
+    if (plan.due.length === 0) return untouched()
 
     // read back what will be written: the same streams as the engine wrote, each with the
     // same bytes, except the changed sections, which hold exactly what was meant
     const written = rewriteStreams(
       opened,
-      new Map(due.map(({ index, data }) => [SECTION(index), data])),
+      new Map(plan.due.map(({ index, data }) => [SECTION(index), data])),
     )
     if (!written) return untouched('unreadable')
     return {
       bytes: new Uint8Array(written.buffer, written.byteOffset, written.byteLength),
-      restored,
+      restored: plan.restored,
     }
   } catch {
     return untouched('unreadable')

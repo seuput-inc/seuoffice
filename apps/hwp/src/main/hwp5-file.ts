@@ -68,18 +68,52 @@ export interface OpenedHwp {
   compressed: boolean
 }
 
+/** Zero-copy view of a CFB entry's content when it is already a Buffer or Uint8Array. */
+export function toBuffer(content: CFB.CFB$Blob | undefined | null): Buffer {
+  if (!content) return Buffer.alloc(0)
+  if (Buffer.isBuffer(content)) return content
+  if (content instanceof Uint8Array) {
+    return Buffer.from(content.buffer, content.byteOffset, content.byteLength)
+  }
+  return Buffer.from(content)
+}
+
+const entryIndexCache = new WeakMap<
+  CFB.CFB$Container,
+  { len: number; map: Map<string, CFB.CFB$Entry> }
+>()
+
+/** Normalized lowercase path lookup table for a container, built lazily once per container. */
+function entryMapOf(cfb: CFB.CFB$Container): Map<string, CFB.CFB$Entry> {
+  const cached = entryIndexCache.get(cfb)
+  if (cached && cached.len === cfb.FullPaths.length) return cached.map
+  const map = new Map<string, CFB.CFB$Entry>()
+  const root = cfb.FullPaths[0] ?? ''
+  for (let i = 0; i < cfb.FullPaths.length; i++) {
+    const entry = cfb.FileIndex[i]
+    if (!entry || entry.type === 0) continue
+    const full = cfb.FullPaths[i]!
+    const rel = `/${full.slice(root.length)}`
+    map.set(rel.toLowerCase(), entry)
+  }
+  entryIndexCache.set(cfb, { len: cfb.FullPaths.length, map })
+  return map
+}
+
+/** O(1) case-insensitive entry lookup matching `CFB.find` for normalized `/...` paths. */
+export function findEntry(cfb: CFB.CFB$Container, path: string): CFB.CFB$Entry | null {
+  const normalized = path.startsWith('/') ? path.toLowerCase() : `/${path.toLowerCase()}`
+  return entryMapOf(cfb).get(normalized) ?? null
+}
+
 /**
- * A plain HWP 5 container, or null: not one, or one whose streams are not readable here.
- * A compound file whose sector tables or directory cannot be followed to an end is refused
- * with a CompoundFileError before the container library reads it.
+ * Wrap an already-parsed compound file as a plain HWP 5 container, or null when it is not
+ * one or has encrypted/distribution/ViewText streams.
  */
-export function openHwp(file: Uint8Array): OpenedHwp | null {
-  // an HWPX is a zip, which the container library would inflate whole to find no HWP in it
-  if (!hasOle2Signature(file)) return null
-  const cfb = readCompoundFile(file)
-  const header = CFB.find(cfb, FILE_HEADER)
+export function openHwpFromContainer(cfb: CFB.CFB$Container): OpenedHwp | null {
+  const header = findEntry(cfb, FILE_HEADER)
   if (!header?.content || header.content.length < 40) return null
-  const bytes = Buffer.from(header.content as Uint8Array)
+  const bytes = toBuffer(header.content)
   if (bytes.toString('latin1', 0, SIGNATURE.length) !== SIGNATURE) return null
   const flags = bytes.readUInt32LE(36)
   if (flags & (ENCRYPTED | DISTRIBUTION)) return null
@@ -89,14 +123,25 @@ export function openHwp(file: Uint8Array): OpenedHwp | null {
 }
 
 /**
+ * A plain HWP 5 container, or null: not one, or one whose streams are not readable here.
+ * A compound file whose sector tables or directory cannot be followed to an end is refused
+ * with a CompoundFileError before the container library reads it.
+ */
+export function openHwp(file: Uint8Array): OpenedHwp | null {
+  // an HWPX is a zip, which the container library would inflate whole to find no HWP in it
+  if (!hasOle2Signature(file)) return null
+  return openHwpFromContainer(readCompoundFile(file))
+}
+
+/**
  * The bytes of a stream, inflated when the file deflates its streams; null when the file
  * has no such stream. Throws when the stream is not deflate data, and likewise when it
  * inflates past MAX_STREAM_INFLATE_BYTES: it stops there, without holding the rest.
  */
 export function streamOf(opened: OpenedHwp, path: string): Buffer | null {
-  const entry = CFB.find(opened.cfb, path)
+  const entry = findEntry(opened.cfb, path)
   if (!entry?.content) return null
-  const raw = Buffer.from(entry.content as Uint8Array)
+  const raw = toBuffer(entry.content)
   return opened.compressed
     ? inflateRawSync(raw, { maxOutputLength: MAX_STREAM_INFLATE_BYTES })
     : raw
@@ -104,7 +149,7 @@ export function streamOf(opened: OpenedHwp, path: string): Buffer | null {
 
 export function sectionCount(opened: OpenedHwp): number {
   let count = 0
-  while (count < MAX_SECTIONS && CFB.find(opened.cfb, SECTION(count))) count++
+  while (count < MAX_SECTIONS && findEntry(opened.cfb, SECTION(count))) count++
   return count
 }
 
@@ -188,24 +233,22 @@ export function sameStreams(
 ): boolean {
   const paths = pathsOf(before)
   const now = pathsOf(after)
-  if (paths.length !== now.length || !paths.every((path) => now.includes(path))) return false
+  if (paths.length !== now.length) return false
+  const nowSet = new Set(now)
+  if (!paths.every((path) => nowSet.has(path))) return false
   const root = paths[0] ?? ''
   for (const path of paths) {
     // a storage holds no bytes of its own: that it is still there was checked above
     if (path.endsWith('/')) continue
     const name = `/${path.slice(root.length)}`
-    const was = CFB.find(before.cfb, name)
-    const is = CFB.find(after.cfb, name)
+    const was = findEntry(before.cfb, name)
+    const is = findEntry(after.cfb, name)
     if (!was || !is || was.type !== is.type) return false
     const meant = changed.get(name)
     if (meant) {
       const back = streamOf(after, name)
       if (!back || !back.equals(meant)) return false
-    } else if (
-      !Buffer.from((was.content ?? []) as Uint8Array).equals(
-        Buffer.from((is.content ?? []) as Uint8Array),
-      )
-    ) {
+    } else if (!toBuffer(was.content).equals(toBuffer(is.content))) {
       return false
     }
   }
@@ -219,7 +262,7 @@ export function sameStreams(
  */
 export function rewriteStreams(opened: OpenedHwp, changed: Map<string, Buffer>): Buffer | null {
   for (const [path, data] of changed) {
-    const entry = CFB.find(opened.cfb, path)
+    const entry = findEntry(opened.cfb, path)
     if (!entry) return null
     const content = opened.compressed ? deflateRawSync(data) : data
     entry.content = content

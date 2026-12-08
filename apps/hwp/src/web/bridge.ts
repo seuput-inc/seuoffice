@@ -24,9 +24,7 @@ import type { WebDocument } from '@seuoffice/web-platform'
 import { READ_ONLY_ATTRIBUTE } from '../../studio-plugin/read-only.mjs'
 import { hwpFormatOfPath } from '../shared/ipc'
 import type { CommitSaveResult, HwpApi, HwpFormat, SaveMode } from '../shared/ipc'
-import { openHwpFromBytes } from './open-hwp'
 import type { OpenedHwp } from './open-hwp'
-import { newTabSpots, webSaveBytes } from './save-hwp'
 import { watchSaveKey } from './save-key'
 
 const noop = (): void => {}
@@ -100,7 +98,11 @@ const saveApi: Partial<HwpApi> = {
     pendingFormat = format
     return { ok: true, path: opened.doc.virtualPath, format }
   },
-  newTabs: async (data, format) => (pendingFormat ? newTabSpots(data, format) : []),
+  newTabs: async (data, format) => {
+    if (!pendingFormat) return []
+    const { newTabSpots } = await import('./save-hwp')
+    return newTabSpots(data, format)
+  },
   commitSave: async (data, tabs, options) => {
     const format = pendingFormat
     pendingFormat = null
@@ -111,6 +113,7 @@ const saveApi: Partial<HwpApi> = {
     }
     if (collabRequested) return done({ ok: false, error: 'hwp: a session save is required' })
     if (!format || !opened) return done({ ok: false, error: 'hwp: no save in progress' })
+    const { webSaveBytes } = await import('./save-hwp')
     const fixed = webSaveBytes(opened.hwp.base, format, data, tabs)
     if (!fixed.ok) return done(fixed)
     try {
@@ -162,6 +165,7 @@ const hwpApi: Partial<HwpApi> = {
       if (!historyMode()) queueMicrotask(reportOpened)
       return collabBytes
     }
+    const { openHwpFromBytes } = await import('./open-hwp')
     const hwp = openHwpFromBytes(doc, canSave)
     if (!hwp) throw new Error('seuoffice web: hwp refused')
     trackingDropped = hwp.trackingDropped

@@ -1220,6 +1220,8 @@ export interface AgentPluginSurface {
   printPages(from: number): AgentPrintPages
   /** one page as the print path draws it, for the preview; `page` is 0-based */
   previewPage(page: number): AgentPreviewPage
+  /** multiple preview pages drawn in one portable-widths layout pass */
+  previewPages(pages: number[]): AgentPreviewPages
   /** the first body paragraph that starts on `page`, for Ctrl+Enter in the preview */
   pageTarget(page: number): AgentPageTarget
   mergeCells(
@@ -1309,6 +1311,13 @@ export interface AgentPreviewPage {
   height: number
   /** the page's text margins, in CSS pixels, for the preview's margin guide */
   margins: { left: number; top: number; right: number; bottom: number }
+}
+
+/** A batch of preview pages rendered in one layout pass. */
+export interface AgentPreviewPages {
+  pageCount: number
+  pages: Array<Omit<AgentPreviewPage, 'pageCount'>>
+  invalid: number[]
 }
 
 export type AgentPageTarget =

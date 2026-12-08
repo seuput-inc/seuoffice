@@ -190,6 +190,30 @@ describe('the preview page', () => {
     plugin.previewPage(0)
     expect(calls).toEqual([false, true])
   })
+
+  it('draws a batch of preview pages in a single portable-widths pass', () => {
+    const { plugin, doc } = open(4)
+    const calls: boolean[] = []
+    Object.assign(doc, {
+      canvasMetricsActive: () => true,
+      selectCanvasMetrics: (on: boolean) => {
+        calls.push(on)
+        return true
+      },
+    })
+    const batch = plugin.previewPages([0, 2, 2, 3, 9, -1])
+    expect(batch.pageCount).toBe(4)
+    expect(batch.pages.map((p) => p.page)).toEqual([0, 2, 3])
+    expect(batch.invalid).toEqual([9, -1])
+    for (const p of batch.pages) {
+      expect(p.svg.startsWith('<svg')).toBe(true)
+      expect(sideMm(p.width)).toBe(210)
+      expect(sideMm(p.height)).toBe(297)
+    }
+    // Single toggle pair for the entire batch rather than twice per page.
+    expect(calls).toEqual([false, true])
+    expect(() => plugin.previewPages([])).toThrow()
+  })
 })
 
 describe('the preview page target', () => {

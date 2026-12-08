@@ -1,9 +1,11 @@
 /**
  * A small LRU for rendered pages. Pages on the screen are pinned: the cache may
  * hold at most `max` pages, but it never evicts one being looked at.
+ *
+ * JavaScript's `Map` preserves insertion order, so delete+set moves an entry to
+ * the most-recently-used tail in O(1) without array index scans or splices.
  */
 export class LruPages<T> {
-  private readonly order: number[] = []
   private readonly values = new Map<number, T>()
   private readonly pinned = new Set<number>()
 
@@ -22,18 +24,26 @@ export class LruPages<T> {
     return this.values.has(key)
   }
 
+  /** Read without updating recency order (avoids mutating LRU on every React render). */
+  peek(key: number): T | undefined {
+    return this.values.get(key)
+  }
+
   get(key: number): T | undefined {
     const value = this.values.get(key)
     if (value === undefined) return undefined
-    this.touch(key)
+    this.values.delete(key)
+    this.values.set(key, value)
     return value
   }
 
   set(key: number, value: T): void {
     const previous = this.values.get(key)
-    if (previous !== undefined) this.dispose(key, previous)
+    if (previous !== undefined) {
+      this.dispose(key, previous)
+      this.values.delete(key)
+    }
     this.values.set(key, value)
-    this.touch(key)
     this.trim()
   }
 
@@ -48,32 +58,20 @@ export class LruPages<T> {
     const value = this.values.get(key)
     if (value === undefined) return
     this.values.delete(key)
-    this.forget(key)
     this.dispose(key, value)
   }
 
   clear(): void {
     for (const [key, value] of this.values) this.dispose(key, value)
     this.values.clear()
-    this.order.length = 0
     this.pinned.clear()
   }
 
-  private touch(key: number): void {
-    this.forget(key)
-    this.order.push(key)
-  }
-
-  private forget(key: number): void {
-    const at = this.order.indexOf(key)
-    if (at >= 0) this.order.splice(at, 1)
-  }
-
   private trim(): void {
-    while (this.values.size > this.max) {
-      const victim = this.order.find((key) => !this.pinned.has(key))
-      if (victim === undefined) return
-      this.delete(victim)
+    if (this.values.size <= this.max) return
+    for (const key of this.values.keys()) {
+      if (this.values.size <= this.max) return
+      if (!this.pinned.has(key)) this.delete(key)
     }
   }
 }

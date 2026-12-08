@@ -70,6 +70,7 @@ const METHODS = [
   'editStyle',
   'printPages',
   'previewPage',
+  'previewPages',
   'pageTarget',
   'formatCells',
   'mergeCells',
