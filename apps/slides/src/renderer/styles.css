@@ -54,6 +54,194 @@
   font-style: italic;
   font-display: block;
 }
+/* Per-app accent (powerpoint-orange family) + slides-only tokens.
+ * Chrome tokens (surface/text/border/…, AI panel --color-*) come from
+ * @seuoffice/ui/tokens.css; nothing here may shadow those names. */
+:root {
+  --accent: #c43e1c;
+  --accent-dark: #a33517;
+  --accent-soft: #fbeae5;
+
+  /* slides-local chrome shades */
+  --slides-statusbar-bg: #f3f4f6;
+  --slides-rail-bg: #ececec;
+  --slides-statusbar-border: #e1e4e8;
+  --slides-statusbar-hover: rgb(0 0 0 / 8%);
+  /* same relative darkening as the ribbon's --active-bg selected gray on white */
+  --slides-statusbar-active: rgb(0 0 0 / 8%);
+  --slides-ctl-border: #8a8886;
+  --slides-thumb-shadow: 0 0 1px rgb(0 0 0 / 28%), 0 1px 4px rgb(0 0 0 / 30%);
+  --slides-text-disabled: #b0b0b0;
+  --slides-hover-wash: color-mix(in srgb, var(--accent) 10%, transparent);
+  --slides-hover-wash-soft: color-mix(in srgb, var(--accent) 8%, transparent);
+  --slides-stagebar-ink: #374151;
+  --slides-comment-bg: #fffdfa;
+  --slides-chip-bg: #f6f8fc;
+  --slides-att-bg: #fafafa;
+  --slides-att-border: #ececee;
+  --slides-select-border: var(--accent);
+  --slides-select-hover-bg: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  --slides-select-active-bg: var(--accent-soft);
+  --slides-cell-focus-bg: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  --slides-ok: #2e9e44;
+  --slides-error: #ef4444;
+  --slides-error-bg: #fdecec;
+  --slides-danger-bg: #fbe9e7;
+  --slides-ai-error: #c62828;
+  --slides-ai-error-border: rgb(198 40 40 / 45%);
+  --slides-ai-error-bg: rgb(198 40 40 / 8%);
+  --slides-ai-step-error: #b91c1c;
+  --slides-focus-ring: rgb(35 36 37 / 20%);
+  --slides-focus-ring-soft: rgb(35 36 37 / 18%);
+  --slides-focus-ring-strong: rgb(35 36 37 / 35%);
+  --slides-focus-ring-blue: rgb(74 141 246 / 30%);
+  --slides-shimmer-base: #666666;
+  --slides-shimmer-hi: #d9d9d9;
+  --slides-scroll-thumb: rgb(0 0 0 / 25%);
+  --slides-swatch-ring: rgb(0 0 0 / 15%);
+  --slides-swatch-ring-strong: rgb(0 0 0 / 25%);
+  /* PowerPoint animation categories: entrance / emphasis / exit / motion path */
+  --slides-anim-entr: #107c41;
+  --slides-anim-emph: #c28e00;
+  --slides-anim-exit: #c43e1c;
+  --slides-anim-path: #2b7cd3;
+  --slides-anim-media: #7a5cc4;
+  --slides-choice-check: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M2.5 6.5l2.5 2.5 4.5-5' fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+
+  /* content-side constants: thumbnails/sorter/master previews and layout
+   * placeholders are paper; grid/guide/crop/laser overlays draw on the slide
+   * itself — none of these follow the theme */
+  --slides-paper: #fff;
+  --slides-on-accent: #fff;
+  --slides-on-accent-border: rgb(255 255 255 / 60%);
+  --slides-on-accent-bg: rgb(255 255 255 / 12%);
+  --slides-on-accent-hover: rgb(255 255 255 / 25%);
+  --slides-knob-dot: #fff;
+  --slides-badge-ink: #fff;
+  --slides-badge-bg: rgb(0 0 0 / 45%);
+  --slides-grid-line: rgb(60 60 60 / 16%);
+  --slides-guide: rgb(196 62 28 / 75%);
+  --slides-theme-card-gloss: inset 0 0 0 1px rgb(255 255 255 / 8%);
+  --slides-ph-border: rgb(0 0 0 / 30%);
+  --slides-ph-bg: rgb(0 0 0 / 4%);
+  --slides-ph-ink: rgb(0 0 0 / 40%);
+  --slides-swatch-none-ink: #888;
+  --slides-laser-core: rgb(255 82 82 / 95%);
+  --slides-laser-mid: rgb(255 82 82 / 55%);
+  --slides-laser-edge: rgb(255 82 82 / 0%);
+  --slides-laser-glow: 0 0 10px 3px rgb(255 82 82 / 50%);
+  --slides-crop-mask: rgb(0 0 0 / 45%);
+  --slides-crop-ink: #fff;
+  --slides-crop-ring: rgb(0 0 0 / 50%);
+  --slides-crop-thirds: rgb(255 255 255 / 35%);
+  --slides-crop-hint-bg: rgb(0 0 0 / 70%);
+
+  /* black playback chrome (slideshow / presenter / reading view) holds in
+   * both themes; numeric suffix = white alpha % */
+  --slides-show-black: #000;
+  --slides-show-white: #fff;
+  --slides-show-ink: #fff;
+  --slides-show-ink-88: rgb(255 255 255 / 88%);
+  --slides-show-ink-85: rgb(255 255 255 / 85%);
+  --slides-show-ink-75: rgb(255 255 255 / 75%);
+  --slides-show-ink-60: rgb(255 255 255 / 60%);
+  --slides-show-ink-55: rgb(255 255 255 / 55%);
+  --slides-show-ink-45: rgb(255 255 255 / 45%);
+  --slides-show-ink-40: rgb(255 255 255 / 40%);
+  --slides-show-fill-8: rgb(255 255 255 / 8%);
+  --slides-show-fill-12: rgb(255 255 255 / 12%);
+  --slides-show-fill-14: rgb(255 255 255 / 14%);
+  --slides-show-fill-18: rgb(255 255 255 / 18%);
+  --slides-show-fill-20: rgb(255 255 255 / 20%);
+  --slides-show-fill-22: rgb(255 255 255 / 22%);
+  --slides-show-line-10: rgb(255 255 255 / 10%);
+  --slides-show-line-15: rgb(255 255 255 / 15%);
+  --slides-show-line-18: rgb(255 255 255 / 18%);
+  --slides-show-line-25: rgb(255 255 255 / 25%);
+  --slides-show-counter-bg: rgb(0 0 0 / 35%);
+  --slides-show-pill-bg: rgb(0 0 0 / 55%);
+  --slides-reading-bg: #2b2b2b;
+  --slides-reading-ink: #eee;
+  --slides-reading-ink-dim: #ddd;
+  --slides-pv-ink: #e8e8e8;
+  --slides-pv-accent: #d75342;
+  --slides-pv-exit-hover: rgb(211 47 47 / 60%);
+
+  /* dark chips and black translucent masks/shadows hold in both themes */
+  --slides-chip-remove-bg: #000;
+  --slides-chip-remove-hover: #4b4e51;
+  --slides-chip-remove-ink: #fff;
+  --slides-toast-bg: rgb(35 35 37 / 92%);
+  --slides-toast-error-bg: rgb(196 49 75 / 95%);
+  --slides-toast-ink: #fff;
+  --slides-toast-ok: #34c759;
+  --slides-mask-bg: rgb(0 0 0 / 50%);
+  --slides-copilot-grad: linear-gradient(135deg, #6a5cff 0%, #2b88f8 55%, #29c3a6 120%);
+  --slides-shadow-badge: 0 2px 6px rgb(74 92 255 / 35%);
+  --slides-shadow-badge-soft: 0 2px 6px rgb(74 92 255 / 25%);
+  --slides-shadow-menu: 0 8px 24px rgb(0 0 0 / 18%);
+  --slides-shadow-drop: 0 6px 20px rgb(0 0 0 / 14%), 0 1px 3px rgb(0 0 0 / 8%);
+  --slides-shadow-popup: 0 6px 20px rgb(0 0 0 / 15%);
+  --slides-shadow-float: 0 1px 4px rgb(0 0 0 / 18%);
+  --slides-shadow-modal: 0 3px 30px rgb(0 0 0 / 8%);
+  --slides-shadow-toolbar: 0 2px 8px rgb(0 0 0 / 6%);
+  --slides-shadow-card: 0 1px 2px rgb(0 0 0 / 4%), 0 2px 6px rgb(0 0 0 / 3%);
+  --slides-shadow-tip: 0 4px 6px rgb(0 0 0 / 10%);
+  --slides-shadow-toast: 0 4px 16px rgb(0 0 0 / 18%);
+  --slides-shadow-copilot: 4px 0 16px rgb(82 41 31 / 5%);
+  --slides-shadow-composer: 0 1px 3px rgb(0 0 0 / 8%);
+  --slides-shadow-stage: 0 2px 14px rgb(0 0 0 / 18%);
+  --slides-shadow-reading: 0 10px 36px rgb(0 0 0 / 50%);
+}
+
+[data-theme='dark'] {
+  --accent: #e8663f;
+  --accent-dark: #d4552f;
+  --accent-soft: #43261d;
+  --slides-statusbar-bg: #252525;
+  --slides-rail-bg: #252525;
+  --slides-statusbar-border: #3a3a3a;
+  --slides-statusbar-hover: rgb(255 255 255 / 10%);
+  --slides-statusbar-active: rgb(255 255 255 / 12%);
+  --slides-ctl-border: #777;
+  --slides-thumb-shadow: 0 0 1px rgb(0 0 0 / 55%), 0 1px 4px rgb(0 0 0 / 60%);
+  --slides-text-disabled: #666;
+  --slides-hover-wash: color-mix(in srgb, var(--accent) 15%, transparent);
+  --slides-hover-wash-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --slides-stagebar-ink: #d0d0d0;
+  --slides-comment-bg: #2b2a26;
+  --slides-chip-bg: #2a2f36;
+  --slides-att-bg: #2a2a2a;
+  --slides-att-border: #3a3a3a;
+  --slides-select-border: var(--accent);
+  --slides-select-hover-bg: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  --slides-select-active-bg: var(--accent-soft);
+  --slides-cell-focus-bg: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  --slides-ok: #58b380;
+  --slides-error: #e57373;
+  --slides-error-bg: rgb(229 115 115 / 12%);
+  --slides-danger-bg: #3a2020;
+  --slides-ai-error: #f28b82;
+  --slides-ai-error-border: rgb(242 139 130 / 45%);
+  --slides-ai-error-bg: rgb(242 139 130 / 12%);
+  --slides-ai-step-error: #f28b82;
+  --slides-focus-ring: rgb(228 228 228 / 25%);
+  --slides-focus-ring-soft: rgb(228 228 228 / 22%);
+  --slides-focus-ring-strong: rgb(228 228 228 / 40%);
+  --slides-focus-ring-blue: rgb(74 158 255 / 40%);
+  --slides-shimmer-base: #8a8a8a;
+  --slides-shimmer-hi: #d0d0d0;
+  --slides-scroll-thumb: rgb(255 255 255 / 28%);
+  --slides-swatch-ring: rgb(255 255 255 / 25%);
+  --slides-swatch-ring-strong: rgb(255 255 255 / 35%);
+  --slides-anim-entr: #58b380;
+  --slides-anim-emph: #d9a834;
+  --slides-anim-exit: #e8663f;
+  --slides-anim-path: #5aa0e8;
+  --slides-anim-media: #a58cf0;
+  --slides-choice-check: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><path d='M2.5 6.5l2.5 2.5 4.5-5' fill='none' stroke='%231e1e1e' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']):not([data-theme='dark']) {
     --accent: #e8663f;
