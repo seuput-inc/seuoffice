@@ -214,15 +214,20 @@ describe('sheets AI panel: project folder parts', () => {
 
 describe('sheets App wiring of the project folder', () => {
   const app = readFileSync(resolve(process.cwd(), 'src/renderer/App.tsx'), 'utf8')
+  const agentRuntime = readFileSync(
+    resolve(process.cwd(), 'src/renderer/ai/agent-runtime.ts'),
+    'utf8',
+  )
   const shell = readFileSync(resolve(process.cwd(), 'src/renderer/ExcelShell.tsx'), 'utf8')
 
   it('puts the project skill in the same skill list as the person’s skills', () => {
-    const list = app.slice(app.indexOf("composeWithDrive('sheets+files'"))
+    const list = agentRuntime.slice(agentRuntime.indexOf("composeWithDrive('sheets+files'"))
     // the list ends where the loop's events begin
     const end = list.indexOf('events: {')
     expect(list.indexOf('...panelUserSkills(')).toBeGreaterThan(0)
-    expect(list.indexOf('...panelProjectSkill({ run: project.chat.run')).toBeGreaterThan(0)
+    expect(list.indexOf('...panelProjectSkill({ run: deps.projectRun')).toBeGreaterThan(0)
     expect(list.indexOf('...panelProjectSkill(')).toBeLessThan(end)
+    expect(app).toContain('projectRun: project.chat.run')
   })
 
   it('awaits the project context right before every run and ends it after', () => {

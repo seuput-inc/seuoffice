@@ -15,9 +15,10 @@ installSandboxFallbacks()
 setAppDialogs(pageDialogs)
 // the AI panel, its buttons and the autosave toggle exist only when the embed host offers them,
 // and a page others' edits reach loads every cell font at start: the renderer reads this at start
+const [ai, autoSave] = await Promise.all([hostOffersAi(), hostEnablesAutoSave()])
 markWebHost({
-  ai: await hostOffersAi(),
-  autoSave: await hostEnablesAutoSave(),
+  ai,
+  autoSave,
   shared: collabLink() !== null || historyMode(),
 })
 // dynamic so the renderer's modules evaluate after window.desktopApi exists; static imports would hoist above it
