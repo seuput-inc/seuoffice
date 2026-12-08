@@ -14,8 +14,6 @@ import {
   applySectionSettings,
   applyTitlePg,
   applySectionStartType,
-  BLANK_BULLET_NUM_ID,
-  BLANK_ORDERED_NUM_ID,
   buildBlankDocx,
   paperSizeForLocale,
   findChartWorkbookPath,
@@ -46,7 +44,7 @@ import {
   type PictureWatermarkSpec,
   type WatermarkSpec,
 } from '@seuoffice/docx-engine'
-import { docxToOdt, isOdtOpenError, saveOdt, type ConversionReport } from '@seuoffice/odt-engine'
+import type { ConversionReport } from '@seuoffice/odt-engine'
 import type { Dispatch, SetStateAction } from 'react'
 import { projectPanelText } from '@seuoffice/ui'
 import type { AiDocContent, OpenDocxResult } from '../shared/ipc'
@@ -82,7 +80,6 @@ import { confirmFormatChange } from './components/format-change-bus'
 import { assertNoMarks, MarkedOdtError, planMarkedWrite, type MarkedWritePlan } from './marked-odt'
 import { PHASED_APPEND } from './editor/streaming-tail-guard'
 import { docTextLength, docWeight, openTierFor } from './large-document'
-import { documentToMarkdown } from './export-markdown'
 import { docStyleCss } from './doc-style-css'
 import { documentTextContext } from './text-layout/document-context'
 import { setNoteNumFmts } from './note-format'
@@ -107,8 +104,7 @@ import {
 } from './editor/ink'
 import { t, getLang } from './i18n/locale'
 import { getDocumentLocale } from './document-locale'
-import { isBlankDocument, parseHtmlFragment, replaceBlockRange } from './ai/protocol'
-import { carryDocSeen } from './ai/tools'
+import { carryDocSeen, isBlankDocument } from './ai/doc-seen'
 import { isDocDirty, resetCrossDocEditState } from './doc-dirty'
 import { pruneUnreferencedNumbering } from './numbering-actions'
 import { sameRecoveryCopy } from './recovery-copy-compare'
@@ -132,7 +128,6 @@ import { clearPrintZoom, setPrintZoom } from './print-zoom'
 import { collectPdfInternalLinks } from './pdf-internal-links'
 import type { PdfInternalLink } from '../shared/ipc'
 import { showToast } from './components/toast-bus'
-import { buildStandaloneHtml } from './html-export'
 import { aiPanelInitiallyOpen } from '@seuoffice/ui'
 
 /**
@@ -536,16 +531,20 @@ export async function loadFile(
     return 'password'
   }
   const generation = ++openGeneration
+  let format: DocFormat = 'docx'
   try {
     const bytes = await fetchDocBytes(result.dataUrl)
-    const format: DocFormat = docFormatOfPath(result.path) ?? 'docx'
+    format = docFormatOfPath(result.path) ?? 'docx'
     let parsed: ParsedDocFull
     let odt: OdtBaseline | undefined
     if (format === 'odt') {
       // the editor shows the bridge docx; saves patch the ODT kept here. A
       // 0-byte .odt opens as an empty ODT made from the blank template.
       const original =
-        bytes.byteLength === 0 ? (await docxToOdt(await blankDocxBytes())).odtBytes : bytes
+        bytes.byteLength === 0
+          ? (await (await import('@seuoffice/odt-engine')).docxToOdt(await blankDocxBytes()))
+              .odtBytes
+          : bytes
       const opened = await parseOdtOffThread(original)
       parsed = opened.parsed
       odt = { original, bridge: opened.bridge, report: opened.report }
@@ -579,8 +578,7 @@ export async function loadFile(
     // lands over IPC (the document re-styles when it does)
     const declaredFonts = collectDocFonts(parsed)
     requestFontAliases(declaredFonts)
-    await prefetchFaces(declaredFonts)
-    await loadBundledStandIns(declaredFonts)
+    await Promise.all([prefetchFaces(declaredFonts), loadBundledStandIns(declaredFonts)])
     if (generation !== openGeneration) return 'superseded'
     ctx.editor.storage.listNumbering.styles = parsed.styles
     ctx.editor.storage.listNumbering.docDefaults = parsed.docDefaults
@@ -588,9 +586,10 @@ export async function loadFile(
     applyDocLayoutSettings(ctx.editor, parsed)
     // before setContent: the ODT rules (locks, placeholder labels) apply as the content renders
     beginOdtSession(odt, parsed)
+    const sections = readSections(parsed)
     setContentPhased(
       phasedHostFor(ctx),
-      blocksToPmDoc(parsed.blocks, readSections(parsed), pmDocOptions(parsed)),
+      blocksToPmDoc(parsed.blocks, sections, pmDocOptions(parsed)),
     )
     resetEditorHistory(ctx.editor)
     if (tier !== 'readOnly') focusDocumentStart(ctx.editor)
@@ -617,7 +616,7 @@ export async function loadFile(
     ctx.setAiPanelKey((k) => k + 1)
     ctx.setDocCss(docStyleCss(parsed))
     ctx.setSection(readSectionSettings(parsed))
-    ctx.setSections(readSections(parsed))
+    ctx.setSections(sections)
     ctx.setSectionDirty(false)
     ctx.setPageColor(readPageColor(parsed))
     ctx.setPageColorDirty(false)
@@ -689,7 +688,7 @@ export async function loadFile(
     // Recovery content still only exists in the autosave copy. Keep it dirty
     // until an explicit/automatic save lands it on the original path.
     ctx.dirtyRef.current = openedFileStartsDirty(result)
-    const missing = checkMissingFonts(collectDocFonts(parsed))
+    const missing = checkMissingFonts(declaredFonts)
     // one status line per open: the Read Mode explanation outranks the rest
     if (tier === 'readOnly') {
       ctx.setStatus(t('appDocLargeReadOnly', { blocks: parsed.blocks.length }))
@@ -710,7 +709,9 @@ export async function loadFile(
     if (generation !== openGeneration) return 'superseded'
     // a password-protected ODT is not opened: the user removes the password
     // where it was set and opens the file again
-    const message = isOdtOpenError(err, 'encrypted')
+    const isEncryptedOdt =
+      format === 'odt' && (await import('@seuoffice/odt-engine')).isOdtOpenError(err, 'encrypted')
+    const message = isEncryptedOdt
       ? t('appOdtEncrypted', { name: result.name })
       : t('appOpenFailed', { error: String(err) })
     // visible failure: the status-bar line alone is easy to miss under the start screen
@@ -753,8 +754,7 @@ export async function newFile(ctx: FileActionContext): Promise<boolean | undefin
     // lands over IPC (the document re-styles when it does)
     const declaredFonts = collectDocFonts(parsed)
     requestFontAliases(declaredFonts)
-    await prefetchFaces(declaredFonts)
-    await loadBundledStandIns(declaredFonts)
+    await Promise.all([prefetchFaces(declaredFonts), loadBundledStandIns(declaredFonts)])
     if (generation !== openGeneration) return
     ctx.editor.storage.listNumbering.styles = parsed.styles
     ctx.editor.storage.listNumbering.docDefaults = parsed.docDefaults
@@ -763,8 +763,9 @@ export async function newFile(ctx: FileActionContext): Promise<boolean | undefin
     // a tail still streaming for the previous document must never land in this one
     cancelPhasedContent()
     beginOdtSession(null, parsed)
+    const sections = readSections(parsed)
     ctx.editor.commands.setContent(
-      blocksToPmDoc(parsed.blocks, readSections(parsed), pmDocOptions(parsed)) as never,
+      blocksToPmDoc(parsed.blocks, sections, pmDocOptions(parsed)) as never,
     )
     resetEditorHistory(ctx.editor)
     focusDocumentStart(ctx.editor)
@@ -786,7 +787,7 @@ export async function newFile(ctx: FileActionContext): Promise<boolean | undefin
     ctx.setAiPanelKey((k) => k + 1)
     ctx.setDocCss(docStyleCss(parsed))
     ctx.setSection(readSectionSettings(parsed))
-    ctx.setSections(readSections(parsed))
+    ctx.setSections(sections)
     ctx.setSectionDirty(false)
     ctx.setPageColor(readPageColor(parsed))
     ctx.setPageColorDirty(false)
@@ -1296,41 +1297,7 @@ export interface ExplicitSaveTarget {
   onError?: (message: string) => void
 }
 
-/** the parsed fragment flags every node aiChanged (yellow highlight); a boot-time fill is not a reviewable AI edit */
-function stripAiChanged(node: PmNode): PmNode {
-  const next: PmNode = { ...node }
-  if (next.attrs && 'aiChanged' in next.attrs) next.attrs = { ...next.attrs, aiChanged: false }
-  if (next.content) next.content = next.content.map(stripAiChanged)
-  return next
-}
-
-/**
- * Parse queued create_document content into blocks. The docs chat validates
- * the fragment before queueing, but the pdf chat cannot (the parser lives
- * here), so unparseable HTML falls back to plain-text paragraphs instead of
- * silently dropping the content.
- */
-export function aiDocContentNodes(html: string): PmNode[] {
-  const numIds = { bullet: BLANK_BULLET_NUM_ID, ordered: BLANK_ORDERED_NUM_ID }
-  try {
-    const nodes = parseHtmlFragment(html, numIds)
-    if (nodes.length > 0) return nodes.map(stripAiChanged)
-  } catch {
-    /* fall through to the plain-text salvage */
-  }
-  try {
-    // textContent glues adjacent blocks in minified markup — reinsert the
-    // block structure as blank lines (and cell gaps as spaces) before parsing
-    const spaced = html
-      .replace(/<\/(?:td|th)>/gi, ' $&')
-      .replace(/<\/(?:p|h[1-6]|li|div|pre|blockquote|tr)>/gi, '$&\n\n')
-    const text = new DOMParser().parseFromString(spaced, 'text/html').body.textContent ?? ''
-    if (!text.trim()) return []
-    return parseHtmlFragment(text, numIds).map(stripAiChanged)
-  } catch {
-    return []
-  }
-}
+export { aiDocContentNodes } from './ai-doc-content'
 
 /**
  * Boot-time half of the AI create_document tool: fill the fresh blank
@@ -1345,6 +1312,10 @@ export async function applyAiDocContent(
 ): Promise<void> {
   const { editor, doc } = ctx
   if (!editor || !doc) return
+  const [{ aiDocContentNodes }, { replaceBlockRange }] = await Promise.all([
+    import('./ai-doc-content'),
+    import('./ai/protocol'),
+  ])
   const nodes = aiDocContentNodes(content.html)
   if (nodes.length > 0) {
     replaceBlockRange(editor, 0, editor.state.doc.childCount - 1, nodes)
@@ -1375,6 +1346,7 @@ export async function odtBytesFor(
 ): Promise<Uint8Array> {
   // an ODT cannot hold the mark that hides content from AI: callers that can
   // ask plan the write first (planMarkedWrite) and hand over the cleared docx
+  const { saveOdt } = await import('@seuoffice/odt-engine')
   const { odtBytes, report } = await saveOdt({
     originalOdt: baseline.original,
     bridge: baseline.bridge,
@@ -1445,6 +1417,7 @@ async function saveWithFormatChange(
       whole = await fetchDocBytes(full.dataUrl)
     }
     const renderedObjects = await captureRenderedObjects(editor, await parseDocx(whole))
+    const { docxToOdt } = await import('@seuoffice/odt-engine')
     const converted = await docxToOdt(whole, { renderedObjects })
     refuseDroppedMarks(converted.report)
     data = converted.odtBytes
@@ -1720,7 +1693,8 @@ async function saveOnce(
     editor.storage.listNumbering.docDefaults = reparsed.docDefaults
     editor.storage.listNumbering.defs = reparsed.numbering
     applyDocLayoutSettings(editor, reparsed)
-    const rebasedPm = blocksToPmDoc(reparsed.blocks, readSections(reparsed), pmDocOptions(reparsed))
+    const reparsedSections = readSections(reparsed)
+    const rebasedPm = blocksToPmDoc(reparsed.blocks, reparsedSections, pmDocOptions(reparsed))
     let unchanged = false
     try {
       unchanged = editor.state.doc.eq(editor.schema.nodeFromJSON(rebasedPm))
@@ -1765,7 +1739,7 @@ async function saveOnce(
         : prev,
     )
     ctx.setSection(readSectionSettings(reparsed))
-    ctx.setSections(readSections(reparsed))
+    ctx.setSections(reparsedSections)
     ctx.setSectionDirty(false)
     ctx.setPageColor(readPageColor(reparsed))
     ctx.setPageColorDirty(false)
@@ -2350,6 +2324,7 @@ export async function exportHtml(
   const textWidthPx = Number.parseFloat(
     getComputedStyle(root).getPropertyValue('--section-content-w'),
   )
+  const { buildStandaloneHtml } = await import('./html-export')
   const html = buildStandaloneHtml(root, {
     title: doc.fileName.replace(/\.(?:docx|odt)$/i, ''),
     // the exported page's language picks its fonts in a browser: the document's, not the UI's
@@ -2433,6 +2408,7 @@ export async function exportMarkdown(
   const by = how.by ?? (outPath === undefined ? 'person' : 'silent')
   if (!(await markedExportAllowed(ctx, 'md', by, how))) return false
   ctx.setStatus(t('appExportingMarkdown'))
+  const { documentToMarkdown } = await import('./export-markdown')
   const { markdown, images } = documentToMarkdown(editor)
   const result = await window.desktop.exportMarkdown(
     doc.fileName,
