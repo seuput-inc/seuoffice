@@ -1,8 +1,6 @@
 import {
   workbookFileSchema,
-  workbookFormulaCellsResultSchema,
   workbookMediaResultSchema,
-  workbookRangeResultSchema,
   workbookRedactionsResultSchema,
   type WorkbookFormulaCellsRequest,
   type WorkbookFormulaCellsResult,
@@ -29,6 +27,48 @@ interface SidecarResponse {
 }
 
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never
+
+/**
+ * Fast envelope guard for `read_range` results from the bundled xlsx-wasm engine.
+ * Avoids per-cell Zod cloning/validation across up to 100k cells on the main thread
+ * while still verifying the response shape and normalizing optional defaults.
+ */
+export function normalizeRangeResult(raw: unknown): WorkbookRangeResult {
+  if (typeof raw !== 'object' || raw === null) {
+    throw new Error('xlsx engine: invalid read_range response')
+  }
+  const value = raw as Record<string, unknown>
+  if (
+    !Array.isArray(value.cells) ||
+    !Array.isArray(value.rows) ||
+    !Array.isArray(value.merges) ||
+    !Array.isArray(value.hyperlinks) ||
+    typeof value.indexingComplete !== 'boolean'
+  ) {
+    throw new Error('xlsx engine: malformed read_range payload')
+  }
+  if (value.pageSetup === undefined) {
+    value.pageSetup = null
+  }
+  return value as unknown as WorkbookRangeResult
+}
+
+/** Fast envelope guard for `read_formula_cells` results from the bundled xlsx-wasm engine. */
+export function normalizeFormulaCellsResult(raw: unknown): WorkbookFormulaCellsResult {
+  if (typeof raw !== 'object' || raw === null) {
+    throw new Error('xlsx engine: invalid read_formula_cells response')
+  }
+  const value = raw as Record<string, unknown>
+  if (
+    !Array.isArray(value.cells) ||
+    !Array.isArray(value.sharedGroups) ||
+    typeof value.indexingComplete !== 'boolean' ||
+    typeof value.truncated !== 'boolean'
+  ) {
+    throw new Error('xlsx engine: malformed read_formula_cells payload')
+  }
+  return value as unknown as WorkbookFormulaCellsResult
+}
 
 /** The sidecar client of the desktop build, backed by the xlsx engine running in a Web Worker. */
 export class WasmSidecarClient {
@@ -97,7 +137,7 @@ export class WasmSidecarClient {
       sheetId: request.sheetId,
       range: request.range,
     })
-    return workbookRangeResultSchema.parse(result)
+    return normalizeRangeResult(result)
   }
 
   /** One sheet's formula cells; `indexingComplete` stays false until the sheet is indexed */
@@ -108,7 +148,7 @@ export class WasmSidecarClient {
       sessionId: request.sessionId,
       sheetId: request.sheetId,
     })
-    return workbookFormulaCellsResultSchema.parse(result)
+    return normalizeFormulaCellsResult(result)
   }
 
   /**

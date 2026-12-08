@@ -48,20 +48,8 @@ const scratch = new Map<string, File>()
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
-async function compileEngine(): Promise<WebAssembly.Module> {
-  try {
-    return await WebAssembly.compileStreaming(fetch(wasmUrl))
-  } catch {
-    // a static host that serves .wasm without the application/wasm type rejects streaming compilation
-    const response = await fetch(wasmUrl)
-    return WebAssembly.compile(await response.arrayBuffer())
-  }
-}
-
-const compiled = compileEngine()
-
-async function startEngine(): Promise<EngineExports> {
-  const wasi = new WASI(
+function createWasi(): WASI {
+  return new WASI(
     [],
     ['TMPDIR=/tmp'],
     [
@@ -74,14 +62,47 @@ async function startEngine(): Promise<EngineExports> {
     ],
     { debug: false },
   )
-  const instance = await WebAssembly.instantiate(await compiled, {
+}
+
+let compiledModule: WebAssembly.Module | null = null
+
+async function instantiatePrimary(): Promise<{
+  exports: EngineExports
+  module: WebAssembly.Module
+}> {
+  const wasi = createWasi()
+  const imports = { wasi_snapshot_preview1: wasi.wasiImport }
+  let instantiated: WebAssembly.WebAssemblyInstantiatedSource
+  try {
+    if (typeof WebAssembly.instantiateStreaming !== 'function') {
+      throw new Error('instantiateStreaming unavailable')
+    }
+    instantiated = await WebAssembly.instantiateStreaming(fetch(wasmUrl), imports)
+  } catch {
+    // a static host that serves .wasm without the application/wasm type rejects streaming compilation
+    const response = await fetch(wasmUrl)
+    instantiated = await WebAssembly.instantiate(await response.arrayBuffer(), imports)
+  }
+  wasi.initialize(instantiated.instance as Parameters<WASI['initialize']>[0])
+  compiledModule = instantiated.module
+  return {
+    exports: instantiated.instance.exports as unknown as EngineExports,
+    module: instantiated.module,
+  }
+}
+
+const primary = instantiatePrimary()
+const engine: Promise<EngineExports> = primary.then((started) => started.exports)
+
+async function startRecalcEngine(): Promise<EngineExports> {
+  const module = compiledModule ?? (await primary).module
+  const wasi = createWasi()
+  const instance = await WebAssembly.instantiate(module, {
     wasi_snapshot_preview1: wasi.wasiImport,
   })
   wasi.initialize(instance as Parameters<WASI['initialize']>[0])
   return instance.exports as unknown as EngineExports
 }
-
-const engine = startEngine()
 
 /**
  * The formula engine evaluates in an instance of its own, reading the same /work files. Its
@@ -113,7 +134,7 @@ async function call(request: unknown): Promise<unknown> {
   if (typeof name !== 'string' || !RECALC_COMMANDS.has(name)) return callOn(engine, request)
   // nothing to forget in an instance that never started
   if (name === 'forget_recalc' && recalcEngine === null) return { ok: true, result: {} }
-  const instance = (recalcEngine ??= startEngine())
+  const instance = (recalcEngine ??= startRecalcEngine())
   let reply: unknown
   try {
     reply = await callOn(instance, request)

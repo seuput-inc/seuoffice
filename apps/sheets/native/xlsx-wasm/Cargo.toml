@@ -17,8 +17,21 @@ xlsx-sidecar = { path = "../xlsx-engine" }
 [workspace]
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Keep hot decompression/XML/JSON crates fast while size-optimizing the rest (e.g. ironcalc)
+[profile.release.package.zlib-rs]
+opt-level = 2
+
+[profile.release.package.flate2]
+opt-level = 2
+
+[profile.release.package.quick-xml]
+opt-level = 2
+
+[profile.release.package.serde_json]
+opt-level = 2
