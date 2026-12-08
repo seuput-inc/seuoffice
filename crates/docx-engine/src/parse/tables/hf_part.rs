@@ -36,7 +36,7 @@ pub struct HfContent {
 }
 
 /// What `readHeaderFooterPart` returns.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HfPart {
     pub text: String,
     pub has_page_number: bool,
@@ -176,21 +176,49 @@ fn bound_images(
     Ok(images)
 }
 
-/// `readHeaderFooterPart`: the content of the header/footer part a `sectPr`
-/// references (`hf_type` is `default`, `first` or `even`); `None` where there
-/// is no such reference or part.
+/// Parse a single header/footer part at `path` into an [`HfPart`].
 #[allow(clippy::too_many_arguments)]
-pub fn read_header_footer_part(
+fn parse_hf_part_at(
     zip: &Package,
+    path: &str,
+    kind: HfKind,
+    resolver: &Rc<ResolveCtx>,
+    compatibility_mode: f64,
+    media: &MediaEnv<'_>,
+) -> Result<Option<HfPart>, Thrown> {
+    let Some(text) = canonical_part_text(zip, path)? else {
+        return Ok(None);
+    };
+    let xml = strip_hf_deletions(&text).map_err(|limit| limit.to_string())?;
+    let table_media = hf_table_media(zip, path, &xml, media)?;
+    let content = hf_content_from_xml(
+        &xml,
+        kind,
+        zip,
+        resolver,
+        table_media.as_ref(),
+        compatibility_mode,
+        media,
+    )?;
+    let images = bound_images(zip, path, &xml, &content, media)?;
+    Ok(Some(HfPart {
+        text: content.text,
+        has_page_number: content.has_page_number,
+        watermark: content.watermark,
+        watermark_picture: content.watermark_picture,
+        paras: content.paras,
+        images: (!images.is_empty()).then_some(images),
+    }))
+}
+
+/// Resolve the zip path referenced by `document_xml` for `(kind, hf_type)`.
+fn resolve_hf_part_path(
     document_xml: &str,
     rels: &JsMap<RelInfo>,
     kind: HfKind,
     hf_type: &str,
-    resolver: &Rc<ResolveCtx>,
-    compatibility_mode: f64,
     source_path: &str,
-    media: &MediaEnv<'_>,
-) -> Result<Option<HfPart>, Thrown> {
+) -> Option<String> {
     let refs = hf_reference_tags(document_xml, kind);
     let typed = refs
         .iter()
@@ -212,43 +240,60 @@ pub fn read_header_footer_part(
             })
     } else {
         typed
-    };
-    let Some(reference) = reference else {
-        return Ok(None);
-    };
+    }?;
     let target = hf_reference_r_id(reference)
         .and_then(|r_id| rels.get(r_id))
         .map(|rel| rel.target.as_str())
-        .filter(|target| !target.is_empty());
-    let Some(target) = target else {
+        .filter(|target| !target.is_empty())?;
+    resolve_relationship_target_path(source_path, target)
+}
+
+/// `readHeaderFooterPart`: the content of the header/footer part a `sectPr`
+/// references (`hf_type` is `default`, `first` or `even`); `None` where there
+/// is no such reference or part.
+#[allow(clippy::too_many_arguments)]
+pub fn read_header_footer_part(
+    zip: &Package,
+    document_xml: &str,
+    rels: &JsMap<RelInfo>,
+    kind: HfKind,
+    hf_type: &str,
+    resolver: &Rc<ResolveCtx>,
+    compatibility_mode: f64,
+    source_path: &str,
+    media: &MediaEnv<'_>,
+) -> Result<Option<HfPart>, Thrown> {
+    let Some(path) = resolve_hf_part_path(document_xml, rels, kind, hf_type, source_path) else {
         return Ok(None);
     };
-    let Some(path) = resolve_relationship_target_path(source_path, target) else {
+    parse_hf_part_at(zip, &path, kind, resolver, compatibility_mode, media)
+}
+
+/// Cached variant of [`read_header_footer_part`] shared with [`parse_all_hf_parts_cached`]
+/// so each header/footer XML part is parsed at most once per `parseDocx`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_header_footer_part_cached(
+    zip: &Package,
+    document_xml: &str,
+    rels: &JsMap<RelInfo>,
+    kind: HfKind,
+    hf_type: &str,
+    resolver: &Rc<ResolveCtx>,
+    compatibility_mode: f64,
+    source_path: &str,
+    media: &MediaEnv<'_>,
+    cache: &mut std::collections::HashMap<(String, HfKind), Option<HfPart>>,
+) -> Result<Option<HfPart>, Thrown> {
+    let Some(path) = resolve_hf_part_path(document_xml, rels, kind, hf_type, source_path) else {
         return Ok(None);
     };
-    let Some(text) = canonical_part_text(zip, &path)? else {
-        return Ok(None);
-    };
-    let xml = strip_hf_deletions(&text).map_err(|limit| limit.to_string())?;
-    let table_media = hf_table_media(zip, &path, &xml, media)?;
-    let content = hf_content_from_xml(
-        &xml,
-        kind,
-        zip,
-        resolver,
-        table_media.as_ref(),
-        compatibility_mode,
-        media,
-    )?;
-    let images = bound_images(zip, &path, &xml, &content, media)?;
-    Ok(Some(HfPart {
-        text: content.text,
-        has_page_number: content.has_page_number,
-        watermark: content.watermark,
-        watermark_picture: content.watermark_picture,
-        paras: content.paras,
-        images: (!images.is_empty()).then_some(images),
-    }))
+    let key = (path.clone(), kind);
+    if let Some(hit) = cache.get(&key) {
+        return Ok(hit.clone());
+    }
+    let parsed = parse_hf_part_at(zip, &path, kind, resolver, compatibility_mode, media)?;
+    cache.insert(key, parsed.clone());
+    Ok(parsed)
 }
 
 /// `parseAllHfParts`: all header/footer parts by rId (multi-section documents
@@ -260,6 +305,28 @@ pub fn parse_all_hf_parts(
     compatibility_mode: f64,
     source_path: &str,
     media: &MediaEnv<'_>,
+) -> Result<JsObject<HfPartInfo>, Thrown> {
+    let mut cache = std::collections::HashMap::new();
+    parse_all_hf_parts_cached(
+        zip,
+        rels,
+        resolver,
+        compatibility_mode,
+        source_path,
+        media,
+        &mut cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_all_hf_parts_cached(
+    zip: &Package,
+    rels: &JsMap<RelInfo>,
+    resolver: &Rc<ResolveCtx>,
+    compatibility_mode: f64,
+    source_path: &str,
+    media: &MediaEnv<'_>,
+    cache: &mut std::collections::HashMap<(String, HfKind), Option<HfPart>>,
 ) -> Result<JsObject<HfPartInfo>, Thrown> {
     let mut out: JsObject<HfPartInfo> = JsObject::new();
     for (r_id, rel) in rels.iter() {
@@ -273,28 +340,24 @@ pub fn parse_all_hf_parts(
         let Some(path) = resolve_relationship_target_path(source_path, &rel.target) else {
             continue;
         };
-        let Some(text) = canonical_part_text(zip, &path)? else {
+        let key = (path.clone(), kind);
+        let parsed = if let Some(hit) = cache.get(&key) {
+            hit.clone()
+        } else {
+            let value = parse_hf_part_at(zip, &path, kind, resolver, compatibility_mode, media)?;
+            cache.insert(key, value.clone());
+            value
+        };
+        let Some(content) = parsed else {
             continue;
         };
-        let xml = strip_hf_deletions(&text).map_err(|limit| limit.to_string())?;
-        let table_media = hf_table_media(zip, &path, &xml, media)?;
-        let content = hf_content_from_xml(
-            &xml,
-            kind,
-            zip,
-            resolver,
-            table_media.as_ref(),
-            compatibility_mode,
-            media,
-        )?;
-        let images = bound_images(zip, &path, &xml, &content, media)?;
         out.set(
             r_id,
             HfPartInfo {
                 text: content.text,
                 has_page_number: content.has_page_number,
                 paras: content.paras,
-                images: (!images.is_empty()).then_some(images),
+                images: content.images,
             },
         );
     }

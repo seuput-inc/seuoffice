@@ -1,19 +1,26 @@
 //! `buildRun` of parse.ts: one w:r as a model run.
 
+use std::sync::Arc;
+
 use jscompat::{
-    JsMap, JsObject, Radix, js_regex, math_round, parse_float, parse_int, to_number, truthy,
+    JsMap, JsNum, JsObject, Radix, js_regex, math_round, parse_float, parse_int, to_number, truthy,
 };
 use ooxml_xml::{XNode, serialize};
 use serde_json::{Map, Value};
 
 use super::build_run_old::old_run_properties;
-use super::convert::{PictureUrls, json, model_of, num, put_picture_urls, run_eff_to_model};
+use super::convert::{
+    PictureUrls, bridge, json, model_of, num, put_picture_urls, run_bdr_to_model, run_eff_to_model,
+};
 use super::emu_to_px;
 use super::runs::{RunResolve, effective_run_of};
 use super::{break_char_of, wt_text};
 use crate::drawing_geometry::fill::{w14_glow_of, w14_text_fill_hex};
 use crate::drawing_geometry::w14_text_outline_of;
-use crate::model::{Run, RunLink, SharedStr};
+use crate::model::{
+    Run, RunCaps, RunEm, RunImage, RunLink, RunRPrChange, RunSym, RunThemeRFonts, RunVertAlign,
+    SharedStr, TextEffect,
+};
 use crate::package::Thrown;
 use crate::parse::drawings::image::run_picture_anchor_of;
 use crate::parse::drawings::picture::{group_picture_layers, pic_border_of, pic_transform_of};
@@ -45,7 +52,12 @@ const DIRECT_RUN_KEYS: [&str; 14] = [
     "csFont",
 ];
 
-const TEXT_EFFECTS: [&str; 4] = ["outline", "emboss", "imprint", "shadow"];
+const TEXT_EFFECTS: [(&str, TextEffect); 4] = [
+    ("w:outline", TextEffect::Outline),
+    ("w:emboss", TextEffect::Emboss),
+    ("w:imprint", TextEffect::Imprint),
+    ("w:shadow", TextEffect::Shadow),
+];
 
 /// `findChild(node, name)` over the children of a run.
 pub fn find_in<'a>(children: &[&'a XNode], name: &str) -> Option<&'a XNode> {
@@ -295,45 +307,53 @@ pub fn build_run(
     }
 
     let r_pr = find_in(children, "w:rPr");
-    let mut run = Map::new();
-    run.insert("text".to_owned(), Value::from(text.as_str()));
+    let mut run = Run::default();
+    run.text.set(text);
     // only a run that is nothing but one w:sym stays a symbol run
-    if let SymState::One { font, char, glyph } = &sym
-        && text == *glyph
+    if let SymState::One { font, char, glyph } = sym
+        && run.text.as_deref() == Some(glyph.as_str())
     {
-        let mut s = Map::new();
-        s.insert("font".to_owned(), Value::from(font.as_str()));
-        s.insert("char".to_owned(), Value::from(char.as_str()));
-        run.insert("sym".to_owned(), Value::Object(s));
+        run.sym.set(RunSym { font, char });
     }
     if let Some(image) = image {
-        run.insert("image".to_owned(), Value::Object(image));
+        let img_model: RunImage = model_of(Value::Object(image))?;
+        run.image.set(img_model);
+        if let Some(image_url) = image_url {
+            put_picture_urls(
+                &mut run,
+                PictureUrls {
+                    image: image_url,
+                    layers: layer_urls,
+                },
+            );
+        }
     }
     if let Some(link) = link {
-        run.insert("link".to_owned(), json(link));
+        run.link.set(link.clone());
     }
     let raw_r_pr = r_pr.map(serialize);
-    if let Some(raw) = &raw_r_pr {
-        run.insert("rawRPr".to_owned(), Value::from(raw.as_str()));
+    if let Some(raw) = raw_r_pr {
+        run.raw_r_pr.set(raw);
     }
     // the chain-resolved view: rtl selection, inherited hidden text and borders
-    let key = raw_r_pr.as_deref().unwrap_or("");
+    let key = run.raw_r_pr.as_deref().unwrap_or("");
     let eff = effective_run_of(res, r_pr, key).clone();
-    run.insert("effective".to_owned(), json(&run_eff_to_model(&eff)?));
+    run.effective.set(run_eff_to_model(&eff)?);
     if eff.cs {
-        run.insert("cs".to_owned(), Value::Bool(true));
+        run.cs.set(true);
     }
     if eff.vanish {
-        run.insert("vanish".to_owned(), Value::Bool(true));
+        run.vanish.set(true);
     }
     if let Some(bdr) = &eff.bdr {
-        run.insert("bdr".to_owned(), json(bdr));
+        run.bdr.set(run_bdr_to_model(bdr));
     }
+    let mut direct_h_ansi: Option<String> = None;
     if let Some(r_pr) = r_pr {
         let styles = &res.rctx.styles;
         let r_style = child_attr(r_pr, "w:rStyle", "w:val");
         if let Some(r_style) = truthy(r_style) {
-            run.insert("styleId".to_owned(), Value::from(r_style));
+            run.style_id.set(r_style.to_owned());
         }
         // w:specVanish (style separator) keeps the run visible
         let vanish_own = if on_off_of(r_pr, "w:specVanish") == Some(true) {
@@ -342,7 +362,7 @@ pub fn build_run(
             on_off_of(r_pr, "w:vanish")
         };
         if let Some(vanish_own) = vanish_own {
-            run.insert("vanishOwn".to_owned(), Value::Bool(vanish_own));
+            run.vanish_own.set(vanish_own);
         }
         let style_of = |id: Option<&str>| {
             truthy(id)
@@ -352,12 +372,62 @@ pub fn build_run(
         let ea_lang = child_attr(r_pr, "w:lang", "w:eastAsia")
             .map(str::to_owned)
             .or_else(|| style_of(r_style).and_then(|d| (*d.east_asia_lang).clone()));
-        if let Some(ea_lang) = truthy(ea_lang.as_deref()) {
-            run.insert("eastAsiaLang".to_owned(), Value::from(ea_lang));
+        if let Some(ea_lang) = ea_lang.filter(|s| !s.is_empty()) {
+            run.east_asia_lang.set(ea_lang);
         }
         let inherited_rtl = style_of(r_style).and_then(|d| *d.rtl).or(res.para_rtl);
-        for (key, value) in super::convert::into_map(json(&direct_run_format(&eff))) {
-            run.insert(key, value);
+        // Set direct run format fields in exact DirectRunFormat declaration order
+        let df = direct_run_format(&eff);
+        if let Some(v) = df.bold {
+            run.bold.set(v);
+        }
+        if let Some(v) = df.italic {
+            run.italic.set(v);
+        }
+        if let Some(v) = df.underline {
+            run.underline.set(v);
+        }
+        if let Some(v) = df.strike {
+            run.strike.set(v);
+        }
+        if let Some(v) = df.size_half_points {
+            run.size_half_points.set(v);
+        }
+        if let Some(v) = df.font {
+            run.font.set(v);
+        }
+        if let Some(v) = df.east_asia_font {
+            run.east_asia_font.set(v);
+        }
+        if let Some(v) = df.ea_slot_empty {
+            run.ea_slot_empty.set(v);
+        }
+        if let Some(v) = df.font_ascii {
+            run.font_ascii.set(v);
+        }
+        if let Some(v) = df.cs_font {
+            run.cs_font.set(v);
+        }
+        if let Some(v) = df.char_spacing_twips {
+            run.char_spacing_twips.set(v);
+        }
+        if let Some(v) = df.kern_half_points {
+            run.kern_half_points.set(v);
+        }
+        if let Some(v) = df.caps {
+            run.caps.set(match v {
+                "all" => RunCaps::All,
+                "small" => RunCaps::Small,
+                "none" => RunCaps::None,
+                other => RunCaps::Unlisted(Arc::new(other.to_owned())),
+            });
+        }
+        if let Some(v) = df.vert_align {
+            run.vert_align.set(match v {
+                "superscript" => RunVertAlign::Superscript,
+                "subscript" => RunVertAlign::Subscript,
+                other => RunVertAlign::Unlisted(Arc::new(other.to_owned())),
+            });
         }
         if let Some(collector) = &res.diff {
             let legacy = json(&super::runs::legacy_direct_run_format(
@@ -365,12 +435,13 @@ pub fn build_run(
                 eff.cs,
                 theme_fonts,
             ));
-            let resolved = Value::Object(run.clone());
+            let resolved = json(&run);
             let keys: Vec<String> = DIRECT_RUN_KEYS
                 .iter()
                 .map(|key| (*key).to_owned())
                 .collect();
-            let units: Vec<u16> = text.encode_utf16().take(40).collect();
+            let text_str = run.text.as_deref().unwrap_or("");
+            let units: Vec<u16> = text_str.encode_utf16().take(40).collect();
             let shown = String::from_utf16_lossy(&units);
             for diff in crate::resolve::shadow_compare(Some(&legacy), Some(&resolved), Some(&keys))
             {
@@ -387,21 +458,21 @@ pub fn build_run(
             .filter(|c| !c.is_empty())
             .or_else(|| w14_text_fill_hex(r_pr, theme).filter(|c| !c.is_empty()))
             .or_else(|| auto_color_of(Some(r_pr)).map(str::to_owned));
-        if let Some(color) = &color {
-            run.insert("color".to_owned(), Value::from(color.as_str()));
-        }
-        if color.is_some()
+        let has_theme_color = color.is_some()
             && theme.is_some()
-            && truthy(child_attr(r_pr, "w:color", "w:themeColor")).is_some()
-        {
-            run.insert(
-                "themeColor".to_owned(),
-                Value::from(color.clone().unwrap_or_default()),
-            );
+            && truthy(child_attr(r_pr, "w:color", "w:themeColor")).is_some();
+        if let Some(color) = color {
+            if has_theme_color {
+                run.color.set(color.clone());
+                run.theme_color.set(color);
+            } else {
+                run.color.set(color);
+            }
         }
         let empty = XNode::empty();
         let rf_node = r_pr.find_child("w:rFonts").unwrap_or(&empty);
         let rf = themed_r_fonts(rf_node, theme_fonts);
+        direct_h_ansi = rf.h_ansi;
         // record which resolved values came from theme refs (per winning slot)
         let font_themed = if rf.east_asia.is_some() {
             rf.themed.east_asia
@@ -409,77 +480,80 @@ pub fn build_run(
             rf.themed.ascii
         };
         let font_ascii_themed = rf.themed.ascii;
-        let run_font = run
-            .get("font")
-            .and_then(Value::as_str)
-            .filter(|f| !f.is_empty())
-            .map(str::to_owned);
-        let run_font_ascii = run
-            .get("fontAscii")
-            .and_then(Value::as_str)
-            .filter(|f| !f.is_empty())
-            .map(str::to_owned);
+        let run_font = run.font.as_deref().filter(|f| !f.is_empty());
+        let run_font_ascii = run.font_ascii.as_deref().filter(|f| !f.is_empty());
         if (font_themed && run_font.is_some()) || (font_ascii_themed && run_font_ascii.is_some()) {
-            let mut themed = Map::new();
-            if font_themed && let Some(font) = &run_font {
-                themed.insert("font".to_owned(), Value::from(font.as_str()));
-            }
-            if font_ascii_themed && let Some(font) = &run_font_ascii {
-                themed.insert("fontAscii".to_owned(), Value::from(font.as_str()));
-            }
-            run.insert("themeRFonts".to_owned(), Value::Object(themed));
+            let themed = RunThemeRFonts {
+                font: if font_themed {
+                    run_font.map(str::to_owned)
+                } else {
+                    None
+                },
+                font_ascii: if font_ascii_themed {
+                    run_font_ascii.map(str::to_owned)
+                } else {
+                    None
+                },
+            };
+            run.theme_r_fonts.set(themed);
         }
         // complex-script slot: literal attribute only
         if let Some(cs) = truthy(rf_node.attr("w:cs")) {
-            run.insert("fontCs".to_owned(), Value::from(cs));
+            run.font_cs.set(cs.to_owned());
         }
         if let Some(rtl) = on_off_of(r_pr, "w:rtl") {
-            run.insert("rtl".to_owned(), Value::Bool(rtl));
+            run.rtl.set(rtl);
         }
         let w_scale = parse_int(child_attr(r_pr, "w:w", "w:val").unwrap_or(""), Radix::Ten);
         if w_scale > 0.0 && w_scale != 100.0 {
-            run.insert("charScalePct".to_owned(), num(w_scale));
+            run.char_scale_pct.set(JsNum(w_scale));
         }
         if let Some(highlight) =
             truthy(child_attr(r_pr, "w:highlight", "w:val")).filter(|h| *h != "none")
         {
-            run.insert("highlight".to_owned(), Value::from(highlight));
+            run.highlight.set(highlight.to_owned());
         }
         let shd_node = r_pr.find_child("w:shd");
         let shd_fill = shd_node.and_then(|shd| shd.attr("w:fill"));
         if let Some(fill) = truthy(shd_fill).filter(|fill| *fill != "auto") {
-            run.insert("shading".to_owned(), Value::from(strip_hash(fill)));
+            run.shading.set(strip_hash(fill).to_owned());
         }
         let shd_display = shd_display_fill(shd_node, theme);
-        if let Some(display) = truthy(shd_display.as_deref())
-            && Some(display) != run.get("shading").and_then(Value::as_str)
+        if let Some(display) = shd_display.filter(|d| !d.is_empty())
+            && Some(display.as_str()) != run.shading.as_deref()
         {
-            run.insert("shadingDisplay".to_owned(), Value::from(display));
+            run.shading_display.set(display);
         }
         if let Some(outline) = w14_text_outline_of(r_pr, theme) {
-            run.insert("textOutline".to_owned(), json(&outline));
+            run.text_outline.set(bridge(&outline)?);
         }
-        if let Some(effect) = TEXT_EFFECTS
+        if let Some((_, effect)) = TEXT_EFFECTS
             .iter()
-            .find(|effect| on_off_of(r_pr, &format!("w:{effect}")) == Some(true))
+            .find(|(tag, _)| on_off_of(r_pr, tag) == Some(true))
         {
-            run.insert("textEffect".to_owned(), Value::from(*effect));
+            run.text_effect.set(effect.clone());
         }
         if let Some(dstrike) = on_off_of(r_pr, "w:dstrike") {
-            run.insert("dstrike".to_owned(), Value::Bool(dstrike));
+            run.dstrike.set(dstrike);
         }
         if let Some(glow) = w14_glow_of(r_pr, theme) {
-            run.insert("glow".to_owned(), json(&glow));
+            run.glow.set(bridge(&glow)?);
         }
         let position = parse_int(
             child_attr(r_pr, "w:position", "w:val").unwrap_or(""),
             Radix::Ten,
         );
         if position != 0.0 && !position.is_nan() {
-            run.insert("positionHalfPoints".to_owned(), num(position));
+            run.position_half_points.set(JsNum(position));
         }
         if let Some(em) = truthy(child_attr(r_pr, "w:em", "w:val")).filter(|em| *em != "none") {
-            run.insert("em".to_owned(), Value::from(em));
+            run.em.set(match em {
+                "dot" => RunEm::Dot,
+                "comma" => RunEm::Comma,
+                "circle" => RunEm::Circle,
+                "underDot" => RunEm::UnderDot,
+                other => RunEm::Unlisted(Arc::new(other.to_owned())),
+            });
         }
         if let Some(r_pr_change) = r_pr.find_child("w:rPrChange") {
             let old_r_pr = r_pr_change.find_child("w:rPr");
@@ -510,50 +584,30 @@ pub fn build_run(
                 let inner: String = old_r_pr.children().iter().map(serialize).collect();
                 change.insert("oldRPr".to_owned(), Value::from(inner));
             }
-            run.insert("rPrChange".to_owned(), Value::Object(change));
+            let r_pr_change_model: RunRPrChange = model_of(Value::Object(change))?;
+            run.r_pr_change.set(r_pr_change_model);
         }
     }
     // Symbol-encoded fonts: swap the glyph codes for their Unicode equivalents and drop the font
-    let direct_h_ansi = r_pr.and_then(|r_pr| {
-        let empty = XNode::empty();
-        themed_r_fonts(r_pr.find_child("w:rFonts").unwrap_or(&empty), theme_fonts).h_ansi
-    });
-    let text_now = run
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
     let sym_font = run
-        .get("fontAscii")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or(direct_h_ansi)
-        .or_else(|| run.get("font").and_then(Value::as_str).map(str::to_owned));
-    if let Some(sym_font) = truthy(sym_font.as_deref())
-        && !run.contains_key("sym")
-        && let Some(decoded) = decode_symbol_text(sym_font, &text_now, true)
+        .font_ascii
+        .as_deref()
+        .or(direct_h_ansi.as_deref())
+        .or(run.font.as_deref());
+    if let Some(sym_font) = truthy(sym_font)
+        && !run.sym.has_key()
+        && let Some(decoded) = decode_symbol_text(sym_font, run.text.as_deref().unwrap_or(""), true)
     {
-        run.insert("text".to_owned(), Value::from(decoded));
-        run.shift_remove("font");
-        run.shift_remove("fontAscii");
-        run.shift_remove("fontCs");
-        if let Some(raw) = run.get("rawRPr").and_then(Value::as_str).map(str::to_owned) {
-            let stripped = match js_regex!(r"<w:rFonts[^>]*\/>").exec(&raw) {
-                Some(found) => format!("{}{}", &raw[..found.start()], &raw[found.end()..]),
-                None => raw,
-            };
-            run.insert("rawRPr".to_owned(), Value::from(stripped));
+        run.text.set(decoded);
+        run.font.delete();
+        run.font_ascii.delete();
+        run.font_cs.delete();
+        if let Some(raw) = run.raw_r_pr.as_deref()
+            && let Some(found) = js_regex!(r"<w:rFonts[^>]*\/>").exec(raw)
+        {
+            let stripped = format!("{}{}", &raw[..found.start()], &raw[found.end()..]);
+            run.raw_r_pr.set(stripped);
         }
     }
-    let mut built: Run = model_of(Value::Object(run))?;
-    if let Some(image) = image_url {
-        put_picture_urls(
-            &mut built,
-            PictureUrls {
-                image,
-                layers: layer_urls,
-            },
-        );
-    }
-    Ok(Some(built))
+    Ok(Some(run))
 }

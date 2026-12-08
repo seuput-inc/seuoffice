@@ -210,7 +210,7 @@ pub enum NotePrTag {
 }
 
 /// Header or footer references.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HfKind {
     Header,

@@ -18,13 +18,9 @@ import { useModalKeys } from './modal-keys'
 import { LengthInput } from './LengthInput'
 import { IconTableProperties } from './icons'
 
-export const TABLE_AUTO_FIT_OPTIONS: Array<[TableAutoFitMode, StringKey]> = [
-  ['contents', 'ribbonAutoFitContents'],
-  ['window', 'ribbonAutoFitWindow'],
-  ['fixed', 'ribbonFixedColumnWidth'],
-]
+import { TABLE_AUTO_FIT_OPTIONS, type TablePropertiesTab } from './table-auto-fit-options'
 
-export type TablePropertiesTab = 'table' | 'row' | 'column' | 'cell' | 'alt'
+export { TABLE_AUTO_FIT_OPTIONS, type TablePropertiesTab }
 
 const TWIPS_PER_CM = 567
 const PX_PER_CM = 96 / 2.54

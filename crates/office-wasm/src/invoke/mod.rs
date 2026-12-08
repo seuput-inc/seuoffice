@@ -403,32 +403,3 @@ fn texts_in(value: &mut Value, blobs: &[&[u8]]) -> Result<(), String> {
     }
     Ok(())
 }
-
-/// `value` with every `{"$bytes": base64}` replaced by `{"$blob": n}`, the
-/// bytes pushed on `blobs` at index `n`.
-pub fn blobify(value: &mut Value, blobs: &mut Vec<Vec<u8>>) {
-    match value {
-        Value::Object(map) => {
-            if map.len() == 1
-                && let Some(text) = map.get("$bytes")
-                && let Ok(bytes) = serde_json::from_value::<docx_engine::model::Bytes>(
-                    Value::Object(Map::from_iter([("$bytes".to_owned(), text.clone())])),
-                )
-            {
-                let index = blobs.len();
-                blobs.push(bytes.0);
-                *value = Value::Object(Map::from_iter([("$blob".to_owned(), Value::from(index))]));
-                return;
-            }
-            for inner in map.values_mut() {
-                blobify(inner, blobs);
-            }
-        }
-        Value::Array(items) => {
-            for inner in items {
-                blobify(inner, blobs);
-            }
-        }
-        _ => {}
-    }
-}

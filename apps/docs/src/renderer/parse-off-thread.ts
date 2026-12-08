@@ -1,6 +1,6 @@
 import { parseDocx } from '@seuoffice/docx-engine'
 import { docxEngineModule } from '@seuoffice/docx-engine/init'
-import { odtToDocx, type BridgeMap, type ConversionReport } from '@seuoffice/odt-engine'
+import type { BridgeMap, ConversionReport } from '@seuoffice/odt-engine'
 
 type Parsed = Awaited<ReturnType<typeof parseDocx>>
 
@@ -127,6 +127,7 @@ export async function parseDocxOffThread(
 export async function convertOdtInline(
   odtBytes: Uint8Array,
 ): Promise<{ parsed: Parsed } & OdtConversion> {
+  const { odtToDocx } = await import('@seuoffice/odt-engine')
   const { docxBytes, bridge, report } = await odtToDocx(odtBytes)
   return { parsed: await parseDocx(docxBytes), bridge, report }
 }

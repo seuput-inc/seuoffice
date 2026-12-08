@@ -7,9 +7,7 @@
 //! second `computeListMarkers` of list-markers.ts. The functions below that
 //! read a resolved paragraph take it as a value ([`EffectivePPr`]).
 
-use jscompat::{
-    JsMap, JsNum, Radix, RegexError, TryJsRegex, js_regex, math_round, parse_int, trim,
-};
+use jscompat::{JsMap, JsNum, RegexError, TryJsRegex, js_regex, math_round, trim};
 use ooxml_xml::{XNode, parse_ordered};
 use serde::Serialize;
 
@@ -68,23 +66,114 @@ pub fn r_pr_node_of(xml: &str) -> Option<XNode> {
         .find(|node| node.name() == Some("w:rPr"))
 }
 
+fn toc_digit_of(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    if b.len() < 4 || b.len() > 5 {
+        return None;
+    }
+    if !b[..3].eq_ignore_ascii_case(b"toc") {
+        return None;
+    }
+    let digit = match b.len() {
+        4 => b[3],
+        5 if b[3] == b' ' => b[4],
+        _ => return None,
+    };
+    if (b'1'..=b'9').contains(&digit) {
+        Some(f64::from(digit - b'0'))
+    } else {
+        None
+    }
+}
+
 /// TOC entry level: styleId "TOC1" (Word) / "TOC 1" (Pages), or the style's
 /// name "toc 1" when the styleId is opaque (html2docx exports numeric ids).
 pub fn toc_level_of(style_id: &str, styles: Option<&JsMap<StyleInfo>>) -> Option<f64> {
     let name = styles
         .and_then(|styles| styles.get(style_id))
         .map_or("", |style| style.name.as_str());
-    let found = js_regex!(r"^TOC ?([1-9])$", "i")
-        .exec(style_id)
-        .or_else(|| js_regex!(r"^toc ?([1-9])$", "i").exec(name));
-    if let Some(found) = found {
-        return Some(parse_int(found.get(1).unwrap_or(""), Radix::Ten));
+    if let Some(level) = toc_digit_of(style_id).or_else(|| toc_digit_of(name)) {
+        return Some(level);
     }
     // table-of-figures entries (TOC \c field results) are level-1 toc lines
-    if js_regex!(r"^TableofFigures$", "i").test(style_id)
-        || js_regex!(r"^table of figures$", "i").test(name)
+    if style_id.eq_ignore_ascii_case("TableofFigures")
+        || name.eq_ignore_ascii_case("table of figures")
     {
         return Some(1.0);
+    }
+    None
+}
+
+fn is_plain_xml_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'_' || b == b'-')
+}
+
+/// Fast exact equivalent of `<{tag}\b[^>]*\s{name}=(["'])([^"']*)\1` for plain
+/// XML tag and attribute names without regex metacharacters.
+fn tag_attr_plain<'a>(xml: &'a str, tag: &str, name: &str) -> Option<&'a str> {
+    let tag_bytes = tag.as_bytes();
+    let tag_ends_word = tag_bytes
+        .last()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let name_bytes = name.as_bytes();
+    let xml_bytes = xml.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find('<') {
+        let start = pos + rel + 1;
+        pos = start;
+        if !xml_bytes[start..].starts_with(tag_bytes) {
+            continue;
+        }
+        let after_tag = start + tag_bytes.len();
+        if tag_ends_word
+            && xml_bytes
+                .get(after_tag)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            continue;
+        }
+        let gt_rel = xml[after_tag..].find('>')?;
+        let body = &xml[after_tag..after_tag + gt_rel];
+        // Match the greedy `[^>]*\s{name}=(["'])([^"']*)\1` by taking the last
+        // valid match inside this opening tag.
+        let mut matched: Option<&'a str> = None;
+        let mut scan = 0;
+        while let Some(found) = body[scan..].find(name) {
+            let attr_start = scan + found;
+            scan = attr_start + 1;
+            let Some(prev) = body[..attr_start].chars().next_back() else {
+                continue;
+            };
+            if !jscompat::is_js_space(prev) {
+                continue;
+            }
+            let eq_at = attr_start + name_bytes.len();
+            let rest = body.as_bytes().get(eq_at..)?;
+            if rest.first() != Some(&b'=') {
+                continue;
+            }
+            let Some(&quote) = rest.get(1).filter(|&&q| q == b'"' || q == b'\'') else {
+                continue;
+            };
+            let val_start = eq_at + 2;
+            let val_bytes = &body.as_bytes()[val_start..];
+            let mut val_len = 0;
+            while val_len < val_bytes.len()
+                && val_bytes[val_len] != b'"'
+                && val_bytes[val_len] != b'\''
+            {
+                val_len += 1;
+            }
+            if val_bytes.get(val_len) == Some(&quote) {
+                matched = Some(&body[val_start..val_start + val_len]);
+            }
+        }
+        if matched.is_some() {
+            return matched;
+        }
+        pos = after_tag + gt_rel + 1;
     }
     None
 }
@@ -92,6 +181,9 @@ pub fn toc_level_of(style_id: &str, styles: Option<&JsMap<StyleInfo>>) -> Option
 /// Attribute value of the first `tag` element that declares `name`, in either
 /// quote. Both go into the pattern unescaped, as in the original.
 pub fn tag_attr<'a>(xml: &'a str, tag: &str, name: &str) -> Result<Option<&'a str>, RegexError> {
+    if is_plain_xml_token(tag) && is_plain_xml_token(name) {
+        return Ok(tag_attr_plain(xml, tag, name));
+    }
     let pattern = TryJsRegex::new(&format!(r#"<{tag}\b[^>]*\s{name}=(["'])([^"']*)\1"#), "")?;
     Ok(pattern.try_exec(xml)?.and_then(|found| found.get(2)))
 }
@@ -230,4 +322,58 @@ pub fn field_label(xml: &str) -> String {
         .to_owned();
     }
     "Field (TOC/page number/etc.)".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_attr_handles_quotes_boundaries_and_missing_attrs() {
+        assert_eq!(
+            tag_attr(
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr></w:p>"#,
+                "w:pStyle",
+                "w:val"
+            )
+            .unwrap(),
+            Some("Heading1")
+        );
+        assert_eq!(
+            tag_attr(
+                r#"<w:p><w:pStyleFoo w:val="wrong"/><w:pStyle w:val='Body'/></w:p>"#,
+                "w:pStyle",
+                "w:val"
+            )
+            .unwrap(),
+            Some("Body")
+        );
+        assert_eq!(
+            tag_attr(
+                r#"<w:p><w:pStyle other="x"/><w:pStyle w:val="second"/></w:p>"#,
+                "w:pStyle",
+                "w:val"
+            )
+            .unwrap(),
+            Some("second")
+        );
+        assert_eq!(
+            tag_attr(
+                r#"<w:p><w:r><w:t>plain</w:t></w:r></w:p>"#,
+                "w:pStyle",
+                "w:val"
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn toc_level_matches_standard_and_figure_styles() {
+        assert_eq!(toc_level_of("TOC1", None), Some(1.0));
+        assert_eq!(toc_level_of("toc 9", None), Some(9.0));
+        assert_eq!(toc_level_of("TOC0", None), None);
+        assert_eq!(toc_level_of("TableofFigures", None), Some(1.0));
+        assert_eq!(toc_level_of("Normal", None), None);
+    }
 }

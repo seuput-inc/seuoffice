@@ -160,7 +160,8 @@ export function blocksToPmDoc(
         sectionRowCapTwips(sections, block.docxIndex),
         sectionWidthBudget(sections, block.docxIndex),
         options,
-        block.type === 'table' ? blocks.slice(i + 1) : [],
+        block.type === 'table' ? blocks : undefined,
+        i + 1,
       ),
     )
   }
@@ -902,7 +903,8 @@ function blockToPmNode(
   rowCapTwips: number | null = null,
   budget: TableWidthBudget | null = null,
   options: PmDocOptions = {},
-  followers: Block[] = [],
+  followers?: Block[],
+  followerStart = 0,
 ): PmNode {
   if (block.altChunk && options.legacyTableIndent)
     options = { ...options, legacyTableIndent: false }
@@ -1000,6 +1002,7 @@ function blockToPmNode(
         options.legacyTableIndent ?? false,
         options.defaultRun,
         followers,
+        followerStart,
       )
       // content-control member tables need the shell for chrome hit-testing
       if (block.sdtShell) node.attrs = { ...node.attrs, sdtShell: JSON.stringify(block.sdtShell) }
@@ -1156,10 +1159,16 @@ const FLOAT_SIDE_MIN_TWIPS = 1440
  *  keeps wrapping them; the 1in minimum only approximates the word test.
  *  Blank lines alone do not qualify: nothing visible sits beside the float and
  *  the inline flow places the next table where Word does (corpus gate) */
-function floatSideWordless(followers: Block[], roomTwips: number): boolean {
+function floatSideWordless(
+  followers: Block[] | undefined,
+  followerStart: number,
+  roomTwips: number,
+): boolean {
+  if (!followers) return false
   const fits = (widthPx: number | undefined) => (widthPx ?? Infinity) * 15 <= roomTwips
   let picture = false
-  for (const b of followers) {
+  for (let i = followerStart; i < followers.length; i++) {
+    const b = followers[i]
     if (b.hidden) continue
     if (b.type === 'table') {
       // a floating table is no flow stop: the paragraphs after it still wrap
@@ -1193,7 +1202,8 @@ export function tableModelToPmNode(
   paperTwips: number | null = null,
   legacyIndent = false,
   defaults?: RunDefaults,
-  followers: Block[] = [],
+  followers?: Block[],
+  followerStart = 0,
 ): PmNode {
   if (rowCapTwips != null) model = capTableRowHeights(model, rowCapTwips)
   const resolved = resolveTableWidth(
@@ -1282,7 +1292,7 @@ export function tableModelToPmNode(
     sideRoom.leftEdge &&
     sideRoom.roomTwips < FLOAT_SIDE_MIN_TWIPS &&
     !bandFloat &&
-    !floatSideWordless(followers, sideRoom.roomTwips)
+    !floatSideWordless(followers, followerStart, sideRoom.roomTwips)
   const tblFloatSuppressed = tblFloatSource !== null && (minHeightTwips > 12960 || floatNoSideRoom)
   const tblFloat = tblFloatSuppressed ? null : tblFloatSource
   const table: PmNode = {

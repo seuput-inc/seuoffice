@@ -229,8 +229,10 @@ pub fn save_docx(
         Some(part_namespaces(document_xml).map_err(|e| e.to_string())?),
     );
     let bookmark_ids = BookmarkIds::new(document_xml)?;
-    let mut story = vec![document_xml.to_owned()];
-    story.extend(story_parts_xml(&zip)?);
+    let story_extra = story_parts_xml(&zip)?;
+    let mut story: Vec<&str> = Vec::with_capacity(1 + story_extra.len());
+    story.push(document_xml);
+    story.extend(story_extra.iter().map(String::as_str));
     let revision_ids = RevisionIds::new(&story, options.revision_id_floor.map_or(0.0, |n| n.0))?;
 
     let image_seq = next_image_seq(&zip);

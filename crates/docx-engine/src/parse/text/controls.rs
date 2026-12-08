@@ -208,7 +208,14 @@ pub fn cross_paragraph_zotero_fields(
 
 /// `attachInlineContentControls`: attach the inline controls of a paragraph block, when it has any.
 pub fn attach_inline_content_controls(block: &mut crate::model::Block, xml: &str) {
-    if block.inline_content_controls.is_some() || !js_regex!(r"^<w:p[\s/>]").test(xml) {
+    if block.inline_content_controls.is_some()
+        || !xml.contains("<w:sdt")
+        || !xml.starts_with("<w:p")
+        || !xml[4..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '/' || c == '>' || jscompat::is_js_space(c))
+    {
         return;
     }
     let inline = inline_content_controls_of(xml);
