@@ -39,12 +39,10 @@ use std::time::Duration;
 
 use jscompat::{JsonValue, json_parse, trim};
 use main_core::packages::ai_provider::legacy_settings::normalize_ai_settings;
-use main_core::packages::ai_provider::settings_secrets::CodecThrow;
 use main_core::packages::i18n::Lang;
-use main_core::shell::ai_secrets::SafeStorageLike;
 use serde_json::{Value, json};
 
-use super::{Log, push};
+use super::{CaseView, Log, fake_safe_storage, hex, push, unhex};
 use crate::drive::client::{
     BrowserRound, ConnectionState, DriveAccount, DriveClient, DriveClientHost, DriveError,
     DriveFile, DriveResult, ListPage, Listing, OpenPlan, ShortcutTarget, SignInFailure, SignInPage,
@@ -56,16 +54,6 @@ use crate::drive::vault::{DriveVault, SafeStorageCipher, create_drive_vault};
 
 const DEFAULT_NOW: u64 = 1_700_000_000_000;
 const DEFAULT_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth?client_id=test";
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Vec<u8> {
-    (0..text.len() / 2)
-        .filter_map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok())
-        .collect()
-}
 
 // ---- packages/google-drive/src/formats.ts ----
 
@@ -200,56 +188,6 @@ fn office_copy_name(drive_name: &str, extension: &str) -> String {
     }
 }
 
-// ---- safeStorage ----
-
-/// Electron's `safeStorage` over a reversible byte transform; not available
-/// unless the case says so
-struct FakeSafeStorage {
-    available: bool,
-    backend: String,
-    fail_encrypt: bool,
-    fail_decrypt: bool,
-}
-
-impl FakeSafeStorage {
-    fn new(case: &Value) -> Self {
-        FakeSafeStorage {
-            available: case["available"].as_bool().unwrap_or(false),
-            backend: case["backend"]
-                .as_str()
-                .unwrap_or("gnome_libsecret")
-                .to_owned(),
-            fail_encrypt: case["failEncrypt"].as_bool().unwrap_or(false),
-            fail_decrypt: case["failDecrypt"].as_bool().unwrap_or(false),
-        }
-    }
-}
-
-impl SafeStorageLike for FakeSafeStorage {
-    fn is_encryption_available(&self) -> bool {
-        self.available
-    }
-
-    fn encrypt_string(&self, plain: &str) -> Result<Vec<u8>, CodecThrow> {
-        if self.fail_encrypt {
-            return Err(CodecThrow("encrypt failed".into()));
-        }
-        Ok(plain.bytes().map(|b| b ^ 0x5a).collect())
-    }
-
-    fn decrypt_string(&self, sealed: &[u8]) -> Result<String, CodecThrow> {
-        if self.fail_decrypt {
-            return Err(CodecThrow("decrypt failed".into()));
-        }
-        let plain: Vec<u8> = sealed.iter().map(|b| b ^ 0x5a).collect();
-        Ok(String::from_utf8_lossy(&plain).into_owned())
-    }
-
-    fn get_selected_storage_backend(&self) -> Option<String> {
-        Some(self.backend.clone())
-    }
-}
-
 /// `process.platform`
 fn platform() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -295,26 +233,19 @@ fn md5_of(bytes: &[u8]) -> String {
 
 /// A `files` / `lists` entry as `DriveFile`
 fn file_of(spec: &Value) -> DriveFile {
-    let text = |key: &str| spec[key].as_str().unwrap_or("").to_owned();
+    let view = CaseView(spec);
     DriveFile {
-        id: text("id"),
-        name: text("name"),
-        mime_type: text("mime"),
-        modified_time: text("modified"),
+        id: view.get("id").str_or(""),
+        name: view.get("name").str_or(""),
+        mime_type: view.get("mime").str_or(""),
+        modified_time: view.get("modified").str_or(""),
         size: spec["size"].as_u64(),
-        md5_checksum: spec["md5"].as_str().map(str::to_owned),
-        parents: spec["parents"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|p| p.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        can_edit: spec["canEdit"].as_bool().unwrap_or(true),
+        md5_checksum: view.get("md5").opt_str(),
+        parents: view.get("parents").strings(),
+        can_edit: view.get("canEdit").bool_or(true),
         shortcut_target: spec["shortcut"].is_object().then(|| ShortcutTarget {
-            id: spec["shortcut"]["id"].as_str().unwrap_or("").to_owned(),
-            mime_type: spec["shortcut"]["mime"].as_str().unwrap_or("").to_owned(),
+            id: CaseView(&spec["shortcut"]).get("id").str_or(""),
+            mime_type: CaseView(&spec["shortcut"]).get("mime").str_or(""),
         }),
     }
 }
@@ -346,10 +277,6 @@ struct Script {
     new_files: u64,
 }
 
-fn queue(world: &Value, key: &str) -> VecDeque<Value> {
-    world[key].as_array().cloned().unwrap_or_default().into()
-}
-
 struct FakeDrive {
     world: Value,
     log: Option<Log>,
@@ -370,7 +297,7 @@ struct FakeDrive {
 
 impl FakeDrive {
     fn new(world: &Value, dir: &Path, log: Option<Log>, clock: Arc<AtomicU64>) -> FakeDrive {
-        let storage = FakeSafeStorage::new(&world["safeStorage"]);
+        let storage = fake_safe_storage(&world["safeStorage"], false);
         let cipher = SafeStorageCipher::new(Arc::new(storage), platform());
         let files = world["files"]
             .as_object()
@@ -385,23 +312,24 @@ impl FakeDrive {
                     .collect()
             })
             .unwrap_or_default();
+        let view = CaseView(world);
         FakeDrive {
             world: world.clone(),
             log,
             clock,
             step: world["step"].as_u64().unwrap_or(0),
-            client: world.is_object() && world["unavailable"].as_bool() != Some(true),
+            client: world.is_object() && !view.get("unavailable").bool_or(false),
             vault: create_drive_vault(
                 dir.join("userData").join("google-drive.json"),
                 Arc::new(cipher),
             ),
             conn: Mutex::default(),
             script: Mutex::new(Script {
-                connects: queue(world, "connects"),
-                picks: queue(world, "picks"),
-                auth_urls: queue(world, "authUrls"),
-                lists: queue(world, "lists"),
-                uploads: queue(world, "uploads"),
+                connects: view.get("connects").queue(),
+                picks: view.get("picks").queue(),
+                auth_urls: view.get("authUrls").queue(),
+                lists: view.get("lists").queue(),
+                uploads: view.get("uploads").queue(),
                 ..Script::default()
             }),
             files: Mutex::new(files),

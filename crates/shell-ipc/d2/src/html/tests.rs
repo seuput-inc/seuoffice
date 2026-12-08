@@ -49,13 +49,8 @@ fn s(text: &str) -> IpcValue {
     text.into_ipc()
 }
 
-fn native_context(rt: &Rt, view: shell_contract::ViewId) -> shell_contract::ipc::NativeContext {
-    let generation = rt.services.views.renderer_generation(view).unwrap();
-    shell_contract::ipc::NativeContext::with_owner_loss(
-        (),
-        generation.clone(),
-        generation.loss_token(),
-    )
+fn native_context(rt: &Rt, view: ViewId) -> shell_contract::ipc::NativeContext {
+    rt.native_context(view)
 }
 
 fn invoke_native_now(
@@ -64,8 +59,8 @@ fn invoke_native_now(
     sender: Sender,
     args: Vec<IpcValue>,
 ) -> shell_contract::ipc::Reply {
-    let native = native_context(rt, sender.view);
-    invoke_native_as(rt, channel, sender, args, native)
+    let native = rt.native_context(sender.view);
+    rt.invoke_native_now(channel, sender, args, native)
 }
 
 fn invoke_native_as(
@@ -75,15 +70,46 @@ fn invoke_native_as(
     args: Vec<IpcValue>,
     native: shell_contract::ipc::NativeContext,
 ) -> shell_contract::ipc::Reply {
-    rt.invoke_native(
-        channel,
-        sender,
-        args,
-        native,
-        shell_contract::runtime::CancelToken::default(),
-    )
-    .take()
-    .expect("native invoke answered")
+    rt.invoke_native_now(channel, sender, args, native)
+}
+
+fn recovery_contract(
+    rt: &Rt,
+) -> Rc<
+    dyn main_core::packages::electron_utils::recovery_contract::RecoveryEditorContract<
+            ViewId,
+            shell_contract::ipc::RecoveryOpenTarget,
+        >,
+> {
+    rt.provided()
+        .all::<dyn main_core::packages::electron_utils::recovery_contract::RecoveryEditorContract<
+                ViewId,
+                shell_contract::ipc::RecoveryOpenTarget,
+            >>()
+        .into_iter()
+        .find(|editor| editor.kind() == "html")
+        .unwrap()
+}
+
+fn open_recovery(
+    rt: &mut Rt,
+    view: ViewId,
+    path: &str,
+    decision: main_core::packages::electron_utils::recovery_contract::RecoveryOpenDecision,
+    authority: &shell_contract::ipc::RecoveryOpenTarget,
+) -> Option<Result<(), shell_contract::IpcError>> {
+    let (result, done) = catch::<()>();
+    recovery_contract(rt).open_file_with_decision(
+        &view,
+        &main_core::packages::electron_utils::recovery_contract::RecoveryOpenFileRequest {
+            file_path: path.to_owned(),
+            decision,
+        },
+        authority,
+        Box::new(move |r| done(r.map_err(|e| crate::kit::error(e.0)))),
+    );
+    rt.drain();
+    result.borrow().clone()
 }
 
 fn doc(rt: &Rt, name: &str, text: &str) -> String {
@@ -169,54 +195,23 @@ fn document_asset_grants_follow_rename_and_view_destruction() {
 
 #[test]
 fn recovery_contract_opens_the_selected_file() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenDecision, RecoveryOpenFileRequest,
-    };
+    use main_core::packages::electron_utils::recovery_contract::RecoveryOpenDecision;
     let mut rt = rt();
     let path = doc(&rt, "restore.html", "<p>saved</p>");
     let view = view_on(&rt, 1, None);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let created = rt.services.views.renderer_generation(view.view).unwrap();
-    let (_closure_issuer, closure, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view.view, created.clone());
-    let source = effects.capture_owner(view.view, &created).unwrap();
+    let source = rt.capture_owner(view.view);
     let cancel = shell_contract::runtime::CancelToken::default();
-    let authority = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source,
-            participants: Vec::new(),
-            cancel: cancel.clone(),
-            pending: cancel,
-        },
-        view.view,
-        created,
-        closure,
-        browser,
-    )
-    .unwrap();
-    let contract = rt
-        .provided()
-        .all::<dyn RecoveryEditorContract<ViewId, shell_contract::ipc::RecoveryOpenTarget>>()
-        .into_iter()
-        .find(|editor| editor.kind() == "html")
-        .unwrap();
-    let (result, done) = catch::<()>();
-    contract.open_file_with_decision(
-        &view.view,
-        &RecoveryOpenFileRequest {
-            file_path: path.clone(),
-            decision: RecoveryOpenDecision::Original,
-        },
-        &authority,
-        Box::new(move |result| done(result.map_err(|error| crate::kit::error(error.0)))),
+    let (_, _, authority) = rt.bind_recovery_target_with(source, view.view, cancel.clone(), cancel);
+    assert_eq!(
+        open_recovery(
+            &mut rt,
+            view.view,
+            &path,
+            RecoveryOpenDecision::Original,
+            &authority
+        ),
+        Some(Ok(()))
     );
-    rt.drain();
-    assert_eq!(*result.borrow(), Some(Ok(())));
     assert_eq!(
         rt.invoke_now("html:consume-pending", view, vec![]),
         Ok(s(&path))
@@ -225,65 +220,27 @@ fn recovery_contract_opens_the_selected_file() {
 
 #[test]
 fn revoked_recovery_source_cannot_adopt_a_selected_document() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenDecision, RecoveryOpenFileRequest,
-    };
+    use main_core::packages::electron_utils::recovery_contract::RecoveryOpenDecision;
     let mut rt = rt();
     let path = doc(&rt, "revoked-recovery.html", "original");
     let view = view_on(&rt, 1, None);
     let source_view = view_on(&rt, 2, None);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let created = rt.services.views.renderer_generation(view.view).unwrap();
-    let (_closure_issuer, closure, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(view.view, created.clone());
-    let source = effects
-        .capture_owner(
-            source_view.view,
-            &rt.services
-                .views
-                .renderer_generation(source_view.view)
-                .unwrap(),
-        )
-        .unwrap();
+    let source = rt.capture_owner(source_view.view);
     let cancel = shell_contract::runtime::CancelToken::default();
-    let authority = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source,
-            participants: Vec::new(),
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-        view.view,
-        created,
-        closure,
-        browser,
-    )
-    .unwrap();
-    let contract = rt
-        .provided()
-        .all::<dyn RecoveryEditorContract<ViewId, shell_contract::ipc::RecoveryOpenTarget>>()
-        .into_iter()
-        .find(|editor| editor.kind() == "html")
-        .unwrap();
+    let (_, _, authority) =
+        rt.bind_recovery_target_with(source, view.view, cancel.clone(), cancel.clone());
     let before = fake(&rt).answers.called("asset_paths_changed");
     cancel.cancel();
-    let (result, done) = catch::<()>();
-    contract.open_file_with_decision(
-        &view.view,
-        &RecoveryOpenFileRequest {
-            file_path: path.clone(),
-            decision: RecoveryOpenDecision::Original,
-        },
-        &authority,
-        Box::new(move |result| done(result.map_err(|error| crate::kit::error(error.0)))),
+    assert!(
+        open_recovery(
+            &mut rt,
+            view.view,
+            &path,
+            RecoveryOpenDecision::Original,
+            &authority
+        )
+        .is_some_and(|r| r.is_err())
     );
-    rt.drain();
-    assert!(result.borrow().as_ref().is_some_and(Result::is_err));
     assert_eq!(fake(&rt).answers.called("asset_paths_changed"), before);
     assert_eq!(html(&rt).docs.open_path(view.view), None);
     assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
@@ -291,9 +248,7 @@ fn revoked_recovery_source_cannot_adopt_a_selected_document() {
 
 #[test]
 fn recovery_restore_reads_before_load_and_delivers_only_to_reserved_renderer() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenDecision, RecoveryOpenFileRequest,
-    };
+    use main_core::packages::electron_utils::recovery_contract::RecoveryOpenDecision;
     let mut rt = rt();
     let path = doc(&rt, "restore-seed.html", "saved");
     let writer = view_on(&rt, 1, Some(&path));
@@ -304,53 +259,20 @@ fn recovery_restore_reads_before_load_and_delivers_only_to_reserved_renderer() {
     );
     let target = view_on(&rt, 2, None);
     let issuer = view_on(&rt, 3, None);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let created = rt.services.views.renderer_generation(target.view).unwrap();
-    let (_closure_issuer, closure, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(target.view, created.clone());
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &rt.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
+    let source = rt.capture_owner(issuer.view);
     let cancel = shell_contract::runtime::CancelToken::default();
-    let authority = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source,
-            participants: Vec::new(),
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-        target.view,
-        created.clone(),
-        closure,
-        browser,
-    )
-    .unwrap();
-    let contract = rt
-        .provided()
-        .all::<dyn RecoveryEditorContract<ViewId, shell_contract::ipc::RecoveryOpenTarget>>()
-        .into_iter()
-        .find(|editor| editor.kind() == "html")
-        .unwrap();
-    let (result, done) = catch::<()>();
-    contract.open_file_with_decision(
-        &target.view,
-        &RecoveryOpenFileRequest {
-            file_path: path.clone(),
-            decision: RecoveryOpenDecision::Restore,
-        },
-        &authority,
-        Box::new(move |result| done(result.map_err(|error| crate::kit::error(error.0)))),
+    let (_, _, authority) =
+        rt.bind_recovery_target_with(source, target.view, cancel.clone(), cancel.clone());
+    assert_eq!(
+        open_recovery(
+            &mut rt,
+            target.view,
+            &path,
+            RecoveryOpenDecision::Restore,
+            &authority
+        ),
+        Some(Ok(()))
     );
-    rt.drain();
-    assert_eq!(*result.borrow(), Some(Ok(())));
     cancel.cancel();
     let receiver = rt.native_root(target.view);
     authority
@@ -395,66 +317,28 @@ fn recovery_restore_reads_before_load_and_delivers_only_to_reserved_renderer() {
 
 #[test]
 fn recovery_rename_rejects_revoked_participant_before_state_or_grant_change() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenDecision, RecoveryOpenFileRequest,
-    };
+    use main_core::packages::electron_utils::recovery_contract::RecoveryOpenDecision;
     use shell_contract::runtime::CancelToken;
     let mut rt = rt();
     let old = doc(&rt, "recovery-move-source.html", "saved");
     let target = view_on(&rt, 31, None);
     let source_view = view_on(&rt, 32, None);
     let witness = view_on(&rt, 33, None);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let created = rt.services.views.renderer_generation(target.view).unwrap();
-    let (_, reservation, browser) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(target.view, created.clone());
-    let source = effects
-        .capture_owner(
-            source_view.view,
-            &rt.services
-                .views
-                .renderer_generation(source_view.view)
-                .unwrap(),
-        )
-        .unwrap();
+    let source = rt.capture_owner(source_view.view);
     let cancel = CancelToken::default();
-    let authority = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source,
-            participants: Vec::new(),
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-        target.view,
-        created.clone(),
-        reservation,
-        browser,
-    )
-    .unwrap();
-    let contract = rt
-        .provided()
-        .all::<dyn RecoveryEditorContract<ViewId, shell_contract::ipc::RecoveryOpenTarget>>()
-        .into_iter()
-        .find(|editor| editor.kind() == "html")
-        .unwrap();
-    let (opened, done) = catch::<()>();
-    contract.open_file_with_decision(
-        &target.view,
-        &RecoveryOpenFileRequest {
-            file_path: old.clone(),
-            decision: RecoveryOpenDecision::Original,
-        },
-        &authority,
-        Box::new(move |result| done(result.map_err(|error| crate::kit::error(error.0)))),
+    let (_, _, authority) =
+        rt.bind_recovery_target_with(source, target.view, cancel.clone(), cancel.clone());
+    assert_eq!(
+        open_recovery(
+            &mut rt,
+            target.view,
+            &old,
+            RecoveryOpenDecision::Original,
+            &authority
+        ),
+        Some(Ok(()))
     );
-    rt.drain();
-    assert_eq!(*opened.borrow(), Some(Ok(())));
-    let receiver = effects.capture_owner(target.view, &created).unwrap();
+    let receiver = rt.capture_owner(target.view);
     authority
         .retain_native_registration(receiver.clone())
         .unwrap();
@@ -462,12 +346,7 @@ fn recovery_rename_rejects_revoked_participant_before_state_or_grant_change() {
     let destination = editors(&rt)
         .capture_document_owner(target.view, receiver.clone())
         .unwrap();
-    let participant = effects
-        .capture_owner(
-            witness.view,
-            &rt.services.views.renderer_generation(witness.view).unwrap(),
-        )
-        .unwrap();
+    let participant = rt.capture_owner(witness.view);
     rt.destroy(witness.view);
     let new = rt.dir.join("recovery-move-target.html");
     let before = fake(&rt).answers.called("asset_paths_changed");
@@ -514,51 +393,25 @@ fn recovery_rename_flush_retains_every_captured_owner_until_promotion() {
         .path(shell_contract::runtime::PathName::UserData)
         .to_string_lossy()
         .into_owned();
-    let old_copy = recovery_copy_path(
-        &root,
-        &RecoveryIdentity::File(RecoveryFileIdentity {
-            kind: "html".into(),
-            file_path: old.clone(),
-        }),
-    )
-    .unwrap();
-    let new = rt.dir.join("rename-recovery-new.html");
-    let new_copy = recovery_copy_path(
-        &root,
-        &RecoveryIdentity::File(RecoveryFileIdentity {
-            kind: "html".into(),
-            file_path: new.to_string_lossy().into_owned(),
-        }),
-    )
-    .unwrap();
-    std::fs::rename(&old, &new).unwrap();
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
+    let copy_for = |file_path: String| {
+        recovery_copy_path(
+            &root,
+            &RecoveryIdentity::File(RecoveryFileIdentity {
+                kind: "html".into(),
+                file_path,
+            }),
+        )
         .unwrap()
-        .clone();
-    let origin = effects
-        .capture_owner(
-            issuer.view,
-            &rt.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let receiver = effects
-        .capture_owner(
-            target.view,
-            &rt.services.views.renderer_generation(target.view).unwrap(),
-        )
-        .unwrap();
+    };
+    let old_copy = copy_for(old.clone());
+    let new = rt.dir.join("rename-recovery-new.html");
+    let new_copy = copy_for(new.to_string_lossy().into_owned());
+    std::fs::rename(&old, &new).unwrap();
+    let origin = rt.capture_owner(issuer.view);
     let receiver = editors(&rt)
-        .capture_document_owner(target.view, receiver)
+        .capture_document_owner(target.view, rt.capture_owner(target.view))
         .unwrap();
-    let extra = effects
-        .capture_owner(
-            witness.view,
-            &rt.services.views.renderer_generation(witness.view).unwrap(),
-        )
-        .unwrap();
+    let extra = rt.capture_owner(witness.view);
     let cancel = shell_contract::runtime::CancelToken::default();
     let (result, done) = catch::<()>();
     editors(&rt).file_renamed_many_owned_extra(
@@ -582,11 +435,7 @@ fn recovery_rename_flush_retains_every_captured_owner_until_promotion() {
         .unwrap()
         .args[0]
         .clone();
-    rt.services
-        .views
-        .renderer_generation(witness.view)
-        .unwrap()
-        .revoke();
+    rt.generation(witness.view).revoke();
     rt.drain();
     assert!(result.borrow().as_ref().is_some_and(Result::is_err));
     assert!(
@@ -608,26 +457,9 @@ fn rename_rejects_cancelled_additional_token_before_document_or_asset_update() {
     let old = doc(&rt, "rename-extra-old.html", "saved");
     let target = view_on(&rt, 1, Some(&old));
     let issuer = view_on(&rt, 2, None);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let origin = effects
-        .capture_owner(
-            issuer.view,
-            &rt.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let destination = effects
-        .capture_owner(
-            target.view,
-            &rt.services.views.renderer_generation(target.view).unwrap(),
-        )
-        .unwrap();
+    let origin = rt.capture_owner(issuer.view);
     let destination = editors(&rt)
-        .capture_document_owner(target.view, destination)
+        .capture_document_owner(target.view, rt.capture_owner(target.view))
         .unwrap();
     let cancel = shell_contract::runtime::CancelToken::default();
     let extra = shell_contract::runtime::CancelToken::default();
@@ -1600,23 +1432,11 @@ fn owned_save_as_cancellation_cannot_publish_the_rendered_copy() {
     let original = doc(&rt, "owned-original.html", "<p>original</p>");
     let target = view_on(&rt, 1, Some(&original));
     let issuer = view_on(&rt, 2, None);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let origin = effects
-        .capture_owner(
-            issuer.view,
-            &rt.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
     let (got, then) = catch();
     editors(&rt).request_save_owned(
         target.view,
         SaveMode::SaveAs,
-        origin,
+        rt.capture_owner(issuer.view),
         shell_contract::runtime::CancelToken::default(),
         then,
     );
@@ -1654,22 +1474,16 @@ fn owned_close_cancel_does_not_cancel_the_parent_operation() {
     let target = view_on(&rt, 1, Some(&path));
     let issuer = view_on(&rt, 2, None);
     rt.send("html:dirty-changed", target, vec![true.into_ipc()]);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &rt.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
     let parent = shell_contract::runtime::CancelToken::default();
     let (got, then) = catch();
     rt.script().message.push_back(2);
-    editors(&rt).request_close_owned(target.view, None, source, parent.clone(), then);
+    editors(&rt).request_close_owned(
+        target.view,
+        None,
+        rt.capture_owner(issuer.view),
+        parent.clone(),
+        then,
+    );
     rt.drain();
     assert_eq!(*got.borrow(), Some(Ok(false)));
     assert!(!parent.is_cancelled());
@@ -1688,22 +1502,16 @@ fn owned_close_waits_for_the_native_save_and_keeps_the_requested_mode() {
     let target = view_on(&rt, 1, Some(&path));
     let issuer = view_on(&rt, 2, None);
     rt.send("html:dirty-changed", target, vec![true.into_ipc()]);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &rt.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
     let parent = shell_contract::runtime::CancelToken::default();
     let (got, then) = catch();
     rt.script().message.push_back(0);
-    editors(&rt).request_close_owned(target.view, None, source, parent.clone(), then);
+    editors(&rt).request_close_owned(
+        target.view,
+        None,
+        rt.capture_owner(issuer.view),
+        parent.clone(),
+        then,
+    );
     rt.drain();
     assert!(got.borrow().is_none());
     assert_eq!(
@@ -1741,24 +1549,12 @@ fn owned_close_discard_preserves_the_original_document() {
     let target = view_on(&rt, 1, Some(&path));
     let issuer = view_on(&rt, 2, None);
     rt.send("html:dirty-changed", target, vec![true.into_ipc()]);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &rt.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
     let (got, then) = catch();
     rt.script().message.push_back(1);
     editors(&rt).request_close_owned(
         target.view,
         None,
-        source,
+        rt.capture_owner(issuer.view),
         shell_contract::runtime::CancelToken::default(),
         then,
     );
@@ -1768,6 +1564,32 @@ fn owned_close_discard_preserves_the_original_document() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "<p>original</p>");
 }
 
+fn begin_owned_save_as(
+    rt: &Rt,
+    target: ViewId,
+    issuer: ViewId,
+) -> (
+    Got<bool>,
+    shell_contract::runtime::CancelToken,
+    super::text_doc::OwnedSave,
+) {
+    let cancel = shell_contract::runtime::CancelToken::default();
+    let (got, then) = catch();
+    editors(rt).request_save_owned(
+        target,
+        SaveMode::SaveAs,
+        rt.capture_owner(issuer),
+        cancel.clone(),
+        then,
+    );
+    let request = html(rt)
+        .docs
+        .take_owned_save(target, Some(&native_context(rt, target)))
+        .unwrap()
+        .unwrap();
+    (got, cancel, request)
+}
+
 #[test]
 fn saved_session_receipt_requires_the_actual_editor_path_acknowledgment() {
     use shell_contract::hosts::{SavedFile, SavedSessionReceipt};
@@ -1775,26 +1597,8 @@ fn saved_session_receipt_requires_the_actual_editor_path_acknowledgment() {
     let old = doc(&rt, "receipt-old.html", "old");
     let target = view_on(&rt, 1, Some(&old));
     let issuer = view_on(&rt, 2, None);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &rt.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let cancel = shell_contract::runtime::CancelToken::default();
-    let (closed, then) = catch();
-    editors(&rt).request_save_owned(target.view, SaveMode::SaveAs, source, cancel.clone(), then);
+    let (closed, cancel, request) = begin_owned_save_as(&rt, target.view, issuer.view);
     let docs = html(&rt).docs.clone();
-    let request = docs
-        .take_owned_save(target.view, Some(&native_context(&rt, target.view)))
-        .unwrap()
-        .unwrap();
     let published = Rc::new(std::cell::Cell::new(false));
     let observing = published.clone();
     let (got, done) = catch::<PathBuf>();
@@ -1824,31 +1628,8 @@ fn saved_session_receipt_finalizes_after_real_text_and_recovery_state_commit() {
     let old = doc(&rt, "receipt-source.html", "old");
     let target = view_on(&rt, 1, Some(&old));
     let issuer = view_on(&rt, 2, None);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &rt.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let (saved, then) = catch();
-    editors(&rt).request_save_owned(
-        target.view,
-        SaveMode::SaveAs,
-        source,
-        shell_contract::runtime::CancelToken::default(),
-        then,
-    );
+    let (saved, _, request) = begin_owned_save_as(&rt, target.view, issuer.view);
     let docs = html(&rt).docs.clone();
-    let request = docs
-        .take_owned_save(target.view, Some(&native_context(&rt, target.view)))
-        .unwrap()
-        .unwrap();
     let output = rt.dir.join("receipt-written.html");
     let output_s = output.to_string_lossy().into_owned();
     let before = docs.recovery().identity_of(target.view);
@@ -1895,31 +1676,7 @@ fn owned_publication_rechecks_the_exact_save_session_at_each_namespace_effect() 
     let original = doc(&rt, "publication-original.html", "old");
     let target = view_on(&rt, 1, Some(&original));
     let issuer = view_on(&rt, 2, None);
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &rt.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let (_saved, then) = catch();
-    editors(&rt).request_save_owned(
-        target.view,
-        SaveMode::SaveAs,
-        source,
-        shell_contract::runtime::CancelToken::default(),
-        then,
-    );
-    let docs = html(&rt).docs.clone();
-    let request = docs
-        .take_owned_save(target.view, Some(&native_context(&rt, target.view)))
-        .unwrap()
-        .unwrap();
+    let (_saved, _, request) = begin_owned_save_as(&rt, target.view, issuer.view);
     let admission = request.publication_admission(&rt.services);
     let first = rt.dir.join("publication-first.html");
     let first_effect = first.clone();
@@ -1938,40 +1695,47 @@ fn owned_publication_rechecks_the_exact_save_session_at_each_namespace_effect() 
     assert_eq!(std::fs::read_to_string(original).unwrap(), "old");
 }
 
+fn native_html_binding(
+    rt: &Rt,
+    view: ViewId,
+    selection: shell_contract::ipc::NativeSaveSelection,
+) -> (
+    shell_contract::ipc::NativeInvocationIssuer,
+    shell_contract::ipc::NativeRequestOwner,
+    shell_contract::ipc::NativeExistingDocumentBinding,
+) {
+    let owner = editors(rt)
+        .capture_document_owner(view, rt.capture_owner(view))
+        .unwrap();
+    let issuer = shell_contract::ipc::NativeInvocationIssuer::new(
+        shell_contract::runtime::CancelToken::default(),
+    );
+    let binding = issuer
+        .issue_existing_document_save(
+            Surface::Html,
+            view,
+            selection,
+            owner.clone(),
+            shell_contract::runtime::CancelToken::default(),
+        )
+        .unwrap();
+    (issuer, owner, binding)
+}
+
 #[test]
 fn native_save_rejects_a_path_outside_the_selected_binding() {
-    use shell_contract::ipc::{NativeInvocationIssuer, NativeSaveSelection};
+    use shell_contract::ipc::NativeSaveSelection;
     use shell_contract::runtime::CancelToken;
     let mut rt = rt();
     let original = doc(&rt, "native-original.html", "original");
     let target = view_on(&rt, 1, Some(&original));
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let owner = effects
-        .capture_owner(
-            target.view,
-            &rt.services.views.renderer_generation(target.view).unwrap(),
-        )
-        .unwrap();
-    let owner = editors(&rt)
-        .capture_document_owner(target.view, owner)
-        .unwrap();
     let chosen = rt.dir.join("selected.html");
     let refused = rt.dir.join("different.html");
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let binding = issuer
-        .issue_existing_document_save(
-            shell_contract::Surface::Html,
-            target.view,
-            NativeSaveSelection::ExactPath(chosen.clone()),
-            owner,
-            CancelToken::default(),
-        )
-        .unwrap();
+    let (_issuer, _owner, binding) = native_html_binding(
+        &rt,
+        target.view,
+        NativeSaveSelection::ExactPath(chosen.clone()),
+    );
     let (result, then) = catch();
     editors(&rt).save_to_path_native(
         target.view,
@@ -1990,36 +1754,16 @@ fn native_save_rejects_a_path_outside_the_selected_binding() {
 
 #[test]
 fn native_save_retains_external_cancellation_before_emitting_request() {
-    use shell_contract::ipc::{NativeInvocationIssuer, NativeSaveSelection};
+    use shell_contract::ipc::NativeSaveSelection;
     use shell_contract::runtime::CancelToken;
     let mut rt = rt();
     let original = doc(&rt, "native-cancelled.html", "original");
     let target = view_on(&rt, 1, Some(&original));
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let owner = effects
-        .capture_owner(
-            target.view,
-            &rt.services.views.renderer_generation(target.view).unwrap(),
-        )
-        .unwrap();
-    let owner = editors(&rt)
-        .capture_document_owner(target.view, owner)
-        .unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let binding = issuer
-        .issue_existing_document_save(
-            shell_contract::Surface::Html,
-            target.view,
-            NativeSaveSelection::Mode(SaveMode::SaveAs),
-            owner,
-            CancelToken::default(),
-        )
-        .unwrap();
+    let (_issuer, _owner, binding) = native_html_binding(
+        &rt,
+        target.view,
+        NativeSaveSelection::Mode(SaveMode::SaveAs),
+    );
     let cancel = CancelToken::default();
     cancel.cancel();
     let (result, then) = catch();
@@ -2036,46 +1780,35 @@ fn native_save_retains_external_cancellation_before_emitting_request() {
     assert_eq!(std::fs::read_to_string(original).unwrap(), "original");
 }
 
+fn native_rename_authority(
+    rt: &Rt,
+    view: ViewId,
+    chosen: PathBuf,
+) -> (
+    shell_contract::ipc::NativeInvocationIssuer,
+    shell_contract::ipc::NativeRequestOwner,
+    shell_contract::ipc::NativeSaveRevisionAuthority,
+) {
+    let (issuer, owner, binding) = native_html_binding(
+        rt,
+        view,
+        shell_contract::ipc::NativeSaveSelection::ExactPath(chosen),
+    );
+    let authority = shell_contract::ipc::NativeSaveRevisionAuthority::new(
+        shell_contract::ipc::NativeSaveDestination::from_exact_selection(binding).unwrap(),
+        Vec::new(),
+    );
+    (issuer, owner, authority)
+}
+
 #[test]
 fn native_rename_rejects_mismatched_selection_before_actor_or_asset_changes() {
-    use shell_contract::ipc::{
-        NativeInvocationIssuer, NativeSaveDestination, NativeSaveRevisionAuthority,
-        NativeSaveSelection,
-    };
     use shell_contract::runtime::CancelToken;
     let mut rt = rt();
     let old = doc(&rt, "native-rename-old.html", "old");
     let target = view_on(&rt, 1, Some(&old));
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let owner = effects
-        .capture_owner(
-            target.view,
-            &rt.services.views.renderer_generation(target.view).unwrap(),
-        )
-        .unwrap();
-    let owner = editors(&rt)
-        .capture_document_owner(target.view, owner)
-        .unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let chosen = rt.dir.join("native-selected.html");
-    let binding = issuer
-        .issue_existing_document_save(
-            shell_contract::Surface::Html,
-            target.view,
-            NativeSaveSelection::ExactPath(chosen),
-            owner.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
-    let authority = NativeSaveRevisionAuthority::new(
-        NativeSaveDestination::from_exact_selection(binding).unwrap(),
-        Vec::new(),
-    );
+    let (_issuer, owner, authority) =
+        native_rename_authority(&rt, target.view, rt.dir.join("native-selected.html"));
     let before = fake(&rt).answers.called("asset_paths_changed");
     let cancel = CancelToken::default();
     let (result, done) = catch::<Option<shell_contract::ipc::NativeSaveRevisionReceipt>>();
@@ -2103,44 +1836,12 @@ fn native_rename_rejects_mismatched_selection_before_actor_or_asset_changes() {
 
 #[test]
 fn native_rename_rejects_cancelled_callback_before_asset_or_state_commit() {
-    use shell_contract::ipc::{
-        NativeInvocationIssuer, NativeSaveDestination, NativeSaveRevisionAuthority,
-        NativeSaveSelection,
-    };
     use shell_contract::runtime::CancelToken;
     let mut rt = rt();
     let old = doc(&rt, "native-rename-cancel.html", "old");
     let target = view_on(&rt, 1, Some(&old));
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let owner = effects
-        .capture_owner(
-            target.view,
-            &rt.services.views.renderer_generation(target.view).unwrap(),
-        )
-        .unwrap();
-    let owner = editors(&rt)
-        .capture_document_owner(target.view, owner)
-        .unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
     let chosen = rt.dir.join("native-selected-cancel.html");
-    let binding = issuer
-        .issue_existing_document_save(
-            shell_contract::Surface::Html,
-            target.view,
-            NativeSaveSelection::ExactPath(chosen.clone()),
-            owner.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
-    let authority = NativeSaveRevisionAuthority::new(
-        NativeSaveDestination::from_exact_selection(binding).unwrap(),
-        Vec::new(),
-    );
+    let (_issuer, owner, authority) = native_rename_authority(&rt, target.view, chosen.clone());
     let extra = CancelToken::default();
     extra.cancel();
     let cancel = CancelToken::default();
@@ -2170,44 +1871,12 @@ fn native_rename_rejects_cancelled_callback_before_asset_or_state_commit() {
 
 #[test]
 fn native_rename_commits_the_captured_revision_and_destination() {
-    use shell_contract::ipc::{
-        NativeInvocationIssuer, NativeSaveDestination, NativeSaveRevisionAuthority,
-        NativeSaveSelection,
-    };
     use shell_contract::runtime::CancelToken;
     let mut rt = rt();
     let old = doc(&rt, "native-rename-before.html", "contents");
     let target = view_on(&rt, 1, Some(&old));
-    let effects = rt
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let owner = effects
-        .capture_owner(
-            target.view,
-            &rt.services.views.renderer_generation(target.view).unwrap(),
-        )
-        .unwrap();
-    let owner = editors(&rt)
-        .capture_document_owner(target.view, owner)
-        .unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
     let chosen = rt.dir.join("native-rename-selection.html");
-    let binding = issuer
-        .issue_existing_document_save(
-            shell_contract::Surface::Html,
-            target.view,
-            NativeSaveSelection::ExactPath(chosen.clone()),
-            owner.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
-    let authority = NativeSaveRevisionAuthority::new(
-        NativeSaveDestination::from_exact_selection(binding).unwrap(),
-        Vec::new(),
-    );
+    let (_issuer, owner, authority) = native_rename_authority(&rt, target.view, chosen.clone());
     let new = rt.dir.join("native-rename-after.html");
     std::fs::rename(&old, &new).unwrap();
     let cancel = CancelToken::default();

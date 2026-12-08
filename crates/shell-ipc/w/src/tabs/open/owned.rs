@@ -1,13 +1,31 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use main_core::shell::tab_manager::{EditorOpen, PreparedTabLoad, PreparedTabOpen, TabKind};
+use main_core::shell::tab_manager::{
+    EditorOpen, EditorSeed, GeneratedRemovalPreview, PreparedEditorAdoption,
+    PreparedEditorAdoptionCommit, PreparedTabLoad, PreparedTabOpen, TabError, TabKind,
+    ViewClosureWatch, ViewCreationCleanupState, ViewCreationFailure,
+};
 use shell_contract::{
-    ViewId,
-    ipc::NativeRequestOwner,
+    Surface, ViewId,
+    hosts::OwnedEffectsHost,
+    ipc::{
+        NativeBrowserOwner, NativeBrowserRetirement, NativeClosureReservation,
+        NativeInvocationOperation, NativeRequestOwner,
+    },
     runtime::{CancelToken, RendererGeneration},
 };
 
+use super::super::activation::{
+    OwnedLoadedTabView, RecoveryAttempt, RecoveryCleanup, StartupRecoveryConstraint,
+    TabActivationAuthority, driver::admit,
+};
+use super::super::host::{
+    EditorSeedRollbackStore, GeneratedViewCommit, NativeBrowserBinding, NativeBrowserRegistration,
+    RetainedSpareBinding, SavedManagerAdoption, SavedManagerRegistration, ShellWindow,
+    ViewClosureBinding, ViewCreationCleanup, ViewCreationReady,
+};
 use super::{DIAGRAM_CHECKING, TabsState, document_kind};
 
 mod adopted_lifetime;
@@ -61,26 +79,58 @@ fn editor_request_for_path(kind: TabKind, path: &str) -> Option<EditorOpen> {
     })
 }
 
-fn surface_for_kind(kind: TabKind) -> Option<shell_contract::Surface> {
+fn surface_for_kind(kind: TabKind) -> Option<Surface> {
     Some(match kind {
-        TabKind::Docs => shell_contract::Surface::Docs,
-        TabKind::Sheets => shell_contract::Surface::Sheets,
-        TabKind::Slides => shell_contract::Surface::Slides,
-        TabKind::Pdf => shell_contract::Surface::Pdf,
-        TabKind::Markdown => shell_contract::Surface::Markdown,
-        TabKind::Html => shell_contract::Surface::Html,
-        TabKind::Mindmap => shell_contract::Surface::Mindmap,
-        TabKind::Hwp => shell_contract::Surface::Hwp,
-        TabKind::Epub => shell_contract::Surface::Epub,
-        TabKind::Diagram => shell_contract::Surface::Diagram,
+        TabKind::Docs => Surface::Docs,
+        TabKind::Sheets => Surface::Sheets,
+        TabKind::Slides => Surface::Slides,
+        TabKind::Pdf => Surface::Pdf,
+        TabKind::Markdown => Surface::Markdown,
+        TabKind::Html => Surface::Html,
+        TabKind::Mindmap => Surface::Mindmap,
+        TabKind::Hwp => Surface::Hwp,
+        TabKind::Epub => Surface::Epub,
+        TabKind::Diagram => Surface::Diagram,
         TabKind::Home | TabKind::Help => return None,
     })
 }
 
-pub fn native_open_surface(path: &str) -> shell_contract::Surface {
+pub fn native_open_surface(path: &str) -> Surface {
     document_kind(path)
         .and_then(surface_for_kind)
-        .unwrap_or(shell_contract::Surface::Shell)
+        .unwrap_or(Surface::Shell)
+}
+
+fn into_routed(done: Routed) -> Done {
+    Box::new(move |result| done(result.map(|(_, view, _)| Some(view))))
+}
+
+fn cleanup_failed_msg(base: &str, failure: &str) -> String {
+    format!("{base}; cleanup failed: {failure}")
+}
+
+fn to_closure_binding(
+    b: &NativeBrowserBinding,
+    closure: ViewClosureWatch<NativeBrowserRetirement>,
+    registration: NativeBrowserRegistration,
+) -> ViewClosureBinding {
+    ViewClosureBinding {
+        reservation: b.reservation.clone(),
+        owner: b.owner.clone(),
+        producer: b.producer.clone(),
+        closure,
+        registration,
+    }
+}
+
+fn to_browser_binding(b: &ViewClosureBinding) -> NativeBrowserBinding {
+    NativeBrowserBinding {
+        reservation: b.reservation.clone(),
+        owner: b.owner.clone(),
+        producer: b.producer.clone(),
+        closure: b.closure.clone(),
+        registration: b.registration.clone(),
+    }
 }
 
 enum Completion {
@@ -137,8 +187,8 @@ pub(super) struct AdoptedSurvivorPending {
     pub id: String,
     pub owner: NativeRequestOwner,
     pub generation: RendererGeneration,
-    pub closure: super::super::host::ViewClosureBinding,
-    pub attempt: std::rc::Rc<dyn super::super::activation::RecoveryAttempt>,
+    pub closure: ViewClosureBinding,
+    pub attempt: Rc<dyn RecoveryAttempt>,
     pub error: String,
     pub lifetime: Option<AdoptedLifetimeFailure>,
     pub handle: Option<AdoptedLifetimeHandle>,
@@ -216,20 +266,17 @@ fn retain_lifetime_failure(
     failure: Option<AdoptedLifetimeFailure>,
     initial_handle: Option<AdoptedLifetimeHandle>,
     generation: RendererGeneration,
-    reservation: shell_contract::ipc::NativeClosureReservation,
-    owner: shell_contract::ipc::NativeBrowserOwner,
-    recovery: Option<(
-        std::rc::Rc<dyn super::super::activation::RecoveryAttempt>,
-        super::super::activation::RecoveryCleanup,
-    )>,
+    reservation: NativeClosureReservation,
+    owner: NativeBrowserOwner,
+    recovery: Option<(Rc<dyn RecoveryAttempt>, RecoveryCleanup)>,
 ) {
     let retry = RefCell::new(failure);
     let handle = RefCell::new(initial_handle);
-    let terminal_only = std::cell::Cell::new(false);
-    let recovery_started = std::rc::Rc::new(std::cell::Cell::new(false));
-    let waiter = std::rc::Rc::new(RefCell::new(None::<Box<dyn FnOnce(Result<(), String>)>>));
-    let settled = std::rc::Rc::new(RefCell::new(None::<Result<(), String>>));
-    let action = std::rc::Rc::new(move |_, done: Box<dyn FnOnce(Result<(), String>)>| {
+    let terminal_only = Cell::new(false);
+    let recovery_started = Rc::new(Cell::new(false));
+    let waiter = Rc::new(RefCell::new(None::<Box<dyn FnOnce(Result<(), String>)>>));
+    let settled = Rc::new(RefCell::new(None::<Result<(), String>>));
+    let action = Rc::new(move |_, done: Box<dyn FnOnce(Result<(), String>)>| {
         if let Some(result) = settled.borrow().clone() {
             return done(result);
         }
@@ -320,12 +367,121 @@ fn retain_lifetime_failure(
 }
 
 impl TabsState {
+    pub(super) fn owned_effects(&self, unavailable: &str) -> Result<OwnedEffectsHost, String> {
+        self.services
+            .hosts
+            .get::<OwnedEffectsHost>()
+            .cloned()
+            .ok_or_else(|| unavailable.to_owned())
+    }
+
+    pub(super) fn cancel_tab_load(&self, plan: PreparedTabLoad) {
+        self.inner
+            .borrow_mut()
+            .manager_call(|manager, _| manager.cancel_tab_load(plan));
+    }
+
+    fn is_stale_open(&self, epoch: u64, cancel: &CancelToken) -> bool {
+        epoch != self.manager_epoch.get() || cancel.is_cancelled()
+    }
+
+    fn restore_recovered_plan(&self, id: u64, plan: PreparedTabOpen<ViewId, RetainedSpareBinding>) {
+        let unused = {
+            let mut pending = self.pending_owned.borrow_mut();
+            match pending.get_mut(&id) {
+                Some(PendingOwnedOpen {
+                    step:
+                        Step::GeneratedFailed {
+                            plan: slot @ None, ..
+                        },
+                    ..
+                }) => {
+                    *slot = Some(plan);
+                    None
+                }
+                _ => Some(plan),
+            }
+        };
+        if let Some(plan) = unused {
+            self.cancel_owned_step(Step::New(plan));
+        }
+    }
+
+    fn retain_orphaned_coordinator_cleanup(
+        &self,
+        id: u64,
+        label: &'static str,
+        cleanup: ViewCreationCleanup,
+        coordinator: &Rc<generated_cleanup::GeneratedCleanupCoordinator>,
+    ) {
+        let completed = self.rc();
+        self.retain_creation_cleanup_with_rollback(
+            Some(cleanup),
+            None,
+            Some(coordinator.rollback_action()),
+            Box::new(move |error| eprintln!("[shell] orphaned {label} cleanup failed: {error}")),
+            Box::new(move || {
+                eprintln!("[shell] discarded orphaned {label} editor {id}");
+                completed.finish_creation(id);
+            }),
+        );
+    }
+
+    fn settle_coordinator_failure(
+        &self,
+        id: u64,
+        error: TabError,
+        cleanup: Option<ViewCreationCleanup>,
+        proof: Option<NativeBrowserRetirement>,
+        coordinator: &Rc<generated_cleanup::GeneratedCleanupCoordinator>,
+        finish: impl FnOnce(&TabsState, String) + 'static,
+    ) {
+        let (completed, failed, original) = (self.rc(), self.rc(), error.0.clone());
+        self.retain_creation_cleanup_with_rollback(
+            cleanup,
+            proof,
+            Some(coordinator.rollback_action()),
+            Box::new(move |failure| {
+                failed.notify_pending_creation_error(id, cleanup_failed_msg(&original, failure));
+            }),
+            Box::new(move || {
+                finish(&completed, error.0);
+                completed.finish_creation(id);
+            }),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_pending_open(
+        &self,
+        id: u64,
+        epoch: u64,
+        cancel: CancelToken,
+        generation: RendererGeneration,
+        step: Step,
+        done: Completion,
+        diagram: Option<DiagramCheckGuard>,
+    ) {
+        self.pending_owned.borrow_mut().insert(
+            id,
+            PendingOwnedOpen {
+                epoch,
+                cancel,
+                generation,
+                step,
+                done,
+                generated_cleanup: None,
+                diagram,
+            },
+        );
+    }
+
     pub(crate) fn retain_failed_adopted_lifetime(
         &self,
         failure: AdoptedLifetimeFailure,
         generation: RendererGeneration,
-        reservation: shell_contract::ipc::NativeClosureReservation,
-        owner: shell_contract::ipc::NativeBrowserOwner,
+        reservation: NativeClosureReservation,
+        owner: NativeBrowserOwner,
     ) {
         retain_lifetime_failure(
             self,
@@ -340,23 +496,23 @@ impl TabsState {
 }
 
 struct PreparedSurvivorHydration {
-    outcome: std::rc::Rc<RefCell<Option<SurvivorHydration>>>,
+    outcome: Rc<RefCell<Option<SurvivorHydration>>>,
     pending: CancelToken,
     shell_owner: NativeRequestOwner,
-    shell_window: super::super::host::ShellWindow,
+    shell_window: ShellWindow,
 }
 
 enum Step {
-    New(PreparedTabOpen<ViewId, super::super::host::RetainedSpareBinding>),
+    New(PreparedTabOpen<ViewId, RetainedSpareBinding>),
     Hydrate {
         plan: PreparedTabLoad,
         origin: NativeRequestOwner,
-        startup: Option<Box<super::super::activation::StartupRecoveryConstraint>>,
+        startup: Option<Box<StartupRecoveryConstraint>>,
         prepared: Option<PreparedSurvivorHydration>,
     },
     NativeHydrate {
         plan: PreparedTabLoad,
-        command: shell_contract::ipc::NativeInvocationOperation,
+        command: NativeInvocationOperation,
         shell: NativeRequestOwner,
         /// Set for a hydration that adopts the view without activating it
         prepared: Option<PreparedSurvivorHydration>,
@@ -366,7 +522,7 @@ enum Step {
         view: ViewId,
     },
     GeneratedFailed {
-        plan: Option<PreparedTabOpen<ViewId, super::super::host::RetainedSpareBinding>>,
+        plan: Option<PreparedTabOpen<ViewId, RetainedSpareBinding>>,
         view: ViewId,
     },
 }
@@ -375,20 +531,17 @@ pub(super) struct GeneratedCleanupAuthority {
     pub operation: u64,
     pub source: NativeRequestOwner,
     pub shell: NativeRequestOwner,
-    pub shell_window: super::super::host::ShellWindow,
+    pub shell_window: ShellWindow,
     pub manager_epoch: u64,
     pub cleanup: CancelToken,
     pub participants: Vec<NativeRequestOwner>,
-    pub preview: main_core::shell::tab_manager::GeneratedRemovalPreview<
-        ViewId,
-        super::super::host::RetainedSpareBinding,
-    >,
-    pub reservation: shell_contract::ipc::NativeClosureReservation,
-    pub browser: shell_contract::ipc::NativeBrowserOwner,
-    pub retirement: std::rc::Rc<RefCell<Option<shell_contract::ipc::NativeBrowserRetirement>>>,
+    pub preview: GeneratedRemovalPreview<ViewId, RetainedSpareBinding>,
+    pub reservation: NativeClosureReservation,
+    pub browser: NativeBrowserOwner,
+    pub retirement: Rc<RefCell<Option<NativeBrowserRetirement>>>,
     pub cancel: CancelToken,
     pub pending: CancelToken,
-    pub rollback: super::super::host::EditorSeedRollbackStore,
+    pub rollback: EditorSeedRollbackStore,
 }
 
 pub(crate) struct PendingOwnedOpen {
@@ -397,28 +550,396 @@ pub(crate) struct PendingOwnedOpen {
     generation: RendererGeneration,
     step: Step,
     done: Completion,
-    generated_cleanup: Option<std::rc::Rc<generated_cleanup::GeneratedCleanupCoordinator>>,
+    generated_cleanup: Option<Rc<generated_cleanup::GeneratedCleanupCoordinator>>,
     diagram: Option<DiagramCheckGuard>,
 }
 
 enum NativeOpened {
-    Hydrated(super::super::activation::OwnedLoadedTabView),
-    Generated(super::super::host::ViewCreationReady<super::super::host::GeneratedViewCommit>),
+    Hydrated(OwnedLoadedTabView),
+    Generated(ViewCreationReady<GeneratedViewCommit>),
 }
 pub(super) struct PreparedSavedManagerAdoption {
-    pub adopt: super::super::host::SavedManagerAdoption,
-    pub register: super::super::host::SavedManagerRegistration,
-    pub tab_id: std::rc::Rc<RefCell<Option<String>>>,
-    pub preview: main_core::shell::tab_manager::GeneratedRemovalPreview<
-        ViewId,
-        super::super::host::RetainedSpareBinding,
-    >,
-    pub recover: Box<
-        dyn FnOnce() -> Option<PreparedTabOpen<ViewId, super::super::host::RetainedSpareBinding>>,
-    >,
+    pub adopt: SavedManagerAdoption,
+    pub register: SavedManagerRegistration,
+    pub tab_id: Rc<RefCell<Option<String>>>,
+    pub preview: GeneratedRemovalPreview<ViewId, RetainedSpareBinding>,
+    pub recover: Box<dyn FnOnce() -> Option<PreparedTabOpen<ViewId, RetainedSpareBinding>>>,
+}
+
+pub(super) struct PreparedAdoptionCore {
+    pub(super) prepared: Rc<RefCell<Option<PreparedEditorAdoption<ViewId, RetainedSpareBinding>>>>,
+    pub(super) commit: PreparedEditorAdoptionCommit<ViewId>,
+    pub(super) preview: GeneratedRemovalPreview<ViewId, RetainedSpareBinding>,
+    pub(super) tab_id: Rc<RefCell<Option<String>>>,
+    pub(super) recover: Box<dyn FnOnce() -> Option<PreparedTabOpen<ViewId, RetainedSpareBinding>>>,
 }
 
 impl TabsState {
+    #[allow(clippy::type_complexity)]
+    pub(super) fn prepare_manager_adoption_core(
+        &self,
+        plan: PreparedTabOpen<ViewId, super::super::host::RetainedSpareBinding>,
+        view: ViewId,
+        retained: &super::super::host::RetainedSpareBinding,
+    ) -> Result<
+        PreparedAdoptionCore,
+        Box<(
+            PreparedTabOpen<ViewId, super::super::host::RetainedSpareBinding>,
+            String,
+        )>,
+    > {
+        let mut prepared = {
+            let mut inner = self.inner.borrow_mut();
+            let super::super::state::Inner {
+                manager, bridge, ..
+            } = &mut *inner;
+            match manager.as_ref() {
+                Some(manager) => {
+                    manager
+                        .prepare_editor_adoption(bridge, plan, view)
+                        .map_err(|failure| {
+                            let (plan, error) = *failure;
+                            Box::new((plan, error.0))
+                        })
+                }
+                None => Err(Box::new((plan, "The shell window is unavailable".into()))),
+            }
+        }?;
+        let commit = {
+            let mut inner = self.inner.borrow_mut();
+            let super::super::state::Inner {
+                manager, bridge, ..
+            } = &mut *inner;
+            match manager.as_mut() {
+                Some(manager) => manager.prepare_editor_adoption_commit(bridge, &mut prepared),
+                None => Err("The shell window is unavailable".into()),
+            }
+        };
+        let commit = match commit {
+            Ok(commit) => commit,
+            Err(error) => return Err(Box::new((prepared.into_plan(), error))),
+        };
+        let preview = {
+            let inner = self.inner.borrow();
+            match inner.manager.as_ref() {
+                Some(manager) => {
+                    manager.preview_prepared_generated_adoption(&prepared, &commit, retained)
+                }
+                None => Err("The shell window is unavailable".into()),
+            }
+        };
+        let preview = match preview {
+            Ok(preview) => preview,
+            Err(error) => return Err(Box::new((prepared.into_plan(), error))),
+        };
+        let prepared = Rc::new(RefCell::new(Some(prepared)));
+        let recover_prepared = prepared.clone();
+        let recover = Box::new(move || recover_prepared.borrow_mut().take().map(|p| p.into_plan()));
+        Ok(PreparedAdoptionCore {
+            prepared,
+            commit,
+            preview,
+            tab_id: Rc::new(RefCell::new(None)),
+            recover,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) fn commit_prepared_adoption(
+        &self,
+        label: &str,
+        adoption_prepared: &RefCell<Option<PreparedEditorAdoption<ViewId, RetainedSpareBinding>>>,
+        commit: &mut Option<PreparedEditorAdoptionCommit<ViewId>>,
+        retained: &mut Option<RetainedSpareBinding>,
+        admitted_id: &RefCell<Option<String>>,
+        actor: &mut dyn FnMut(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+        after_commit: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.borrow_mut();
+        let manager = inner
+            .manager
+            .as_mut()
+            .ok_or("The shell window is unavailable")?;
+        {
+            let prepared = adoption_prepared.borrow();
+            let commit_ref = commit
+                .as_ref()
+                .ok_or_else(|| format!("The {label} manager commit was already consumed"))?;
+            manager.validate_editor_adoption_commit(
+                prepared
+                    .as_ref()
+                    .ok_or_else(|| format!("The {label} manager adoption was already consumed"))?,
+                commit_ref,
+            )?;
+        }
+        actor(&mut || {
+            let prepared = adoption_prepared
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| format!("The {label} manager adoption was already consumed"))?;
+            let commit = commit
+                .take()
+                .ok_or_else(|| format!("The {label} manager commit was already consumed"))?;
+            let retained = retained
+                .take()
+                .ok_or_else(|| format!("The {label} browser binding was already consumed"))?;
+            *admitted_id.borrow_mut() =
+                Some(manager.commit_validated_editor_adoption(prepared, retained, commit));
+            after_commit()
+        })
+    }
+
+    pub(super) fn replace_adopted_binding(
+        &self,
+        label: &str,
+        registered_id: &RefCell<Option<String>>,
+        view: &ViewId,
+        old_binding: &super::super::host::RetainedSpareBinding,
+        registered_binding: super::super::host::RetainedSpareBinding,
+        register: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let id = registered_id.borrow();
+        let id = id
+            .as_deref()
+            .ok_or_else(|| format!("The {label} editor was not adopted"))?;
+        let mut inner = self.inner.borrow_mut();
+        let manager = inner
+            .manager
+            .as_mut()
+            .ok_or("The shell window is unavailable")?;
+        manager.replace_tab_binding_admitted(id, view, old_binding, registered_binding, register)
+    }
+
+    fn abandon_unadopted_open<R: 'static>(
+        &self,
+        id: u64,
+        finish_creation: bool,
+        plan: Option<PreparedTabOpen<ViewId, RetainedSpareBinding>>,
+        rollback: EditorSeedRollbackStore,
+        error: String,
+        done: Box<dyn FnOnce(Result<R, String>)>,
+    ) {
+        let state = self.rc();
+        let reply = Rc::new(RefCell::new(Some(done)));
+        let failed = reply.clone();
+        let message = error.clone();
+        self.retain_editor_cleanup(
+            None,
+            None,
+            rollback,
+            false,
+            Box::new(move |failure| {
+                if let Some(done) = failed.borrow_mut().take() {
+                    done(Err(cleanup_failed_msg(&message, failure)));
+                }
+            }),
+            Box::new(move || {
+                if let Some(plan) = plan {
+                    state.cancel_owned_step(Step::New(plan));
+                }
+                if finish_creation {
+                    state.finish_creation(id);
+                }
+                if let Some(done) = reply.borrow_mut().take() {
+                    done(Err(error));
+                }
+            }),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_reserved_spare_editor(
+        &self,
+        id: u64,
+        epoch: u64,
+        cancel: CancelToken,
+        plan: PreparedTabOpen<ViewId, RetainedSpareBinding>,
+        seed: Option<EditorSeed>,
+        docs_path: Option<String>,
+        workbook: Option<String>,
+        new_blank: bool,
+        rollback: EditorSeedRollbackStore,
+        diagram: Option<DiagramCheckGuard>,
+        done: Done,
+        make_authority: impl FnOnce(&NativeRequestOwner) -> TabActivationAuthority,
+    ) {
+        let prepared = (|| -> Result<_, String> {
+            let view = plan
+                .reserved_view()
+                .copied()
+                .ok_or("the reserved editor view is unavailable")?;
+            let retained = plan
+                .reserved_binding()
+                .cloned()
+                .ok_or("the reserved editor binding is unavailable")?;
+            let target = match &retained.browser.registration {
+                NativeBrowserRegistration::Registered(owner) if owner.view == view => owner.clone(),
+                _ => return Err("the reserved editor is not registered".into()),
+            };
+            let generation = target
+                .context
+                .renderer()
+                .cloned()
+                .ok_or("the reserved editor generation is unavailable")?;
+            let staged_seed = self
+                .hooks
+                .prepare_spare_editor_seed(
+                    view, seed, docs_path, workbook, new_blank, &target, &retained, &rollback,
+                )
+                .map_err(|error| error.0)?;
+            let binding = to_closure_binding(
+                &retained.browser,
+                retained.browser.closure.clone(),
+                NativeBrowserRegistration::Registered(target.clone()),
+            );
+            Ok((target, generation, staged_seed, binding))
+        })();
+        let (target, generation, staged_seed, binding) = match prepared {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.cancel_owned_step(Step::New(plan));
+                return done(Err(error));
+            }
+        };
+        let authority = make_authority(&target);
+        self.insert_pending_open(
+            id,
+            epoch,
+            cancel,
+            generation,
+            Step::New(plan),
+            Completion::Plain(done),
+            diagram,
+        );
+        self.finish_new_editor(
+            id,
+            authority,
+            target,
+            None,
+            binding,
+            rollback,
+            false,
+            Some(staged_seed),
+        );
+    }
+
+    fn settle_creation_failure(
+        &self,
+        id: u64,
+        failure: ViewCreationFailure<NativeBrowserRetirement>,
+        rollback: EditorSeedRollbackStore,
+    ) {
+        let ViewCreationFailure { error, cleanup } = failure;
+        let (cleanup, proof) = match cleanup {
+            ViewCreationCleanupState::Complete => (None, None),
+            ViewCreationCleanupState::Acknowledged(proof) => (None, Some(proof)),
+            ViewCreationCleanupState::Pending(cleanup) => (Some(cleanup), None),
+        };
+        let (completed, failed, original) = (self.rc(), self.rc(), error.0.clone());
+        self.retain_editor_cleanup(
+            cleanup,
+            proof,
+            rollback,
+            true,
+            Box::new(move |failure| {
+                failed.notify_pending_creation_error(id, cleanup_failed_msg(&original, failure));
+            }),
+            Box::new(move || completed.finish_new_editor_failure(id, error.0)),
+        );
+        self.finish_creation(id);
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn settle_adopted_activation<R: 'static>(
+        &self,
+        label: &'static str,
+        operation: u64,
+        epoch: u64,
+        tab_id: &str,
+        view: ViewId,
+        generation: RendererGeneration,
+        authority: TabActivationAuthority,
+        owner: NativeRequestOwner,
+        participants: Vec<NativeRequestOwner>,
+        cancel: CancelToken,
+        pending: CancelToken,
+        reservation: NativeBrowserBinding,
+        closure: ViewClosureWatch<NativeBrowserRetirement>,
+        cleanup: ViewCreationCleanup,
+        coordinator: Rc<generated_cleanup::GeneratedCleanupCoordinator>,
+        done: Option<Box<dyn FnOnce(Result<R, String>)>>,
+        build_outcome: impl FnOnce() -> Result<R, String> + 'static,
+        validate_handoff: impl Fn(&R) -> bool + 'static,
+    ) {
+        let reply = Rc::new(RefCell::new(done));
+        let failed_reply = reply.clone();
+        let on_pending = Rc::new(move |error: &str| {
+            if let Some(done) = failed_reply.borrow_mut().take() {
+                done(Err(error.to_owned()));
+            }
+        });
+        let state = self.rc();
+        let settled = Box::new(move |result: Result<(), String>| {
+            let done = reply.borrow_mut().take();
+            let ready = result.and_then(|()| {
+                if done.is_none() {
+                    return Err(format!("The {label} activation already reported a failure"));
+                }
+                if epoch != state.manager_epoch.get() || !generation.is_active() {
+                    return Err(format!(
+                        "The {label} editor changed before activation settled"
+                    ));
+                }
+                Ok((build_outcome()?, coordinator.rollback_store()?))
+            });
+            let fail_coord = coordinator.clone();
+            let fail = |lifetime, error, done| {
+                state.fail_generated_completion_parts(
+                    operation, cleanup, fail_coord, lifetime, error, done,
+                );
+            };
+            let (outcome, store) = match ready {
+                Ok(pair) => pair,
+                Err(error) => return fail(None, error, done),
+            };
+            match state.retain_adopted_editor(
+                view,
+                generation,
+                reservation.reservation,
+                reservation.owner,
+                closure,
+                store,
+            ) {
+                Ok(handle) if handle.is_unclosed() == Ok(true) && validate_handoff(&outcome) => {
+                    coordinator.release();
+                    state.finish_creation(operation);
+                    if let Some(done) = done {
+                        done(Ok(outcome));
+                    }
+                }
+                Ok(handle) => {
+                    let error = format!("The {label} editor retired during lifetime handoff");
+                    fail(Some(handle.into_failure(error.clone())), error, done);
+                }
+                Err(failure) => {
+                    let error = failure.message().to_owned();
+                    fail(Some(failure), error, done);
+                }
+            }
+        });
+        self.activate_loaded_authorized(
+            tab_id,
+            authority,
+            owner,
+            participants,
+            cancel,
+            pending,
+            Box::new(|_| {}),
+            Some(on_pending),
+            Some(settled),
+        );
+    }
+
     #[allow(clippy::type_complexity)]
     pub(super) fn prepare_saved_manager_adoption(
         &self,
@@ -472,63 +993,16 @@ impl TabsState {
                 "The saved editor reservation does not match its manager plan".into(),
             )));
         }
-        let mut prepared = {
-            let mut inner = self.inner.borrow_mut();
-            let super::super::state::Inner {
-                manager, bridge, ..
-            } = &mut *inner;
-            match manager.as_ref() {
-                Some(manager) => manager
-                    .prepare_editor_adoption(bridge, plan, target.view())
-                    .map_err(|failure| {
-                        let (plan, error) = *failure;
-                        Box::new((plan, error.0))
-                    }),
-                None => Err(Box::new((plan, "The shell window is unavailable".into()))),
-            }
-        }?;
-        let commit = {
-            let mut inner = self.inner.borrow_mut();
-            let super::super::state::Inner {
-                manager, bridge, ..
-            } = &mut *inner;
-            match manager.as_mut() {
-                Some(manager) => manager.prepare_editor_adoption_commit(bridge, &mut prepared),
-                None => Err("The shell window is unavailable".into()),
-            }
-        };
-        let commit = match commit {
-            Ok(commit) => commit,
-            Err(error) => return Err(Box::new((prepared.into_plan(), error))),
-        };
-        let preview = {
-            let inner = self.inner.borrow();
-            match inner.manager.as_ref() {
-                Some(manager) => {
-                    manager.preview_prepared_generated_adoption(&prepared, &commit, &retained)
-                }
-                None => Err("The shell window is unavailable".into()),
-            }
-        };
-        let preview = match preview {
-            Ok(preview) => preview,
-            Err(error) => return Err(Box::new((prepared.into_plan(), error))),
-        };
-        let prepared = std::rc::Rc::new(RefCell::new(Some(prepared)));
-        let adoption_prepared = prepared.clone();
-        let recover = Box::new(move || {
-            prepared
-                .borrow_mut()
-                .take()
-                .map(|prepared| prepared.into_plan())
-        });
+        let core = self.prepare_manager_adoption_core(plan, target.view(), &retained)?;
         let expected = target.clone();
         let old_binding = retained.clone();
         let mut registered_binding = retained.clone();
         let registration_target = target.clone();
-        let tab_id = std::rc::Rc::new(RefCell::new(None));
-        let admitted_id = tab_id.clone();
-        let registered_id = tab_id.clone();
+        let adoption_prepared = core.prepared;
+        let mut commit = Some(core.commit);
+        let mut retained = Some(retained);
+        let admitted_id = core.tab_id.clone();
+        let registered_id = core.tab_id.clone();
         let registration_state = self.rc();
         let state = self.rc();
         let adopt = Box::new(
@@ -554,37 +1028,15 @@ impl TabsState {
                         "The saved editor adoption no longer matches its reservation".into(),
                     );
                 }
-                let mut inner = state.inner.borrow_mut();
-                let manager = inner
-                    .manager
-                    .as_mut()
-                    .ok_or("The shell window is unavailable")?;
-                {
-                    let prepared = adoption_prepared.borrow();
-                    manager.validate_editor_adoption_commit(
-                        prepared
-                            .as_ref()
-                            .ok_or("The saved manager adoption was already consumed")?,
-                        &commit,
-                    )?;
-                }
-                let mut commit = Some(commit);
-                let mut retained = Some(retained);
-                actor(&mut || {
-                    let prepared = adoption_prepared
-                        .borrow_mut()
-                        .take()
-                        .ok_or("The saved manager adoption was already consumed")?;
-                    let commit = commit
-                        .take()
-                        .ok_or("The saved manager commit was already consumed")?;
-                    let retained = retained
-                        .take()
-                        .ok_or("The saved browser binding was already consumed")?;
-                    *admitted_id.borrow_mut() =
-                        Some(manager.commit_validated_editor_adoption(prepared, retained, commit));
-                    Ok(())
-                })
+                state.commit_prepared_adoption(
+                    "saved",
+                    &adoption_prepared,
+                    &mut commit,
+                    &mut retained,
+                    &admitted_id,
+                    actor,
+                    &mut || Ok(()),
+                )
             },
         );
         let register = Box::new(
@@ -607,17 +1059,11 @@ impl TabsState {
                         "The saved editor registration no longer matches its reservation".into(),
                     );
                 }
-                let id = registered_id.borrow();
-                let id = id.as_deref().ok_or("The saved editor was not adopted")?;
                 registered_binding.browser.registration =
                     super::super::host::NativeBrowserRegistration::Registered(owner.clone());
-                let mut inner = registration_state.inner.borrow_mut();
-                let manager = inner
-                    .manager
-                    .as_mut()
-                    .ok_or("The shell window is unavailable")?;
-                manager.replace_tab_binding_admitted(
-                    id,
+                registration_state.replace_adopted_binding(
+                    "saved",
+                    &registered_id,
                     &owner.view,
                     &old_binding,
                     registered_binding,
@@ -628,9 +1074,9 @@ impl TabsState {
         Ok(PreparedSavedManagerAdoption {
             adopt,
             register,
-            tab_id,
-            recover,
-            preview,
+            tab_id: core.tab_id,
+            recover: core.recover,
+            preview: core.preview,
         })
     }
 
@@ -670,34 +1116,31 @@ impl TabsState {
                 "Generated documents require the committed initialization path".into(),
             ));
         }
-        if epoch != self.manager_epoch.get() || cancel.is_cancelled() {
-            done(Err("the owned tab operation is no longer active".into()));
-            return;
+        if self.is_stale_open(epoch, &cancel) {
+            return done(Err("the owned tab operation is no longer active".into()));
         }
         let id = match self.owned_id() {
             Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
+            Err(error) => return done(Err(error)),
         };
         let reserved = {
             let mut state = self.inner.borrow_mut();
             state.manager_call(|manager, host| manager.prepare_editor_open(host, request))
         };
         let Some(mut plan) = reserved else {
-            done(Err("the shell window is not available".into()));
-            return;
+            return done(Err("the shell window is not available".into()));
         };
         let new_blank = plan.requires_sheets_new_blank();
         let (seed, docs_path, workbook, _) = plan.initialization_inputs();
-        let rollback: super::super::host::EditorSeedRollbackStore = std::rc::Rc::default();
+        let rollback: EditorSeedRollbackStore = Rc::default();
         let preparation = match plan.creation_spec() {
             Some(spec) => {
-                let hooks = self.hooks.clone();
-                let source = owner.clone();
-                let request_cancel = cancel.clone();
-                let initialize_rollback = rollback.clone();
+                let (hooks, source, request_cancel, initialize_rollback) = (
+                    self.hooks.clone(),
+                    owner.clone(),
+                    cancel.clone(),
+                    rollback.clone(),
+                );
                 self.hooks.prepare_view_owned(
                     &spec,
                     rollback.clone(),
@@ -720,70 +1163,20 @@ impl TabsState {
                 )
             }
             None => {
-                let Some(view) = plan.reserved_view().copied() else {
-                    self.cancel_owned_step(Step::New(plan));
-                    return done(Err("the reserved editor view is unavailable".into()));
-                };
-                let Some(retained) = plan.reserved_binding().cloned() else {
-                    self.cancel_owned_step(Step::New(plan));
-                    return done(Err("the reserved editor binding is unavailable".into()));
-                };
-                let target = match &retained.browser.registration {
-                    super::super::host::NativeBrowserRegistration::Registered(owner)
-                        if owner.view == view =>
-                    {
-                        owner.clone()
-                    }
-                    _ => {
-                        self.cancel_owned_step(Step::New(plan));
-                        return done(Err("the reserved editor is not registered".into()));
-                    }
-                };
-                let Some(generation) = target.context.renderer().cloned() else {
-                    self.cancel_owned_step(Step::New(plan));
-                    return done(Err("the reserved editor generation is unavailable".into()));
-                };
-                let staged_seed = match self.hooks.prepare_spare_editor_seed(
-                    view, seed, docs_path, workbook, new_blank, &target, &retained, &rollback,
-                ) {
-                    Ok(staged) => staged,
-                    Err(error) => {
-                        self.cancel_owned_step(Step::New(plan));
-                        return done(Err(error.0));
-                    }
-                };
-                let binding = super::super::host::ViewClosureBinding {
-                    reservation: retained.browser.reservation.clone(),
-                    owner: retained.browser.owner.clone(),
-                    producer: retained.browser.producer.clone(),
-                    closure: retained.browser.closure.clone(),
-                    registration: super::super::host::NativeBrowserRegistration::Registered(
-                        target.clone(),
-                    ),
-                };
-                self.pending_owned.borrow_mut().insert(
+                return self.adopt_reserved_spare_editor(
                     id,
-                    PendingOwnedOpen {
-                        epoch,
-                        cancel: cancel.clone(),
-                        generation,
-                        step: Step::New(plan),
-                        done: Completion::Plain(done),
-                        generated_cleanup: None,
-                        diagram,
-                    },
-                );
-                self.finish_new_editor(
-                    id,
-                    super::super::activation::TabActivationAuthority::Interactive(owner),
-                    target,
-                    None,
-                    binding,
+                    epoch,
+                    cancel,
+                    plan,
+                    seed,
+                    docs_path,
+                    workbook,
+                    new_blank,
                     rollback,
-                    false,
-                    Some(staged_seed),
+                    diagram,
+                    done,
+                    move |_| TabActivationAuthority::Interactive(owner),
                 );
-                return;
             }
         };
         let (generation, construct) = match preparation {
@@ -797,80 +1190,37 @@ impl TabsState {
             self.cancel_owned_step(Step::New(plan));
             return done(Err(error));
         }
-        self.pending_owned.borrow_mut().insert(
+        self.insert_pending_open(
             id,
-            PendingOwnedOpen {
-                epoch,
-                cancel: cancel.clone(),
-                generation,
-                step: Step::New(plan),
-                done: Completion::Plain(done),
-                generated_cleanup: None,
-                diagram,
-            },
+            epoch,
+            cancel.clone(),
+            generation,
+            Step::New(plan),
+            Completion::Plain(done),
+            diagram,
         );
-        let state = self.rc();
-        let source = owner.clone();
+        let (state, source) = (self.rc(), owner.clone());
         construct(
             owner,
             cancel.clone(),
             cancel,
             Box::new(move |result| match result {
                 Ok(ready) => {
-                    let registration = super::super::host::NativeBrowserRegistration::Registered(
-                        ready.view.clone(),
-                    );
+                    let registration = NativeBrowserRegistration::Registered(ready.view.clone());
+                    let closure_binding =
+                        to_closure_binding(&ready.reservation, ready.closure, registration);
                     state.finish_new_editor(
                         id,
-                        super::super::activation::TabActivationAuthority::Interactive(source),
+                        TabActivationAuthority::Interactive(source),
                         ready.view,
                         Some(ready.cleanup),
-                        super::super::host::ViewClosureBinding {
-                            reservation: ready.reservation.reservation,
-                            owner: ready.reservation.owner,
-                            producer: ready.reservation.producer,
-                            closure: ready.closure,
-                            registration,
-                        },
+                        closure_binding,
                         rollback,
                         true,
                         None,
                     )
                 }
-                Err(failure) => {
-                    let completed = state.clone();
-                    let main_core::shell::tab_manager::ViewCreationFailure { error, cleanup } =
-                        failure;
-                    let (cleanup, proof) = match cleanup {
-                        main_core::shell::tab_manager::ViewCreationCleanupState::Complete => {
-                            (None, None)
-                        }
-                        main_core::shell::tab_manager::ViewCreationCleanupState::Acknowledged(
-                            proof,
-                        ) => (None, Some(proof)),
-                        main_core::shell::tab_manager::ViewCreationCleanupState::Pending(
-                            cleanup,
-                        ) => (Some(cleanup), None),
-                    };
-                    let failed = state.clone();
-                    let original = error.0.clone();
-                    state.retain_editor_cleanup(
-                        cleanup,
-                        proof,
-                        rollback,
-                        true,
-                        Box::new(move |failure| {
-                            failed.notify_pending_creation_error(
-                                id,
-                                format!("{original}; cleanup failed: {failure}"),
-                            );
-                        }),
-                        Box::new(move || {
-                            completed.finish_new_editor_failure(id, error.0);
-                        }),
-                    );
-                    state.finish_creation(id);
-                }
+                Err(failure) => state.settle_creation_failure(id, failure, rollback),
             }),
         );
     }
@@ -1024,71 +1374,53 @@ impl TabsState {
             }
         };
         let aborted = self.owned_abort.borrow_mut().remove(&id);
-        let invalid = aborted.is_some()
-            || epoch != self.manager_epoch.get()
-            || cancel.is_cancelled()
-            || target
-                .context
-                .renderer()
-                .is_none_or(|actual| !actual.same_generation(&generation));
-        if invalid {
-            return self.fail_new_editor(
-                id,
-                plan,
-                cleanup,
-                rollback,
-                created,
-                aborted.unwrap_or_else(|| "The editor reservation is no longer active".into()),
-                done,
-                diagram,
-            );
-        }
-        if !binding.reservation.matches(target.view, &generation) {
-            return self.fail_new_editor(
-                id,
-                plan,
-                cleanup,
-                rollback,
-                created,
-                "The editor closure reservation does not match its view".into(),
-                done,
-                diagram,
-            );
-        }
-        let prepared = {
-            let mut inner = self.inner.borrow_mut();
-            let super::super::state::Inner {
-                manager, bridge, ..
-            } = &mut *inner;
-            match manager.as_ref() {
-                Some(manager) => manager.prepare_editor_adoption(bridge, plan, target.view),
-                None => Err(Box::new((
-                    plan,
-                    main_core::shell::tab_manager::TabError(
+        #[allow(clippy::result_large_err)]
+        let precheck =
+            (|| -> Result<_, (PreparedTabOpen<ViewId, RetainedSpareBinding>, String)> {
+                if aborted.is_some()
+                    || self.is_stale_open(epoch, &cancel)
+                    || target
+                        .context
+                        .renderer()
+                        .is_none_or(|actual| !actual.same_generation(&generation))
+                {
+                    let msg = aborted
+                        .unwrap_or_else(|| "The editor reservation is no longer active".into());
+                    return Err((plan, msg));
+                }
+                if !binding.reservation.matches(target.view, &generation) {
+                    return Err((
+                        plan,
+                        "The editor closure reservation does not match its view".into(),
+                    ));
+                }
+                let prepared = {
+                    let mut inner = self.inner.borrow_mut();
+                    let super::super::state::Inner {
+                        manager, bridge, ..
+                    } = &mut *inner;
+                    match manager.as_ref() {
+                        Some(m) => m
+                            .prepare_editor_adoption(bridge, plan, target.view)
+                            .map_err(|f| *f),
+                        None => Err((plan, TabError("The shell window is unavailable".into()))),
+                    }
+                }
+                .map_err(|(plan, error)| (plan, error.0))?;
+                let Some(shell) = self.shell_window() else {
+                    return Err((
+                        prepared.into_plan(),
                         "The shell window is unavailable".into(),
-                    ),
-                ))),
-            }
-        };
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(failure) => {
-                let (plan, error) = *failure;
+                    ));
+                };
+                Ok((prepared, shell))
+            })();
+        let (prepared, shell) = match precheck {
+            Ok(pair) => pair,
+            Err((plan, error)) => {
                 return self
-                    .fail_new_editor(id, plan, cleanup, rollback, created, error.0, done, diagram);
+                    .fail_new_editor(id, plan, cleanup, rollback, created, error, done, diagram);
             }
-        };
-        let Some(shell) = self.shell_window() else {
-            return self.fail_new_editor(
-                id,
-                prepared.into_plan(),
-                cleanup,
-                rollback,
-                created,
-                "The shell window is unavailable".into(),
-                done,
-                diagram,
-            );
         };
         let state = self.rc();
         let authority_for_gate = authority.clone();
@@ -1102,221 +1434,122 @@ impl TabsState {
             cancel.clone(),
             cancel,
             Box::new(move |result| {
-                if let Err(error) = result {
-                    return state.fail_new_editor(
-                        id,
-                        prepared.into_plan(),
-                        cleanup,
-                        rollback,
-                        created,
-                        error,
-                        done,
-                        diagram,
-                    );
-                }
-                let Some(effects) = state
-                    .services
-                    .hosts
-                    .get::<shell_contract::hosts::OwnedEffectsHost>()
-                    .cloned()
-                else {
-                    return state.fail_new_editor(
-                        id,
-                        prepared.into_plan(),
-                        cleanup,
-                        rollback,
-                        created,
-                        "Owned editor admission is unavailable".into(),
-                        done,
-                        diagram,
-                    );
-                };
-                let old_binding = prepared.reserved_binding().cloned();
-                let actor = old_binding
-                    .as_ref()
-                    .and_then(|binding| binding.spare_actor.clone());
-                if old_binding.is_some() && (actor.is_none() || spare_seed.is_none()) {
-                    return state.fail_new_editor(
-                        id,
-                        prepared.into_plan(),
-                        cleanup,
-                        rollback,
-                        created,
-                        "The spare transition is unavailable".into(),
-                        done,
-                        diagram,
-                    );
-                }
-                let mut transfer = match actor
-                    .as_ref()
-                    .map(|actor| actor.prepare_transfer())
-                    .transpose()
-                {
-                    Ok(transfer) => transfer,
-                    Err(error) => {
-                        return state.fail_new_editor(
-                            id,
-                            prepared.into_plan(),
-                            cleanup,
-                            rollback,
-                            created,
-                            error,
-                            done,
-                            diagram,
-                        );
-                    }
-                };
-                let successor_actor = transfer.as_ref().map(|plan| plan.successor());
-                let successor_receipt = transfer.as_ref().map(|plan| plan.successor_receipt());
-                if successor_receipt.is_some() && rollback.borrow_mut().try_reserve(1).is_err() {
-                    return state.fail_new_editor(
-                        id,
-                        prepared.into_plan(),
-                        cleanup,
-                        rollback,
-                        created,
-                        "The editor receipt cannot be reserved".into(),
-                        done,
-                        diagram,
-                    );
-                }
-                let mut prepared = prepared;
-                let commit = {
-                    let mut inner = state.inner.borrow_mut();
-                    let super::super::state::Inner {
-                        manager, bridge, ..
-                    } = &mut *inner;
-                    match manager.as_mut() {
-                        Some(manager) => {
-                            manager.prepare_editor_adoption_commit(bridge, &mut prepared)
-                        }
-                        None => Err("The shell window is unavailable".into()),
-                    }
-                };
-                let commit = match commit {
-                    Ok(commit) => commit,
-                    Err(error) => {
-                        return state.fail_new_editor(
-                            id,
-                            prepared.into_plan(),
-                            cleanup,
-                            rollback,
-                            created,
-                            error,
-                            done,
-                            diagram,
-                        );
-                    }
-                };
                 let mut prepared = Some(prepared);
-                let mut commit = Some(commit);
                 let mut tab = None;
                 let mut spare_seed = spare_seed;
-                let mut retained = super::super::host::RetainedSpareBinding::new(
-                    super::super::host::NativeBrowserBinding {
-                        reservation: binding.reservation.clone(),
-                        owner: binding.owner.clone(),
-                        producer: binding.producer.clone(),
-                        closure: binding.closure.clone(),
-                        registration: binding.registration.clone(),
-                    },
-                    rollback.clone(),
-                    successor_actor,
-                );
                 let mut binding = binding;
                 let mut superseded = None;
                 let reservation = binding.reservation.clone();
                 let original_owner = binding.owner.clone();
-                let mut replacement = if transfer.is_some() {
-                    match reservation.prepare_replacement(&original_owner) {
-                        Ok(plan) => Some(plan),
-                        Err(error) => {
-                            if let Some(prepared) = prepared.take() {
-                                return state.fail_new_editor(
-                                    id,
-                                    prepared.into_plan(),
-                                    cleanup,
-                                    rollback,
-                                    created,
-                                    error,
-                                    done,
-                                    diagram,
+                let admitted = (|| -> Result<(), String> {
+                    result?;
+                    let effects = state.owned_effects("Owned editor admission is unavailable")?;
+                    let old_binding = prepared.as_ref().unwrap().reserved_binding().cloned();
+                    let actor = old_binding.as_ref().and_then(|b| b.spare_actor.clone());
+                    if old_binding.is_some() && (actor.is_none() || spare_seed.is_none()) {
+                        return Err("The spare transition is unavailable".into());
+                    }
+                    let mut transfer = actor.as_ref().map(|a| a.prepare_transfer()).transpose()?;
+                    let successor_actor = transfer.as_ref().map(|plan| plan.successor());
+                    let successor_receipt = transfer.as_ref().map(|plan| plan.successor_receipt());
+                    if successor_receipt.is_some() && rollback.borrow_mut().try_reserve(1).is_err()
+                    {
+                        return Err("The editor receipt cannot be reserved".into());
+                    }
+                    let mut commit = Some({
+                        let mut inner = state.inner.borrow_mut();
+                        let super::super::state::Inner {
+                            manager, bridge, ..
+                        } = &mut *inner;
+                        manager
+                            .as_mut()
+                            .ok_or_else(|| "The shell window is unavailable".to_owned())
+                            .and_then(|m| {
+                                m.prepare_editor_adoption_commit(bridge, prepared.as_mut().unwrap())
+                            })?
+                    });
+                    let mut replacement = transfer
+                        .is_some()
+                        .then(|| binding.reservation.prepare_replacement(&binding.owner))
+                        .transpose()?;
+                    let mut retained = RetainedSpareBinding::new(
+                        to_browser_binding(&binding),
+                        rollback.clone(),
+                        successor_actor,
+                    );
+                    admit(
+                        &effects,
+                        &authority_for_gate,
+                        std::slice::from_ref(&target_for_gate),
+                        &request_cancel,
+                        &request_cancel,
+                        || {
+                            if state.creation_shutdown.get() || epoch != state.manager_epoch.get() {
+                                return Err(
+                                    "The shell window changed before editor adoption".into()
                                 );
                             }
-                            return done(Err(error));
-                        }
-                    }
-                } else {
-                    None
-                };
-                let admitted = super::super::activation::driver::admit(
-                    &effects,
-                    &authority_for_gate,
-                    std::slice::from_ref(&target_for_gate),
-                    &request_cancel,
-                    &request_cancel,
-                    || {
-                        if state.creation_shutdown.get() || epoch != state.manager_epoch.get() {
-                            return Err("The shell window changed before editor adoption".into());
-                        }
-                        let mut commit_manager =
-                            |successor: &shell_contract::ipc::NativeBrowserOwner| {
-                                let mut inner = state.inner.borrow_mut();
-                                let manager = inner
-                                    .manager
+                            let mut commit_manager =
+                                |successor: &shell_contract::ipc::NativeBrowserOwner| {
+                                    let mut inner = state.inner.borrow_mut();
+                                    let manager = inner
+                                        .manager
+                                        .as_mut()
+                                        .ok_or("The shell window is unavailable")?;
+                                    manager.validate_editor_adoption_commit(
+                                        prepared
+                                            .as_ref()
+                                            .ok_or("The editor adoption was already consumed")?,
+                                        commit
+                                            .as_ref()
+                                            .ok_or("The editor commit was already consumed")?,
+                                    )?;
+                                    retained.browser.owner = successor.clone();
+                                    if let Some(receipt) = successor_receipt.as_ref() {
+                                        rollback.borrow_mut().push(receipt.clone());
+                                    }
+                                    let adoption = prepared
+                                        .take()
+                                        .ok_or("The editor adoption was already consumed")?;
+                                    let commit = commit
+                                        .take()
+                                        .ok_or("The editor commit was already consumed")?;
+                                    tab = Some(manager.commit_validated_editor_adoption(
+                                        adoption,
+                                        retained.clone(),
+                                        commit,
+                                    ));
+                                    Ok(())
+                                };
+                            if let Some(transfer) = transfer.as_mut() {
+                                let seed = spare_seed
                                     .as_mut()
-                                    .ok_or("The shell window is unavailable")?;
-                                manager.validate_editor_adoption_commit(
-                                    prepared
-                                        .as_ref()
-                                        .ok_or("The editor adoption was already consumed")?,
-                                    commit
-                                        .as_ref()
-                                        .ok_or("The editor commit was already consumed")?,
-                                )?;
-                                retained.browser.owner = successor.clone();
-                                if let Some(receipt) = successor_receipt.as_ref() {
-                                    rollback.borrow_mut().push(receipt.clone());
-                                }
-                                let adoption = prepared
+                                    .ok_or("The spare seed plan is unavailable")?;
+                                let plan = replacement
                                     .take()
-                                    .ok_or("The editor adoption was already consumed")?;
-                                let commit = commit
-                                    .take()
-                                    .ok_or("The editor commit was already consumed")?;
-                                tab = Some(manager.commit_validated_editor_adoption(
-                                    adoption,
-                                    retained.clone(),
-                                    commit,
-                                ));
+                                    .ok_or("The spare replacement was already consumed")?;
+                                let (successor, proof, ()) =
+                                    plan.commit(|transition, successor| {
+                                        transfer.with_validated(transition, successor, &mut || {
+                                            seed.with_validated(transition, successor, &mut || {
+                                                commit_manager(successor)
+                                            })
+                                        })
+                                    })?;
+                                binding.owner = successor;
+                                superseded = Some(proof);
                                 Ok(())
-                            };
-                        if let Some(transfer) = transfer.as_mut() {
-                            let seed = spare_seed
-                                .as_mut()
-                                .ok_or("The spare seed plan is unavailable")?;
-                            let plan = replacement
-                                .take()
-                                .ok_or("The spare replacement was already consumed")?;
-                            let (successor, proof, ()) = plan.commit(|transition, successor| {
-                                transfer.with_validated(transition, successor, &mut || {
-                                    seed.with_validated(transition, successor, &mut || {
-                                        commit_manager(successor)
-                                    })
+                            } else {
+                                reservation.with_owner(&original_owner, |_| {
+                                    commit_manager(&original_owner)
                                 })
-                            })?;
-                            binding.owner = successor;
-                            superseded = Some(proof);
-                            Ok(())
-                        } else {
-                            reservation
-                                .with_owner(&original_owner, |_| commit_manager(&original_owner))
-                        }
-                    },
-                );
+                            }
+                        },
+                    )
+                })();
                 if let Err(error) = admitted {
                     if let Some(prepared) = prepared.take() {
-                        return state.fail_new_editor(
+                        state.fail_new_editor(
                             id,
                             prepared.into_plan(),
                             cleanup,
@@ -1326,11 +1559,12 @@ impl TabsState {
                             done,
                             diagram,
                         );
+                    } else {
+                        if created {
+                            state.finish_creation(id);
+                        }
+                        done(Err(error));
                     }
-                    if created {
-                        state.finish_creation(id);
-                    }
-                    done(Err(error));
                     return;
                 }
                 let Some(tab) = tab else {
@@ -1466,9 +1700,7 @@ impl TabsState {
         if let Some(error) = aborted {
             match step {
                 Step::Hydrate { plan, .. } | Step::NativeHydrate { plan, .. } => {
-                    self.inner
-                        .borrow_mut()
-                        .manager_call(|manager, _| manager.cancel_tab_load(plan));
+                    self.cancel_tab_load(plan);
                     match result {
                         Ok(NativeOpened::Hydrated(loaded)) => {
                             return self.discard_hydration(
@@ -1481,14 +1713,10 @@ impl TabsState {
                         }
                         Err(cleanup_error) => {
                             done(Err(format!("{error}; {cleanup_error}")));
-                            drop(diagram);
-                            return;
                         }
                         Ok(other) => {
                             self.close_owned_result(Ok(other));
                             done(Err(error));
-                            drop(diagram);
-                            return;
                         }
                     }
                 }
@@ -1496,10 +1724,10 @@ impl TabsState {
                     self.close_owned_result(result);
                     self.cancel_owned_step(other);
                     done(Err(error));
-                    drop(diagram);
-                    return;
                 }
             }
+            drop(diagram);
+            return;
         }
         let step = match step {
             Step::Hydrate {
@@ -1605,8 +1833,8 @@ impl TabsState {
         epoch: u64,
         plan: PreparedTabLoad,
         origin: NativeRequestOwner,
-        startup: Option<super::super::activation::StartupRecoveryConstraint>,
-        command: Option<shell_contract::ipc::NativeInvocationOperation>,
+        startup: Option<StartupRecoveryConstraint>,
+        command: Option<NativeInvocationOperation>,
         prepared: Option<PreparedSurvivorHydration>,
         cancel: CancelToken,
         result: Result<NativeOpened, String>,
@@ -1618,21 +1846,15 @@ impl TabsState {
             Ok(NativeOpened::Hydrated(loaded)) => loaded,
             Ok(other) => {
                 self.close_owned_result(Ok(other));
-                self.inner
-                    .borrow_mut()
-                    .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                done(Err("unexpected restored-tab completion".into()));
-                return;
+                self.cancel_tab_load(plan);
+                return done(Err("unexpected restored-tab completion".into()));
             }
             Err(error) => {
-                self.inner
-                    .borrow_mut()
-                    .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                done(Err(error));
-                return;
+                self.cancel_tab_load(plan);
+                return done(Err(error));
             }
         };
-        let super::super::activation::OwnedLoadedTabView {
+        let OwnedLoadedTabView {
             loaded,
             owner: target,
             document,
@@ -1641,107 +1863,60 @@ impl TabsState {
             attempt,
         } = loaded;
         let view = loaded.view;
-        let generation = match target.context.renderer().cloned() {
-            Some(generation) if target.view == view => generation,
-            _ => {
-                self.inner
-                    .borrow_mut()
-                    .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                return self.discard_hydration(
-                    attempt,
-                    discard,
-                    "The recovered view has no matching native owner".into(),
-                    done,
-                    diagram,
-                );
+        let validated = (|| -> Result<_, String> {
+            let generation = match target.context.renderer().cloned() {
+                Some(generation) if target.view == view => generation,
+                _ => return Err("The recovered view has no matching native owner".into()),
+            };
+            if !closure.reservation.matches(view, &generation) {
+                return Err("The recovered view has a mismatched closure reservation".into());
             }
-        };
-        if !closure.reservation.matches(view, &generation) {
-            self.inner
-                .borrow_mut()
-                .manager_call(|manager, _| manager.cancel_tab_load(plan));
-            return self.discard_hydration(
-                attempt,
-                discard,
-                "The recovered view has a mismatched closure reservation".into(),
-                done,
-                diagram,
-            );
-        }
-        let shell = match (&prepared, self.shell_window()) {
-            (Some(captured), Some(current)) if captured.shell_window == current => {
-                captured.shell_window
+            let shell = match (&prepared, self.shell_window()) {
+                (Some(captured), Some(current)) if captured.shell_window == current => current,
+                (None, Some(current)) => current,
+                _ => return Err("The captured shell window is unavailable".into()),
+            };
+            if epoch != self.manager_epoch.get() {
+                return Err("The shell window changed while opening the document".into());
             }
-            (None, Some(current)) => current,
-            _ => {
-                self.inner
-                    .borrow_mut()
-                    .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                return self.discard_hydration(
-                    attempt,
-                    discard,
-                    "The captured shell window is unavailable".into(),
-                    done,
-                    diagram,
-                );
-            }
-        };
-        if epoch != self.manager_epoch.get() {
-            self.inner
-                .borrow_mut()
-                .manager_call(|manager, _| manager.cancel_tab_load(plan));
-            return self.discard_hydration(
-                attempt,
-                discard,
-                "The shell window changed while opening the document".into(),
-                done,
-                diagram,
-            );
-        }
-        let state = self.rc();
-        let request_cancel = cancel.clone();
-        let request_pending = startup
-            .as_ref()
-            .map(|request| request.pending.clone())
-            .or_else(|| prepared.as_ref().map(|value| value.pending.clone()))
-            .unwrap_or_else(|| cancel.clone());
-        let authority = match (&startup, command) {
-            (Some(request), None) => {
-                super::super::activation::TabActivationAuthority::StartupRecovery {
+            let authority = match (&startup, command) {
+                (Some(request), None) => TabActivationAuthority::StartupRecovery {
                     startup: request.startup.clone(),
                     shell: request.shell.clone(),
                     child: document.clone(),
                     owner: target.clone(),
-                }
-            }
-            (None, Some(command)) => {
-                super::super::activation::TabActivationAuthority::CommandRecovery {
+                },
+                (None, Some(command)) => TabActivationAuthority::CommandRecovery {
                     command,
                     child: document.clone(),
                     owner: target.clone(),
-                }
-            }
-            (None, None) => super::super::activation::TabActivationAuthority::NativeInvocation {
-                document: document.clone(),
-                owner: target.clone(),
-            },
-            (Some(_), Some(_)) => {
-                self.inner
-                    .borrow_mut()
-                    .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                return self.discard_hydration(
-                    attempt,
-                    discard,
-                    "Conflicting recovery authorities".into(),
-                    done,
-                    diagram,
-                );
+                },
+                (None, None) => TabActivationAuthority::NativeInvocation {
+                    document: document.clone(),
+                    owner: target.clone(),
+                },
+                (Some(_), Some(_)) => return Err("Conflicting recovery authorities".into()),
+            };
+            Ok((generation, shell, authority))
+        })();
+        let (generation, shell, authority) = match validated {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.cancel_tab_load(plan);
+                return self.discard_hydration(attempt, discard, error, done, diagram);
             }
         };
+        let state = self.rc();
+        let request_cancel = cancel.clone();
+        let request_pending = startup
+            .as_ref()
+            .map(|r| r.pending.clone())
+            .or_else(|| prepared.as_ref().map(|v| v.pending.clone()))
+            .unwrap_or_else(|| cancel.clone());
         let authority_for_gate = authority.clone();
         let mut participants = startup
             .as_ref()
-            .map(|request| request.participants.clone())
+            .map(|r| r.participants.clone())
             .unwrap_or_else(|| vec![origin]);
         if let Some(captured) = &prepared {
             participants.push(captured.shell_owner.clone());
@@ -1754,74 +1929,45 @@ impl TabsState {
             cancel.clone(),
             request_pending.clone(),
             Box::new(move |result| {
-                if let Err(error) = result {
-                    state
-                        .inner
-                        .borrow_mut()
-                        .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                    return state.discard_hydration(attempt, discard, error, done, diagram);
-                }
-                let Some(effects) = state
-                    .services
-                    .hosts
-                    .get::<shell_contract::hosts::OwnedEffectsHost>()
-                    .cloned()
-                else {
-                    state
-                        .inner
-                        .borrow_mut()
-                        .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                    return state.discard_hydration(
-                        attempt,
-                        discard,
-                        "Owned recovery adoption is unavailable".into(),
-                        done,
-                        diagram,
-                    );
-                };
                 let mut plan = Some(plan);
-                let mut binding = Some(super::super::host::RetainedSpareBinding::new(
-                    super::super::host::NativeBrowserBinding {
-                        reservation: closure.reservation.clone(),
-                        owner: closure.owner.clone(),
-                        producer: closure.producer.clone(),
-                        closure: closure.closure.clone(),
-                        registration: closure.registration.clone(),
-                    },
+                let mut binding = Some(RetainedSpareBinding::new(
+                    to_browser_binding(&closure),
                     attempt.rollback_store(),
                     None,
                 ));
                 let mut adoption = None;
-                let admitted = super::super::activation::driver::admit(
-                    &effects,
-                    &authority_for_gate,
-                    &participants,
-                    &request_cancel,
-                    &request_pending,
-                    || {
-                        closure.reservation.with_owner(&closure.owner, |_| {
-                            let mut inner = state.inner.borrow_mut();
-                            let manager = inner
-                                .manager
-                                .as_mut()
-                                .ok_or("The shell window is unavailable")?;
-                            let plan = plan
-                                .take()
-                                .ok_or("The recovery adoption was already consumed")?;
-                            let binding = binding
-                                .take()
-                                .ok_or("The recovery binding was already consumed")?;
-                            adoption = Some(manager.resume_tab_load_settled(plan, view, binding)?);
-                            Ok(())
-                        })
-                    },
-                );
+                let admitted = result
+                    .and_then(|()| state.owned_effects("Owned recovery adoption is unavailable"))
+                    .and_then(|effects| {
+                        admit(
+                            &effects,
+                            &authority_for_gate,
+                            &participants,
+                            &request_cancel,
+                            &request_pending,
+                            || {
+                                closure.reservation.with_owner(&closure.owner, |_| {
+                                    let mut inner = state.inner.borrow_mut();
+                                    let manager = inner
+                                        .manager
+                                        .as_mut()
+                                        .ok_or("The shell window is unavailable")?;
+                                    let plan = plan
+                                        .take()
+                                        .ok_or("The recovery adoption was already consumed")?;
+                                    let binding = binding
+                                        .take()
+                                        .ok_or("The recovery binding was already consumed")?;
+                                    adoption =
+                                        Some(manager.resume_tab_load_settled(plan, view, binding)?);
+                                    Ok(())
+                                })
+                            },
+                        )
+                    });
                 if let Err(error) = admitted {
                     if let Some(plan) = plan.take() {
-                        state
-                            .inner
-                            .borrow_mut()
-                            .manager_call(|manager, _| manager.cancel_tab_load(plan));
+                        state.cancel_tab_load(plan);
                     }
                     return state.discard_hydration(attempt, discard, error, done, diagram);
                 }
@@ -2209,38 +2355,27 @@ impl TabsState {
         });
         let (view, plan) = match prepared {
             Some(Ok(prepared)) => prepared,
-            Some(Err(error)) => {
-                done(Err(error));
-                return;
-            }
-            None => {
-                done(Err("the shell window is not available".into()));
-                return;
-            }
+            Some(Err(error)) => return done(Err(error)),
+            None => return done(Err("the shell window is not available".into())),
         };
         if let Some(plan) = plan {
-            let Some(generation) = owner.context.renderer().cloned() else {
-                self.inner
-                    .borrow_mut()
-                    .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                return done(Err("The request has no captured renderer".into()));
-            };
-            let operation = match self.owned_id() {
-                Ok(id) => id,
+            let started = (|| -> Result<_, String> {
+                let generation = owner
+                    .context
+                    .renderer()
+                    .cloned()
+                    .ok_or("The request has no captured renderer")?;
+                let operation = self.owned_id()?;
+                self.begin_creation(operation)?;
+                Ok((generation, operation))
+            })();
+            let (generation, operation) = match started {
+                Ok(ready) => ready,
                 Err(error) => {
-                    self.inner
-                        .borrow_mut()
-                        .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                    done(Err(error));
-                    return;
+                    self.cancel_tab_load(plan);
+                    return done(Err(error));
                 }
             };
-            if let Err(error) = self.begin_creation(operation) {
-                self.inner
-                    .borrow_mut()
-                    .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                return done(Err(error));
-            }
             let completed = self.rc();
             let done: Done = Box::new(move |result| {
                 completed.finish_creation(operation);
@@ -2248,22 +2383,19 @@ impl TabsState {
             });
             let opener = *plan.opener();
             let context = plan.context().clone();
-            self.pending_owned.borrow_mut().insert(
+            self.insert_pending_open(
                 operation,
-                PendingOwnedOpen {
-                    epoch,
-                    cancel: cancel.clone(),
-                    generation,
-                    step: Step::Hydrate {
-                        plan,
-                        origin: owner.clone(),
-                        startup: None,
-                        prepared: None,
-                    },
-                    done: Completion::Plain(done),
-                    generated_cleanup: None,
-                    diagram,
+                epoch,
+                cancel.clone(),
+                generation,
+                Step::Hydrate {
+                    plan,
+                    origin: owner.clone(),
+                    startup: None,
+                    prepared: None,
                 },
+                Completion::Plain(done),
+                diagram,
             );
             let state = self.this.clone();
             self.hooks.open_opener_owned(
@@ -2316,13 +2448,9 @@ impl TabsState {
         pending: CancelToken,
         done: Box<dyn FnOnce(Result<SurvivorHydration, String>)>,
     ) {
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Owned recovery hydration is unavailable".into()));
+        let effects = match self.owned_effects("Owned recovery hydration is unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return done(Err(error)),
         };
         let Some(generation) = source.context.renderer().cloned() else {
             return done(Err("The request has no captured renderer".into()));
@@ -2346,39 +2474,23 @@ impl TabsState {
             plan = Some(manager.prepare_captured_tab_load(&opener, &context)?);
             Ok(())
         });
-        if let Err(error) = admitted {
-            if let Some(plan) = plan.take() {
-                self.inner
-                    .borrow_mut()
-                    .manager_call(|manager, _| manager.cancel_tab_load(plan));
-            }
-            return done(Err(error));
-        }
-        let Some(plan) = plan else {
-            return done(Err("The survivor hydration was not admitted".into()));
-        };
-        let Some(shell_window) = captured_window else {
-            self.inner
-                .borrow_mut()
-                .manager_call(|manager, _| manager.cancel_tab_load(plan));
-            return done(Err("The shell window was not admitted".into()));
-        };
-        let operation = match self.owned_id() {
-            Ok(id) => id,
-            Err(error) => {
-                self.inner
-                    .borrow_mut()
-                    .manager_call(|manager, _| manager.cancel_tab_load(plan));
+        let started = admitted.and_then(|()| {
+            let shell_window = captured_window.ok_or("The shell window was not admitted")?;
+            let operation = self.owned_id()?;
+            self.begin_creation(operation)?;
+            Ok((shell_window, operation))
+        });
+        let (plan, shell_window, operation) = match (plan, started) {
+            (Some(plan), Ok((shell_window, operation))) => (plan, shell_window, operation),
+            (plan, Err(error)) => {
+                if let Some(plan) = plan {
+                    self.cancel_tab_load(plan);
+                }
                 return done(Err(error));
             }
+            (None, Ok(_)) => return done(Err("The survivor hydration was not admitted".into())),
         };
-        if let Err(error) = self.begin_creation(operation) {
-            self.inner
-                .borrow_mut()
-                .manager_call(|manager, _| manager.cancel_tab_load(plan));
-            return done(Err(error));
-        }
-        let slot = std::rc::Rc::new(RefCell::new(None));
+        let slot = Rc::new(RefCell::new(None));
         let answer = slot.clone();
         let completed = self.rc();
         let finish: Done = Box::new(move |result| {
@@ -2393,27 +2505,24 @@ impl TabsState {
             done(result);
         });
         let epoch = self.manager_epoch.get();
-        self.pending_owned.borrow_mut().insert(
+        self.insert_pending_open(
             operation,
-            PendingOwnedOpen {
-                epoch,
-                cancel: cancel.clone(),
-                generation,
-                step: Step::Hydrate {
-                    plan,
-                    origin: source.clone(),
-                    startup: None,
-                    prepared: Some(PreparedSurvivorHydration {
-                        outcome: slot,
-                        pending: pending.clone(),
-                        shell_owner: shell,
-                        shell_window,
-                    }),
-                },
-                done: Completion::Plain(finish),
-                generated_cleanup: None,
-                diagram: None,
+            epoch,
+            cancel.clone(),
+            generation,
+            Step::Hydrate {
+                plan,
+                origin: source.clone(),
+                startup: None,
+                prepared: Some(PreparedSurvivorHydration {
+                    outcome: slot,
+                    pending: pending.clone(),
+                    shell_owner: shell,
+                    shell_window,
+                }),
             },
+            Completion::Plain(finish),
+            None,
         );
         let state = self.rc();
         self.hooks.open_opener_owned(
@@ -2524,7 +2633,7 @@ impl TabsState {
             cancel,
             epoch,
             None,
-            Box::new(move |result| done(result.map(|(_, view, _)| Some(view)))),
+            into_routed(done),
         );
     }
 
@@ -2545,27 +2654,14 @@ impl TabsState {
     pub fn route_document_path_authorized(
         &self,
         path: String,
-        authority: super::super::activation::TabActivationAuthority,
+        authority: TabActivationAuthority,
         cancel: CancelToken,
         pending: CancelToken,
         done: Box<dyn FnOnce(Result<Option<ViewId>, String>)>,
     ) {
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Owned route effects are unavailable".into()));
-        };
-        let admitted = super::super::activation::driver::admit(
-            &effects,
-            &authority,
-            &[],
-            &cancel,
-            &pending,
-            || Ok(()),
-        );
+        let admitted = self
+            .owned_effects("Owned route effects are unavailable")
+            .and_then(|effects| admit(&effects, &authority, &[], &cancel, &pending, || Ok(())));
         if let Err(error) = admitted {
             return done(Err(error));
         }
@@ -2582,13 +2678,11 @@ impl TabsState {
         diagram: Option<DiagramCheckGuard>,
         done: Routed,
     ) {
-        if epoch != self.manager_epoch.get() || cancel.is_cancelled() {
-            done(Err("the owned tab operation is no longer active".into()));
-            return;
+        if self.is_stale_open(epoch, &cancel) {
+            return done(Err("the owned tab operation is no longer active".into()));
         }
         if !std::path::Path::new(&path).exists() {
-            done(Ok(None));
-            return;
+            return done(Ok(None));
         }
         let detached = {
             let mut state = self.inner.borrow_mut();
@@ -2598,7 +2692,7 @@ impl TabsState {
             detached.find_detached_tab_by_path(bridge, &path)
         };
         if let Some(detached) = detached {
-            self.reveal_owned(
+            return self.reveal_owned(
                 detached.id,
                 detached.view,
                 true,
@@ -2607,18 +2701,15 @@ impl TabsState {
                 cancel,
                 epoch,
                 diagram,
-                Box::new(move |result| done(result.map(|(_, view, _)| Some(view)))),
+                into_routed(done),
             );
-            return;
         }
         if self.inner.borrow().manager.is_none() {
-            done(Ok(None));
-            return;
+            return done(Ok(None));
         }
         let Some(kind) = document_kind(&path) else {
             self.hooks.notify_unsupported_file(&path);
-            done(Ok(None));
-            return;
+            return done(Ok(None));
         };
         let existing = self
             .inner
@@ -2633,15 +2724,7 @@ impl TabsState {
             .flatten();
         if let Some(id) = existing {
             self.hooks.record_recent_file(&path);
-            self.activate_owned(
-                id,
-                owner,
-                cancel,
-                epoch,
-                diagram,
-                Box::new(move |result| done(result.map(|(_, view, _)| Some(view)))),
-            );
-            return;
+            return self.activate_owned(id, owner, cancel, epoch, diagram, into_routed(done));
         }
         if kind == TabKind::Diagram && diagram.is_none() {
             let key = jscompat::node_path::host::resolve(&[&path]);

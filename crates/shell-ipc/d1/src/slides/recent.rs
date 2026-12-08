@@ -1,8 +1,9 @@
 //! One FIFO owns every recent-list read/modify/write. A moved path is read raw
 //! because the old file no longer exists when the shell publishes its new name.
 use super::state::App;
+use crate::owned_rename::{RenameAuthority, RenameScope};
 use main_core::node_fs::NodeError;
-use main_core::packages::electron_utils::atomic_write::owned::{self, Admission, EffectValue};
+use main_core::packages::electron_utils::atomic_write::owned::{self, Admission};
 use main_core::shell::app_settings::queue;
 use shell_contract::hosts::OwnedEffectsHost;
 use shell_contract::ipc::NativeRequestOwner;
@@ -80,194 +81,24 @@ pub(super) fn push_owned(
 }
 
 impl App {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_recent_move(
+    pub(super) fn prepare_recent_move_with(
         &self,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
+        authority: RenameAuthority,
+        targets: Vec<NativeRequestOwner>,
         cancel: &CancelToken,
         pending: &CancelToken,
         additional: &[CancelToken],
         effects: &OwnedEffectsHost,
     ) -> Result<OwnedRecentMove, String> {
-        let mut targets = participants.to_vec();
-        targets.push(destination.clone());
-        effects.with_owned_effect_many_extra(
-            origin,
-            &targets,
-            cancel,
-            pending,
-            &additional.iter().collect::<Vec<_>>(),
-            &mut || Ok(()),
-        )?;
-        let path = super::super::host::path_string(
-            self.services
-                .paths
-                .path(shell_contract::runtime::PathName::UserData)
-                .join("slides-recent.json"),
-        );
-        let core = self.services.core.clone();
-        let origin = origin.clone();
-        let cancel = cancel.clone();
-        let pending = pending.clone();
-        let additional = additional.to_vec();
-        let effects = effects.clone();
-        let admission: Admission = Arc::new(move |effect| {
-            let (send, receive) = mpsc::sync_channel(1);
-            let origin = origin.clone();
-            let targets = targets.clone();
-            let cancel = cancel.clone();
-            let pending = pending.clone();
-            let additional = additional.clone();
-            let effects = effects.clone();
-            core.post(Box::new(move || {
-                let mut effect = Some(effect);
-                let mut value: Option<EffectValue> = None;
-                let result = effects
-                    .with_owned_effect_many_extra(
-                        &origin,
-                        &targets,
-                        &cancel,
-                        &pending,
-                        &additional.iter().collect::<Vec<_>>(),
-                        &mut || {
-                            let effect = effect.take().ok_or_else(|| {
-                                "The recent-list effect was already consumed".to_owned()
-                            })?;
-                            value = Some(effect());
-                            Ok(())
-                        },
-                    )
-                    .and_then(|()| {
-                        value.ok_or_else(|| "The recent-list effect was not admitted".to_owned())
-                    })
-                    .map_err(|message| NodeError {
-                        code: None,
-                        message,
-                    });
-                let _ = send.send(result);
-            }));
-            receive.recv().map_err(|_| NodeError {
-                code: None,
-                message: "The recent-list core dispatcher was released".into(),
-            })?
-        });
-        Ok(Box::new(move |old, new, done| {
-            queue::for_path(&path).submit(move |completion| {
-                let result = apply(&path, Mutation::Move(old, new), Some(&admission));
-                drop(completion);
-                done(result);
-            })
-        }))
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_recent_move_recovery(
-        &self,
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        snapshot: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-        receiver: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        effects: &OwnedEffectsHost,
-    ) -> Result<OwnedRecentMove, String> {
-        let mut targets = participants.to_vec();
-        targets.push(destination.clone());
-        let snapshot = snapshot.clone();
-        effects.with_recovery_open_snapshot(
-            receipt,
-            &snapshot,
-            receiver,
-            &targets,
-            cancel,
-            pending,
-            &mut || Ok(()),
-        )?;
-        let path = super::super::host::path_string(
-            self.services
-                .paths
-                .path(shell_contract::runtime::PathName::UserData)
-                .join("slides-recent.json"),
-        );
-        let core = self.services.core.clone();
-        let (receipt, receiver, cancel, pending, effects) = (
-            receipt.clone(),
-            receiver.clone(),
-            cancel.clone(),
-            pending.clone(),
+        let scope = RenameScope::with_effects(
             effects.clone(),
-        );
-        let admission: Admission = Arc::new(move |effect| {
-            let (send, receive) = mpsc::sync_channel(1);
-            let (receipt, receiver, targets, cancel, pending, effects, snapshot) = (
-                receipt.clone(),
-                receiver.clone(),
-                targets.clone(),
-                cancel.clone(),
-                pending.clone(),
-                effects.clone(),
-                snapshot.clone(),
-            );
-            core.post(Box::new(move || {
-                let mut effect = Some(effect);
-                let mut value: Option<EffectValue> = None;
-                let result = effects
-                    .with_recovery_open_snapshot(
-                        &receipt,
-                        &snapshot,
-                        &receiver,
-                        &targets,
-                        &cancel,
-                        &pending,
-                        &mut || {
-                            let effect = effect.take().ok_or_else(|| {
-                                "The recent-list effect was already consumed".to_owned()
-                            })?;
-                            value = Some(effect());
-                            Ok(())
-                        },
-                    )
-                    .and_then(|()| {
-                        value.ok_or_else(|| "The recent-list effect was not admitted".to_owned())
-                    })
-                    .map_err(|message| NodeError {
-                        code: None,
-                        message,
-                    });
-                let _ = send.send(result);
-            }));
-            receive.recv().map_err(|_| NodeError {
-                code: None,
-                message: "The recent-list core dispatcher was released".into(),
-            })?
-        });
-        Ok(Box::new(move |old, new, done| {
-            queue::for_path(&path).submit(move |completion| {
-                let result = apply(&path, Mutation::Move(old, new), Some(&admission));
-                drop(completion);
-                done(result);
-            })
-        }))
-    }
-    pub(super) fn prepare_recent_move_existing(
-        &self,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        effects: &OwnedEffectsHost,
-    ) -> Result<OwnedRecentMove, String> {
-        effects.with_existing_document_save_effect_extra(
-            binding,
-            participants,
+            authority,
+            targets,
             cancel,
             pending,
-            &additional.iter().collect::<Vec<_>>(),
-            &mut || Ok(()),
-        )?;
+            additional,
+        );
+        scope.check().map_err(|error| error.message)?;
         let path = super::super::host::path_string(
             self.services
                 .paths
@@ -275,49 +106,14 @@ impl App {
                 .join("slides-recent.json"),
         );
         let core = self.services.core.clone();
-        let (binding, participants, cancel, pending, additional, effects) = (
-            binding.clone(),
-            participants.to_vec(),
-            cancel.clone(),
-            pending.clone(),
-            additional.to_vec(),
-            effects.clone(),
-        );
         let admission: Admission = Arc::new(move |effect| {
             let (send, receive) = mpsc::sync_channel(1);
-            let (binding, participants, cancel, pending, additional, effects) = (
-                binding.clone(),
-                participants.clone(),
-                cancel.clone(),
-                pending.clone(),
-                additional.clone(),
-                effects.clone(),
-            );
+            let scope = scope.clone();
             core.post(Box::new(move || {
-                let mut effect = Some(effect);
-                let mut value: Option<EffectValue> = None;
-                let result = effects
-                    .with_existing_document_save_effect_extra(
-                        &binding,
-                        &participants,
-                        &cancel,
-                        &pending,
-                        &additional.iter().collect::<Vec<_>>(),
-                        &mut || {
-                            let effect = effect.take().ok_or_else(|| {
-                                "The recent-list effect was already consumed".to_owned()
-                            })?;
-                            value = Some(effect());
-                            Ok(())
-                        },
-                    )
-                    .and_then(|()| {
-                        value.ok_or_else(|| "The recent-list effect was not admitted".to_owned())
-                    })
-                    .map_err(|message| NodeError {
-                        code: None,
-                        message,
-                    });
+                let result = scope.effect(|| Ok(effect())).map_err(|error| NodeError {
+                    code: None,
+                    message: error.message,
+                });
                 let _ = send.send(result);
             }));
             receive.recv().map_err(|_| NodeError {

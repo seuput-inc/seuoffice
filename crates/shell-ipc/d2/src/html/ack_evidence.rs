@@ -105,30 +105,10 @@ fn ack_under_a_fresh_origin(rt: &mut Rt, app: &App, from: Sender, result: IpcVal
 fn dispatched_from(app: &App, surface: Surface, channel: &str, args: Vec<IpcValue>) -> String {
     let rt = Rt::new(app.hosts);
     let from = rt.view(90, surface);
-    let mut table = shell_core::table::Table::default();
-    let provided = shell_contract::ipc::Registry::provided(&table);
-    for entry in (app.entries)(&rt.services, &provided).unwrap() {
-        shell_contract::ipc::Registry::register(
-            &mut table,
-            shell_contract::Batch::D2,
-            entry.channel,
-            entry.kind,
-            entry.handler,
-        )
-        .unwrap();
-    }
-    let dispatcher = shell_core::dispatch::Dispatcher::new(table);
-    let (send, receive) = std::sync::mpsc::channel();
-    dispatcher.dispatch(
-        from,
-        shell_contract::ipc::ChannelKind::Invoke,
-        Some(shell_contract::RequestId(1)),
-        None,
-        channel,
-        args,
-        Box::new(move |result| send.send(result).unwrap()),
-    );
-    let message = receive.try_recv().unwrap().unwrap_err().message;
+    let dispatcher = rt.core_dispatcher(app.entries);
+    let message = Rt::dispatch_core_invoke(&dispatcher, from, channel, args)
+        .unwrap_err()
+        .message;
     assert!(
         message.contains(&format!("not open to {surface:?}")),
         "{channel} from {surface:?}: {message}"

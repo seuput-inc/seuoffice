@@ -217,22 +217,9 @@ fn generated_seed_rollback_preserves_replaced_insertions() {
     use shell_contract::runtime::CancelToken;
     let (kit, _, issuer, _) = setup("slides-seed-rollback");
     let target = kit.view(2, Surface::Slides);
-    let effects = kit
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &kit.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let created = kit.services.views.renderer_generation(target.view).unwrap();
+    let source = crate::testkit::capture_owner(&kit, issuer.view);
+    let (created, _, reservation, _) = crate::testkit::new_closure(&kit, target.view);
     let slides = super::views().unwrap();
-    let (_, reservation) =
-        shell_contract::ipc::NativeClosureIssuer::new(target.view, created.clone());
     let queue = |name: &str| {
         slides
             .queue_seed_owned(
@@ -269,24 +256,11 @@ fn generated_seed_rollback_preserves_replaced_insertions() {
 
 #[test]
 fn staged_generated_seed_is_inserted_only_after_initializer_succeeds() {
-    use shell_contract::{ipc::NativeClosureIssuer, runtime::CancelToken};
+    use shell_contract::runtime::CancelToken;
     let (kit, _, issuer, _) = setup("slides-seed-staged");
     let target = kit.view(2, Surface::Slides);
-    let effects = kit
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &kit.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let created = kit.services.views.renderer_generation(target.view).unwrap();
-    let (_, reservation, browser) =
-        NativeClosureIssuer::new_with_owner(target.view, created.clone());
+    let source = crate::testkit::capture_owner(&kit, issuer.view);
+    let (created, _, reservation, browser) = crate::testkit::new_closure(&kit, target.view);
     let slides = super::views().unwrap();
     let prepare = || {
         slides
@@ -355,21 +329,9 @@ fn superseded_seed_retirement_preserves_successor() {
     use shell_contract::{ipc::NativeClosureIssuer, runtime::CancelToken};
     let (kit, _, issuer, _) = setup("slides-seed-superseded");
     let target = kit.view(2, Surface::Slides);
-    let effects = kit
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &kit.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let created = kit.services.views.renderer_generation(target.view).unwrap();
-    let (close, reservation, first_browser) =
-        NativeClosureIssuer::new_with_owner(target.view, created.clone());
+    let source = crate::testkit::capture_owner(&kit, issuer.view);
+    let (created, close, reservation, first_browser) =
+        crate::testkit::new_closure(&kit, target.view);
     let slides = super::views().unwrap();
     let first = slides
         .prepare_seed_in_transition(
@@ -445,20 +407,8 @@ fn generated_seed_requires_the_exact_native_close_receipt() {
     use shell_contract::{ipc::NativeClosureIssuer, runtime::CancelToken};
     let (kit, _, issuer, _) = setup("slides-seed-close-proof");
     let target = kit.view(2, Surface::Slides);
-    let effects = kit
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &kit.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let created = kit.services.views.renderer_generation(target.view).unwrap();
-    let (close_issuer, reservation) = NativeClosureIssuer::new(target.view, created.clone());
+    let source = crate::testkit::capture_owner(&kit, issuer.view);
+    let (created, close_issuer, reservation, _) = crate::testkit::new_closure(&kit, target.view);
     let slides = super::views().unwrap();
     let receipt = slides
         .queue_seed_owned(
@@ -497,21 +447,8 @@ fn closed_native_actor_leaves_no_session_and_no_seed() {
     let (kit, registry, issuer, _) = setup("slides-native-actor-close");
     let target = kit.view(2, Surface::Slides);
     invoke(&registry, target, "slides:new-blank", vec![num(960.0)]);
-    let effects = kit
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &kit.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let created = kit.services.views.renderer_generation(target.view).unwrap();
-    let (close, reservation, browser) =
-        NativeClosureIssuer::new_with_owner(target.view, created.clone());
+    let source = crate::testkit::capture_owner(&kit, issuer.view);
+    let (created, close, reservation, browser) = crate::testkit::new_closure(&kit, target.view);
     let slides = super::views().unwrap();
     let mut actor = slides
         .prepare_native_tab(target.view, &created, None, browser.clone())
@@ -567,23 +504,11 @@ fn closed_native_actor_leaves_no_session_and_no_seed() {
 
 #[test]
 fn adopted_seed_close_retires_only_the_exact_insertion() {
-    use shell_contract::{ipc::NativeClosureIssuer, runtime::CancelToken};
+    use shell_contract::runtime::CancelToken;
     let (kit, _, issuer, _) = setup("slides-adopted-seed-close");
     let target = kit.view(2, Surface::Slides);
-    let effects = kit
-        .services
-        .hosts
-        .get::<shell_contract::hosts::OwnedEffectsHost>()
-        .unwrap()
-        .clone();
-    let source = effects
-        .capture_owner(
-            issuer.view,
-            &kit.services.views.renderer_generation(issuer.view).unwrap(),
-        )
-        .unwrap();
-    let created = kit.services.views.renderer_generation(target.view).unwrap();
-    let (close, reservation) = NativeClosureIssuer::new(target.view, created.clone());
+    let source = crate::testkit::capture_owner(&kit, issuer.view);
+    let (created, close, reservation, _) = crate::testkit::new_closure(&kit, target.view);
     let slides = super::views().unwrap();
     let queue = |name: &str| {
         slides
@@ -2245,37 +2170,10 @@ impl AwaitingAck {
                 )
                 .unwrap();
         });
-        let synthetic =
-            kit.host::<std::sync::Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>();
-        let generation = kit.services.views.renderer_generation(sender.view).unwrap();
-        let owner = synthetic
-            .capture_invocation_root(
-                sender.view,
-                &generation,
-                &shell_contract::hosts::synthetic::SyntheticNativeOrigin::new(),
-            )
-            .unwrap();
-        let cancel = shell_contract::runtime::CancelToken::default();
-        let (_issuer, reservation, browser_owner) =
-            shell_contract::ipc::NativeClosureIssuer::new_with_owner(
-                sender.view,
-                generation.clone(),
-            );
-        let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-            shell_contract::ipc::RecoveryOpenContext::Renderer {
-                source: owner.clone(),
-                participants: vec![],
-                cancel: cancel.clone(),
-                pending: cancel,
-            },
-            sender.view,
-            generation,
-            reservation,
-            browser_owner,
-        )
-        .unwrap();
-        let finished = Rc::new(RefCell::new(None));
-        let outcome = finished.clone();
+        let owner = crate::testkit::capture_root(&kit, sender.view);
+        let (_issuer, target) =
+            crate::testkit::bind_recovery_target(&kit, sender.view, owner.clone(), vec![]);
+        let (finished, outcome) = crate::testkit::outcome_slot();
         views.open_file_with_decision(
             &sender.view,
             &RecoveryOpenFileRequest {
@@ -2283,30 +2181,21 @@ impl AwaitingAck {
                 decision: RecoveryOpenDecision::Restore,
             },
             &target,
-            Box::new(move |result| *outcome.borrow_mut() = Some(result)),
+            outcome,
         );
         assert!(finished.borrow_mut().take().unwrap().is_ok());
         target.retain_native_registration(owner.clone()).unwrap();
-        let (send, receive) = std::sync::mpsc::channel();
-        let cx = shell_contract::ipc::CallContext {
+        let opened = crate::testkit::start_with_owner(
+            &registry,
             sender,
-            request: None,
-            cancel: shell_contract::runtime::CancelToken::default(),
-            native: Some(owner.context.clone()),
-        };
-        registry
-            .handlers
-            .get("slides:consume-pending-open")
-            .unwrap()
-            .1
-            .call(
-                &cx,
-                vec![num(960.0)],
-                shell_contract::ipc::Responder::new(move |result| {
-                    let _ = send.send(result);
-                }),
-            );
-        let opened = receive.try_recv().unwrap().unwrap();
+            "slides:consume-pending-open",
+            vec![num(960.0)],
+            &owner,
+            shell_contract::runtime::CancelToken::default(),
+        )
+        .try_recv()
+        .unwrap()
+        .unwrap();
         assert_eq!(field(field(&opened, "size"), "cx"), &num(10000000.0));
         let token = match field(&opened, "recoveryToken") {
             IpcValue::String(token) => token.clone(),
@@ -2570,27 +2459,9 @@ fn recovery_waits_for_worker_and_rejects_a_replaced_target() {
         b"FAKEPPTX 9144000 5143500 1\nppt/slides/slide1.xml 0 \n",
     )
     .unwrap();
-    let effects = kit.host::<shell_contract::hosts::OwnedEffectsHost>();
-    let generation = kit.services.views.renderer_generation(sender.view).unwrap();
-    let owner = effects.capture_owner(sender.view, &generation).unwrap();
-    let cancel = shell_contract::runtime::CancelToken::default();
-    let (_issuer, reservation, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(sender.view, generation.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: owner,
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel,
-        },
-        sender.view,
-        generation,
-        reservation,
-        browser_owner,
-    )
-    .unwrap();
-    let finished = Rc::new(RefCell::new(None));
-    let outcome = finished.clone();
+    let owner = crate::testkit::capture_owner(&kit, sender.view);
+    let (_issuer, target) = crate::testkit::bind_recovery_target(&kit, sender.view, owner, vec![]);
+    let (finished, outcome) = crate::testkit::outcome_slot();
     kit.hold_workers();
     super::views().unwrap().open_file_with_decision(
         &sender.view,
@@ -2599,7 +2470,7 @@ fn recovery_waits_for_worker_and_rejects_a_replaced_target() {
             decision: RecoveryOpenDecision::Original,
         },
         &target,
-        Box::new(move |result| *outcome.borrow_mut() = Some(result)),
+        outcome,
     );
     assert!(finished.borrow().is_none());
     kit.view(sender.view.0, Surface::Slides);
@@ -2621,27 +2492,10 @@ fn recovery_preparation_rejects_registration_changed_during_worker() {
         b"FAKEPPTX 9144000 5143500 1\nppt/slides/slide1.xml 0 \n",
     )
     .unwrap();
-    let effects = kit.host::<shell_contract::hosts::OwnedEffectsHost>();
-    let generation = kit.services.views.renderer_generation(sender.view).unwrap();
-    let owner = effects.capture_owner(sender.view, &generation).unwrap();
-    let cancel = shell_contract::runtime::CancelToken::default();
-    let (_issuer, reservation, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(sender.view, generation.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: owner.clone(),
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel,
-        },
-        sender.view,
-        generation,
-        reservation,
-        browser_owner,
-    )
-    .unwrap();
-    let finished = Rc::new(RefCell::new(None));
-    let outcome = finished.clone();
+    let owner = crate::testkit::capture_owner(&kit, sender.view);
+    let (_issuer, target) =
+        crate::testkit::bind_recovery_target(&kit, sender.view, owner.clone(), vec![]);
+    let (finished, outcome) = crate::testkit::outcome_slot();
     kit.hold_workers();
     super::views().unwrap().open_file_with_decision(
         &sender.view,
@@ -2650,7 +2504,7 @@ fn recovery_preparation_rejects_registration_changed_during_worker() {
             decision: RecoveryOpenDecision::Original,
         },
         &target,
-        Box::new(move |result| *outcome.borrow_mut() = Some(result)),
+        outcome,
     );
     assert!(finished.borrow().is_none());
     target.retain_native_registration(owner).unwrap();
@@ -2659,15 +2513,25 @@ fn recovery_preparation_rejects_registration_changed_during_worker() {
     assert!(!target.is_seed_committed());
 }
 
-#[test]
-fn invalid_recovered_deck_is_marked_later_before_open_error() {
+#[allow(clippy::type_complexity)]
+fn setup_invalid_recovery_open(
+    name: &str,
+) -> (
+    Kit,
+    TestRegistry,
+    shell_contract::ipc::Sender,
+    super::SlidesViews,
+    main_core::packages::electron_utils::recovery_store::RecoveryIdentity,
+    shell_contract::ipc::RecoverySeedReceipt,
+    std::sync::mpsc::Receiver<Result<IpcValue, shell_contract::IpcError>>,
+    shell_contract::ipc::NativeClosureIssuer,
+    shell_contract::ipc::RecoveryOpenTarget,
+) {
     use main_core::packages::electron_utils::recovery_contract::{
         RecoveryEditorContract, RecoveryOpenDecision, RecoveryOpenFileRequest,
     };
-    use main_core::packages::electron_utils::recovery_store::{
-        RecoveryCopyState, RecoveryWriteOptions,
-    };
-    let (kit, registry, sender, dir) = setup("slides-recovery-invalid-deck");
+    use main_core::packages::electron_utils::recovery_store::RecoveryWriteOptions;
+    let (kit, registry, sender, dir) = setup(name);
     let file = dir.join("original.pptx");
     std::fs::write(
         &file,
@@ -2682,34 +2546,10 @@ fn invalid_recovered_deck_is_marked_later_before_open_error() {
             .write_copy(&identity, b"invalid deck", &RecoveryWriteOptions::default())
             .unwrap();
     });
-    let synthetic =
-        kit.host::<std::sync::Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>();
-    let generation = kit.services.views.renderer_generation(sender.view).unwrap();
-    let owner = synthetic
-        .capture_invocation_root(
-            sender.view,
-            &generation,
-            &shell_contract::hosts::synthetic::SyntheticNativeOrigin::new(),
-        )
-        .unwrap();
-    let cancel = shell_contract::runtime::CancelToken::default();
-    let (_issuer, reservation, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(sender.view, generation.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: owner.clone(),
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel,
-        },
-        sender.view,
-        generation,
-        reservation,
-        browser_owner,
-    )
-    .unwrap();
-    let completed = Rc::new(RefCell::new(None));
-    let completion = completed.clone();
+    let owner = crate::testkit::capture_root(&kit, sender.view);
+    let (issuer, target) =
+        crate::testkit::bind_recovery_target(&kit, sender.view, owner.clone(), vec![]);
+    let (completed, completion) = crate::testkit::outcome_slot();
     views.open_file_with_decision(
         &sender.view,
         &RecoveryOpenFileRequest {
@@ -2717,7 +2557,7 @@ fn invalid_recovered_deck_is_marked_later_before_open_error() {
             decision: RecoveryOpenDecision::Restore,
         },
         &target,
-        Box::new(move |result| *completion.borrow_mut() = Some(result)),
+        completion,
     );
     assert!(completed.borrow_mut().take().unwrap().is_ok());
     target.retain_native_registration(owner.clone()).unwrap();
@@ -2731,6 +2571,16 @@ fn invalid_recovered_deck_is_marked_later_before_open_error() {
         &owner,
         shell_contract::runtime::CancelToken::default(),
     );
+    (
+        kit, registry, sender, views, identity, receipt, response, issuer, target,
+    )
+}
+
+#[test]
+fn invalid_recovered_deck_is_marked_later_before_open_error() {
+    use main_core::packages::electron_utils::recovery_store::RecoveryCopyState;
+    let (kit, _registry, _sender, views, identity, receipt, response, _issuer, _target) =
+        setup_invalid_recovery_open("slides-recovery-invalid-deck");
     assert!(response.try_recv().is_err());
     assert!(receipt.settlement().is_none());
     assert_eq!(
@@ -2755,76 +2605,9 @@ fn invalid_recovered_deck_is_marked_later_before_open_error() {
 
 #[test]
 fn replaced_recovery_target_cannot_mark_a_copy_later() {
-    use main_core::packages::electron_utils::recovery_contract::{
-        RecoveryEditorContract, RecoveryOpenDecision, RecoveryOpenFileRequest,
-    };
-    use main_core::packages::electron_utils::recovery_store::{
-        RecoveryCopyState, RecoveryWriteOptions,
-    };
-    let (kit, registry, sender, dir) = setup("slides-recovery-invalid-replaced");
-    let file = dir.join("original.pptx");
-    std::fs::write(
-        &file,
-        b"FAKEPPTX 9144000 5143500 1\nppt/slides/slide1.xml 0 \n",
-    )
-    .unwrap();
-    let path = file.to_string_lossy().into_owned();
-    let views = super::views().unwrap();
-    let identity = super::recovery::file_recovery_id(&path);
-    views.0.with_recovery_store(|store| {
-        store
-            .write_copy(&identity, b"invalid deck", &RecoveryWriteOptions::default())
-            .unwrap();
-    });
-    let synthetic =
-        kit.host::<std::sync::Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>();
-    let generation = kit.services.views.renderer_generation(sender.view).unwrap();
-    let owner = synthetic
-        .capture_invocation_root(
-            sender.view,
-            &generation,
-            &shell_contract::hosts::synthetic::SyntheticNativeOrigin::new(),
-        )
-        .unwrap();
-    let cancel = shell_contract::runtime::CancelToken::default();
-    let (_issuer, reservation, browser_owner) =
-        shell_contract::ipc::NativeClosureIssuer::new_with_owner(sender.view, generation.clone());
-    let target = shell_contract::ipc::RecoveryOpenTarget::bind(
-        shell_contract::ipc::RecoveryOpenContext::Renderer {
-            source: owner.clone(),
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel,
-        },
-        sender.view,
-        generation,
-        reservation,
-        browser_owner,
-    )
-    .unwrap();
-    let completed = Rc::new(RefCell::new(None));
-    let completion = completed.clone();
-    views.open_file_with_decision(
-        &sender.view,
-        &RecoveryOpenFileRequest {
-            file_path: path,
-            decision: RecoveryOpenDecision::Restore,
-        },
-        &target,
-        Box::new(move |result| *completion.borrow_mut() = Some(result)),
-    );
-    assert!(completed.borrow_mut().take().unwrap().is_ok());
-    target.retain_native_registration(owner.clone()).unwrap();
-    let receipt = target.committed_seed().unwrap();
-    kit.hold_workers();
-    let response = crate::testkit::start_with_owner(
-        &registry,
-        sender,
-        "slides:consume-pending-open",
-        vec![num(960.0)],
-        &owner,
-        shell_contract::runtime::CancelToken::default(),
-    );
+    use main_core::packages::electron_utils::recovery_store::RecoveryCopyState;
+    let (kit, _registry, sender, views, identity, receipt, response, _issuer, _target) =
+        setup_invalid_recovery_open("slides-recovery-invalid-replaced");
     assert!(response.try_recv().is_err());
     kit.view(sender.view.0, Surface::Slides);
     kit.release_workers();

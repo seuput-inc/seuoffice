@@ -104,12 +104,7 @@ impl TextDocs {
         origin: NativeRequestOwner,
         cancel: CancelToken,
     ) -> Result<OwnedSave, String> {
-        let effects = self
-            .services
-            .hosts
-            .get::<OwnedEffectsHost>()
-            .cloned()
-            .ok_or("owned close effects are unavailable")?;
+        let effects = owned_effects(&self.services, "owned close effects are unavailable")?;
         let expected = self
             .services
             .views
@@ -119,21 +114,20 @@ impl TextDocs {
             .capture_document_owner(view, effects.capture_owner(view, &expected)?)
             .map_err(|error| error.message)?;
         let combined = CancelToken::default();
-        let mut subscriptions = Vec::new();
-        for token in [
-            cancel,
-            origin
-                .loss_token()
-                .ok_or("the originating request lifetime is unavailable")?,
-            destination
-                .loss_token()
-                .ok_or("the destination native lifetime is unavailable")?,
-        ] {
-            let combined = combined.clone();
-            subscriptions.push(token.on_cancel(move || combined.cancel()));
-        }
+        let subscriptions = subscribe_losses(
+            [
+                cancel,
+                origin
+                    .loss_token()
+                    .ok_or("the originating request lifetime is unavailable")?,
+                destination
+                    .loss_token()
+                    .ok_or("the destination native lifetime is unavailable")?,
+            ],
+            &combined,
+        );
         Ok(OwnedSave(Arc::new(Request {
-            default_dir: std::sync::OnceLock::new(),
+            default_dir: OnceLock::new(),
             id: 0,
             authority: SaveAuthority::Renderer(origin),
             destination,
@@ -144,9 +138,9 @@ impl TextDocs {
             additional: Vec::new(),
             mode: SaveMode::Save,
             closing: true,
-            claimed: std::sync::atomic::AtomicBool::new(false),
-            callback: std::sync::OnceLock::new(),
-            selected: std::sync::OnceLock::new(),
+            claimed: AtomicBool::new(false),
+            callback: OnceLock::new(),
+            selected: OnceLock::new(),
             target: None,
             original_save: self.save_path(view),
             original_open: self.open_path(view),

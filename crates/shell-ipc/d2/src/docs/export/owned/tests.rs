@@ -7,10 +7,18 @@ use serde_json::json;
 use shell_contract::{IpcValue, Surface};
 use std::sync::{Arc, Mutex};
 
-#[test]
-fn native_evidence_owned_print_requires_its_pending_token_and_rejects_foreign_tokens_and_surfaces()
-{
-    let fake = Fake::new(&json!({}));
+use shell_ipc_common::testkit::DeferredWorkers as Deferred;
+
+fn setup(
+    case: serde_json::Value,
+    workers: Option<Arc<Deferred>>,
+) -> (
+    Rt,
+    Fake,
+    shell_contract::ipc::Sender,
+    std::rc::Rc<DocsEditors>,
+) {
+    let fake = Fake::new(&case);
     let installed = fake.clone();
     let mut rt = Rt::new(move |hosts| {
         hosts.insert::<DocsEngineHost>(Arc::new(installed.clone()));
@@ -19,15 +27,57 @@ fn native_evidence_owned_print_requires_its_pending_token_and_rejects_foreign_to
             main_core::packages::electron_utils::recovery_store::SharedRecoveryState::new("test"),
         )));
     });
+    if let Some(workers) = workers {
+        rt.services.workers = workers;
+    }
     fake.bind_query_runtime(&rt.services);
     for directory in ["userData", "documents", "temp", "home"] {
         std::fs::create_dir_all(rt.dir.join(directory)).unwrap();
     }
     rt.register(crate::docs::entries).unwrap();
     let sender = rt.view(1, Surface::Docs);
-    rt.provided().all::<DocsEditors>()[0]
-        .register_view(sender.view)
+    let editor = rt.provided().all::<DocsEditors>()[0].clone();
+    editor.register_view(sender.view).unwrap();
+    (rt, fake, sender, editor)
+}
+
+fn reserve_headless(
+    rt: &Rt,
+    sender: shell_contract::ipc::Sender,
+    input: &std::path::Path,
+    output: &std::path::Path,
+    format: &str,
+) -> (
+    shell_contract::runtime::RendererGeneration,
+    shell_contract::ipc::NativeInvocationTarget,
+) {
+    use shell_contract::{
+        ipc::{NativeInvocationIssuer, NativeInvocationSelection},
+        runtime::CancelToken,
+    };
+    let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
+        NativeInvocationSelection::HeadlessExport {
+            surface: Surface::Docs,
+            input: input.to_path_buf(),
+            output: output.to_path_buf(),
+            format: format.into(),
+            page: None,
+            ops: None,
+            batch: None,
+        },
+        CancelToken::default(),
+    );
+    let renderer = rt.generation(sender.view);
+    let target = operation
+        .reserve_target(sender.view, renderer.clone())
         .unwrap();
+    (renderer, target)
+}
+
+#[test]
+fn native_evidence_owned_print_requires_its_pending_token_and_rejects_foreign_tokens_and_surfaces()
+{
+    let (mut rt, fake, sender, _) = setup(json!({}), None);
     let missing = rt
         .invoke_now(
             "docs:owned-print-pdf-buffer",
@@ -37,25 +87,10 @@ fn native_evidence_owned_print_requires_its_pending_token_and_rejects_foreign_to
         .unwrap_err();
     assert!(missing.message.contains("pending save token"));
     let foreign_surface = rt.view(2, Surface::Pdf);
-    let mut table = shell_core::table::Table::default();
-    let provided = shell_contract::ipc::Registry::provided(&table);
-    for entry in crate::docs::entries(&rt.services, &provided).unwrap() {
-        shell_contract::ipc::Registry::register(
-            &mut table,
-            shell_contract::Batch::D2,
-            entry.channel,
-            entry.kind,
-            entry.handler,
-        )
-        .unwrap();
-    }
-    let dispatcher = shell_core::dispatch::Dispatcher::new(table);
-    let (send, receive) = std::sync::mpsc::channel();
-    dispatcher.dispatch(
+    let dispatcher = rt.core_dispatcher(crate::docs::entries);
+    let unauthorized = Rt::dispatch_core_invoke(
+        &dispatcher,
         foreign_surface,
-        shell_contract::ipc::ChannelKind::Invoke,
-        Some(shell_contract::RequestId(1)),
-        None,
         "docs:owned-print-pdf-buffer",
         vec![
             11906.0.into_ipc(),
@@ -63,9 +98,8 @@ fn native_evidence_owned_print_requires_its_pending_token_and_rejects_foreign_to
             IpcValue::Undefined,
             "foreign-native-request".into_ipc(),
         ],
-        Box::new(move |result| send.send(result).unwrap()),
-    );
-    let unauthorized = receive.try_recv().unwrap().unwrap_err();
+    )
+    .unwrap_err();
     assert!(unauthorized.message.contains("not open to Pdf"));
     let target = rt
         .dir
@@ -186,48 +220,13 @@ fn native_evidence_owned_print_requires_its_pending_token_and_rejects_foreign_to
 
 #[test]
 fn native_headless_export_rejects_wrong_path_and_format_before_any_publication() {
-    use shell_contract::{
-        hosts::OwnedEffectsHost,
-        ipc::{NativeInvocationIssuer, NativeInvocationSelection},
-        runtime::CancelToken,
-    };
-    let fake = Fake::new(&json!({"is_headless": true}));
-    let installed = fake.clone();
-    let mut rt = Rt::new(move |hosts| {
-        hosts.insert::<DocsEngineHost>(Arc::new(installed.clone()));
-        hosts.insert::<DocsShellHost>(Arc::new(installed));
-        hosts.insert(Arc::new(Mutex::new(
-            main_core::packages::electron_utils::recovery_store::SharedRecoveryState::new("test"),
-        )));
-    });
-    fake.bind_query_runtime(&rt.services);
-    for directory in ["userData", "documents", "temp", "home"] {
-        std::fs::create_dir_all(rt.dir.join(directory)).unwrap();
-    }
-    rt.register(crate::docs::entries).unwrap();
-    let sender = rt.view(1, Surface::Docs);
-    let editor = rt.provided().all::<DocsEditors>()[0].clone();
-    editor.register_view(sender.view).unwrap();
+    use shell_contract::runtime::CancelToken;
+    let (mut rt, _, sender, editor) = setup(json!({"is_headless": true}), None);
     let input = rt.dir.join("input.docx");
     let output = rt.dir.join("selected.html");
     let wrong = rt.dir.join("other.html");
     std::fs::write(&input, b"document").unwrap();
-    let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
-        NativeInvocationSelection::HeadlessExport {
-            surface: Surface::Docs,
-            input: input.clone(),
-            output: output.clone(),
-            format: "html".into(),
-            page: None,
-            ops: None,
-            batch: None,
-        },
-        CancelToken::default(),
-    );
-    let renderer = rt.services.views.renderer_generation(sender.view).unwrap();
-    let target = operation
-        .reserve_target(sender.view, renderer.clone())
-        .unwrap();
+    let (_, target) = reserve_headless(&rt, sender, &input, &output, "html");
     editor.begin_headless_export_native(
         sender.view,
         input.to_string_lossy().into_owned(),
@@ -237,150 +236,83 @@ fn native_headless_export_rejects_wrong_path_and_format_before_any_publication()
         &target,
         Box::new(|_| {}),
     );
-    let owner = rt
-        .services
-        .hosts
-        .get::<OwnedEffectsHost>()
-        .unwrap()
-        .capture_owner(sender.view, &renderer)
-        .unwrap();
-    let wrong_path = rt
-        .invoke_native(
+    let owner = rt.capture_owner(sender.view);
+    let out_s = output.to_string_lossy().into_owned();
+    for (channel, args) in [
+        (
             "docs:export-html",
-            sender,
             vec![
                 "input.docx".into_ipc(),
                 "<p>text</p>".into_ipc(),
                 wrong.to_string_lossy().into_owned().into_ipc(),
             ],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap_err();
-    assert!(wrong_path.message.contains("selected output"));
-    let wrong_format = rt
-        .invoke_native(
+        ),
+        (
             "docs:export-markdown",
-            sender,
             vec![
                 "input.docx".into_ipc(),
                 "text".into_ipc(),
                 IpcValue::Array(vec![]),
-                output.to_string_lossy().into_owned().into_ipc(),
+                out_s.clone().into_ipc(),
             ],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap_err();
-    assert!(wrong_format.message.contains("selected output"));
-    let wrong_pdf = rt
-        .invoke_native(
+        ),
+        (
             "docs:export-pdf",
-            sender,
             vec![
                 "input.docx".into_ipc(),
                 11906.0.into_ipc(),
                 16838.0.into_ipc(),
-                output.to_string_lossy().into_owned().into_ipc(),
+                out_s.clone().into_ipc(),
             ],
-            owner.context.clone(),
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap_err();
-    assert!(wrong_pdf.message.contains("selected output"));
-    let wrong_merged = rt
-        .invoke_native(
+        ),
+        (
             "docs:save-merged-pdf",
-            sender,
             vec![
                 "input.docx".into_ipc(),
                 IpcValue::Array(vec![]),
-                output.to_string_lossy().into_owned().into_ipc(),
+                out_s.into_ipc(),
             ],
-            owner.context,
-            CancelToken::default(),
-        )
-        .take()
-        .unwrap()
-        .unwrap_err();
-    assert!(wrong_merged.message.contains("selected output"));
+        ),
+    ] {
+        let err = rt
+            .invoke_native(
+                channel,
+                sender,
+                args,
+                owner.context.clone(),
+                CancelToken::default(),
+            )
+            .take()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err.message.contains("selected output"),
+            "{channel}: {}",
+            err.message
+        );
+    }
     assert!(!output.exists());
     assert!(!wrong.exists());
     assert!(rt.script().calls.is_empty());
-}
-
-#[derive(Default)]
-struct Deferred(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
-impl shell_contract::runtime::Workers for Deferred {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        self.0.lock().unwrap().push(job);
-    }
 }
 
 #[test]
 fn headless_html_and_markdown_use_real_invocation_and_abort_before_publication() {
     use crate::kit::field;
     use shell_contract::{
-        hosts::synthetic::{
-            SyntheticNativeOrigin, SyntheticOwnedEffects, register_native_invocation_fixture,
-        },
-        ipc::{NativeInvocationIssuer, NativeInvocationSelection},
+        hosts::synthetic::{SyntheticNativeOrigin, register_native_invocation_fixture},
         runtime::CancelToken,
     };
     for (format, abort) in [("html", false), ("md", false), ("md", true)] {
-        let fake = Fake::new(&json!({"is_headless": true}));
-        let installed = fake.clone();
-        let mut rt = Rt::new(move |hosts| {
-            hosts.insert::<DocsEngineHost>(Arc::new(installed.clone()));
-            hosts.insert::<DocsShellHost>(Arc::new(installed));
-            hosts.insert(Arc::new(Mutex::new(
-                main_core::packages::electron_utils::recovery_store::SharedRecoveryState::new(
-                    "test",
-                ),
-            )));
-        });
         let workers = Arc::new(Deferred::default());
-        rt.services.workers = workers.clone();
-        fake.bind_query_runtime(&rt.services);
-        for directory in ["userData", "documents", "temp", "home"] {
-            std::fs::create_dir_all(rt.dir.join(directory)).unwrap();
-        }
-        rt.register(crate::docs::entries).unwrap();
-        let sender = rt.view(1, Surface::Docs);
-        let editor = rt.provided().all::<DocsEditors>()[0].clone();
-        editor.register_view(sender.view).unwrap();
+        let (mut rt, _, sender, editor) =
+            setup(json!({"is_headless": true}), Some(workers.clone()));
         let input = rt.dir.join("input.docx");
         let output = rt.dir.join(format!("selected.{format}"));
         let image = rt.dir.join("selected_files/image1.png");
         std::fs::write(&input, b"document").unwrap();
-        let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
-            NativeInvocationSelection::HeadlessExport {
-                surface: Surface::Docs,
-                input: input.clone(),
-                output: output.clone(),
-                format: format.into(),
-                page: None,
-                ops: None,
-                batch: None,
-            },
-            CancelToken::default(),
-        );
-        let renderer = rt.services.views.renderer_generation(sender.view).unwrap();
-        let target = operation
-            .reserve_target(sender.view, renderer.clone())
-            .unwrap();
-        let effects = rt
-            .services
-            .hosts
-            .get::<Arc<SyntheticOwnedEffects>>()
-            .unwrap()
-            .clone();
+        let (renderer, target) = reserve_headless(&rt, sender, &input, &output, format);
+        let effects = rt.synthetic();
         let native = SyntheticNativeOrigin::new();
         let first = effects
             .capture_invocation_root(sender.view, &renderer, &native)
@@ -431,20 +363,9 @@ fn headless_html_and_markdown_use_real_invocation_and_abort_before_publication()
         if abort {
             assert!(editor.fail_headless_export(sender.view, "aborted".into()));
         }
-        let job = workers.0.lock().unwrap().remove(0);
+        let job = workers.0.lock().unwrap().pop_front().unwrap();
         let thread = std::thread::spawn(job);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let reply = loop {
-            rt.drain();
-            if let Some(reply) = pending.take() {
-                break reply;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "headless export did not finish"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        };
+        let reply = rt.wait_pending(&pending);
         thread.join().unwrap();
         if abort {
             assert!(reply.is_err() || field(&reply.unwrap(), "ok") == &IpcValue::Bool(false));
@@ -465,45 +386,21 @@ fn native_evidence_owned_print_consumes_real_save_scope_and_waits_for_exact_ack_
     use crate::{kit::field, testing::HostCall};
     use shell_contract::{
         editors::{DocumentEditors, SaveMode},
-        hosts::OwnedEffectsHost,
         runtime::CancelToken,
     };
-    use std::{cell::RefCell, rc::Rc};
     let mut observed = serde_json::Map::new();
     for scenario in ["normal-completion", "owner-loss", "effect-failure"] {
-        let fake = Fake::new(&json!({}));
-        let installed = fake.clone();
-        let mut rt = Rt::new(move |hosts| {
-            hosts.insert::<DocsEngineHost>(Arc::new(installed.clone()));
-            hosts.insert::<DocsShellHost>(Arc::new(installed));
-            hosts.insert(Arc::new(Mutex::new(
-                main_core::packages::electron_utils::recovery_store::SharedRecoveryState::new(
-                    "test",
-                ),
-            )));
-        });
-        fake.bind_query_runtime(&rt.services);
-        for directory in ["userData", "documents", "temp", "home"] {
-            std::fs::create_dir_all(rt.dir.join(directory)).unwrap();
-        }
         let workers = Arc::new(Deferred::default());
-        rt.services.workers = workers.clone();
-        rt.register(crate::docs::entries).unwrap();
-        let sender = rt.view(1, Surface::Docs);
-        let editor = rt.provided().all::<DocsEditors>()[0].clone();
-        editor.register_view(sender.view).unwrap();
-        let renderer = rt.services.views.renderer_generation(sender.view).unwrap();
-        let effects = rt.services.hosts.get::<OwnedEffectsHost>().unwrap().clone();
-        let origin = effects.capture_owner(sender.view, &renderer).unwrap();
-        let result = Rc::new(RefCell::new(None));
-        let completed = result.clone();
+        let (mut rt, _, sender, editor) = setup(json!({}), Some(workers.clone()));
+        let origin = rt.capture_owner(sender.view);
+        let (result, done) = crate::testing::catch_value();
         let request_cancel = CancelToken::default();
         editor.request_save_owned(
             sender.view,
             SaveMode::SaveAs,
             origin.clone(),
             request_cancel.clone(),
-            Box::new(move |value| *completed.borrow_mut() = Some(value)),
+            done,
         );
         rt.drain();
         assert!(result.borrow().is_none(), "{scenario}");

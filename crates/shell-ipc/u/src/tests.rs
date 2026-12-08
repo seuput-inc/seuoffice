@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,123 +8,24 @@ use main_core::shell::launch_recovery::RecoveryListItem;
 use main_core::shell::updater::{
     UpdateAction, UpdatePhase, UpdateStatePatch, UpdateUiState, UpdateUiStrings,
 };
-use shell_contract::hosts::MainWindow;
 use shell_contract::ipc::{
-    CallContext, ChannelKind, EventSink, Handler, RegisterError, Registry, Reply, Responder,
-    Sender, Target,
+    CallContext, ChannelKind, RegisterError, Reply, Responder, Sender, Target,
 };
-use shell_contract::runtime::{AppPaths, CancelToken, PathName, Services, Thread, Views, Workers};
+use shell_contract::runtime::{CancelToken, Services};
 use shell_contract::{
     Batch, CHANNELS, Hosts, IpcError, IpcValue, MainWindowHost, Surface, ViewId, WindowId,
 };
+use shell_ipc_common::testkit::{
+    FakeEvents, FakeMainWindow, FlatPaths, InlineThread, InlineWorkers, NoViews, TestRegistry,
+};
+use shell_ipc_common::value::field;
 
 use crate::launch_list::{self, ApplyDone};
 use crate::update_window::{self, UpdateWindowSpec, UpdateWindows, UpdateWindowsHost};
 
-/// The start-up check of the contract: known channel, once, own batch, the
-/// kind renderers use
-#[derive(Default)]
-struct Table(
-    HashMap<&'static str, Rc<dyn Handler>>,
-    Rc<shell_contract::Provided>,
-);
-
-impl Registry for Table {
-    fn register(
-        &mut self,
-        by: Batch,
-        channel: &'static str,
-        kind: ChannelKind,
-        handler: Rc<dyn Handler>,
-    ) -> Result<(), RegisterError> {
-        let spec = CHANNELS
-            .iter()
-            .find(|s| s.name == channel)
-            .ok_or(RegisterError::Unknown(channel))?;
-        if spec.batch != by {
-            return Err(RegisterError::WrongBatch {
-                channel,
-                owner: spec.batch,
-                by,
-            });
-        }
-        if !spec.kinds.contains(&kind) {
-            return Err(RegisterError::WrongKind { channel, kind });
-        }
-        if self.0.insert(channel, handler).is_some() {
-            return Err(RegisterError::Twice(channel));
-        }
-        Ok(())
-    }
-
-    fn provided(&self) -> Rc<shell_contract::Provided> {
-        self.1.clone()
-    }
-}
-
-struct Inline;
-impl Thread for Inline {
-    fn post(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
-    }
-    fn is_current(&self) -> bool {
-        false
-    }
-}
-impl Workers for Inline {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        job()
-    }
-}
-
-#[derive(Default)]
-struct Events(Mutex<Vec<(Target, &'static str, Vec<IpcValue>)>>);
-impl EventSink for Events {
-    fn emit(&self, target: Target, channel: &'static str, args: Vec<IpcValue>) {
-        self.0.lock().unwrap().push((target, channel, args));
-    }
-}
-
-struct NoViews;
-impl Views for NoViews {
-    fn sender_of(&self, _: ViewId) -> Option<Sender> {
-        None
-    }
-    fn all(&self) -> Vec<Sender> {
-        Vec::new()
-    }
-    fn on_destroyed(&self, _: Box<dyn Fn(ViewId) + Send + Sync>) {}
-    fn renderer_generation(
-        &self,
-        _: ViewId,
-    ) -> Option<shell_contract::runtime::RendererGeneration> {
-        None
-    }
-    fn on_renderer_replaced(
-        &self,
-        _: Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>,
-    ) {
-    }
-}
-impl AppPaths for NoViews {
-    fn path(&self, _: PathName) -> PathBuf {
-        PathBuf::new()
-    }
-}
-
 const SHELL_VIEW: ViewId = ViewId(1);
 const SHELL_WINDOW: WindowId = WindowId(1);
 const UPDATE_WINDOW: WindowId = WindowId(7);
-
-struct Shell;
-impl MainWindow for Shell {
-    fn view(&self) -> Option<ViewId> {
-        Some(SHELL_VIEW)
-    }
-    fn window(&self) -> Option<WindowId> {
-        Some(SHELL_WINDOW)
-    }
-}
 
 #[derive(Default)]
 struct Windows {
@@ -170,36 +70,36 @@ impl crate::UpdaterControl for Updater {
 }
 
 struct Fixture {
-    table: Table,
+    table: TestRegistry,
     updater: Arc<Updater>,
-    events: Arc<Events>,
+    events: Arc<FakeEvents>,
     windows: Arc<Windows>,
 }
 
-fn services(hosts: Hosts, events: Arc<Events>) -> Services {
+fn services(hosts: Hosts, events: Arc<FakeEvents>) -> Services {
     Services {
-        ui: Arc::new(Inline),
-        core: Arc::new(Inline),
-        workers: Arc::new(Inline),
+        ui: Arc::new(InlineThread::non_current()),
+        core: Arc::new(InlineThread::non_current()),
+        workers: Arc::new(InlineWorkers),
         events,
         views: Arc::new(NoViews),
-        paths: Arc::new(NoViews),
+        paths: Arc::new(FlatPaths(PathBuf::new())),
         hosts: Arc::new(hosts),
     }
 }
 
 fn fixture() -> Fixture {
-    let events = Arc::new(Events::default());
+    let events = Arc::new(FakeEvents::default());
     let windows = Arc::new(Windows::default());
     let mut hosts = Hosts::default();
-    let main: MainWindowHost = Arc::new(Shell);
+    let main: MainWindowHost = Arc::new(FakeMainWindow::fixed(SHELL_VIEW, SHELL_WINDOW));
     let update: UpdateWindowsHost = windows.clone();
     let updater = Arc::new(Updater::default());
     let control: crate::UpdaterControlHost = updater.clone();
     hosts.insert(main);
     hosts.insert(update);
     hosts.insert(control);
-    let mut table = Table::default();
+    let mut table = TestRegistry::default();
     crate::register(&mut table, &services(hosts, events.clone())).unwrap();
     Fixture {
         table,
@@ -225,7 +125,7 @@ impl Fixture {
             cancel: CancelToken::default(),
             native: None,
         };
-        self.table.0[channel].call(
+        self.table.handlers[channel].1.call(
             &cx,
             args,
             Responder::new(move |reply| sink.lock().unwrap().push(reply)),
@@ -241,8 +141,11 @@ impl Fixture {
     }
 
     fn events(&self) -> Vec<(Target, &'static str)> {
-        let mut events = self.events.0.lock().unwrap();
-        events.drain(..).map(|(t, c, _)| (t, c)).collect()
+        self.events
+            .take()
+            .into_iter()
+            .map(|(t, c, _)| (t, c))
+            .collect()
     }
 }
 
@@ -278,13 +181,6 @@ fn state(phase: UpdatePhase) -> UpdateUiState {
     }
 }
 
-fn field<'a>(value: &'a IpcValue, key: &str) -> &'a IpcValue {
-    let IpcValue::Object(entries) = value else {
-        panic!("not an object: {value:?}")
-    };
-    &entries.iter().find(|(k, _)| k == key).unwrap().1
-}
-
 fn recorder() -> (Rc<RefCell<Vec<UpdateAction>>>, update_window::Actions) {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let sink = seen.clone();
@@ -301,18 +197,23 @@ fn every_handled_channel_of_u_is_registered() {
                 ChannelKind::Invoke | ChannelKind::Send | ChannelKind::SendSync
             )
         });
-        assert_eq!(f.table.0.contains_key(spec.name), handled, "{}", spec.name);
+        assert_eq!(
+            f.table.handlers.contains_key(spec.name),
+            handled,
+            "{}",
+            spec.name
+        );
     }
 }
 
 #[test]
 fn a_shell_without_the_update_host_does_not_start() {
     let mut hosts = Hosts::default();
-    let main: MainWindowHost = Arc::new(Shell);
+    let main: MainWindowHost = Arc::new(FakeMainWindow::fixed(SHELL_VIEW, SHELL_WINDOW));
     hosts.insert(main);
     let err = crate::register(
-        &mut Table::default(),
-        &services(hosts, Arc::new(Events::default())),
+        &mut TestRegistry::default(),
+        &services(hosts, Arc::new(FakeEvents::default())),
     )
     .unwrap_err();
     assert!(matches!(
@@ -606,7 +507,7 @@ fn nothing_to_ask_answers_null() {
 #[test]
 fn the_menus_reach_the_update_check() {
     let f = fixture();
-    let check = shell_contract::app_actions::update_check(&f.table.1).expect("provided");
+    let check = shell_contract::app_actions::update_check(&f.table.provided).expect("provided");
     assert!(check.available());
     check.check_now();
     assert_eq!(*f.updater.0.lock().unwrap(), 1);

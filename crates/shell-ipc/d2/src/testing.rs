@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::thread::ThreadId;
 use std::time::Duration;
 
 use main_core::packages::electron_utils::default_save_dir::SaveDirState;
@@ -18,56 +17,19 @@ use shell_contract::hosts::{
     MainWindowHost, MessageBox, MessageBoxAnswer, OsShell, OsShellHost,
 };
 use shell_contract::ipc::{
-    CallContext, ChannelKind, EventSink, Handler, NativeContext, RegisterError, Registry, Reply,
-    Responder, Sender, Target,
+    CallContext, ChannelKind, NativeContext, RegisterError, Registry, Reply, Responder, Sender,
+    Target,
 };
-use shell_contract::runtime::{
-    AppPaths, CancelToken, PathName, RendererGeneration, Services, Thread, Views, Workers,
-};
-use shell_contract::{
-    Batch, CHANNELS, Hosts, IpcValue, Provided, RequestId, Surface, ViewId, WindowId,
+use shell_contract::runtime::{CancelToken, RendererGeneration, Services, Views};
+use shell_contract::{Batch, Hosts, IpcValue, Provided, RequestId, Surface, ViewId, WindowId};
+use shell_ipc_common::testkit::{
+    DeferredWorkers, FakeEvents, FakeViews, FolderPaths, InlineThread, InlineWorkers, QueuedThread,
+    TestRegistry,
 };
 
 use crate::kit::{self, Entry};
 
 mod pdf_reload;
-
-type Job = Box<dyn FnOnce() + Send>;
-
-/// The core thread: the test's thread; posted jobs wait for [`Rt::drain`]
-struct Core {
-    thread: ThreadId,
-    queue: Arc<Mutex<VecDeque<Job>>>,
-}
-
-impl Thread for Core {
-    fn post(&self, job: Job) {
-        self.queue.lock().unwrap().push_back(job)
-    }
-    fn is_current(&self) -> bool {
-        std::thread::current().id() == self.thread
-    }
-}
-
-/// The UI thread: runs a posted job at once (so `run_on` returns)
-struct Ui;
-
-impl Thread for Ui {
-    fn post(&self, job: Job) {
-        job()
-    }
-    fn is_current(&self) -> bool {
-        false
-    }
-}
-
-struct InlineWorkers;
-
-impl Workers for InlineWorkers {
-    fn spawn(&self, job: Job) {
-        job()
-    }
-}
 
 /// One event as the renderer would receive it
 #[derive(Clone, Debug, PartialEq)]
@@ -75,101 +37,6 @@ pub struct Event {
     pub target: Target,
     pub channel: &'static str,
     pub args: Vec<IpcValue>,
-}
-
-struct Recorder(Mutex<Vec<Event>>, Mutex<Option<String>>, Arc<FakeViews>);
-
-impl EventSink for Recorder {
-    fn emit(&self, target: Target, channel: &'static str, args: Vec<IpcValue>) {
-        self.0.lock().unwrap().push(Event {
-            target,
-            channel,
-            args,
-        })
-    }
-
-    fn emit_to_owner_checked(
-        &self,
-        owner: &shell_contract::ipc::NativeRequestOwner,
-        channel: &'static str,
-        args: Vec<IpcValue>,
-    ) -> Result<(), String> {
-        let generation = owner
-            .context
-            .renderer()
-            .filter(|generation| generation.is_active())
-            .ok_or_else(|| "renderer generation unavailable".to_owned())?;
-        if self.2.sender_of(owner.view).is_none()
-            || !self
-                .2
-                .renderer_generation(owner.view)
-                .is_some_and(|current| current.is_active() && current.same_generation(generation))
-        {
-            return Err("renderer generation does not own the view".into());
-        }
-        if let Some(error) = self.1.lock().unwrap().take() {
-            return Err(error);
-        }
-        self.emit(Target::View(owner.view), channel, args);
-        Ok(())
-    }
-}
-
-type Listener = Box<dyn Fn(ViewId) + Send + Sync>;
-type Replacement = Arc<dyn Fn(ViewId, RendererGeneration) + Send + Sync>;
-
-#[derive(Default)]
-struct FakeViews {
-    views: Mutex<Vec<Sender>>,
-    listeners: Mutex<Vec<Arc<Listener>>>,
-    generations: Mutex<HashMap<ViewId, RendererGeneration>>,
-    browser_lifetimes: Mutex<HashMap<ViewId, CancelToken>>,
-    replacements: Mutex<Vec<Replacement>>,
-}
-
-impl Views for FakeViews {
-    fn sender_of(&self, view: ViewId) -> Option<Sender> {
-        self.views
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|s| s.view == view)
-            .copied()
-    }
-    fn all(&self) -> Vec<Sender> {
-        self.views.lock().unwrap().clone()
-    }
-    fn on_destroyed(&self, listener: Listener) {
-        self.listeners.lock().unwrap().push(Arc::new(listener))
-    }
-    fn renderer_generation(&self, view: ViewId) -> Option<RendererGeneration> {
-        self.generations.lock().unwrap().get(&view).cloned()
-    }
-    fn on_renderer_replaced(
-        &self,
-        listener: Box<dyn Fn(ViewId, RendererGeneration) + Send + Sync>,
-    ) {
-        self.replacements.lock().unwrap().push(Arc::from(listener));
-    }
-}
-
-struct Paths(PathBuf);
-
-impl AppPaths for Paths {
-    fn path(&self, name: PathName) -> PathBuf {
-        let sub = match name {
-            PathName::Home => "home",
-            PathName::AppData => "appData",
-            PathName::UserData => "userData",
-            PathName::Temp => "temp",
-            PathName::Exe => "exe",
-            PathName::Desktop => "desktop",
-            PathName::Documents => "documents",
-            PathName::Downloads => "downloads",
-            PathName::Logs => "logs",
-        };
-        self.0.join(sub)
-    }
 }
 
 /// What the scripted shared hosts were asked
@@ -222,152 +89,9 @@ impl Shared {
     }
 }
 
-fn synthetic_owned_dialog_admit(
-    origin: &shell_contract::ipc::NativeRequestOwner,
-    destination: &shell_contract::ipc::NativeRequestOwner,
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
-) -> Result<(), String> {
-    let source = origin
-        .context
-        .renderer()
-        .ok_or("synthetic dialog source is unbound")?;
-    let target = destination
-        .context
-        .renderer()
-        .ok_or("synthetic dialog destination is unbound")?;
-    let source_loss = origin.loss_token();
-    let target_loss = destination.loss_token();
-    source
-        .with_active_pair(target, || {
-            shell_contract::runtime::CancelToken::with_active_all(
-                [
-                    Some(cancel),
-                    Some(pending),
-                    source_loss.as_ref(),
-                    target_loss.as_ref(),
-                ],
-                || (),
-            )
-        })
-        .flatten()
-        .ok_or_else(|| "Renderer document is no longer available.".into())
-}
-
 impl Dialogs for Shared {
-    shell_contract::synthetic_recovery_dialog_methods!();
-    fn message_prepared(
-        &self,
-        parent: Option<shell_contract::WindowId>,
-        options: shell_contract::hosts::MessageBox,
-        target: shell_contract::ipc::RecoveryOpenTarget,
-        snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-        done: Box<dyn FnOnce(Result<shell_contract::hosts::MessageBoxAnswer, String>) + Send>,
-    ) {
-        done(shell_contract::hosts::synthetic::recovery_dialog(
-            &target,
-            &snapshot,
-            || self.message(parent, &options),
-        ));
-    }
-    fn save_prepared(
-        &self,
-        parent: Option<shell_contract::WindowId>,
-        options: shell_contract::hosts::FileDialog,
-        target: shell_contract::ipc::RecoveryOpenTarget,
-        snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-        done: Box<
-            dyn FnOnce(Result<Option<shell_contract::ipc::RecoveryPreparedDestination>, String>)
-                + Send,
-        >,
-    ) {
-        done(shell_contract::hosts::synthetic::recovery_save(
-            &target,
-            &snapshot,
-            || self.save(parent, &options),
-        ));
-    }
-    fn open_owned(
-        &self,
-        parent: Option<WindowId>,
-        options: FileDialog,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<Option<Vec<std::path::PathBuf>>, String>) + Send>,
-    ) {
-        done(
-            synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                .map(|()| self.open(parent, &options)),
-        );
-    }
-    fn save_owned(
-        &self,
-        parent: Option<WindowId>,
-        options: FileDialog,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<Option<std::path::PathBuf>, String>) + Send>,
-    ) {
-        done(
-            synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                .map(|()| self.save(parent, &options)),
-        );
-    }
-    fn message_owned(
-        &self,
-        parent: Option<WindowId>,
-        options: MessageBox,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
-    ) {
-        done(
-            synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                .map(|()| self.message(parent, &options)),
-        );
-    }
-    fn save_owned_many(
-        &self,
-        parent: Option<WindowId>,
-        options: FileDialog,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<Option<std::path::PathBuf>, String>) + Send>,
-    ) {
-        done(shell_contract::hosts::synthetic::admit_many(
-            &origin,
-            &participants,
-            &cancel,
-            &pending,
-            || self.save(parent, &options),
-        ));
-    }
-    fn message_owned_many(
-        &self,
-        parent: Option<WindowId>,
-        options: MessageBox,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
-    ) {
-        done(shell_contract::hosts::synthetic::admit_many(
-            &origin,
-            &participants,
-            &cancel,
-            &pending,
-            || self.message(parent, &options),
-        ));
-    }
+    shell_contract::synthetic_dialog_methods!();
+
     fn open(&self, parent: Option<WindowId>, options: &FileDialog) -> Option<Vec<PathBuf>> {
         self.log(HostCall::Open(parent, options.clone()));
         self.0.lock().unwrap().open.pop_front().flatten()
@@ -442,6 +166,8 @@ impl Clipboard for Shared {
 }
 
 impl Contents for Shared {
+    shell_contract::synthetic_owned_contents_methods!();
+
     fn window_of(&self, view: ViewId) -> Option<WindowId> {
         Some(WindowId(view.0))
     }
@@ -453,93 +179,6 @@ impl Contents for Shared {
             .capture
             .clone()
             .ok_or_else(|| "capture failed".into())
-    }
-    fn print_to_pdf_owned(
-        &self,
-        _: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        options: IpcValue,
-    ) -> Result<Vec<u8>, String> {
-        if cancel.is_cancelled() || pending.is_cancelled() {
-            return Err("Print request expired.".into());
-        }
-        self.print_to_pdf(destination.view, options)
-    }
-    fn print_to_pdf_existing_document(
-        &self,
-        binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        options: IpcValue,
-    ) -> Result<Vec<u8>, String> {
-        let extra = additional.iter().collect::<Vec<_>>();
-        let mut admitted = false;
-        shell_contract::hosts::synthetic::with_existing_document_save_extra(
-            binding,
-            participants,
-            cancel,
-            pending,
-            &extra,
-            &mut || {
-                admitted = true;
-                Ok(())
-            },
-        )?;
-        if !admitted {
-            return Err("Print request expired.".into());
-        }
-        self.print_to_pdf(binding.owner().view, options)
-    }
-    fn print_to_pdf_owned_many_extra(
-        &self,
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        additional: &[shell_contract::runtime::CancelToken],
-        options: IpcValue,
-    ) -> Result<Vec<u8>, String> {
-        let mut owners = participants.to_vec();
-        owners.push(destination.clone());
-        let extra = additional.iter().collect::<Vec<_>>();
-        shell_contract::hosts::synthetic::with_owned_effect_many_extra(
-            origin,
-            &owners,
-            cancel,
-            pending,
-            &extra,
-            &mut || Ok(()),
-        )?;
-        self.print_to_pdf(destination.view, options)
-    }
-    fn print_to_pdf_native_invocation(
-        &self,
-        document: &shell_contract::ipc::NativeInvocationDocument,
-        owner: &shell_contract::ipc::NativeRequestOwner,
-        participants: &[shell_contract::ipc::NativeRequestOwner],
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-        options: IpcValue,
-    ) -> Result<Vec<u8>, String> {
-        let mut options = Some(options);
-        let mut admitted = None;
-        shell_contract::hosts::synthetic::with_native_invocation(
-            document,
-            owner,
-            participants,
-            cancel,
-            pending,
-            &mut || {
-                admitted = options.take();
-                Ok(())
-            },
-        )?;
-        self.print_to_pdf(owner.view, admitted.ok_or("Print request expired.")?)
     }
     fn print_to_pdf(&self, view: ViewId, _options: IpcValue) -> Result<Vec<u8>, String> {
         self.log(HostCall::PrintToPdf(view));
@@ -593,55 +232,15 @@ pub(crate) fn schedule(delay: Duration, id: u64) {
     })
 }
 
-/// The registry the shell keeps, with the contract's start-up checks
-#[derive(Default)]
-struct Table {
-    handlers: HashMap<&'static str, (ChannelKind, Rc<dyn Handler>)>,
-    provided: Rc<Provided>,
-}
-
-impl Registry for Table {
-    fn register(
-        &mut self,
-        by: Batch,
-        channel: &'static str,
-        kind: ChannelKind,
-        handler: Rc<dyn Handler>,
-    ) -> Result<(), RegisterError> {
-        let spec = CHANNELS
-            .iter()
-            .find(|s| s.name == channel)
-            .ok_or(RegisterError::Unknown(channel))?;
-        if spec.batch != by {
-            return Err(RegisterError::WrongBatch {
-                channel,
-                owner: spec.batch,
-                by,
-            });
-        }
-        if !spec.kinds.contains(&kind) {
-            return Err(RegisterError::WrongKind { channel, kind });
-        }
-        if self.handlers.insert(channel, (kind, handler)).is_some() {
-            return Err(RegisterError::Twice(channel));
-        }
-        Ok(())
-    }
-
-    fn provided(&self) -> Rc<Provided> {
-        Rc::clone(&self.provided)
-    }
-}
-
 /// A test's shell
 pub struct Rt {
     pub services: Services,
     pub shared: Shared,
     pub dir: PathBuf,
-    queue: Arc<Mutex<VecDeque<Job>>>,
-    events: Arc<Recorder>,
+    core: Arc<QueuedThread>,
+    events: Arc<FakeEvents>,
     views: Arc<FakeViews>,
-    table: Table,
+    table: TestRegistry,
     next_request: u64,
 }
 
@@ -664,7 +263,6 @@ impl Rt {
         map.insert::<ClipboardHost>(Arc::new(shared.clone()));
         map.insert::<ContentsHost>(Arc::new(shared.clone()));
         map.insert::<MainWindowHost>(Arc::new(shared.clone()));
-        // the shell's one dialog memory and default-save-folder state
         map.insert::<Arc<Mutex<DialogMemory>>>(Arc::default());
         map.insert::<Arc<Mutex<SaveDirState>>>(Arc::default());
         hosts(&mut map);
@@ -674,19 +272,16 @@ impl Rt {
             kit::unique()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let queue: Arc<Mutex<VecDeque<Job>>> = Arc::default();
+        let core = Arc::new(QueuedThread::current_thread());
         let views: Arc<FakeViews> = Arc::default();
-        let events = Arc::new(Recorder(Mutex::default(), Mutex::default(), views.clone()));
+        let events = Arc::new(FakeEvents::with_views(views.clone()));
         let services = Services {
-            ui: Arc::new(Ui),
-            core: Arc::new(Core {
-                thread: std::thread::current().id(),
-                queue: Arc::clone(&queue),
-            }),
+            ui: Arc::new(InlineThread::non_current()),
+            core: core.clone(),
             workers: Arc::new(InlineWorkers),
             events: events.clone(),
             views: views.clone(),
-            paths: Arc::new(Paths(dir.clone())),
+            paths: Arc::new(FolderPaths(dir.clone())),
             hosts: Arc::new(map),
         };
         let mut services = if install {
@@ -708,10 +303,10 @@ impl Rt {
             services,
             shared,
             dir,
-            queue,
+            core,
             events,
             views,
-            table: Table::default(),
+            table: TestRegistry::default(),
             next_request: 0,
         }
     }
@@ -743,60 +338,22 @@ impl Rt {
     }
 
     pub fn fail_next_checked_event(&self, message: &str) {
-        *self.events.1.lock().unwrap() = Some(message.to_owned());
+        self.events.fail_next(message);
     }
 
     /// Adds a view (its window has the same number)
     pub fn view(&self, id: u32, surface: Surface) -> Sender {
-        let sender = Sender {
-            view: ViewId(id),
-            window: WindowId(id),
-            surface,
-        };
-        self.views.views.lock().unwrap().push(sender);
-        self.views
-            .generations
-            .lock()
-            .unwrap()
-            .insert(sender.view, RendererGeneration::new());
-        self.views
-            .browser_lifetimes
-            .lock()
-            .unwrap()
-            .insert(sender.view, CancelToken::default());
-        sender
+        self.views.add(ViewId(id), WindowId(id), surface)
     }
 
     /// Destroys a view: its listeners run on the core thread
     pub fn destroy(&mut self, view: ViewId) {
-        if let Some(browser) = self.views.browser_lifetimes.lock().unwrap().remove(&view) {
-            browser.cancel();
-        }
-        if let Some(generation) = self.views.generations.lock().unwrap().remove(&view) {
-            generation.revoke();
-        }
-        self.views.views.lock().unwrap().retain(|s| s.view != view);
-        let listeners: Vec<_> = self.views.listeners.lock().unwrap().clone();
-        for l in listeners {
-            l(view)
-        }
+        self.views.destroy(view);
         self.drain();
     }
 
     pub fn replace_renderer(&mut self, view: ViewId) {
-        let old = self
-            .views
-            .generations
-            .lock()
-            .unwrap()
-            .insert(view, RendererGeneration::new());
-        if let Some(old) = old {
-            old.revoke();
-            let listeners = self.views.replacements.lock().unwrap().clone();
-            for listener in listeners {
-                listener(view, old.clone());
-            }
-        }
+        self.views.replace_renderer(view);
         self.drain();
     }
 
@@ -822,12 +379,13 @@ impl Rt {
 
     /// Runs what was posted to the core thread, until nothing is
     pub fn drain(&mut self) {
-        loop {
-            let job = self.queue.lock().unwrap().pop_front();
-            match job {
-                Some(job) => job(),
-                None => break,
-            }
+        self.core.drain();
+    }
+
+    /// Runs every queued deferred worker job and drains core continuations after each.
+    pub fn drain_workers(&mut self, workers: &DeferredWorkers) {
+        while workers.run_next() {
+            self.drain();
         }
     }
 
@@ -858,12 +416,14 @@ impl Rt {
         CLOCK.with(|c| c.borrow_mut().0 = end);
     }
 
-    fn call(
+    fn dispatch(
         &mut self,
         kind: ChannelKind,
         channel: &str,
         from: Sender,
         args: Vec<IpcValue>,
+        mut native: Option<NativeContext>,
+        cancel: CancelToken,
     ) -> Pending {
         let (registered, handler) = self
             .table
@@ -876,43 +436,6 @@ impl Rt {
             self.next_request += 1;
             RequestId(self.next_request)
         });
-        let mut cx = CallContext {
-            sender: from,
-            request,
-            cancel: CancelToken::default(),
-            native: if matches!(
-                channel,
-                "docs:write-recovery-now-done" | "hwp:recovery-flushed"
-            ) || (channel == "docs:close-check-result"
-                && args
-                    .get(1)
-                    .is_some_and(|value| matches!(value, IpcValue::String(_))))
-            {
-                self.views
-                    .renderer_generation(from.view)
-                    .map(|generation| NativeContext::with_renderer((), generation))
-            } else if from.surface == Surface::Docs || channel.starts_with("pdf:") {
-                self.views
-                    .renderer_generation(from.view)
-                    .and_then(|generation| {
-                        self.services
-                            .hosts
-                            .get::<shell_contract::hosts::OwnedEffectsHost>()
-                            .and_then(|effects| {
-                                effects
-                                    .capture_owner(from.view, &generation)
-                                    .ok()
-                                    .filter(|owner| {
-                                        from.surface != Surface::Docs
-                                            || effects.docs_document_identity(owner).is_some()
-                                    })
-                            })
-                            .map(|owner| owner.context)
-                    })
-            } else {
-                None
-            },
-        };
         let mut reply_authority = None;
         if channel == "docs:consume-pending-open"
             && kind == ChannelKind::Invoke
@@ -921,19 +444,25 @@ impl Rt {
                 .hosts
                 .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
                 .cloned()
-            && let Some(native) = cx.native.take()
+            && let Some(context) = native.take()
         {
             let (owner, authority) =
                 shell_contract::hosts::synthetic::SyntheticReplyAuthority::attach(
                     shell_contract::ipc::NativeRequestOwner {
                         view: from.view,
-                        context: native,
+                        context,
                     },
-                    &cx.cancel,
+                    &cancel,
                 );
-            cx.native = Some(owner.context);
+            native = Some(owner.context);
             reply_authority = Some((effects, authority));
         }
+        let cx = CallContext {
+            sender: from,
+            request,
+            cancel,
+            native,
+        };
         let slot: Arc<Mutex<Option<Reply>>> = Arc::default();
         let answer = Arc::clone(&slot);
         handler.call(
@@ -951,6 +480,48 @@ impl Rt {
         Pending(slot)
     }
 
+    fn call(
+        &mut self,
+        kind: ChannelKind,
+        channel: &str,
+        from: Sender,
+        args: Vec<IpcValue>,
+    ) -> Pending {
+        let native = if matches!(
+            channel,
+            "docs:write-recovery-now-done" | "hwp:recovery-flushed"
+        ) || (channel == "docs:close-check-result"
+            && args
+                .get(1)
+                .is_some_and(|value| matches!(value, IpcValue::String(_))))
+        {
+            self.views
+                .renderer_generation(from.view)
+                .map(|generation| NativeContext::with_renderer((), generation))
+        } else if from.surface == Surface::Docs || channel.starts_with("pdf:") {
+            self.views
+                .renderer_generation(from.view)
+                .and_then(|generation| {
+                    self.services
+                        .hosts
+                        .get::<shell_contract::hosts::OwnedEffectsHost>()
+                        .and_then(|effects| {
+                            effects
+                                .capture_owner(from.view, &generation)
+                                .ok()
+                                .filter(|owner| {
+                                    from.surface != Surface::Docs
+                                        || effects.docs_document_identity(owner).is_some()
+                                })
+                        })
+                        .map(|owner| owner.context)
+                })
+        } else {
+            None
+        };
+        self.dispatch(kind, channel, from, args, native, CancelToken::default())
+    }
+
     /// `ipcRenderer.invoke`; the reply may come later (see [`Pending`])
     pub fn invoke(&mut self, channel: &str, from: Sender, args: Vec<IpcValue>) -> Pending {
         self.call(ChannelKind::Invoke, channel, from, args)
@@ -964,59 +535,14 @@ impl Rt {
         native: NativeContext,
         cancel: CancelToken,
     ) -> Pending {
-        let (kind, handler) = self
-            .table
-            .handlers
-            .get(channel)
-            .map(|(kind, handler)| (*kind, Rc::clone(handler)))
-            .unwrap_or_else(|| panic!("no handler for {channel}"));
-        assert_eq!(kind, ChannelKind::Invoke);
-        self.next_request += 1;
-        let mut reply_authority = None;
-        let native = if channel == "docs:consume-pending-open" {
-            if let Some(effects) = self
-                .services
-                .hosts
-                .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
-                .cloned()
-            {
-                let (owner, authority) =
-                    shell_contract::hosts::synthetic::SyntheticReplyAuthority::attach(
-                        shell_contract::ipc::NativeRequestOwner {
-                            view: from.view,
-                            context: native,
-                        },
-                        &cancel,
-                    );
-                reply_authority = Some((effects, authority));
-                owner.context
-            } else {
-                native
-            }
-        } else {
-            native
-        };
-        let cx = CallContext {
-            sender: from,
-            request: Some(RequestId(self.next_request)),
-            cancel,
-            native: Some(native),
-        };
-        let slot: Arc<Mutex<Option<Reply>>> = Arc::default();
-        let answer = slot.clone();
-        handler.call(
-            &cx,
+        self.dispatch(
+            ChannelKind::Invoke,
+            channel,
+            from,
             args,
-            Responder::new(move |reply| {
-                if let Some((effects, authority)) = reply_authority {
-                    let _ = authority.deliver(&effects, || *answer.lock().unwrap() = Some(reply));
-                } else {
-                    *answer.lock().unwrap() = Some(reply);
-                }
-            }),
-        );
-        self.drain();
-        Pending(slot)
+            Some(native),
+            cancel,
+        )
     }
 
     pub fn send_native(
@@ -1027,29 +553,12 @@ impl Rt {
         native: NativeContext,
         cancel: CancelToken,
     ) {
-        let (kind, handler) = self
-            .table
-            .handlers
-            .get(channel)
-            .map(|(kind, handler)| (*kind, Rc::clone(handler)))
-            .expect("native send handler registered");
-        assert_eq!(kind, ChannelKind::Send);
-        let cx = CallContext {
-            sender: from,
-            request: None,
-            cancel,
-            native: Some(native),
-        };
-        handler.call(
-            &cx,
-            args,
-            Responder::new(|reply| {
-                if let Err(error) = reply {
-                    panic!("native send failed: {error}");
-                }
-            }),
-        );
-        self.drain();
+        if let Some(Err(error)) = self
+            .dispatch(ChannelKind::Send, channel, from, args, Some(native), cancel)
+            .take()
+        {
+            panic!("native send failed: {error}");
+        }
     }
 
     /// `ipcRenderer.invoke` that must answer before the test goes on
@@ -1080,31 +589,304 @@ impl Rt {
                 | "docs:close-save-result"
                 | "docs:close-check-result"
         ));
-        let (kind, handler) = self
-            .table
-            .handlers
-            .get(channel)
-            .map(|(kind, handler)| (*kind, Rc::clone(handler)))
-            .expect("ACK handler registered");
-        assert_eq!(kind, ChannelKind::Send);
-        let cx = CallContext {
-            sender: from,
-            request: None,
-            cancel: CancelToken::default(),
-            native: Some(NativeContext::with_renderer((), generation)),
-        };
-        handler.call(&cx, args, Responder::new(|_| {}));
-        self.drain();
+        let _ = self.dispatch(
+            ChannelKind::Send,
+            channel,
+            from,
+            args,
+            Some(NativeContext::with_renderer((), generation)),
+            CancelToken::default(),
+        );
     }
 
     /// The events emitted since the last call
     pub fn events(&self) -> Vec<Event> {
-        std::mem::take(&mut *self.events.0.lock().unwrap())
+        self.events
+            .take()
+            .into_iter()
+            .map(|(target, channel, args)| Event {
+                target,
+                channel,
+                args,
+            })
+            .collect()
     }
 
     pub fn script(&self) -> std::sync::MutexGuard<'_, Script> {
         self.shared.0.lock().unwrap()
     }
+
+    pub fn effects(&self) -> shell_contract::hosts::OwnedEffectsHost {
+        self.services
+            .hosts
+            .get::<shell_contract::hosts::OwnedEffectsHost>()
+            .unwrap()
+            .clone()
+    }
+
+    pub fn synthetic(&self) -> Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects> {
+        self.services
+            .hosts
+            .get::<Arc<shell_contract::hosts::synthetic::SyntheticOwnedEffects>>()
+            .unwrap()
+            .clone()
+    }
+
+    pub fn generation(&self, view: ViewId) -> RendererGeneration {
+        self.services.views.renderer_generation(view).unwrap()
+    }
+
+    pub fn capture_owner(&self, view: ViewId) -> shell_contract::ipc::NativeRequestOwner {
+        let generation = self.generation(view);
+        self.effects().capture_owner(view, &generation).unwrap()
+    }
+
+    pub fn invoke_native_now(
+        &mut self,
+        channel: &str,
+        from: Sender,
+        args: Vec<IpcValue>,
+        native: NativeContext,
+    ) -> Reply {
+        self.invoke_native(channel, from, args, native, CancelToken::default())
+            .take()
+            .unwrap_or_else(|| panic!("{channel} did not answer"))
+    }
+
+    pub fn invoke_native_ok(
+        &mut self,
+        channel: &str,
+        from: Sender,
+        args: Vec<IpcValue>,
+        native: NativeContext,
+    ) -> IpcValue {
+        self.invoke_native_now(channel, from, args, native).unwrap()
+    }
+
+    pub fn native_context(&self, view: ViewId) -> NativeContext {
+        let generation = self.generation(view);
+        NativeContext::with_owner_loss((), generation.clone(), generation.loss_token())
+    }
+
+    pub fn closure(
+        &self,
+        view: ViewId,
+    ) -> (
+        RendererGeneration,
+        shell_contract::ipc::NativeClosureIssuer,
+        shell_contract::ipc::NativeClosureReservation,
+        shell_contract::ipc::NativeBrowserOwner,
+    ) {
+        let generation = self.generation(view);
+        let (issuer, reservation, browser) =
+            shell_contract::ipc::NativeClosureIssuer::new_with_owner(view, generation.clone());
+        (generation, issuer, reservation, browser)
+    }
+
+    pub fn bind_recovery_target(
+        &self,
+        source: shell_contract::ipc::NativeRequestOwner,
+        view: ViewId,
+    ) -> (
+        shell_contract::ipc::NativeClosureIssuer,
+        RendererGeneration,
+        shell_contract::ipc::RecoveryOpenTarget,
+    ) {
+        self.bind_recovery_target_with(source, view, CancelToken::default(), CancelToken::default())
+    }
+
+    pub fn bind_recovery_target_with(
+        &self,
+        source: shell_contract::ipc::NativeRequestOwner,
+        view: ViewId,
+        cancel: CancelToken,
+        pending: CancelToken,
+    ) -> (
+        shell_contract::ipc::NativeClosureIssuer,
+        RendererGeneration,
+        shell_contract::ipc::RecoveryOpenTarget,
+    ) {
+        let (created, issuer, closure, browser_owner) = self.closure(view);
+        let target = shell_contract::ipc::RecoveryOpenTarget::bind(
+            shell_contract::ipc::RecoveryOpenContext::Renderer {
+                source,
+                participants: Vec::new(),
+                cancel,
+                pending,
+            },
+            view,
+            created.clone(),
+            closure,
+            browser_owner,
+        )
+        .unwrap();
+        (issuer, created, target)
+    }
+
+    pub fn bind_startup_selection(
+        &self,
+        view: ViewId,
+        selection: shell_contract::ipc::NativeInvocationSelection,
+        commit_browser: bool,
+    ) -> (
+        shell_contract::ipc::NativeClosureIssuer,
+        RendererGeneration,
+        shell_contract::ipc::RecoveryOpenTarget,
+    ) {
+        let (created, issuer, closure, browser_owner) = self.closure(view);
+        let operation = shell_contract::ipc::NativeInvocationIssuer::new(CancelToken::default())
+            .issue(selection, CancelToken::default());
+        let target = shell_contract::ipc::RecoveryOpenTarget::bind(
+            shell_contract::ipc::RecoveryOpenContext::NativeStartup(operation),
+            view,
+            created.clone(),
+            closure,
+            browser_owner,
+        )
+        .unwrap();
+        if commit_browser {
+            target
+                .closure_reservation()
+                .with_initial_owner(target.browser_owner(), |_| Ok(()))
+                .unwrap();
+        }
+        (issuer, created, target)
+    }
+
+    pub fn bind_startup_recovery_target(
+        &self,
+        surface: Surface,
+        view: ViewId,
+        path: PathBuf,
+        decision: shell_contract::ipc::NativeRecoveryDecision,
+        commit_browser: bool,
+    ) -> (
+        shell_contract::ipc::NativeClosureIssuer,
+        RendererGeneration,
+        shell_contract::ipc::RecoveryOpenTarget,
+    ) {
+        self.bind_startup_selection(
+            view,
+            shell_contract::ipc::NativeInvocationSelection::RecoveryFile {
+                surface,
+                path,
+                decision,
+            },
+            commit_browser,
+        )
+    }
+
+    pub fn retain_recovery_owner(
+        target: &shell_contract::ipc::RecoveryOpenTarget,
+        owner: &shell_contract::ipc::NativeRequestOwner,
+    ) {
+        target
+            .invocation_target()
+            .unwrap()
+            .register_from_native_admitted(owner.clone())
+            .unwrap();
+        target.retain_native_registration(owner.clone()).unwrap();
+    }
+
+    pub fn drain_work_flag(
+        &self,
+        target: &shell_contract::ipc::RecoveryOpenTarget,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notified = Arc::clone(&drained);
+        target
+            .drain_work(
+                self.services.core.clone(),
+                Box::new(move || notified.store(true, std::sync::atomic::Ordering::SeqCst)),
+            )
+            .unwrap();
+        drained
+    }
+
+    pub fn core_dispatcher(
+        &self,
+        entries: fn(&Services, &Rc<Provided>) -> Result<Vec<Entry>, RegisterError>,
+    ) -> shell_core::dispatch::Dispatcher {
+        let mut table = shell_core::table::Table::default();
+        let provided = Registry::provided(&table);
+        for entry in entries(&self.services, &provided).unwrap() {
+            Registry::register(
+                &mut table,
+                Batch::D2,
+                entry.channel,
+                entry.kind,
+                entry.handler,
+            )
+            .unwrap();
+        }
+        shell_core::dispatch::Dispatcher::new(table)
+    }
+
+    pub fn dispatch_core_invoke(
+        dispatcher: &shell_core::dispatch::Dispatcher,
+        from: Sender,
+        channel: &str,
+        args: Vec<IpcValue>,
+    ) -> Reply {
+        let (send, receive) = std::sync::mpsc::channel();
+        dispatcher.dispatch(
+            from,
+            ChannelKind::Invoke,
+            Some(RequestId(1)),
+            None,
+            channel,
+            args,
+            Box::new(move |result| send.send(result).unwrap()),
+        );
+        receive.try_recv().unwrap()
+    }
+
+    pub fn wait_until<T>(&mut self, label: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            self.drain();
+            if let Some(value) = poll() {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{label} did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn wait_pending(&mut self, pending: &Pending) -> Reply {
+        self.wait_until("pending reply", || pending.take())
+    }
+
+    pub fn wait_cell<T>(&mut self, slot: &RefCell<Option<T>>, label: &str) -> T {
+        self.wait_until(label, || slot.borrow_mut().take())
+    }
+
+    pub fn wait_mutex<T>(&mut self, slot: &Mutex<Option<T>>, label: &str) -> T {
+        self.wait_until(label, || slot.lock().unwrap().take())
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub fn catch_value<T: 'static>() -> (Rc<RefCell<Option<T>>>, Box<dyn FnOnce(T)>) {
+    let slot = Rc::new(RefCell::new(None));
+    let target = Rc::clone(&slot);
+    (
+        slot,
+        Box::new(move |value| *target.borrow_mut() = Some(value)),
+    )
+}
+
+#[allow(clippy::type_complexity)]
+pub fn catch_sync<T: Send + 'static>() -> (Arc<Mutex<Option<T>>>, Box<dyn FnOnce(T) + Send>) {
+    let slot = Arc::new(Mutex::new(None));
+    let target = Arc::clone(&slot);
+    (
+        slot,
+        Box::new(move |value| *target.lock().unwrap() = Some(value)),
+    )
 }
 
 impl Drop for Rt {

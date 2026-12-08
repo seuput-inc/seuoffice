@@ -55,40 +55,12 @@ pub(super) struct PendingSave {
 }
 
 impl SaveScope {
-    pub fn capture(
-        app: &App,
-        view: ViewId,
-        origin: NativeRequestOwner,
-        cancel: CancelToken,
-    ) -> Result<Self, IpcError> {
-        let effects = app
-            .services
-            .hosts
-            .get::<OwnedEffectsHost>()
-            .cloned()
-            .ok_or_else(|| thrown("The native save effect host is unavailable"))?;
-        let state = app.state.borrow();
-        let slot = state.slot_of(view).ok_or_else(|| thrown("no file open"))?;
-        let session = state.slot(slot).ok_or_else(|| thrown("no file open"))?;
-        let target = state
-            .owner_of(view)
-            .ok_or_else(|| thrown("The destination document has no captured owner"))?;
-        let expected = target
-            .context
-            .renderer()
-            .ok_or_else(|| thrown("The destination renderer is unavailable"))?;
-        let destination = effects.capture_owner(view, expected).map_err(thrown)?;
-        let request = OwnedSave::new(
-            origin,
-            destination,
-            cancel,
-            state
-                .save_lifetime(view)
-                .ok_or_else(|| thrown("The destination document was released"))?
-                .clone(),
-            effects.clone(),
-        )?;
-        let recipients = state
+    fn capture_recipients(
+        state: &super::state::AppState,
+        slot: usize,
+        effects: &OwnedEffectsHost,
+    ) -> Result<Vec<NativeRequestOwner>, IpcError> {
+        state
             .attached_owners(slot)
             .into_iter()
             .map(|owner| {
@@ -115,7 +87,38 @@ impl SaveScope {
                 recipient.context = recipient.context.with_document_lease(document);
                 Ok(recipient)
             })
-            .collect::<Result<Vec<_>, IpcError>>()?;
+            .collect()
+    }
+
+    pub fn capture(
+        app: &App,
+        view: ViewId,
+        origin: NativeRequestOwner,
+        cancel: CancelToken,
+    ) -> Result<Self, IpcError> {
+        let effects = app
+            .services
+            .hosts
+            .get::<OwnedEffectsHost>()
+            .cloned()
+            .ok_or_else(|| thrown("The native save effect host is unavailable"))?;
+        let state = app.state.borrow();
+        let slot = state.slot_of(view).ok_or_else(|| thrown("no file open"))?;
+        let session = state.slot(slot).ok_or_else(|| thrown("no file open"))?;
+        let target = state
+            .owner_of(view)
+            .ok_or_else(|| thrown("The destination document has no captured owner"))?;
+        let expected = target
+            .context
+            .renderer()
+            .ok_or_else(|| thrown("The destination renderer is unavailable"))?;
+        let destination = effects.capture_owner(view, expected).map_err(thrown)?;
+        let document = state
+            .save_lifetime(view)
+            .ok_or_else(|| thrown("The destination document was released"))?
+            .clone();
+        let request = OwnedSave::new(origin, destination, cancel, document, effects.clone())?;
+        let recipients = Self::capture_recipients(&state, slot, &effects)?;
         let invocation = state.headless_targets.get(&view).cloned();
         if invocation.as_ref().is_some_and(|document| {
             !target
@@ -174,34 +177,7 @@ impl SaveScope {
             return Err(thrown("The native save belongs to another presentation"));
         }
         let request = OwnedSave::new_native(binding, cancel, pending, document, effects.clone())?;
-        let recipients = state
-            .attached_owners(slot)
-            .into_iter()
-            .map(|owner| {
-                let mut recipient = effects
-                    .capture_owner(
-                        owner.view,
-                        owner
-                            .context
-                            .renderer()
-                            .ok_or_else(|| thrown("An attached renderer was released"))?,
-                    )
-                    .map_err(thrown)?;
-                let document = state
-                    .save_lifetime(owner.view)
-                    .ok_or_else(|| thrown("An attached presentation was released"))?
-                    .clone();
-                if recipient
-                    .context
-                    .document_lease()
-                    .is_some_and(|captured| !captured.same_generation(&document))
-                {
-                    return Err(thrown("An attached presentation was replaced"));
-                }
-                recipient.context = recipient.context.with_document_lease(document);
-                Ok(recipient)
-            })
-            .collect::<Result<Vec<_>, IpcError>>()?;
+        let recipients = Self::capture_recipients(&state, slot, &effects)?;
         let scope = Self {
             request,
             slot,
@@ -412,19 +388,13 @@ impl App {
         }
     }
 
-    pub(super) fn request_save_owned(
+    fn start_save_request(
         &self,
-        view: ViewId,
+        scope: SaveScope,
         mode: SaveMode,
-        origin: NativeRequestOwner,
-        cancel: CancelToken,
         path: Option<String>,
         done: Then<bool>,
     ) {
-        let scope = match SaveScope::capture(self, view, origin, cancel) {
-            Ok(scope) => scope,
-            Err(error) => return done(Err(error)),
-        };
         let id = self.insert_save(scope.clone(), mode, path, Some(done));
         let emitted = scope.request.emit(
             &scope.request.destination,
@@ -450,6 +420,21 @@ impl App {
         });
     }
 
+    pub(super) fn request_save_owned(
+        &self,
+        view: ViewId,
+        mode: SaveMode,
+        origin: NativeRequestOwner,
+        cancel: CancelToken,
+        path: Option<String>,
+        done: Then<bool>,
+    ) {
+        match SaveScope::capture(self, view, origin, cancel) {
+            Ok(scope) => self.start_save_request(scope, mode, path, done),
+            Err(error) => done(Err(error)),
+        }
+    }
+
     pub(super) fn request_save_native(
         &self,
         view: ViewId,
@@ -459,13 +444,15 @@ impl App {
         pending: CancelToken,
         done: Then<bool>,
     ) {
-        if !matches!(binding.operation().selection(), shell_contract::ipc::NativeInvocationSelection::NativeCommand(
-            shell_contract::ipc::NativeEditorCommand::SaveDocument { surface: shell_contract::Surface::Slides, view: selected_view, selection: shell_contract::ipc::NativeSaveSelection::Mode(selected_mode) }
-        ) if *selected_view == view && *selected_mode == mode)
-        {
-            return done(Err(thrown(
-                "The native save selection does not match the presentation request",
-            )));
+        if let Err(error) = OwnedSave::check_native_save_selection(
+            &binding,
+            shell_contract::Surface::Slides,
+            view,
+            mode,
+            None,
+            "The native save selection does not match the presentation request",
+        ) {
+            return done(Err(error));
         }
         let mut scope =
             match SaveScope::capture_native(self, view, binding, cancel, CancelToken::default()) {
@@ -476,29 +463,7 @@ impl App {
         if let Err(error) = scope.check(self) {
             return done(Err(error));
         }
-        let id = self.insert_save(scope.clone(), mode, None, Some(done));
-        let emitted = scope.request.emit(
-            &scope.request.destination,
-            "slides:close-save-request",
-            vec![obj([
-                ("id", string(&id)),
-                (
-                    "mode",
-                    string(if mode == SaveMode::SaveAs {
-                        "saveAs"
-                    } else {
-                        "save"
-                    }),
-                ),
-            ])],
-        );
-        if let Err(error) = emitted {
-            self.finish_owned_save(&id, Err(error));
-            return;
-        }
-        self.after(super::lifecycle::CLOSE_SAVE_TIMEOUT, move |app| {
-            app.finish_owned_save(&id, Err(thrown("Timed out saving the presentation")))
-        });
+        self.start_save_request(scope, mode, None, done);
     }
 
     pub(super) fn export_scope(

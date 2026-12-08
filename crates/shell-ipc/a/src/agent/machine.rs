@@ -406,12 +406,11 @@ fn closed() -> String {
     "The agent window is closed; the card cannot be shown.".to_owned()
 }
 
-impl SkillHooks for Hooks {
-    fn propose_skill(
+impl Hooks {
+    fn post_proposal(
         &self,
-        input: AgentSkillProposalInput,
-        tabs: Vec<AgentOpenTab>,
         done: Box<dyn FnOnce(Result<(), String>) + Send>,
+        run: impl FnOnce(&Rc<Inner>, &SessionRef, &str) -> Result<(), String> + Send + 'static,
     ) {
         let (session, project_root, port) = (
             self.session.clone(),
@@ -421,7 +420,7 @@ impl SkillHooks for Hooks {
         self.sh.core.post(Box::new(move || {
             let mut done = Some(done);
             with_core(port, |inner| {
-                let result = inner.propose_skill(&session, &project_root, &input, &tabs);
+                let result = run(inner, &session, &project_root);
                 if let Some(done) = done.take() {
                     done(result);
                 }
@@ -431,25 +430,28 @@ impl SkillHooks for Hooks {
             }
         }));
     }
+}
+
+impl SkillHooks for Hooks {
+    fn propose_skill(
+        &self,
+        input: AgentSkillProposalInput,
+        tabs: Vec<AgentOpenTab>,
+        done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) {
+        self.post_proposal(done, move |inner, session, root| {
+            inner.with_skill_tools(session, root, |tools, deps| {
+                tools.propose_skill(&input, &tabs, deps)
+            })
+        });
+    }
 
     fn propose_install(&self, address: String, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
-        let (session, project_root, port) = (
-            self.session.clone(),
-            self.project_root.clone(),
-            self.sh.port,
-        );
-        self.sh.core.post(Box::new(move || {
-            let mut done = Some(done);
-            with_core(port, |inner| {
-                let result = inner.propose_install(&session, &project_root, &address);
-                if let Some(done) = done.take() {
-                    done(result);
-                }
-            });
-            if let Some(done) = done {
-                done(Err(closed()));
-            }
-        }));
+        self.post_proposal(done, move |inner, session, root| {
+            inner.with_skill_tools(session, root, |tools, deps| {
+                tools.propose_install(&address, deps)
+            })
+        });
     }
 }
 
@@ -552,45 +554,32 @@ pub(super) struct Io {
     tokens: HashMap<(String, u64), String>,
 }
 
-impl FolderHost for Io {
-    fn tmpdir(&self) -> String {
-        self.env.tmpdir()
-    }
+macro_rules! delegate_folder_host {
+    (
+        ref { $(fn $rname:ident($($rarg:ident : $rty:ty),*) -> $rret:ty;)* }
+        mut { $(fn $mname:ident($($marg:ident : $mty:ty),*) -> $mret:ty;)* }
+    ) => {
+        impl FolderHost for Io {
+            $(fn $rname(&self $(, $rarg: $rty)*) -> $rret { self.env.$rname($($rarg),*) })*
+            $(fn $mname(&mut self $(, $marg: $mty)*) -> $mret { self.env.$mname($($marg),*) })*
+        }
+    };
+}
 
-    fn now_ms(&self) -> f64 {
-        self.env.now_ms()
+delegate_folder_host! {
+    ref {
+        fn tmpdir() -> String;
+        fn now_ms() -> f64;
+        fn pid() -> f64;
+        fn uptime_secs() -> f64;
+        fn platform() -> String;
+        fn windows_system_dir() -> String;
+        fn windows_system_tool(segments: &[&str]) -> String;
     }
-
-    fn pid(&self) -> f64 {
-        self.env.pid()
-    }
-
-    fn uptime_secs(&self) -> f64 {
-        self.env.uptime_secs()
-    }
-
-    fn platform(&self) -> String {
-        self.env.platform()
-    }
-
-    fn windows_system_dir(&self) -> String {
-        self.env.windows_system_dir()
-    }
-
-    fn windows_system_tool(&self, segments: &[&str]) -> String {
-        self.env.windows_system_tool(segments)
-    }
-
-    fn random_suffix(&mut self) -> String {
-        self.env.random_suffix()
-    }
-
-    fn process_alive(&mut self, pid: f64) -> bool {
-        self.env.process_alive(pid)
-    }
-
-    fn exec_file(&mut self, request: &ExecRequest) -> String {
-        self.env.exec_file(request)
+    mut {
+        fn random_suffix() -> String;
+        fn process_alive(pid: f64) -> bool;
+        fn exec_file(request: &ExecRequest) -> String;
     }
 }
 
@@ -886,16 +875,6 @@ impl AgentWindowHost for Host {
     }
 
     fn show_open_dialog(&mut self, options: &JsObject<JsonValue>) -> JsonValue {
-        let properties = match options.get("properties") {
-            Some(JsonValue::Array(items)) => items
-                .iter()
-                .filter_map(|item| match item {
-                    JsonValue::String(property) => Some(property.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
         let parent = self
             .sh
             .frame
@@ -904,7 +883,7 @@ impl AgentWindowHost for Host {
         let picked = self.sh.dialogs.open(
             parent,
             &FileDialog {
-                properties,
+                properties: shell_ipc_common::adapters::file_dialog(options).properties,
                 ..FileDialog::default()
             },
         );
@@ -1058,20 +1037,27 @@ impl Inner {
 
     // ---- the handlers ------------------------------------------------------------
 
-    fn initial_prefs_queued(
+    fn with_queued_settings<T: Send + 'static>(
         self: &Rc<Self>,
-        sender: i64,
-        request: Option<JsonValue>,
-        start: bool,
         cancel: CancelToken,
         reply: Responder,
+        unavailable_as_null: bool,
+        load: impl FnOnce(&str) -> T + Send + 'static,
+        run: impl FnOnce(
+            &Rc<Inner>,
+            T,
+            String,
+            main_core::shell::app_settings::queue::Completion,
+            CancelToken,
+            Responder,
+        ) + Send
+        + 'static,
     ) {
         let path = self.sh.app_settings();
         let port = self.sh.port;
         let core = self.sh.services.core.clone();
         main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
-            let settings = read_app_settings(&path);
-            let prefs = normalize_agent_prefs(settings.get("agent"));
+            let loaded = load(&path);
             core.post(Box::new(move || {
                 let mut pending = Some((completion, reply));
                 with_core(port, |inner| {
@@ -1083,58 +1069,104 @@ impl Inner {
                         drop(completion);
                         return;
                     }
-                    if start {
-                        let plan = {
-                            let mut world = inner.world.borrow_mut();
-                            world.host.prefs_override = Some(prefs);
-                            world.host.project_settings = Some(settings);
-                            let plan = agent_owner_of(&world.host, sender).map(|owner| {
-                                (owner, plan_agent_start(&mut world.host, request.as_ref()))
-                            });
-                            world.host.prefs_override = None;
-                            world.host.project_settings = None;
-                            plan
-                        };
-                        drop(completion);
-                        let step = {
-                            let w = &mut *inner.world.borrow_mut();
-                            match plan {
-                                Some((owner, Ok(plan))) if agent_live_owner(&w.host, owner) => {
-                                    start_agent_with_plan(
-                                        &mut w.host,
-                                        &mut w.manager,
-                                        owner,
-                                        plan,
-                                        now_ms(),
-                                    )
-                                }
-                                Some((_, Err(response))) => AgentWindowStartStep::Done(response),
-                                _ => invalid_agent_start(),
-                            }
-                        };
-                        inner.start_step(step, reply, sender, cancel);
-                    } else {
-                        drop(completion);
-                        let answer = {
-                            let mut world = inner.world.borrow_mut();
-                            world.host.prefs_override = Some(prefs);
-                            let value = agent_get_init(&world.host, sender)
-                                .map_or(IpcValue::Null, |v| from_json(&json_value_from_serde(&v)));
-                            world.host.prefs_override = None;
-                            value
-                        };
-                        reply.reply(Ok(answer));
-                    }
+                    run(inner, loaded, path, completion, cancel, reply);
                 });
                 if let Some((completion, reply)) = pending {
-                    reply.reply(Err(shell_contract::IpcError {
-                        name: Some("Error".into()),
-                        message: "agent window is unavailable".into(),
-                    }));
+                    if unavailable_as_null {
+                        reply.reply(Ok(IpcValue::Null));
+                    } else {
+                        reply.reply(Err(shell_contract::IpcError {
+                            name: Some("Error".into()),
+                            message: "agent window is unavailable".into(),
+                        }));
+                    }
                     drop(completion);
                 }
             }));
         });
+    }
+
+    fn initial_prefs_queued(
+        self: &Rc<Self>,
+        sender: i64,
+        request: Option<JsonValue>,
+        start: bool,
+        cancel: CancelToken,
+        reply: Responder,
+    ) {
+        self.with_queued_settings(
+            cancel,
+            reply,
+            false,
+            |path| {
+                let settings = read_app_settings(path);
+                let prefs = normalize_agent_prefs(settings.get("agent"));
+                (settings, prefs)
+            },
+            move |inner, (settings, prefs), _path, completion, cancel, reply| {
+                if start {
+                    let plan = {
+                        let mut world = inner.world.borrow_mut();
+                        world.host.prefs_override = Some(prefs);
+                        world.host.project_settings = Some(settings);
+                        let plan = agent_owner_of(&world.host, sender).map(|owner| {
+                            (owner, plan_agent_start(&mut world.host, request.as_ref()))
+                        });
+                        world.host.prefs_override = None;
+                        world.host.project_settings = None;
+                        plan
+                    };
+                    drop(completion);
+                    let step = {
+                        let w = &mut *inner.world.borrow_mut();
+                        match plan {
+                            Some((owner, Ok(plan))) if agent_live_owner(&w.host, owner) => {
+                                start_agent_with_plan(
+                                    &mut w.host,
+                                    &mut w.manager,
+                                    owner,
+                                    plan,
+                                    now_ms(),
+                                )
+                            }
+                            Some((_, Err(response))) => AgentWindowStartStep::Done(response),
+                            _ => invalid_agent_start(),
+                        }
+                    };
+                    inner.start_step(step, reply, sender, cancel);
+                } else {
+                    drop(completion);
+                    let answer = {
+                        let mut world = inner.world.borrow_mut();
+                        world.host.prefs_override = Some(prefs);
+                        let value = agent_get_init(&world.host, sender)
+                            .map_or(IpcValue::Null, |v| from_json(&json_value_from_serde(&v)));
+                        world.host.prefs_override = None;
+                        value
+                    };
+                    reply.reply(Ok(answer));
+                }
+            },
+        );
+    }
+
+    fn spawn_reply_owner(
+        &self,
+        sender: i64,
+        cancel: CancelToken,
+        completion: main_core::shell::app_settings::queue::Completion,
+        reply: Responder,
+        work: impl FnOnce(&CancelToken) -> IpcValue + Send + 'static,
+    ) {
+        let port = self.sh.port;
+        let post = self.sh.services.core.clone();
+        self.sh.services.workers.spawn(Box::new(move || {
+            let out = work(&cancel);
+            post.post(Box::new(move || {
+                let _completion = completion;
+                reply_owner(port, sender, &cancel, reply, out);
+            }));
+        }));
     }
 
     fn project_prefs_queued(
@@ -1146,97 +1178,56 @@ impl Inner {
         cancel: CancelToken,
         reply: Responder,
     ) {
-        let path = self.sh.app_settings();
-        let port = self.sh.port;
-        let core = self.sh.services.core.clone();
-        let workers = self.sh.services.workers.clone();
-        main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
-            let saved = read_app_settings(&path);
-            let post = core.clone();
-            core.post(Box::new(move || {
-                let mut pending = Some((completion, reply));
-                with_core(port, |inner| {
-                    let Some((completion, reply)) = pending.take() else {
-                        return;
-                    };
-                    if cancel.is_cancelled() {
-                        reply.reply(Ok(IpcValue::Null));
-                        drop(completion);
-                        return;
-                    }
-                    let (answer, value) = {
-                        let mut world = inner.world.borrow_mut();
-                        world.host.project_settings = Some(saved);
-                        world.host.project_changed = false;
-                        let result = if write {
-                            agent_set_project_prefs(
-                                &mut world.host,
-                                sender,
-                                folder.as_ref(),
-                                patch.as_ref(),
-                            )
-                        } else {
-                            agent_get_project_prefs(&mut world.host, sender, folder.as_ref())
-                        };
-                        let answer = result
-                            .map(|value| from_json(&value.to_json()))
-                            .unwrap_or(IpcValue::Null);
-                        let value = world.host.project_settings.take().and_then(|settings| {
-                            if world.host.project_changed {
-                                Some(
-                                    settings
-                                        .get(
-                                            main_core::shell::app_settings::AGENT_PROJECT_PREFS_KEY,
-                                        )
-                                        .cloned(),
-                                )
-                            } else {
-                                None
-                            }
-                        });
-                        world.host.project_changed = false;
-                        (answer, value)
-                    };
-                    if let Some(value) = value {
-                        workers.spawn(Box::new(move || {
-                            let result = if cancel.is_cancelled() {
-                                None
-                            } else {
-                                Some(main_core::shell::app_settings::write_app_setting(
-                                    &path,
-                                    main_core::shell::app_settings::AGENT_PROJECT_PREFS_KEY,
-                                    value,
-                                ))
-                            };
-                            post.post(Box::new(move || {
-                                let _completion = completion;
-                                reply_owner(
-                                    port,
-                                    sender,
-                                    &cancel,
-                                    reply,
-                                    if result.is_some_and(|result| result.is_ok()) {
-                                        answer
-                                    } else {
-                                        IpcValue::Null
-                                    },
-                                );
-                            }));
-                        }));
+        self.with_queued_settings(
+            cancel,
+            reply,
+            false,
+            read_app_settings,
+            move |inner, saved, path, completion, cancel, reply| {
+                let (answer, value) = {
+                    let mut world = inner.world.borrow_mut();
+                    world.host.project_settings = Some(saved);
+                    world.host.project_changed = false;
+                    let result = if write {
+                        agent_set_project_prefs(
+                            &mut world.host,
+                            sender,
+                            folder.as_ref(),
+                            patch.as_ref(),
+                        )
                     } else {
-                        reply.reply(Ok(answer));
-                        drop(completion);
-                    }
-                });
-                if let Some((completion, reply)) = pending {
-                    reply.reply(Err(shell_contract::IpcError {
-                        name: Some("Error".into()),
-                        message: "agent window is unavailable".into(),
-                    }));
+                        agent_get_project_prefs(&mut world.host, sender, folder.as_ref())
+                    };
+                    let answer = result
+                        .map(|value| from_json(&value.to_json()))
+                        .unwrap_or(IpcValue::Null);
+                    let value = world.host.project_settings.take().and_then(|settings| {
+                        world.host.project_changed.then(|| {
+                            settings
+                                .get(main_core::shell::app_settings::AGENT_PROJECT_PREFS_KEY)
+                                .cloned()
+                        })
+                    });
+                    world.host.project_changed = false;
+                    (answer, value)
+                };
+                if let Some(value) = value {
+                    inner.spawn_reply_owner(sender, cancel, completion, reply, move |cancel| {
+                        let ok = !cancel.is_cancelled()
+                            && main_core::shell::app_settings::write_app_setting(
+                                &path,
+                                main_core::shell::app_settings::AGENT_PROJECT_PREFS_KEY,
+                                value,
+                            )
+                            .is_ok();
+                        if ok { answer } else { IpcValue::Null }
+                    });
+                } else {
+                    reply.reply(Ok(answer));
                     drop(completion);
                 }
-            }));
-        });
+            },
+        );
     }
 
     fn set_prefs_queued(
@@ -1246,60 +1237,36 @@ impl Inner {
         cancel: CancelToken,
         reply: Responder,
     ) {
-        let path = self.sh.app_settings();
-        let port = self.sh.port;
-        let core = self.sh.services.core.clone();
-        let workers = self.sh.services.workers.clone();
-        main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
-            let saved = read_app_settings(&path);
-            let prefs = normalize_agent_prefs(saved.get("agent"));
-            let post = core.clone();
-            core.post(Box::new(move || {
-                let mut pending = Some((completion, reply));
-                with_core(port, |inner| {
-                    let Some((completion, reply)) = pending.take() else {
-                        return;
-                    };
-                    if cancel.is_cancelled() {
-                        reply.reply(Ok(IpcValue::Null));
-                        drop(completion);
-                        return;
-                    }
-                    let (answer, write) = {
-                        let mut world = inner.world.borrow_mut();
-                        world.host.prefs_override = Some(prefs);
-                        let answer = agent_set_prefs(&mut world.host, sender, update.as_ref())
-                            .map(|value| from_json(&value.to_json()))
-                            .unwrap_or(IpcValue::Null);
-                        let write = world.host.pending_prefs.take();
-                        world.host.prefs_override = None;
-                        (answer, write)
-                    };
-                    if let Some(write) = write {
-                        workers.spawn(Box::new(move || {
-                            // This handler intentionally returns the normalized choice even when persistence fails.
-                            if !cancel.is_cancelled() {
-                                let _ = write_agent_prefs(&path, &write);
-                            }
-                            post.post(Box::new(move || {
-                                let _completion = completion;
-                                reply_owner(port, sender, &cancel, reply, answer);
-                            }));
-                        }));
-                    } else {
-                        reply.reply(Ok(answer));
-                        drop(completion);
-                    }
-                });
-                if let Some((completion, reply)) = pending {
-                    reply.reply(Err(shell_contract::IpcError {
-                        name: Some("Error".into()),
-                        message: "agent window is unavailable".into(),
-                    }));
+        self.with_queued_settings(
+            cancel,
+            reply,
+            false,
+            |path| normalize_agent_prefs(read_app_settings(path).get("agent")),
+            move |inner, prefs, path, completion, cancel, reply| {
+                let (answer, write) = {
+                    let mut world = inner.world.borrow_mut();
+                    world.host.prefs_override = Some(prefs);
+                    let answer = agent_set_prefs(&mut world.host, sender, update.as_ref())
+                        .map(|value| from_json(&value.to_json()))
+                        .unwrap_or(IpcValue::Null);
+                    let write = world.host.pending_prefs.take();
+                    world.host.prefs_override = None;
+                    (answer, write)
+                };
+                if let Some(write) = write {
+                    inner.spawn_reply_owner(sender, cancel, completion, reply, move |cancel| {
+                        // This handler intentionally returns the normalized choice even when persistence fails.
+                        if !cancel.is_cancelled() {
+                            let _ = write_agent_prefs(&path, &write);
+                        }
+                        answer
+                    });
+                } else {
+                    reply.reply(Ok(answer));
                     drop(completion);
                 }
-            }));
-        });
+            },
+        );
     }
 
     fn project_skills_queued(
@@ -1320,32 +1287,22 @@ impl Inner {
         if cancel.is_cancelled() || !agent_live_owner(&self.world.borrow().host, sender) {
             return reply.reply(Ok(IpcValue::Null));
         }
-        let skills_task = match self.sh.svc.enabled_for_agent_task(&folder) {
-            Ok(task) => task,
-            Err(_) => return reply.reply(Ok(IpcValue::Null)),
+        let Ok(skills_task) = self.sh.svc.enabled_for_agent_task(&folder) else {
+            return reply.reply(Ok(IpcValue::Null));
         };
-        let path = self.sh.app_settings();
-        let port = self.sh.port;
-        let core = self.sh.services.core.clone();
-        let workers = self.sh.services.workers.clone();
-        main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
-            let post = core.clone();
-            core.post(Box::new(move || {
-                let mut pending = Some((completion, reply));
-                with_core(port, |inner| {
-                    let Some((completion, reply)) = pending.take() else {
-                        return;
-                    };
-                    if cancel.is_cancelled()
-                        || !agent_live_owner(&inner.world.borrow().host, sender)
-                    {
-                        reply.reply(Ok(IpcValue::Null));
-                        return;
-                    }
-                    workers.spawn(Box::new(move || {
-                        let answer = if cancel.is_cancelled() {
-                            None
-                        } else {
+        self.with_queued_settings(
+            cancel,
+            reply,
+            true,
+            |_| (),
+            move |inner, (), path, completion, cancel, reply| {
+                if !agent_live_owner(&inner.world.borrow().host, sender) {
+                    reply.reply(Ok(IpcValue::Null));
+                    return;
+                }
+                inner.spawn_reply_owner(sender, cancel, completion, reply, move |cancel| {
+                    (!cancel.is_cancelled())
+                        .then(|| {
                             skills_task().ok().and_then(|enabled| {
                                 if cancel.is_cancelled() {
                                     return None;
@@ -1364,35 +1321,13 @@ impl Inner {
                                     Some(project_skills_view(&path, &folder, &skills, PLATFORM))
                                 }
                             })
-                        };
-                        post.post(Box::new(move || {
-                            let _completion = completion;
-                            let mut reply = Some(reply);
-                            with_core(port, |inner| {
-                                let Some(reply) = reply.take() else {
-                                    return;
-                                };
-                                let valid = !cancel.is_cancelled()
-                                    && agent_live_owner(&inner.world.borrow().host, sender);
-                                reply.reply(Ok(if valid {
-                                    answer
-                                        .map(|value| from_json(&value.to_json()))
-                                        .unwrap_or(IpcValue::Null)
-                                } else {
-                                    IpcValue::Null
-                                }));
-                            });
-                            if let Some(reply) = reply {
-                                reply.reply(Ok(IpcValue::Null));
-                            }
-                        }));
-                    }));
+                        })
+                        .flatten()
+                        .map(|value| from_json(&value.to_json()))
+                        .unwrap_or(IpcValue::Null)
                 });
-                if let Some((_completion, reply)) = pending {
-                    reply.reply(Ok(IpcValue::Null));
-                }
-            }));
-        });
+            },
+        );
     }
 
     /// One `ipcMain.handle`
@@ -1963,13 +1898,11 @@ impl AgentSkillToolsDeps for SkillDeps<'_> {
 }
 
 impl Inner {
-    /// `proposeSkill` of a session's skill tools
-    fn propose_skill(
+    fn with_skill_tools(
         &self,
         session: &SessionRef,
         project_root: &str,
-        input: &AgentSkillProposalInput,
-        tabs: &[AgentOpenTab],
+        run: impl FnOnce(&AgentSkillTools<'_>, &mut SkillDeps<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         let World {
             host,
@@ -1992,38 +1925,7 @@ impl Inner {
             owner: session.owner,
             session_id: &session.session_id,
         };
-        tools.propose_skill(input, tabs, &mut deps)
-    }
-
-    /// `proposeInstall` of a session's skill tools
-    fn propose_install(
-        &self,
-        session: &SessionRef,
-        project_root: &str,
-        address: &str,
-    ) -> Result<(), String> {
-        let World {
-            host,
-            manager,
-            shown,
-            ..
-        } = &mut *self.world.borrow_mut();
-        let tools = AgentSkillTools {
-            session: SkillSession {
-                owner_id: i64::from(session.owner.0),
-                session_id: &session.session_id,
-            },
-            project_root,
-            platform: PLATFORM,
-        };
-        let mut deps = SkillDeps {
-            host,
-            manager,
-            shown,
-            owner: session.owner,
-            session_id: &session.session_id,
-        };
-        tools.propose_install(address, &mut deps)
+        run(&tools, &mut deps)
     }
 
     /// A relay's question about a call of an `ask` tool: a card in the session's window

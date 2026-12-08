@@ -30,11 +30,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use jscompat::JsonValue;
 use main_core::packages::electron_utils::generate_handoff::GenerateHandoff;
 use main_core::packages::i18n::Lang;
 use main_core::shell::app_routing::DocumentTabKind;
-use main_core::shell::generate::convert::{ConvertedDocument, OpOutcome, XmindTopic};
 use main_core::shell::generate::generate_window::{
     GenerateText, GenerateWindowOptions, NewDocumentOpener,
 };
@@ -45,17 +43,15 @@ use main_core::shell::title_bar_overlay::TitleBarOverlay;
 use serde_json::{Value, json};
 use shell_contract::{ViewId, WindowId};
 
-use super::{Log, push};
+use super::{CaseView, Log, push};
 use crate::generate::host::{
-    GenerateAuthority, GenerateCommittedOpen, GenerateCommittedTarget, GenerateOpenRequest,
-    GenerateOpenResult, GenerateShell, GenerateShellHost, GenerateWindowCleanup, TabContents,
+    GenerateAuthority, GenerateCommittedOpen, GenerateOpenRequest, GenerateOpenResult,
+    GenerateShell, GenerateShellHost, GenerateWindowCleanup, ModeledCommittedTarget, TabContents,
+    synthetic_generate_shell_stubs,
 };
 use crate::generate::{BoundGenerateWindowEvents, GenerateWindowEvents};
-use main_core::shell::generate::generate_api::GenerateWindowState;
-use shell_contract::hosts::{DialogsHost, FileDialog, OsShellHost};
-use shell_contract::ipc::{EventSink, NativeContext, Target};
+use shell_contract::ipc::NativeContext;
 use shell_contract::runtime::CancelToken;
-use std::path::PathBuf;
 
 /// Inserts this port's factory and the fake of its host, answering from the
 /// case's `hosts.a` value; `log` is the case's host log
@@ -101,30 +97,6 @@ struct State {
     watchers: Vec<Option<u32>>,
     listeners: Vec<(u32, BoundGenerateWindowEvents)>,
     released_conversions: usize,
-}
-
-struct ModeledCommittedTarget(shell_contract::runtime::RendererGeneration, CancelToken);
-
-impl GenerateCommittedTarget for ModeledCommittedTarget {
-    fn created(&self) -> &shell_contract::runtime::RendererGeneration {
-        &self.0
-    }
-    fn validate_target(&self) -> Result<(), String> {
-        if self.0.is_active() && !self.1.is_cancelled() {
-            Ok(())
-        } else {
-            Err("modeled generated target was replaced".into())
-        }
-    }
-    fn with_terminal_commit(
-        &self,
-        effect: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.0
-            .with_active(|| self.1.with_active(effect))
-            .flatten()
-            .ok_or("modeled generated target was replaced")?
-    }
 }
 
 pub struct FakeGenerateShell {
@@ -189,6 +161,23 @@ impl FakeGenerateShell {
         self.line(json!(["win", window.0, what]));
     }
 
+    fn close_window_state(state: &Arc<Mutex<State>>, log: &Option<Log>, window: WindowId) {
+        push(log, json!(["win", window.0, "close"]));
+        let events = {
+            let mut state = state.lock().expect("the fake's state");
+            state.destroyed.push(window.0);
+            state
+                .listeners
+                .iter()
+                .find(|(id, _)| *id == window.0)
+                .map(|(_, events)| events.clone())
+        };
+        // Electron's `closed` follows `close()`
+        if let Some(events) = events {
+            events.closed();
+        }
+    }
+
     fn listed(&self, key: &str, id: u32) -> bool {
         self.spec[key]
             .as_array()
@@ -236,45 +225,23 @@ fn opener_json(opener: Option<&NewDocumentOpener>) -> Value {
     }
 }
 
+macro_rules! log_window_ops {
+    ($($method:ident => $label:expr,)*) => {
+        $(
+            fn $method(&self, _: &GenerateAuthority, window: WindowId) -> Result<(), String> {
+                self.win(window, $label);
+                Ok(())
+            }
+        )*
+    };
+}
+
 impl GenerateShell for FakeGenerateShell {
+    synthetic_generate_shell_stubs!("conversions are not on offer");
+
     fn check_authority(&self, authority: &GenerateAuthority) -> Result<(), String> {
         // This is the non-native probe model, not production admission.
         authority.check_cancelled()
-    }
-    fn show_open_dialog(
-        &self,
-        authority: &GenerateAuthority,
-        dialogs: DialogsHost,
-        parent: WindowId,
-        options: &FileDialog,
-    ) -> Result<Option<Vec<PathBuf>>, String> {
-        self.check_authority(authority)?;
-        Ok(dialogs.open(Some(parent), options))
-    }
-    fn open_external(
-        &self,
-        authority: &GenerateAuthority,
-        os: OsShellHost,
-        url: &str,
-    ) -> Result<(), String> {
-        self.check_authority(authority)?;
-        os.open_external(url)
-    }
-    fn send_state(
-        &self,
-        authority: &GenerateAuthority,
-        events: Arc<dyn EventSink>,
-        view: ViewId,
-        state: &GenerateWindowState,
-    ) -> Result<(), String> {
-        self.check_authority(authority)?;
-        let value = serde_json::to_value(state).map_err(|error| error.to_string())?;
-        events.emit(
-            Target::View(view),
-            "generate:state",
-            vec![crate::generate::ipc_of(&value)],
-        );
-        Ok(())
     }
     fn create_window(
         &self,
@@ -334,49 +301,16 @@ impl GenerateShell for FakeGenerateShell {
         Ok(self.listed("minimized", window.0))
     }
 
-    fn window_restore(
-        &self,
-        _authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<(), String> {
-        self.win(window, "restore");
-        Ok(())
-    }
-
-    fn window_show(&self, _authority: &GenerateAuthority, window: WindowId) -> Result<(), String> {
-        self.win(window, "show");
-        Ok(())
-    }
-
-    fn window_focus(&self, _authority: &GenerateAuthority, window: WindowId) -> Result<(), String> {
-        self.win(window, "focus");
-        Ok(())
+    log_window_ops! {
+        window_restore => "restore",
+        window_show => "show",
+        window_focus => "focus",
+        window_remove_menu => "removeMenu",
+        window_load_generate_page => "loadFile",
     }
 
     fn window_close(&self, _authority: &GenerateAuthority, window: WindowId) -> Result<(), String> {
-        self.win(window, "close");
-        let events = {
-            let mut state = self.state.lock().expect("the fake's state");
-            state.destroyed.push(window.0);
-            state
-                .listeners
-                .iter()
-                .find(|(id, _)| *id == window.0)
-                .map(|(_, events)| events.clone())
-        };
-        // Electron's `closed` follows `close()`
-        if let Some(events) = events {
-            events.closed();
-        }
-        Ok(())
-    }
-
-    fn window_remove_menu(
-        &self,
-        _authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<(), String> {
-        self.win(window, "removeMenu");
+        Self::close_window_state(&self.state, &self.log, window);
         Ok(())
     }
 
@@ -433,15 +367,6 @@ impl GenerateShell for FakeGenerateShell {
         Ok(())
     }
 
-    fn window_load_generate_page(
-        &self,
-        _authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<(), String> {
-        self.win(window, "loadFile");
-        Ok(())
-    }
-
     fn should_use_dark_colors(&self, _authority: &GenerateAuthority) -> Result<bool, String> {
         Ok(self.spec["dark"].as_bool().unwrap_or(false))
     }
@@ -466,15 +391,7 @@ impl GenerateShell for FakeGenerateShell {
 
     fn starred_group_paths(&self, group: &str) -> Vec<String> {
         self.line(json!(["starredGroupPaths", group]));
-        self.spec["starred"][group]
-            .as_array()
-            .map(|paths| {
-                paths
-                    .iter()
-                    .filter_map(|p| p.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default()
+        CaseView(&self.spec["starred"][group]).strings()
     }
 
     fn tab_id_for(&self, _: f64) -> Option<String> {
@@ -507,19 +424,7 @@ impl GenerateShell for FakeGenerateShell {
         let cleanup = GenerateWindowCleanup::new(
             window,
             Box::new(move |done| {
-                push(&log, json!(["win", window.0, "close"]));
-                let events = {
-                    let mut state = state.lock().expect("the fake's state");
-                    state.destroyed.push(window.0);
-                    state
-                        .listeners
-                        .iter()
-                        .find(|(id, _)| *id == window.0)
-                        .map(|(_, events)| events.clone())
-                };
-                if let Some(events) = events {
-                    events.closed();
-                }
+                Self::close_window_state(&state, &log, window);
                 done(Ok(()));
             }),
         );
@@ -531,21 +436,6 @@ impl GenerateShell for FakeGenerateShell {
             )),
             cleanup,
         ))
-    }
-
-    fn can_open_converted(&self) -> bool {
-        false
-    }
-
-    fn open_converted_tab(
-        &self,
-        _authority: &GenerateAuthority,
-        _: ConvertedDocument,
-        _: Option<NewDocumentOpener>,
-        _: GenerateOpenRequest,
-        then: Box<dyn FnOnce(GenerateOpenResult) + Send>,
-    ) {
-        then(Err("conversions are not on offer".to_owned()))
     }
 
     fn open_documents(
@@ -667,44 +557,6 @@ impl GenerateShell for FakeGenerateShell {
         }
     }
 
-    fn not_topic_marks(&self) -> [String; 2] {
-        ["(boundary)".to_owned(), "(relationship)".to_owned()]
-    }
-
-    fn first_sheet_root(
-        &self,
-        _authority: &GenerateAuthority,
-        _: &str,
-        _: &str,
-    ) -> Result<XmindTopic, String> {
-        Err("conversions are not on offer".to_owned())
-    }
-
-    fn create_xmind_document_from_outline(
-        &self,
-        _authority: &GenerateAuthority,
-        _: &str,
-        _: &str,
-    ) -> Result<(), String> {
-        Err("conversions are not on offer".to_owned())
-    }
-
-    fn open_blank_deck(&self, _authority: &GenerateAuthority) -> Result<u64, String> {
-        Err("conversions are not on offer".to_owned())
-    }
-
-    fn apply_deck_op(
-        &self,
-        _authority: &GenerateAuthority,
-        _: u64,
-        _: &JsonValue,
-    ) -> Result<OpOutcome, String> {
-        Err("conversions are not on offer".to_owned())
-    }
-
-    fn save_deck(&self, _authority: &GenerateAuthority, _: u64) -> Result<Vec<u8>, String> {
-        Err("conversions are not on offer".to_owned())
-    }
     fn release_conversion_resources(&self, _: &GenerateAuthority) {
         self.state
             .lock()

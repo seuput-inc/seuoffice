@@ -28,9 +28,7 @@ pub use direct_write::{
     DirectWriteStartError, PartialAdmittedDirectWrite, RendererCommittedOutput, SavedPublication,
     StagedWriteError, UnadmittedDirectWrite,
 };
-pub(crate) use direct_write::{
-    DirectWriteOrigin, DirectWriteScope, publish_staged, publish_staged_validated,
-};
+pub(crate) use direct_write::{DirectWriteScope, publish_staged, publish_staged_validated};
 pub use native_closure::{
     NativeBrowserCloseClaim, NativeBrowserClosePermit, NativeBrowserCompensationTransition,
     NativeBrowserMovePermit, NativeBrowserOwner, NativeBrowserReplacement, NativeBrowserRetirement,
@@ -240,18 +238,10 @@ impl AdmittedPdfRevisionRetirement<'_, '_> {
                 .owner
                 .pdf_revision()
                 .is_some_and(|revision| revision.same_document(self.successor))
-            && self.sources.iter().any(|source| {
-                candidate.source_owner.view == source.view
-                    && Arc::ptr_eq(
-                        &candidate.source_owner.context.as_arc(),
-                        &source.context.as_arc(),
-                    )
-                    && candidate
-                        .source_owner
-                        .loss_token()
-                        .zip(source.loss_token())
-                        .is_some_and(|(a, b)| a.same_token(&b))
-            })
+            && self
+                .sources
+                .iter()
+                .any(|source| candidate.source_owner.same_owner_identity(source))
     }
 
     /// Every input/output slot is prepared outside admission. Validate all
@@ -282,6 +272,26 @@ impl AdmittedPdfRevisionRetirement<'_, '_> {
     }
 }
 
+pub(crate) fn validate_pdf_revision_pairs<T: std::borrow::Borrow<PdfDocumentLease>>(
+    pairs: &[(T, T)],
+) -> Result<(), String> {
+    let invalid = pairs.is_empty()
+        || pairs.iter().any(|(old, new)| {
+            let (old, new) = (old.borrow(), new.borrow());
+            old.same_document(new)
+                || pairs.iter().any(|(other_old, other_new)| {
+                    let (other_old, other_new) = (other_old.borrow(), other_new.borrow());
+                    (old.same_document(other_old) && !new.same_document(other_new))
+                        || (!old.same_document(other_old) && new.same_document(other_new))
+                        || new.same_document(other_old)
+                })
+        });
+    if invalid {
+        return Err("The PDF revision successor set is inconsistent.".into());
+    }
+    Ok(())
+}
+
 impl<'a> PdfDocumentGatePlan<'a> {
     pub fn new(leases: &[&'a PdfDocumentLease]) -> Self {
         Self(
@@ -298,18 +308,7 @@ impl<'a> PdfDocumentGatePlan<'a> {
         &self,
         pairs: &[(&'a PdfDocumentLease, &'a PdfDocumentLease)],
     ) -> Result<PdfRevisionSetPlan<'a>, String> {
-        if pairs.is_empty()
-            || pairs.iter().any(|(old, new)| old.same_document(new))
-            || pairs.iter().any(|(old, new)| {
-                pairs.iter().any(|(other_old, other_new)| {
-                    (old.same_document(other_old) && !new.same_document(other_new))
-                        || (!old.same_document(other_old) && new.same_document(other_new))
-                        || new.same_document(other_old)
-                })
-            })
-        {
-            return Err("The PDF revision successor set is inconsistent.".into());
-        }
+        validate_pdf_revision_pairs(pairs)?;
         let mut leases = Vec::with_capacity(pairs.len() * 2);
         for (old, new) in pairs {
             leases.extend([&old.0, &new.0]);
@@ -540,18 +539,8 @@ impl NativeContext {
 
     pub fn with_renderer<T: Any + Send + Sync>(value: T, renderer: RendererGeneration) -> Self {
         Self {
-            value: Arc::new(value),
             renderer: Some(renderer),
-            owner_loss: None,
-            ingress_loss: None,
-            dispatcher_cancellation: None,
-            independent_native_loss: None,
-            authority: None,
-            request_authority: None,
-            pdf_document: None,
-            pdf_revision: None,
-            document_lease: None,
-            pdf_owner_loss: None,
+            ..Self::new(value)
         }
     }
 
@@ -566,18 +555,10 @@ impl NativeContext {
         owner_loss: CancelToken,
     ) -> Self {
         Self {
-            value: Arc::new(value),
             renderer: Some(renderer),
             ingress_loss: Some(owner_loss.clone()),
             owner_loss: Some(owner_loss),
-            dispatcher_cancellation: None,
-            independent_native_loss: None,
-            authority: None,
-            request_authority: None,
-            pdf_document: None,
-            pdf_revision: None,
-            document_lease: None,
-            pdf_owner_loss: None,
+            ..Self::new(value)
         }
     }
 
@@ -641,66 +622,61 @@ impl NativeContext {
         self
     }
 
+    fn rebuild_owner_loss(
+        &mut self,
+        ingress: CancelToken,
+        update_ingress: bool,
+        include_independent: bool,
+    ) {
+        self.owner_loss = Some(ingress.clone());
+        if update_ingress {
+            self.ingress_loss = Some(ingress);
+        }
+        self.pdf_owner_loss = None;
+        for token in [
+            self.independent_native_loss
+                .clone()
+                .filter(|_| include_independent),
+            self.pdf_document.as_ref().map(PdfDocumentLease::loss_token),
+            self.pdf_revision.as_ref().map(PdfDocumentLease::loss_token),
+            self.document_lease
+                .as_ref()
+                .map(RendererGeneration::loss_token),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.attach_owner_loss(&token);
+        }
+    }
+
+    fn media_successor(&self, successor: &NativeContext, copy_synthetic: bool) -> Option<Self> {
+        if !self
+            .renderer
+            .as_ref()?
+            .same_generation(successor.renderer.as_ref()?)
+        {
+            return None;
+        }
+        let ingress = successor.owner_loss.clone()?;
+        let mut context = self.clone();
+        context.authority = successor.authority.clone();
+        if copy_synthetic {
+            context.value = successor.value.clone();
+            context.document_lease = successor.document_lease.clone();
+        }
+        context.rebuild_owner_loss(ingress, true, true);
+        Some(context)
+    }
+
     /// Preserve request payload and non-media constraints when the native host
     /// has prepared a replacement for the exact same authenticated origin.
     pub fn with_media_successor_base(&self, successor: &NativeContext) -> Option<Self> {
-        if !self
-            .renderer
-            .as_ref()?
-            .same_generation(successor.renderer.as_ref()?)
-        {
-            return None;
-        }
-        let ingress = successor.owner_loss.clone()?;
-        let mut context = self.clone();
-        context.authority = successor.authority.clone();
-        context.owner_loss = Some(ingress.clone());
-        context.ingress_loss = Some(ingress);
-        context.pdf_owner_loss = None;
-        if let Some(loss) = context.independent_native_loss.clone() {
-            context.attach_owner_loss(&loss);
-        }
-        if let Some(document) = context.pdf_document.clone() {
-            context.attach_owner_loss(&document.loss_token());
-        }
-        if let Some(revision) = context.pdf_revision.clone() {
-            context.attach_owner_loss(&revision.loss_token());
-        }
-        if let Some(document) = context.document_lease.clone() {
-            context.attach_owner_loss(&document.loss_token());
-        }
-        Some(context)
+        self.media_successor(successor, false)
     }
     /// Synthetic Docs fixtures model the media permit as their document lease.
     pub(crate) fn with_synthetic_media_successor(&self, successor: &NativeContext) -> Option<Self> {
-        if !self
-            .renderer
-            .as_ref()?
-            .same_generation(successor.renderer.as_ref()?)
-        {
-            return None;
-        }
-        let ingress = successor.owner_loss.clone()?;
-        let mut context = self.clone();
-        context.value = successor.value.clone();
-        context.authority = successor.authority.clone();
-        context.document_lease = successor.document_lease.clone();
-        context.owner_loss = Some(ingress.clone());
-        context.ingress_loss = Some(ingress);
-        context.pdf_owner_loss = None;
-        if let Some(loss) = context.independent_native_loss.clone() {
-            context.attach_owner_loss(&loss);
-        }
-        if let Some(document) = context.pdf_document.clone() {
-            context.attach_owner_loss(&document.loss_token());
-        }
-        if let Some(revision) = context.pdf_revision.clone() {
-            context.attach_owner_loss(&revision.loss_token());
-        }
-        if let Some(document) = context.document_lease.clone() {
-            context.attach_owner_loss(&document.loss_token());
-        }
-        Some(context)
+        self.media_successor(successor, true)
     }
 
     /// Attach the lease captured by the PDF document actor, not a view lookup.
@@ -849,6 +825,25 @@ impl NativeRequestOwner {
         })
     }
 
+    fn with_rebuilt_context(
+        &self,
+        clear: impl FnOnce(&mut NativeContext),
+        attach: impl FnOnce(NativeContext) -> NativeContext,
+    ) -> Result<Self, String> {
+        let ingress = self
+            .context
+            .ingress_loss
+            .clone()
+            .ok_or("The captured native lifetime is unavailable.")?;
+        let mut context = self.context.clone();
+        clear(&mut context);
+        context.rebuild_owner_loss(ingress, false, false);
+        Ok(Self {
+            view: self.view,
+            context: attach(context),
+        })
+    }
+
     /// Allocate and subscribe before entering the terminal transition. The
     /// original native/asset/media/PDF authority is retained, never looked up.
     pub fn prepare_document_successor(&self) -> Result<PreparedDocumentOwner, String> {
@@ -857,28 +852,13 @@ impl NativeRequestOwner {
             .document_lease
             .clone()
             .ok_or("The captured document lifetime is unavailable.")?;
-        let ingress = self
-            .context
-            .ingress_loss
-            .clone()
-            .ok_or("The captured native lifetime is unavailable.")?;
-        let mut context = self.context.clone();
-        context.owner_loss = Some(ingress);
-        context.pdf_owner_loss = None;
-        context.document_lease = None;
-        if let Some(document) = context.pdf_document.clone() {
-            context.attach_owner_loss(&document.loss_token());
-        }
-        if let Some(revision) = context.pdf_revision.clone() {
-            context.attach_owner_loss(&revision.loss_token());
-        }
-        context = context.with_document_lease(RendererGeneration::new());
+        let owner = self.with_rebuilt_context(
+            |c| c.document_lease = None,
+            |c| c.with_document_lease(RendererGeneration::new()),
+        )?;
         Ok(PreparedDocumentOwner {
             source_document,
-            owner: Self {
-                view: self.view,
-                context,
-            },
+            owner,
         })
     }
 
@@ -896,30 +876,24 @@ impl NativeRequestOwner {
         if source.same_document(&successor) {
             return Err("The PDF successor must be a new revision.".into());
         }
-        let ingress = self
-            .context
-            .ingress_loss
-            .clone()
-            .ok_or("The captured native lifetime is unavailable.")?;
-        let mut context = self.context.clone();
-        context.owner_loss = Some(ingress);
-        context.pdf_owner_loss = None;
-        context.pdf_revision = None;
-        if let Some(document) = context.pdf_document.clone() {
-            context.attach_owner_loss(&document.loss_token());
-        }
-        if let Some(document) = context.document_lease.clone() {
-            context.attach_owner_loss(&document.loss_token());
-        }
-        context = context.with_pdf_revision(successor);
+        let owner = self.with_rebuilt_context(
+            |c| c.pdf_revision = None,
+            |c| c.with_pdf_revision(successor),
+        )?;
         Ok(PreparedPdfRevisionOwner {
             source,
             source_owner: self.clone(),
-            owner: Self {
-                view: self.view,
-                context,
-            },
+            owner,
         })
+    }
+
+    pub(crate) fn same_owner_identity(&self, other: &Self) -> bool {
+        self.view == other.view
+            && Arc::ptr_eq(&self.context.as_arc(), &other.context.as_arc())
+            && self
+                .loss_token()
+                .zip(other.loss_token())
+                .is_some_and(|(a, b)| a.same_token(&b))
     }
 
     /// None means the originating native lifetime is not observable.
@@ -1071,6 +1045,17 @@ pub type RegisterBatch = fn(&mut dyn Registry, &Services) -> Result<(), Register
 mod native_context_tests {
     use super::*;
 
+    fn test_owner(
+        view: u32,
+        renderer: RendererGeneration,
+        ingress: CancelToken,
+    ) -> NativeRequestOwner {
+        NativeRequestOwner {
+            view: ViewId(view),
+            context: NativeContext::with_owner_loss((), renderer, ingress),
+        }
+    }
+
     #[test]
     fn native_context_clones_capability_without_debugging_its_contents() {
         let generation = RendererGeneration::new();
@@ -1214,12 +1199,11 @@ mod native_context_tests {
         let slot = PdfDocumentLease::new();
         let old = PdfDocumentLease::new();
         let new = PdfDocumentLease::new();
-        let owner = NativeRequestOwner {
-            view: ViewId(7),
-            context: NativeContext::with_owner_loss((), RendererGeneration::new(), ingress.clone())
-                .with_pdf_document(slot.clone())
-                .with_pdf_revision(old.clone()),
-        };
+        let mut owner = test_owner(7, RendererGeneration::new(), ingress.clone());
+        owner.context = owner
+            .context
+            .with_pdf_document(slot.clone())
+            .with_pdf_revision(old.clone());
         let mut prepared = Some(owner.prepare_pdf_revision_successor(new.clone()).unwrap());
         let mut gate = PdfDocumentGatePlan::new(&[&slot, &old, &new]);
         let mut retirement = gate.prepare_retirement(&owner, &old, &new).unwrap();
@@ -1242,24 +1226,10 @@ mod native_context_tests {
     fn pdf_revision_successor_rejects_a_different_captured_owner_without_retiring() {
         let old = PdfDocumentLease::new();
         let new = PdfDocumentLease::new();
-        let owner = NativeRequestOwner {
-            view: ViewId(7),
-            context: NativeContext::with_owner_loss(
-                (),
-                RendererGeneration::new(),
-                CancelToken::default(),
-            )
-            .with_pdf_revision(old.clone()),
-        };
-        let other = NativeRequestOwner {
-            view: ViewId(8),
-            context: NativeContext::with_owner_loss(
-                (),
-                RendererGeneration::new(),
-                CancelToken::default(),
-            )
-            .with_pdf_revision(old.clone()),
-        };
+        let mut owner = test_owner(7, RendererGeneration::new(), CancelToken::default());
+        owner.context = owner.context.with_pdf_revision(old.clone());
+        let mut other = test_owner(8, RendererGeneration::new(), CancelToken::default());
+        other.context = other.context.with_pdf_revision(old.clone());
         let mut prepared = Some(other.prepare_pdf_revision_successor(new.clone()).unwrap());
         let mut gate = PdfDocumentGatePlan::new(&[&old, &new]);
         let mut retirement = gate.prepare_retirement(&owner, &old, &new).unwrap();
@@ -1278,13 +1248,12 @@ mod native_context_tests {
         let new = PdfDocumentLease::new();
         let ingress = CancelToken::default();
         let renderer = RendererGeneration::new();
-        let make_owner = || NativeRequestOwner {
-            view: ViewId(7),
-            context: NativeContext::with_owner_loss((), renderer.clone(), ingress.clone())
-                .with_pdf_revision(old.clone()),
+        let make_owner = || {
+            let mut owner = test_owner(7, renderer.clone(), ingress.clone());
+            owner.context = owner.context.with_pdf_revision(old.clone());
+            owner
         };
-        let first = make_owner();
-        let second = make_owner();
+        let (first, second) = (make_owner(), make_owner());
         let mut staged = [
             Some(first.prepare_pdf_revision_successor(new.clone()).unwrap()),
             Some(second.prepare_pdf_revision_successor(new.clone()).unwrap()),
@@ -1378,15 +1347,8 @@ mod native_context_tests {
     #[test]
     fn successor_is_not_exposed_without_retiring_its_captured_document() {
         let document = RendererGeneration::new();
-        let owner = NativeRequestOwner {
-            view: ViewId(7),
-            context: NativeContext::with_owner_loss(
-                (),
-                RendererGeneration::new(),
-                CancelToken::default(),
-            )
-            .with_document_lease(document.clone()),
-        };
+        let mut owner = test_owner(7, RendererGeneration::new(), CancelToken::default());
+        owner.context = owner.context.with_document_lease(document.clone());
         let prepared = owner.prepare_document_successor().unwrap();
         let mut notifications = [None, None];
         assert_eq!(
@@ -1462,25 +1424,20 @@ mod native_context_tests {
         assert!(bundle.tokens().all(|token| !token.is_cancelled()));
         dispatch.clone().cancel();
         assert!(bundle.cancel().is_cancelled());
-        assert!(bundle.tokens().any(|token| token.same_token(&independent)));
-        assert!(bundle.tokens().any(|token| token.same_token(&view_loss)));
-        assert!(
-            bundle
-                .tokens()
-                .any(|token| token.same_token(lineage.browser_loss()))
-        );
-        assert!(
-            bundle
-                .tokens()
-                .any(|token| token.same_token(lineage.reservation_loss()))
-        );
+        for expected in [
+            &independent,
+            &view_loss,
+            lineage.browser_loss(),
+            lineage.reservation_loss(),
+        ] {
+            assert!(bundle.tokens().any(|token| token.same_token(expected)));
+        }
     }
 
     #[test]
     fn accepted_reload_does_not_rewrite_distinct_external_controls() {
         let (owner, lineage, _, _, _) = reload_loss_fixture();
-        let cancel = CancelToken::default();
-        let pending = CancelToken::default();
+        let (cancel, pending) = (CancelToken::default(), CancelToken::default());
         cancel.cancel();
         let bundle = owner
             .accepted_reload_losses(&lineage, &cancel, &pending)
@@ -1523,11 +1480,10 @@ mod native_context_tests {
         };
         assert!(lineage.retires(&unbound));
         let pending = CancelToken::default();
+        let check =
+            |who: &NativeRequestOwner| who.accepted_reload_losses(&lineage, &dispatch, &pending);
         assert_eq!(
-            unbound
-                .accepted_reload_losses(&lineage, &dispatch, &pending)
-                .err()
-                .as_deref(),
+            check(&unbound).err().as_deref(),
             Some("Dispatcher cancellation provenance is unavailable.")
         );
         let without_asset = NativeRequestOwner {
@@ -1539,10 +1495,7 @@ mod native_context_tests {
             ),
         };
         assert_eq!(
-            without_asset
-                .accepted_reload_losses(&lineage, &dispatch, &pending)
-                .err()
-                .as_deref(),
+            check(&without_asset).err().as_deref(),
             Some("Independent native owner loss is unavailable.")
         );
         let complete = NativeRequestOwner {
@@ -1551,10 +1504,6 @@ mod native_context_tests {
                 .context
                 .with_independent_native_loss(independent),
         };
-        assert!(
-            complete
-                .accepted_reload_losses(&lineage, &dispatch, &pending)
-                .is_ok()
-        );
+        assert!(check(&complete).is_ok());
     }
 }

@@ -1,8 +1,6 @@
 use super::*;
 use shell_contract::hosts::OwnedEffectsHost;
-use shell_contract::ipc::{
-    NativeExistingDocumentBinding, NativeRequestOwner, NativeSaveDestination,
-};
+use shell_contract::ipc::{NativeRequestOwner, NativeSaveDestination};
 use shell_contract::runtime::{CancelSubscription, CancelToken, RendererGeneration};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -69,17 +67,7 @@ impl ReloadWatch {
 mod close;
 mod recovery;
 
-#[derive(Clone)]
-pub(super) enum SaveAuthority {
-    Renderer(NativeRequestOwner),
-    Native(NativeExistingDocumentBinding),
-}
-
-/// What a save dialog picked.
-pub(super) enum Picked {
-    Path(PathBuf),
-    Destination(NativeSaveDestination),
-}
+pub(super) use crate::owned_authority::{PickedDestination as Picked, SaveAuthority, node_error};
 
 #[derive(Clone)]
 pub(super) struct Scope {
@@ -99,10 +87,7 @@ pub(super) struct Scope {
 }
 impl Scope {
     pub fn origin(&self) -> Option<&NativeRequestOwner> {
-        match &self.authority {
-            SaveAuthority::Renderer(origin) => Some(origin),
-            SaveAuthority::Native(_) => None,
-        }
+        self.authority.origin()
     }
     /// For the steps only a renderer-owned save has: a native one refuses.
     pub fn renderer_origin(&self) -> Result<&NativeRequestOwner, String> {
@@ -111,10 +96,7 @@ impl Scope {
     }
     /// The lifetime of whoever asked for the save.
     pub fn authority_loss(&self) -> Option<CancelToken> {
-        match &self.authority {
-            SaveAuthority::Renderer(origin) => origin.loss_token(),
-            SaveAuthority::Native(binding) => Some(binding.operation().loss_token()),
-        }
+        self.authority.loss_token()
     }
     fn extra(&self) -> Vec<&CancelToken> {
         self.additional.iter().collect()
@@ -132,24 +114,14 @@ impl Scope {
                     action,
                 )
             }
-            (SaveAuthority::Renderer(origin), None) => self.effects.with_owned_effect_many_extra(
-                origin,
+            _ => self.authority.with_effect(
+                &self.effects,
                 &self.participants,
                 &self.cancel,
                 &self.pending,
                 &self.extra(),
                 action,
             ),
-            (SaveAuthority::Native(binding), _) => {
-                self.effects.with_existing_document_save_effect_extra(
-                    binding,
-                    &self.participants,
-                    &self.cancel,
-                    &self.pending,
-                    &self.extra(),
-                    action,
-                )
-            }
         }
     }
     pub fn admit(&self, action: &mut dyn FnMut()) -> Result<(), main_core::node_fs::NodeError> {
@@ -157,10 +129,7 @@ impl Scope {
             action();
             Ok(())
         })
-        .map_err(|message| main_core::node_fs::NodeError {
-            code: None,
-            message,
-        })
+        .map_err(node_error)
     }
     /// The write of the document's own file: a native save writes only the
     /// destination it selected.
@@ -200,26 +169,16 @@ impl Scope {
         channel: &str,
         args: Vec<IpcValue>,
     ) -> Result<(), String> {
-        match &self.authority {
-            SaveAuthority::Renderer(origin) => self.effects.emit_owned(
-                origin,
-                recipient,
-                &self.cancel,
-                &self.pending,
-                channel,
-                args,
-            ),
-            SaveAuthority::Native(binding) => self.effects.emit_existing_document_save_many_extra(
-                binding,
-                std::slice::from_ref(recipient),
-                0,
-                &self.cancel,
-                &self.pending,
-                &self.extra(),
-                channel,
-                args,
-            ),
-        }
+        self.authority.emit(
+            &self.effects,
+            std::slice::from_ref(recipient),
+            0,
+            &self.cancel,
+            &self.pending,
+            &self.extra(),
+            channel,
+            args,
+        )
     }
     pub fn emit(&self, channel: &str, args: Vec<IpcValue>) -> Result<(), String> {
         self.emit_to(&self.destination, channel, args)
@@ -231,27 +190,17 @@ impl Scope {
         options: MessageBox,
         done: Box<dyn FnOnce(Result<shell_contract::hosts::MessageBoxAnswer, String>) + Send>,
     ) {
-        match &self.authority {
-            SaveAuthority::Renderer(origin) => dialogs.message_owned(
-                parent,
-                options,
-                origin.clone(),
-                self.destination.clone(),
-                self.cancel.clone(),
-                self.pending.clone(),
-                done,
-            ),
-            SaveAuthority::Native(binding) => dialogs.message_existing_document(
-                parent,
-                options,
-                binding.clone(),
-                self.participants.clone(),
-                self.cancel.clone(),
-                self.pending.clone(),
-                self.additional.clone(),
-                done,
-            ),
-        }
+        self.authority.message(
+            dialogs,
+            parent,
+            options,
+            &self.destination,
+            &self.participants,
+            &self.cancel,
+            &self.pending,
+            &self.additional,
+            done,
+        );
     }
     pub fn save(
         &self,
@@ -260,27 +209,17 @@ impl Scope {
         options: shell_contract::hosts::FileDialog,
         done: Box<dyn FnOnce(Result<Option<Picked>, String>) + Send>,
     ) {
-        match &self.authority {
-            SaveAuthority::Renderer(origin) => dialogs.save_owned(
-                parent,
-                options,
-                origin.clone(),
-                self.destination.clone(),
-                self.cancel.clone(),
-                self.pending.clone(),
-                Box::new(move |picked| done(picked.map(|path| path.map(Picked::Path)))),
-            ),
-            SaveAuthority::Native(binding) => dialogs.save_existing_document(
-                parent,
-                options,
-                binding.clone(),
-                self.participants.clone(),
-                self.cancel.clone(),
-                self.pending.clone(),
-                self.additional.clone(),
-                Box::new(move |picked| done(picked.map(|path| path.map(Picked::Destination)))),
-            ),
-        }
+        self.authority.save_dialog(
+            dialogs,
+            parent,
+            options,
+            &self.destination,
+            &self.participants,
+            &self.cancel,
+            &self.pending,
+            &self.additional,
+            done,
+        );
     }
     /// The save landed on a new path: the shell is told under the save's
     /// authority.
@@ -839,8 +778,8 @@ impl Hwp {
             &self.services,
             move |picked: Result<Option<Picked>, String>| {
                 let (picked, destination) = match picked {
-                    Ok(Some(Picked::Path(path))) => (path.to_string_lossy().into_owned(), None),
-                    Ok(Some(Picked::Destination(destination))) => match destination
+                    Ok(Some(Picked::Renderer(path))) => (path.to_string_lossy().into_owned(), None),
+                    Ok(Some(Picked::Native(destination))) => match destination
                         .normalize_dialog_format(shell_contract::ipc::NativeSaveFormat::Hwp {
                             fallback_hwpx: fallback == HwpFormat::Hwpx,
                             offer_pdf: save_as,

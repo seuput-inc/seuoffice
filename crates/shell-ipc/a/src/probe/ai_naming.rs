@@ -12,18 +12,16 @@
 //! timer of the naming call is not scripted: the diff cannot wait for it, the
 //! port's own tests cover it.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use jscompat::{JsonValue, json_value_from_serde};
 use main_core::shell::ai_naming_service::ChatOutcome;
 use serde_json::{Value, json};
 
-use super::{Log, push};
+use super::{CaseView, Log, ensure_secret_codec, lang_str, push};
 use crate::ai_naming::{
     ChatJob, ChatResult, NamingChat, NamingChatHost, NamingContext, NamingContextHost,
 };
-use crate::secrets::{KeyPlace, OsSafeStorage, SecretCodecHost, ShellSecretCodec};
 
 struct FakeContext {
     statuses: JsonValue,
@@ -87,34 +85,15 @@ impl NamingChat for FakeChat {
 /// Inserts this port's factory and the fakes of its hosts, answering from
 /// the case's `hosts.a` value; `log` is the case's host log
 pub fn insert(hosts: &mut shell_contract::Hosts, case: &Value, log: Option<Log>) {
-    let world = &case["aiNaming"];
+    let world = CaseView(&case["aiNaming"]);
     hosts.insert(crate::ai_naming::factory());
     hosts.insert::<NamingContextHost>(Arc::new(FakeContext {
-        statuses: if world["statuses"].is_null() {
-            json_value_from_serde(&json!({}))
-        } else {
-            json_value_from_serde(&world["statuses"])
-        },
-        lang: case["lang"].as_str().unwrap_or("ko").to_owned(),
+        statuses: world.get("statuses").json_or_empty_obj(),
+        lang: lang_str(case).to_owned(),
     }));
     hosts.insert::<NamingChatHost>(Arc::new(FakeChat {
-        script: Mutex::new(
-            world["chats"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into(),
-        ),
+        script: Mutex::new(world.get("chats").queue()),
         log,
     }));
-    // the settings keys of a case are plain: the codec only opens sealed ones
-    if hosts.get::<SecretCodecHost>().is_none() {
-        let dir = PathBuf::from(case["dir"].as_str().unwrap_or("."));
-        hosts.insert::<SecretCodecHost>(Arc::new(ShellSecretCodec::new(Arc::new(
-            OsSafeStorage::new(KeyPlace {
-                app_name: "seuoffice".into(),
-                user_data: dir,
-            }),
-        ))));
-    }
+    ensure_secret_codec(hosts, case);
 }

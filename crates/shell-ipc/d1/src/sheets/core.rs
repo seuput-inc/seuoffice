@@ -394,7 +394,7 @@ impl GeneratedTransition {
 }
 
 pub struct OwnedSaveWaiter {
-    pub scope: crate::owned_save::OwnedSave,
+    pub(crate) scope: crate::owned_save::OwnedSave,
     pub target: Option<String>,
     pub then: shell_contract::editors::Then<bool>,
     pub session_id: String,
@@ -408,7 +408,7 @@ pub struct OwnedSaveWaiter {
 }
 
 pub struct OwnedCloseWaiter {
-    pub scope: crate::owned_save::OwnedSave,
+    pub(crate) scope: crate::owned_save::OwnedSave,
     pub then: shell_contract::editors::Then<bool>,
     pub subscriptions: Vec<shell_contract::runtime::CancelSubscription>,
 }
@@ -491,7 +491,7 @@ pub struct AppState {
     pub owned_saves: HashMap<String, OwnedSaveWaiter>,
     pub owned_closes: HashMap<u64, OwnedCloseWaiter>,
     pub(super) recovery_open_waiters: HashMap<String, RecoveryOpenWaiter>,
-    pub(super) generated_publications: HashMap<String, super::save::PendingGeneratedPublication>,
+    pub(super) generated_publications: crate::generated_pub::GeneratedPubMap,
     pub next_token: u64,
     pub shutdown: ShutdownLatch,
     pub tab_recovery: HashMap<ViewId, TabRecovery>,
@@ -504,7 +504,7 @@ pub struct AppState {
             Box<dyn FnOnce(Result<(), main_core::shell::renderer_disposal::Failure>)>,
         ),
     >,
-    pub attachment_text_cache: Vec<(String, (String, String))>,
+    pub attachment_text_cache: crate::attachments::TextCache,
     pub pasted_image_seq: u64,
     pub pasted_cleanup_started: bool,
 }
@@ -536,13 +536,13 @@ impl AppState {
             owned_saves: HashMap::new(),
             owned_closes: HashMap::new(),
             recovery_open_waiters: HashMap::new(),
-            generated_publications: HashMap::new(),
+            generated_publications: crate::generated_pub::GeneratedPubMap::default(),
             next_token: 0,
             shutdown: ShutdownLatch::new(),
             tab_recovery: HashMap::new(),
             decided_opens: HashMap::new(),
             write_now_waiters: HashMap::new(),
-            attachment_text_cache: Vec::new(),
+            attachment_text_cache: crate::attachments::TextCache::default(),
             pasted_image_seq: 0,
             pasted_cleanup_started: false,
         }

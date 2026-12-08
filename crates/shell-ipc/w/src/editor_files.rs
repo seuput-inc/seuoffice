@@ -17,21 +17,26 @@ use std::time::UNIX_EPOCH;
 use jscompat::node_path::host::{basename, extname, is_absolute, join};
 use jscompat::{JsObject, JsonValue, base64, to_iso_string};
 use main_core::node_fs::node_error as fs_error;
-use main_core::packages::electron_utils::dialog_memory::{Dialog, show_open_dialog_with_memory};
+use main_core::packages::electron_utils::dialog_memory::show_open_dialog_with_memory;
 use main_core::packages::electron_utils::safe_external_url::safe_external_url;
 use main_core::packages::electron_utils::unsaved_files::{
     OpenFileState, OpenFilesHolder, OpenFilesSourceFailed, assert_file_saved,
 };
 use main_core::packages::i18n::{I18n, Lang, create_i18n};
 use shell_contract::error::IpcError;
-use shell_contract::hosts::{FileDialog, FileFilter};
-use shell_contract::ids::{ViewId, WindowId};
+use shell_contract::ids::ViewId;
 use shell_contract::ipc::{CallContext, ChannelKind, Handler, RegisterError, Registry, Responder};
-use shell_contract::runtime::{PathName, Services, Workers};
+use shell_contract::runtime::{PathName, Services};
 use shell_contract::{Batch, ContentsHost, DialogsHost, IpcValue, MainWindowHost, OsShellHost};
+use shell_ipc_common::adapters::HostDialog;
+use shell_ipc_common::attachments::{
+    IMAGE_MAX_BYTES, attachable_max_bytes, diagram_picture_ext_of_name, ext_of, format_text_page,
+    image_mime, is_attachable, is_image, js_number, pick_dialog_options, stat_attachment,
+};
+use shell_ipc_common::route::register_routes;
+use shell_ipc_common::value::{string as text, thrown as error};
 
 use crate::convert::field;
-use crate::handle;
 use crate::shared_dialog::with_shared_memory;
 
 // ---- hosts ----
@@ -211,10 +216,6 @@ impl Tm {
 
 // ---- values ----
 
-fn text(value: impl Into<String>) -> IpcValue {
-    IpcValue::String(value.into())
-}
-
 fn object(entries: Vec<(&str, IpcValue)>) -> IpcValue {
     IpcValue::Object(
         entries
@@ -222,13 +223,6 @@ fn object(entries: Vec<(&str, IpcValue)>) -> IpcValue {
             .map(|(k, v)| (k.to_owned(), v))
             .collect(),
     )
-}
-
-fn error(message: impl Into<String>) -> IpcError {
-    IpcError {
-        name: Some("Error".into()),
-        message: message.into(),
-    }
 }
 
 /// `The "path" argument must be of type string. Received ...` of a Node
@@ -258,104 +252,6 @@ fn path_arg(value: Option<&IpcValue>) -> Result<&str, IpcError> {
     }
 }
 
-/// `Number(value)` of what a renderer sends for a count
-fn js_number(value: Option<&IpcValue>) -> f64 {
-    match value {
-        Some(IpcValue::Number(n)) => *n,
-        Some(IpcValue::Null) => 0.0,
-        Some(IpcValue::Bool(b)) => f64::from(u8::from(*b)),
-        Some(IpcValue::String(s)) => match s.trim() {
-            "" => 0.0,
-            t => t.parse().unwrap_or(f64::NAN),
-        },
-        _ => f64::NAN,
-    }
-}
-
-/// `Math.floor(value) || fallback`
-fn floor_or(value: f64, fallback: f64) -> f64 {
-    let floored = value.floor();
-    if floored.is_nan() || floored == 0.0 {
-        fallback
-    } else {
-        floored
-    }
-}
-
-// ---- the attachable formats (`@seuoffice/file-parse` attachable.ts) ----
-
-const TEXT_EXTS: [&str; 27] = [
-    "txt", "md", "markdown", "csv", "tsv", "json", "yaml", "yml", "xml", "html", "htm", "log",
-    "js", "ts", "tsx", "jsx", "py", "java", "c", "h", "cpp", "go", "rs", "rb", "sh", "sql", "css",
-];
-const OFFICE_EXTS: [&str; 13] = [
-    "doc", "docx", "odt", "pdf", "pptx", "ppt", "xlsx", "xlsm", "xls", "xmind", "hwp", "hwpx",
-    "epub",
-];
-const DIAGRAM_EXTS: [&str; 4] = ["drawio", "dio", "drawio.svg", "drawio.png"];
-const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
-/// formats read at any size
-const SIZE_FREE_EXTS: [&str; 9] = [
-    "docx", "pptx", "xlsx", "xlsm", "hwpx", "odt", "epub", "xmind", "pdf",
-];
-const ATTACHABLE_MAX_BYTES: f64 = 50.0 * 1024.0 * 1024.0;
-const ATTACHABLE_IMAGE_MAX_BYTES: f64 = 5.0 * 1024.0 * 1024.0;
-
-fn attachable_exts() -> impl Iterator<Item = &'static str> {
-    TEXT_EXTS
-        .into_iter()
-        .chain(OFFICE_EXTS)
-        .chain(DIAGRAM_EXTS)
-        .chain(IMAGE_EXTS)
-}
-
-fn is_attachable(ext: &str) -> bool {
-    attachable_exts().any(|e| e == ext)
-}
-
-fn is_image(ext: &str) -> bool {
-    IMAGE_EXTS.contains(&ext)
-}
-
-/// `attachableMaxBytes(ext)`
-fn attachable_max_bytes(ext: &str) -> f64 {
-    let clean = ext.strip_prefix('.').unwrap_or(ext).to_lowercase();
-    if is_image(&clean) {
-        ATTACHABLE_IMAGE_MAX_BYTES
-    } else if SIZE_FREE_EXTS.contains(&clean.as_str()) {
-        f64::INFINITY
-    } else {
-        ATTACHABLE_MAX_BYTES
-    }
-}
-
-/// `diagramPictureExtOfName(fileName)`
-fn diagram_picture_ext_of_name(name: &str) -> Option<&'static str> {
-    let lower = name.to_lowercase();
-    if lower.ends_with(".drawio.svg") {
-        Some("drawio.svg")
-    } else if lower.ends_with(".drawio.png") {
-        Some("drawio.png")
-    } else {
-        None
-    }
-}
-
-/// `name.split('.').pop()?.toLowerCase()`
-fn last_segment_lower(name: &str) -> String {
-    name.rsplit('.').next().unwrap_or("").to_lowercase()
-}
-
-fn attachment_image_mime(ext: &str) -> Option<&'static str> {
-    match ext {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        _ => None,
-    }
-}
-
 fn mtime_ms(meta: &fs::Metadata) -> f64 {
     meta.modified()
         .ok()
@@ -379,49 +275,13 @@ struct Attachments {
 }
 
 impl Attachments {
-    /// `statAttachment`: the file's meta, or why it is refused
-    fn stat(&self, path: &str) -> Result<IpcValue, String> {
-        let name = basename(path, None);
-        // a draw.io picture that holds its diagram is read as diagram text
-        let ext = self
-            .parse
-            .diagram_picture_ext(Path::new(path))
-            .map_or_else(|| last_segment_lower(&name), str::to_owned);
-        if !is_attachable(&ext) {
-            let reason = self
-                .tm
-                .say_with("errUnsupportedExt", "ext", JsonValue::String(ext));
-            return Err(format!("{name}: {reason}"));
-        }
-        let Ok(meta) = fs::metadata(path) else {
-            return Err(format!("{name}: {}", self.tm.say("errUnreadable")));
-        };
-        if !meta.is_file() {
-            return Err(format!("{name}: {}", self.tm.say("errNotFile")));
-        }
-        let size = meta.len() as f64;
-        if !is_image(&ext) && size > attachable_max_bytes(&ext) {
-            let mb = (ATTACHABLE_MAX_BYTES / 1024.0 / 1024.0).round();
-            let reason = self.tm.say_with("errTooLarge", "mb", JsonValue::Number(mb));
-            return Err(format!("{name}: {reason}"));
-        }
-        if is_image(&ext) && size > ATTACHABLE_IMAGE_MAX_BYTES {
-            return Err(format!("{name}: {}", self.tm.say("errImageTooLarge")));
-        }
-        Ok(object(vec![
-            ("path", text(path)),
-            ("name", text(name)),
-            ("ext", text(ext)),
-            ("sizeBytes", IpcValue::Number(size)),
-        ]))
-    }
-
     /// `collectAttachments(paths)`
     fn collect(&self, paths: &[&str]) -> IpcValue {
+        let lang = self.tm.lang.lang();
         let mut accepted = Vec::new();
         let mut rejected = Vec::new();
         for path in paths {
-            match self.stat(path) {
+            match stat_attachment(path, lang, |p| self.parse.diagram_picture_ext(Path::new(p))) {
                 Ok(meta) => accepted.push(meta),
                 Err(reason) => rejected.push(text(reason)),
             }
@@ -489,7 +349,7 @@ impl Attachments {
         let ext = self
             .parse
             .diagram_picture_ext(Path::new(path))
-            .map_or_else(|| last_segment_lower(&name), str::to_owned);
+            .map_or_else(|| ext_of(&name), str::to_owned);
         let refused = |reason: String| {
             Ok(object(vec![
                 ("ok", IpcValue::Bool(false)),
@@ -509,39 +369,31 @@ impl Attachments {
             Ok(body) => body,
             Err(message) => return refused(message),
         };
-        let start = floor_or(js_number(args.get(1)), 0.0).max(0.0);
-        let size = floor_or(js_number(args.get(2)), 1.0).clamp(1.0, 48_000.0);
-        // `text.slice(start, start + size)` counts UTF-16 units
-        let units: Vec<u16> = body.encode_utf16().collect();
-        let total = units.len();
-        let from = start.min(total as f64) as usize;
-        let to = (start + size).min(total as f64) as usize;
-        Ok(object(vec![
-            ("ok", IpcValue::Bool(true)),
-            ("name", text(name)),
-            ("totalChars", IpcValue::Number(total as f64)),
-            ("offset", IpcValue::Number(start)),
-            ("text", text(String::from_utf16_lossy(&units[from..to]))),
-        ]))
+        Ok(format_text_page(
+            &name,
+            &body,
+            js_number(args.get(1).unwrap_or(&IpcValue::Undefined)),
+            js_number(args.get(2).unwrap_or(&IpcValue::Undefined)),
+        ))
     }
 
     /// `files:read-image`
     fn read_image(&self, args: &[IpcValue]) -> Result<IpcValue, IpcError> {
         let path = path_arg(args.first())?;
         let name = basename(path, None);
-        let ext = last_segment_lower(&name);
+        let ext = ext_of(&name);
         let fail = |key: &str| {
             Ok(object(vec![
                 ("ok", IpcValue::Bool(false)),
                 ("error", text(format!("{name}: {}", self.tm.say(key)))),
             ]))
         };
-        let Some(mime) = attachment_image_mime(&ext) else {
+        let Some(mime) = image_mime(&ext) else {
             return fail("errNotImage");
         };
-        let size = fs::metadata(path).map(|m| m.len() as f64);
+        let size = fs::metadata(path).map(|m| m.len());
         let bytes = match size {
-            Ok(size) if size > ATTACHABLE_IMAGE_MAX_BYTES => return fail("errImageTooLarge"),
+            Ok(size) if size > IMAGE_MAX_BYTES => return fail("errImageTooLarge"),
             Ok(_) => fs::read(path),
             Err(e) => Err(e),
         };
@@ -619,11 +471,6 @@ impl PastedImages {
     }
 }
 
-// ---- dialogs with memory ----
-
-/// `dialog` as `showOpenDialogWithMemory` calls it, over the shared host
-struct HostDialog(DialogsHost);
-
 fn string_list(value: Option<&JsonValue>) -> Vec<String> {
     match value {
         Some(JsonValue::Array(items)) => items
@@ -634,62 +481,6 @@ fn string_list(value: Option<&JsonValue>) -> Vec<String> {
             })
             .collect(),
         _ => Vec::new(),
-    }
-}
-
-impl Dialog for HostDialog {
-    type Window = WindowId;
-
-    fn show_open_dialog(
-        &mut self,
-        parent: Option<&WindowId>,
-        options: &JsObject<JsonValue>,
-    ) -> JsonValue {
-        let string = |key: &str| match options.get(key) {
-            Some(JsonValue::String(s)) => Some(s.clone()),
-            _ => None,
-        };
-        let filters = match options.get("filters") {
-            Some(JsonValue::Array(items)) => items
-                .iter()
-                .filter_map(|item| match item {
-                    JsonValue::Object(f) => Some(FileFilter {
-                        name: match f.get("name") {
-                            Some(JsonValue::String(s)) => s.clone(),
-                            _ => String::new(),
-                        },
-                        extensions: string_list(f.get("extensions")),
-                    }),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let dialog = FileDialog {
-            title: string("title"),
-            default_path: string("defaultPath").map(PathBuf::from),
-            button_label: string("buttonLabel"),
-            filters,
-            properties: string_list(options.get("properties")),
-        };
-        let picked = self.0.open(parent.copied(), &dialog);
-        let mut result = JsObject::new();
-        result.set("canceled", JsonValue::Bool(picked.is_none()));
-        result.set(
-            "filePaths",
-            JsonValue::Array(
-                picked
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| JsonValue::String(p.to_string_lossy().into_owned()))
-                    .collect(),
-            ),
-        );
-        JsonValue::Object(result)
-    }
-
-    fn show_save_dialog(&mut self, _: Option<&WindowId>, _: &JsObject<JsonValue>) -> JsonValue {
-        unreachable!("the attachment picker only opens files")
     }
 }
 
@@ -895,23 +686,6 @@ fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
 
 // ---- registration ----
 
-/// A handler that answers from a worker, as an `ipcMain` listener that awaited
-struct OnWorker<F> {
-    workers: Arc<dyn Workers>,
-    run: Arc<F>,
-}
-
-impl<F> Handler for OnWorker<F>
-where
-    F: Fn(&CallContext, Vec<IpcValue>) -> Result<IpcValue, IpcError> + Send + Sync + 'static,
-{
-    fn call(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let (cx, run) = (cx.clone(), self.run.clone());
-        self.workers
-            .spawn(Box::new(move || reply.reply(run(&cx, args))));
-    }
-}
-
 struct OpenDocsTab(DocsTabsHost);
 
 impl Handler for OpenDocsTab {
@@ -953,11 +727,17 @@ fn on_worker<F>(
 where
     F: Fn(&CallContext, Vec<IpcValue>) -> Result<IpcValue, IpcError> + Send + Sync + 'static,
 {
-    let handler = OnWorker {
-        workers: services.workers.clone(),
-        run: Arc::new(run),
-    };
-    registry.register(Batch::W, channel, kind, Rc::new(handler))
+    let (workers, run) = (services.workers.clone(), Arc::new(run));
+    shell_ipc_common::route::register_raw(
+        registry,
+        Batch::W,
+        channel,
+        kind,
+        move |cx, args, reply| {
+            let (cx, run) = (cx.clone(), run.clone());
+            workers.spawn(Box::new(move || reply.reply(run(&cx, args))));
+        },
+    )
 }
 
 pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), RegisterError> {
@@ -983,220 +763,160 @@ pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), 
     let temp = services.paths.path(PathName::Temp);
     let home = services.paths.path(PathName::Home);
 
-    // ---- docs: attachments ----
+    // ---- docs: attachments & windows, sheets ----
 
-    let (a, tm_pick) = (attachments.clone(), tm.clone());
-    handle(registry, "files:pick", ChannelKind::Invoke, move |cx, _| {
-        // `dialogParent(event)`: the sender's window, else the shell window
-        let parent = contents
-            .window_of(cx.sender.view)
-            .or_else(|| main_window.window());
-        let mut options = JsObject::new();
-        options.set("title", JsonValue::String(tm_pick.say("dlgAddAttachment")));
-        let mut supported = JsObject::new();
-        supported.set("name", JsonValue::String(tm_pick.say("filterSupported")));
-        supported.set(
-            "extensions",
-            JsonValue::Array(
-                attachable_exts()
-                    .map(|e| JsonValue::String(e.to_owned()))
-                    .collect(),
-            ),
-        );
-        let mut all = JsObject::new();
-        all.set("name", JsonValue::String(tm_pick.say("filterAll")));
-        all.set(
-            "extensions",
-            JsonValue::Array(vec![JsonValue::String("*".into())]),
-        );
-        options.set(
-            "filters",
-            JsonValue::Array(vec![JsonValue::Object(supported), JsonValue::Object(all)]),
-        );
-        options.set(
-            "properties",
-            JsonValue::Array(
-                ["openFile", "multiSelections"]
-                    .map(|p| JsonValue::String(p.into()))
-                    .to_vec(),
-            ),
-        );
-        let mut dialog = HostDialog(dialogs.clone());
-        let result = with_shared_memory(&memory, &mut dialog, |memory, dialog| {
-            show_open_dialog_with_memory(memory, dialog, parent.as_ref(), &options, None)
-        });
-        let JsonValue::Object(result) = result else {
-            return Ok(IpcValue::Null);
-        };
-        let paths = string_list(result.get("filePaths"));
-        if matches!(result.get("canceled"), Some(JsonValue::Bool(true))) || paths.is_empty() {
-            return Ok(IpcValue::Null);
-        }
-        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        Ok(a.collect(&refs))
-    })?;
-
-    let a = attachments.clone();
-    handle(
+    let pasted = Rc::new(PastedImages {
+        dir: temp.join("seuoffice-pasted"),
+        clock,
+        seq: Cell::new(0),
+        pruned: Cell::new(false),
+    });
+    let ctx = (
+        attachments.clone(),
+        tm.clone(),
+        dialogs,
+        contents,
+        main_window,
+        memory,
+        pasted,
+        tabs.clone(),
+        sheets.clone(),
+        os,
+    );
+    register_routes(
         registry,
-        "files:add",
-        ChannelKind::Invoke,
-        move |_, args| {
-            let Some(IpcValue::Array(items)) = args.first() else {
-                return Err(IpcError {
-                    name: Some("TypeError".into()),
-                    message: "paths is not iterable".into(),
+        Batch::W,
+        shell_ipc_common::ipc_routes!(ctx, {
+            invoke "files:pick" => |(a, tm_pick, dialogs, contents, main_window, memory, _, _, _, _), cx, _| {
+                // `dialogParent(event)`: the sender's window, else the shell window
+                let parent = contents
+                    .window_of(cx.sender.view)
+                    .or_else(|| main_window.window());
+                let options = pick_dialog_options(tm_pick.lang.lang());
+                let mut dialog = HostDialog::none_only_cancel(dialogs.as_ref());
+                let result = with_shared_memory(memory, &mut dialog, |memory, dialog| {
+                    show_open_dialog_with_memory(memory, dialog, parent.as_ref(), &options, None)
                 });
-            };
-            let mut paths = Vec::new();
-            for item in items {
-                paths.push(path_arg(Some(item))?);
-            }
-            Ok(a.collect(&paths))
-        },
+                let JsonValue::Object(result) = result else {
+                    return Ok(IpcValue::Null);
+                };
+                let paths = string_list(result.get("filePaths"));
+                if matches!(result.get("canceled"), Some(JsonValue::Bool(true))) || paths.is_empty() {
+                    return Ok(IpcValue::Null);
+                }
+                let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+                Ok(a.collect(&refs))
+            },
+            invoke "files:add" => |(a, _, _, _, _, _, _, _, _, _), _, args| {
+                let Some(IpcValue::Array(items)) = args.0.first() else {
+                    return Err(IpcError {
+                        name: Some("TypeError".into()),
+                        message: "paths is not iterable".into(),
+                    });
+                };
+                let mut paths = Vec::new();
+                for item in items {
+                    paths.push(path_arg(Some(item))?);
+                }
+                Ok(a.collect(&paths))
+            },
+            invoke "files:read-image" => |(a, _, _, _, _, _, _, _, _, _), _, args| {
+                a.read_image(&args.0)
+            },
+            invoke "files:add-pasted-image" => |(a, tm_paste, _, _, _, _, pasted, _, _, _), _, args| {
+                match pasted.save(args.0.first(), args.0.get(1))? {
+                    Some(file) => Ok(a.collect(&[&file])),
+                    None => Ok(object(vec![
+                        ("accepted", IpcValue::Array(vec![])),
+                        (
+                            "rejected",
+                            IpcValue::Array(vec![text(tm_paste.say("errNotImage"))]),
+                        ),
+                    ])),
+                }
+            },
+            invoke "win:list" => |(_, _, _, _, _, _, _, t, _, _), _, _| {
+                Ok(IpcValue::Array(
+                    t.list_tabs()
+                        .into_iter()
+                        .map(|tab| {
+                            object(vec![
+                                ("id", text(tab.id)),
+                                ("title", text(tab.title)),
+                                ("focused", IpcValue::Bool(tab.focused)),
+                            ])
+                        })
+                        .collect(),
+                ))
+            },
+            invoke "win:focus" => |(_, _, _, _, _, _, _, tabs, _, _), _, args| {
+                match args.0.first() {
+                    Some(IpcValue::String(id)) => tabs.focus_tab(id),
+                    other => tabs.focus_tab(&js_text(other)),
+                }
+                Ok(IpcValue::Undefined)
+            },
+            invoke "shell:open-external" => |(_, _, _, _, _, _, _, _, sheets, os), cx, args| {
+                if !sheets.is_tab(cx.sender.view) {
+                    return Err(error("Untrusted IPC sender."));
+                }
+                let Some(url) = args.str(0).and_then(|u| safe_external_url(Some(u), None)) else {
+                    return Err(error("Only http(s) links can be opened."));
+                };
+                os.open_external(&url).map_err(error)?;
+                Ok(IpcValue::Undefined)
+            },
+        }),
     )?;
 
-    let a = attachments.clone();
     on_worker(
         registry,
         services,
         "files:read",
         ChannelKind::Invoke,
-        move |_, args| a.read(&args),
+        move |_, args| attachments.read(&args),
     )?;
-
-    let a = attachments.clone();
-    handle(
-        registry,
-        "files:read-image",
-        ChannelKind::Invoke,
-        move |_, args| a.read_image(&args),
-    )?;
-
-    let a = attachments.clone();
-    let tm_paste = tm.clone();
-    let pasted = PastedImages {
-        dir: temp.join("seuoffice-pasted"),
-        clock,
-        seq: Cell::new(0),
-        pruned: Cell::new(false),
-    };
-    handle(
-        registry,
-        "files:add-pasted-image",
-        ChannelKind::Invoke,
-        move |_, args| match pasted.save(args.first(), args.get(1))? {
-            Some(file) => Ok(a.collect(&[&file])),
-            None => Ok(object(vec![
-                ("accepted", IpcValue::Array(vec![])),
-                (
-                    "rejected",
-                    IpcValue::Array(vec![text(tm_paste.say("errNotImage"))]),
-                ),
-            ])),
-        },
-    )?;
-
-    // ---- docs: windows ----
 
     registry.register(
         Batch::W,
         "win:new",
         ChannelKind::Invoke,
-        Rc::new(OpenDocsTab(tabs.clone())),
+        Rc::new(OpenDocsTab(tabs)),
     )?;
-
-    let t = tabs.clone();
-    handle(registry, "win:list", ChannelKind::Invoke, move |_, _| {
-        Ok(IpcValue::Array(
-            t.list_tabs()
-                .into_iter()
-                .map(|tab| {
-                    object(vec![
-                        ("id", text(tab.id)),
-                        ("title", text(tab.title)),
-                        ("focused", IpcValue::Bool(tab.focused)),
-                    ])
-                })
-                .collect(),
-        ))
-    })?;
-
-    handle(
-        registry,
-        "win:focus",
-        ChannelKind::Invoke,
-        move |_, args| {
-            match args.first() {
-                Some(IpcValue::String(id)) => tabs.focus_tab(id),
-                other => tabs.focus_tab(&js_text(other)),
-            }
-            Ok(IpcValue::Undefined)
-        },
-    )?;
-
-    // ---- sheets ----
 
     let trusted = sheets.clone();
-    let untrusted = move |cx: &CallContext| -> Result<(), IpcError> {
-        if trusted.is_tab(cx.sender.view) {
-            Ok(())
-        } else {
-            Err(error("Untrusted IPC sender."))
-        }
-    };
-
-    let check = untrusted.clone();
-    handle(
-        registry,
-        "shell:open-external",
-        ChannelKind::Invoke,
-        move |cx, args| {
-            check(cx)?;
-            let url = match args.first() {
-                Some(IpcValue::String(url)) => safe_external_url(Some(url), None),
-                _ => None,
-            };
-            let Some(url) = url else {
-                return Err(error("Only http(s) links can be opened."));
-            };
-            os.open_external(&url).map_err(error)?;
-            Ok(IpcValue::Undefined)
-        },
-    )?;
-
-    let check = untrusted.clone();
-    let sheet_tm = tm.clone();
     on_worker(
         registry,
         services,
         "shell:read-local-image",
         ChannelKind::Invoke,
         move |cx, args| {
-            check(cx)?;
+            if !trusted.is_tab(cx.sender.view) {
+                return Err(error("Untrusted IPC sender."));
+            }
             let requested = local_image_path(args.first())?;
             let resolved = match requested.strip_prefix("~/") {
                 Some(rest) => join(&[&home.to_string_lossy(), rest]),
                 None => requested.clone(),
             };
             if !is_absolute(&resolved) {
-                return Err(error(sheet_tm.say("errImgAbsPath")));
+                return Err(error(tm.say("errImgAbsPath")));
             }
             let meta = fs::metadata(&resolved).ok().filter(fs::Metadata::is_file);
             let Some(meta) = meta else {
-                return Err(error(sheet_tm.say_with(
+                return Err(error(tm.say_with(
                     "errImgNotFound",
                     "path",
                     JsonValue::String(requested),
                 )));
             };
             if meta.len() > 20 * 1024 * 1024 {
-                return Err(error(sheet_tm.say("errImgTooLarge20")));
+                return Err(error(tm.say("errImgTooLarge20")));
             }
             let bytes =
                 fs::read(&resolved).map_err(|e| error(fs_error(&e, "open", &resolved).message))?;
             let Some(media_type) = sniff_image(&bytes) else {
-                return Err(error(sheet_tm.say("errImgBadType")));
+                return Err(error(tm.say("errImgBadType")));
             };
             Ok(object(vec![
                 ("mediaType", text(media_type)),

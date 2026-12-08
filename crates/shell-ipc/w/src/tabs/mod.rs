@@ -30,12 +30,8 @@ mod state;
 pub mod window_snapshot;
 mod wire;
 
-use std::rc::Rc;
-
 use shell_contract::error::IpcError;
-use shell_contract::ipc::{
-    CallContext, ChannelKind, Handler, RegisterError, Registry, Responder, Target,
-};
+use shell_contract::ipc::{CallContext, RegisterError, Registry, Target};
 use shell_contract::runtime::Services;
 use shell_contract::{Batch, IpcValue};
 
@@ -71,27 +67,9 @@ pub use state::TabsState;
 use self::menus::popup_at;
 use self::open::NewKind;
 use self::wire::{finite, integer, number, string, to_ipc};
-use crate::handle;
-
-/// An `ipcMain.handle` listener that answers later (`await`, a popup menu)
-struct Later<F>(F);
-
-impl<F> Handler for Later<F>
-where
-    F: Fn(&CallContext, Vec<IpcValue>, Responder),
-{
-    fn call(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        (self.0)(cx, args, reply)
-    }
-}
-
-fn later(
-    registry: &mut dyn Registry,
-    channel: &'static str,
-    f: impl Fn(&CallContext, Vec<IpcValue>, Responder) + 'static,
-) -> Result<(), RegisterError> {
-    registry.register(Batch::W, channel, ChannelKind::Invoke, Rc::new(Later(f)))
-}
+use shell_ipc_common::ipc_routes;
+use shell_ipc_common::route::{register_invoke, register_routes, register_send};
+use shell_ipc_common::value::thrown as invoke_error;
 
 fn ok() -> Result<IpcValue, IpcError> {
     Ok(IpcValue::Undefined)
@@ -110,7 +88,7 @@ fn request_principal(
 > {
     let Some(context) = cx.native.clone() else {
         return Err(invoke_error(
-            "The authenticated tab request owner is unavailable".into(),
+            "The authenticated tab request owner is unavailable",
         ));
     };
     Ok((
@@ -120,13 +98,6 @@ fn request_principal(
         },
         cx.cancel.clone(),
     ))
-}
-
-fn invoke_error(message: String) -> IpcError {
-    IpcError {
-        name: Some("Error".into()),
-        message,
-    }
 }
 
 pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), RegisterError> {
@@ -157,268 +128,114 @@ pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), 
         .hosts
         .need::<shell_contract::MainWindowHost>(Batch::W)?;
 
-    // ---- the strip ----
-    let s = state.clone();
-    handle(registry, "tabs:list", ChannelKind::Invoke, move |_, _| {
-        Ok(IpcValue::Array(s.list()))
-    })?;
-
-    let s = state.clone();
-    later(registry, "tabs:activate", move |cx, args, reply| {
-        let Some(id) = string(args.first()).filter(|id| !id.is_empty()) else {
-            return reply.reply(ok());
-        };
-        let (owner, cancel) = match request_principal(cx) {
-            Ok(principal) => principal,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        s.activate_tab_owned(
-            id,
-            owner,
-            cancel,
-            Box::new(move |done| {
-                reply.reply(done.map(|()| IpcValue::Undefined).map_err(invoke_error))
-            }),
-        );
-    })?;
-
-    let s = state.clone();
-    later(registry, "tabs:close", move |_, args, reply| {
-        let Some(id) = string(args.first()).filter(|id| !id.is_empty()) else {
-            return reply.reply(ok());
-        };
-        s.close_tab(
-            id,
-            Box::new(move |done| {
-                reply.reply(
-                    done.map(|()| IpcValue::Undefined)
-                        .map_err(|message| IpcError {
-                            name: Some("Error".into()),
-                            message,
-                        }),
-                )
-            }),
-        );
-    })?;
-
-    let s = state.clone();
-    handle(
-        registry,
-        "tabs:reorder",
-        ChannelKind::Invoke,
-        move |_, args| {
-            if let (Some(id), Some(to)) = (string(args.first()), integer(args.get(1))) {
-                s.reorder(id, to);
-            }
-            ok()
-        },
-    )?;
-
-    // ---- native menus: the invoke is answered when the menu closes ----
-    let s = state.clone();
-    later(registry, "tabs:show-app-menu", move |cx, args, reply| {
-        let at = popup_at(number(args.first()), number(args.get(1)));
-        s.show_app_menu(cx, at, reply)
-    })?;
-    let s = state.clone();
-    later(registry, "tabs:show-menu", move |_, args, reply| {
-        let at = popup_at(number(args.first()), number(args.get(1)));
-        s.show_tab_list_menu(at, reply)
-    })?;
-    let s = state.clone();
-    later(registry, "tabs:show-tab-menu", move |_, args, reply| {
-        let Some(id) = string(args.first()) else {
-            return reply.reply(ok());
-        };
-        let at = popup_at(number(args.get(1)), number(args.get(2)));
-        s.show_tab_menu(id, at, reply)
-    })?;
-    let s = state.clone();
-    later(registry, "tabs:show-new-menu", move |_, args, reply| {
-        let at = popup_at(number(args.first()), number(args.get(1)));
-        s.show_new_menu(at, reply)
-    })?;
-
-    // ---- detach, tear off, dock ----
-    let s = state.clone();
-    later(registry, "tabs:detach", move |cx, args, reply| {
-        let Some(id) = string(args.first()).filter(|id| s.can_detach(id)) else {
-            return reply.reply(ok());
-        };
-        let principal = match request_principal(cx) {
-            Ok(principal) => principal,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let id = id.to_owned();
-        let state = s.clone();
-        s.hydrate_tabs(
-            vec![id.clone()],
-            Some(principal),
-            Box::new(move |result| {
-                reply.reply(match result {
-                    Ok(()) => {
-                        state.detach_tab_to_window(&id);
-                        ok()
-                    }
-                    Err(message) => Err(invoke_error(message)),
-                })
-            }),
-        );
-    })?;
-
-    let s = state.clone();
-    later(registry, "tabs:tear-off", move |cx, args, reply| {
-        let (Some(id), Some(x), Some(y)) = (
-            string(args.first()),
-            finite(args.get(1)),
-            finite(args.get(2)),
-        ) else {
-            return reply.reply(Ok(IpcValue::Bool(false)));
-        };
-        let principal = match request_principal(cx) {
-            Ok(principal) => principal,
-            Err(error) => return reply.reply(Err(error)),
-        };
-        let id = id.to_owned();
-        let state = s.clone();
-        s.hydrate_tabs(
-            vec![id.clone()],
-            Some(principal),
-            Box::new(move |result| {
-                reply.reply(match result {
-                    Ok(()) => Ok(IpcValue::Bool(state.tear_off(&id, x, y))),
-                    Err(message) => Err(invoke_error(message)),
-                })
-            }),
-        );
-    })?;
-
-    let s = state.clone();
-    handle(
-        registry,
-        "tabs:drag-torn-window",
-        ChannelKind::Send,
-        move |_, args| {
-            if let (Some(x), Some(y)) = (finite(args.first()), finite(args.get(1))) {
-                s.drag_torn_window(x, y);
-            }
-            ok()
-        },
-    )?;
-
-    let s = state.clone();
-    handle(
-        registry,
-        "tabs:dock-torn-window",
-        ChannelKind::Invoke,
-        move |_, args| {
-            s.dock_torn_window(number(args.first()));
-            ok()
-        },
-    )?;
-
-    let s = state.clone();
-    handle(
-        registry,
-        "tabs:end-torn-drag",
-        ChannelKind::Invoke,
-        move |_, _| {
-            s.end_torn_drag();
-            ok()
-        },
-    )?;
-
-    let s = state.clone();
-    handle(
-        registry,
-        "tabs:dock-index",
-        ChannelKind::Send,
-        move |_, args| {
-            s.set_dock_index(integer(args.first()));
-            ok()
-        },
-    )?;
-
     let events = services.events.clone();
     let views = services.views.clone();
-    handle(
+    register_routes(
         registry,
-        "tabs:chrome-pressed",
-        ChannelKind::Send,
-        move |cx, _| {
-            // tab views see neither DOM events nor a focus change when the user
-            // clicks the shell chrome: relay the press, except to the sender,
-            // which already dismissed its own popovers
-            for sender in views.all() {
-                if sender.view != cx.sender.view {
-                    events.emit(Target::View(sender.view), "app:chrome-pressed", vec![]);
+        Batch::W,
+        ipc_routes!(state, {
+            invoke "tabs:list" => |s, _, _| Ok(IpcValue::Array(s.list())),
+            later "tabs:activate" => |s, cx, args, reply| {
+                let Some(id) = string(args.0.first()).filter(|id| !id.is_empty()) else {
+                    return reply.reply(ok());
+                };
+                let (owner, cancel) = match request_principal(cx) {
+                    Ok(principal) => principal,
+                    Err(error) => return reply.reply(Err(error)),
+                };
+                s.activate_tab_owned(
+                    id, owner, cancel,
+                    Box::new(move |done| reply.reply(done.map(|()| IpcValue::Undefined).map_err(invoke_error))),
+                );
+            },
+            later "tabs:close" => |s, _, args, reply| {
+                let Some(id) = string(args.0.first()).filter(|id| !id.is_empty()) else {
+                    return reply.reply(ok());
+                };
+                s.close_tab(
+                    id,
+                    Box::new(move |done| reply.reply(done.map(|()| IpcValue::Undefined).map_err(invoke_error))),
+                );
+            },
+            invoke "tabs:reorder" => |s, _, args| {
+                if let (Some(id), Some(to)) = (string(args.0.first()), integer(args.0.get(1))) {
+                    s.reorder(id, to);
                 }
+                ok()
+            },
+            later "tabs:show-app-menu" => |s, cx, args, reply| {
+                s.show_app_menu(cx, popup_at(number(args.0.first()), number(args.0.get(1))), reply)
+            },
+            later "tabs:show-menu" => |s, _, args, reply| {
+                s.show_tab_list_menu(popup_at(number(args.0.first()), number(args.0.get(1))), reply)
+            },
+            later "tabs:show-tab-menu" => |s, _, args, reply| {
+                let Some(id) = string(args.0.first()) else { return reply.reply(ok()); };
+                s.show_tab_menu(id, popup_at(number(args.0.get(1)), number(args.0.get(2))), reply)
+            },
+            later "tabs:show-new-menu" => |s, _, args, reply| {
+                s.show_new_menu(popup_at(number(args.0.first()), number(args.0.get(1))), reply)
+            },
+            later "tabs:detach" => |s, cx, args, reply| {
+                let Some(id) = string(args.0.first()).filter(|id| s.can_detach(id)) else {
+                    return reply.reply(ok());
+                };
+                let principal = match request_principal(cx) {
+                    Ok(p) => p,
+                    Err(e) => return reply.reply(Err(e)),
+                };
+                let (id, st) = (id.to_owned(), s.clone());
+                s.hydrate_tabs(vec![id.clone()], Some(principal), Box::new(move |r| {
+                    reply.reply(r.map(|()| { st.detach_tab_to_window(&id); IpcValue::Undefined }).map_err(invoke_error))
+                }));
+            },
+            later "tabs:tear-off" => |s, cx, args, reply| {
+                let (Some(id), Some(x), Some(y)) = (string(args.0.first()), finite(args.0.get(1)), finite(args.0.get(2))) else {
+                    return reply.reply(Ok(IpcValue::Bool(false)));
+                };
+                let principal = match request_principal(cx) {
+                    Ok(p) => p,
+                    Err(e) => return reply.reply(Err(e)),
+                };
+                let (id, st) = (id.to_owned(), s.clone());
+                s.hydrate_tabs(vec![id.clone()], Some(principal), Box::new(move |r| {
+                    reply.reply(r.map(|()| IpcValue::Bool(st.tear_off(&id, x, y))).map_err(invoke_error))
+                }));
+            },
+            send "tabs:drag-torn-window" => |s, _, args| {
+                if let (Some(x), Some(y)) = (finite(args.0.first()), finite(args.0.get(1))) {
+                    s.drag_torn_window(x, y);
+                }
+                Ok(())
+            },
+            invoke "tabs:dock-torn-window" => |s, _, args| {
+                s.dock_torn_window(number(args.0.first()));
+                ok()
+            },
+            invoke "tabs:end-torn-drag" => |s, _, _| { s.end_torn_drag(); ok() },
+            send "tabs:dock-index" => |s, _, args| { s.set_dock_index(integer(args.0.first())); Ok(()) },
+            invoke "tabs:get-split" => |s, _, _| Ok(s.split_state().map_or(IpcValue::Null, |v| to_ipc(&v))),
+            send "tabs:set-split-ratio" => |s, _, args| {
+                if let Some(ratio) = finite(args.0.first()) { s.set_split_ratio(ratio); }
+                Ok(())
+            },
+            invoke "app:get-split-role" => |s, cx, _| Ok(s.split_role_of(cx.sender.view)),
+            send "tabs:focus-pane" => |s, cx, _| { s.focus_pane(cx.sender.view); Ok(()) },
+            send "app:view-focused" => |s, cx, _| { s.focus_pane(cx.sender.view); Ok(()) },
+            send "app:open-dropped-files" => |s, _, args| { s.handle_dropped_files(args.0.first()); Ok(()) },
+        }),
+    )?;
+
+    register_send(registry, Batch::W, "tabs:chrome-pressed", move |cx, _| {
+        // tab views see neither DOM events nor a focus change when the user
+        // clicks the shell chrome: relay the press, except to the sender,
+        // which already dismissed its own popovers
+        for sender in views.all() {
+            if sender.view != cx.sender.view {
+                events.emit(Target::View(sender.view), "app:chrome-pressed", vec![]);
             }
-            ok()
-        },
-    )?;
-
-    // ---- the split ----
-    let s = state.clone();
-    handle(
-        registry,
-        "tabs:get-split",
-        ChannelKind::Invoke,
-        move |_, _| Ok(s.split_state().map_or(IpcValue::Null, |v| to_ipc(&v))),
-    )?;
-
-    let s = state.clone();
-    handle(
-        registry,
-        "tabs:set-split-ratio",
-        ChannelKind::Send,
-        move |_, args| {
-            if let Some(ratio) = finite(args.first()) {
-                s.set_split_ratio(ratio);
-            }
-            ok()
-        },
-    )?;
-
-    let s = state.clone();
-    handle(
-        registry,
-        "app:get-split-role",
-        ChannelKind::Invoke,
-        move |cx, _| Ok(s.split_role_of(cx.sender.view)),
-    )?;
-
-    let s = state.clone();
-    handle(
-        registry,
-        "tabs:focus-pane",
-        ChannelKind::Send,
-        move |cx, _| {
-            s.focus_pane(cx.sender.view);
-            ok()
-        },
-    )?;
-    let s = state.clone();
-    handle(
-        registry,
-        "app:view-focused",
-        ChannelKind::Send,
-        move |cx, _| {
-            s.focus_pane(cx.sender.view);
-            ok()
-        },
-    )?;
-
-    let s = state.clone();
-    handle(
-        registry,
-        "app:open-dropped-files",
-        ChannelKind::Send,
-        move |_, args| {
-            s.handle_dropped_files(args.first());
-            ok()
-        },
-    )?;
+        }
+    })?;
 
     // ---- new documents ----
     for (channel, key, kind) in [
@@ -433,7 +250,7 @@ pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), 
         ("home:new-pdf", "pdf", NewKind::Pdf),
     ] {
         let s = state.clone();
-        handle(registry, channel, ChannelKind::Invoke, move |_, args| {
+        register_invoke(registry, Batch::W, channel, move |_, args| {
             s.remember_pending_dir(key, args.first());
             s.new_tab(kind);
             ok()
@@ -442,16 +259,15 @@ pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), 
 
     // Home opens the agent window; nothing else may
     let hooks = state.hooks_ref();
-    handle(
+    register_invoke(
         registry,
+        Batch::W,
         "home:open-agent-window",
-        ChannelKind::Invoke,
         move |cx, _| {
             if main.view() == Some(cx.sender.view) {
                 hooks.open_agent_window();
             }
             ok()
         },
-    )?;
-    Ok(())
+    )
 }

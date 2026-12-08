@@ -1,38 +1,33 @@
-//! Chat attachment channels of the Hangul editor (`apps/hwp/src/main/attachments-ipc.ts`):
-//! local files the user hands to the AI panel are validated and read here.
-//!
-//! What is not in Rust yet (the file parsers of `@seuoffice/file-parse`, the
-//! draw.io reader, the host's list of open documents) is
-//! [`super::HwpEngine`]. The constants and the size and extension rules of
-//! `packages/file-parse/src/attachable.ts`, `statAttachment`,
-//! `collectAttachments`, the text cache and the pasted-image counter are here.
+//! Chat attachment channels of the Hangul editor (`apps/hwp/src/main/attachments-ipc.ts`),
+//! built on `crate::attachments` (`shell_ipc_common::attachments`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fs;
 use std::io::Read;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
 
 use jscompat::node_path::host::{basename, extname};
-use jscompat::{JsObject, JsonValue};
-use main_core::hwp::dialog_strings::tm;
 use main_core::node_fs::{node_error, node_error_fd};
 use main_core::packages::electron_utils::dialog_memory::{
     DialogMemory, show_open_dialog_with_memory,
 };
-use main_core::packages::electron_utils::unsaved_files::{OpenFilesHolder, assert_file_saved};
 use main_core::packages::i18n::{Lang, normalize_lang};
 use shell_contract::hosts::{ContentsHost, DialogsHost};
 use shell_contract::ipc::RegisterError;
 use shell_contract::runtime::{PathName, Services};
-use shell_contract::{Batch, IpcError, IpcValue};
+use shell_contract::{Batch, IpcValue};
 
 use super::{FileDialogs, HwpEngine, HwpEngineHost, HwpShell, HwpShellHost};
+use crate::attachments::{
+    AttachState, MAX_BYTES, assert_open_files_saved, attachable_max_bytes, collect_attachments,
+    diagram_picture_ext_of_name, format_text_page, is_attachable, is_image, js_number, last_ext,
+    paste_attachment, path_type_error, pick_dialog_options, picked_paths, read_error,
+    read_image_attachment, stamp_of, tm,
+};
 use crate::kit::{self, Entry, IntoIpc, obj};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// the shell's engine host makes them; this crate only reads them
 #[cfg_attr(not(any(test, feature = "probe")), allow(dead_code))]
 pub enum ParsedFileKind {
     Text,
@@ -47,86 +42,22 @@ pub struct ParsedFile {
     pub kind: ParsedFileKind,
     pub text: Option<String>,
     pub error: Option<String>,
-    /// the container is damaged: `error` is not shown, the reader's own text is
     pub damaged: bool,
 }
 
-// ---- attachable.ts ----
-
-/// plain-text extensions read as UTF-8
-const TEXT_EXTS: &[&str] = &[
-    "txt", "md", "markdown", "csv", "tsv", "json", "yaml", "yml", "xml", "html", "htm", "log",
-    "js", "ts", "tsx", "jsx", "py", "java", "c", "h", "cpp", "go", "rs", "rb", "sh", "sql", "css",
-];
-const DOCUMENT_EXTS: &[&str] = &[
-    "doc", "docx", "odt", "pdf", "pptx", "ppt", "xlsx", "xlsm", "xls", "xmind", "hwp", "hwpx",
-    "epub",
-];
-const DIAGRAM_EXTS: &[&str] = &["drawio", "dio", "drawio.svg", "drawio.png"];
-const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
-/// formats read at any size: their size is pictures, not words
-const SIZE_FREE_EXTS: &[&str] = &[
-    "docx", "pptx", "xlsx", "xlsm", "hwpx", "odt", "epub", "xmind", "pdf",
-];
-
-const ATTACHABLE_MAX_BYTES: u64 = 50 * 1024 * 1024;
-const ATTACHABLE_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
-/// the most characters one `hwp:files-read` call returns
-const READ_MAX_CHARS: f64 = 48_000.0;
-/// the extracted-text cache keeps this many files
-const TEXT_CACHE_FILES: usize = 8;
-
-/// `ATTACHABLE_EXTS` in the TypeScript set's order (the open dialog lists it)
-fn attachable_exts() -> impl Iterator<Item = &'static str> {
-    TEXT_EXTS
-        .iter()
-        .chain(DOCUMENT_EXTS)
-        .chain(DIAGRAM_EXTS)
-        .chain(IMAGE_EXTS)
-        .copied()
-}
-
-fn is_attachable(ext: &str) -> bool {
-    attachable_exts().any(|known| known == ext)
-}
-
-fn is_image_ext(ext: &str) -> bool {
-    IMAGE_EXTS.contains(&ext)
-}
-
-/// `size > attachableMaxBytes(ext)`: a picture's cap, no cap for the formats
-/// read at any size, else the whole-file cap
 fn exceeds_max_bytes(size: u64, ext: &str) -> bool {
-    let clean = ext.strip_prefix('.').unwrap_or(ext).to_lowercase();
-    if is_image_ext(&clean) {
-        size > ATTACHABLE_IMAGE_MAX_BYTES
-    } else if SIZE_FREE_EXTS.contains(&clean.as_str()) {
-        false
-    } else {
-        size > ATTACHABLE_MAX_BYTES
-    }
+    (size as f64) > attachable_max_bytes(ext)
 }
 
-/// `diagramPictureExtOfName`: `drawio.svg` / `drawio.png` by the name's ending
-fn diagram_picture_ext_of_name(file_name: &str) -> Option<&'static str> {
-    let name = file_name.to_lowercase();
-    if name.ends_with(".drawio.svg") {
-        Some("drawio.svg")
-    } else if name.ends_with(".drawio.png") {
-        Some("drawio.png")
-    } else {
-        None
-    }
+fn tm_ext(lang: Lang, ext: &str) -> String {
+    tm(lang, "errUnsupportedExt").replace("{ext}", ext)
 }
 
-/// `diagramPictureExtOf(filePath)`: the double extension of a draw.io picture
-/// that holds its diagram. A file that cannot be read, or is past the cap,
-/// keeps its diagram name; the text reader then reports why it fails.
 fn diagram_picture_ext_of(engine: &dyn HwpEngine, path: &str) -> Option<&'static str> {
     let name = basename(path, None);
     let ext = diagram_picture_ext_of_name(&name)?;
     let no_original = (|| {
-        if fs::metadata(path).ok()?.len() > ATTACHABLE_MAX_BYTES {
+        if fs::metadata(path).ok()?.len() > MAX_BYTES {
             return None;
         }
         let bytes = fs::read(path).ok()?;
@@ -136,287 +67,10 @@ fn diagram_picture_ext_of(engine: &dyn HwpEngine, path: &str) -> Option<&'static
     (!no_original).then_some(ext)
 }
 
-/// `diagramPictureExtOf(filePath) ?? name.split('.').pop()?.toLowerCase() ?? ''`
-fn attachment_ext(engine: &dyn HwpEngine, path: &str, name: &str) -> String {
-    diagram_picture_ext_of(engine, path).map_or_else(|| last_ext(name), str::to_owned)
+fn lang_of(shell: &dyn HwpShell) -> Lang {
+    normalize_lang(Some(&shell.ui_lang()))
 }
 
-/// `name.split('.').pop().toLowerCase()`
-fn last_ext(name: &str) -> String {
-    name.rsplit('.').next().unwrap_or_default().to_lowercase()
-}
-
-// ---- replies ----
-
-/// `AttachmentMeta`
-struct AttachmentMeta {
-    path: String,
-    name: String,
-    ext: String,
-    size_bytes: u64,
-}
-
-impl IntoIpc for AttachmentMeta {
-    fn into_ipc(self) -> IpcValue {
-        obj([
-            ("path", self.path.into_ipc()),
-            ("name", self.name.into_ipc()),
-            ("ext", self.ext.into_ipc()),
-            ("sizeBytes", (self.size_bytes as f64).into_ipc()),
-        ])
-    }
-}
-
-/// `AttachmentAddResult`
-struct AttachmentAddResult {
-    accepted: Vec<AttachmentMeta>,
-    rejected: Vec<String>,
-}
-
-impl IntoIpc for AttachmentAddResult {
-    fn into_ipc(self) -> IpcValue {
-        obj([
-            ("accepted", self.accepted.into_ipc()),
-            ("rejected", self.rejected.into_ipc()),
-        ])
-    }
-}
-
-/// `{ ok: false, error }` of the three read results
-fn fail(error: impl Into<String>) -> IpcValue {
-    obj([("ok", false.into_ipc()), ("error", error.into().into_ipc())])
-}
-
-fn tm_plain(lang: Lang, key: &str) -> String {
-    tm(lang, key, None)
-}
-
-fn tm_ext(lang: Lang, ext: &str) -> String {
-    let mut vars = JsObject::new();
-    vars.set("ext", JsonValue::String(ext.to_owned()));
-    tm(lang, "errUnsupportedExt", Some(&vars))
-}
-
-fn tm_too_large(lang: Lang) -> String {
-    let mut vars = JsObject::new();
-    // `Math.round(ATTACHABLE_MAX_BYTES / 1024 / 1024)`
-    vars.set(
-        "mb",
-        JsonValue::Number((ATTACHABLE_MAX_BYTES / 1024 / 1024) as f64),
-    );
-    tm(lang, "errTooLarge", Some(&vars))
-}
-
-// ---- statAttachment / collectAttachments ----
-
-fn stat_attachment(
-    engine: &dyn HwpEngine,
-    lang: Lang,
-    path: &str,
-) -> Result<AttachmentMeta, String> {
-    let name = basename(path, None);
-    let ext = attachment_ext(engine, path, &name);
-    if !is_attachable(&ext) {
-        return Err(format!("{name}: {}", tm_ext(lang, &ext)));
-    }
-    let Ok(stat) = fs::metadata(path) else {
-        return Err(format!("{name}: {}", tm_plain(lang, "errUnreadable")));
-    };
-    if !stat.is_file() {
-        return Err(format!("{name}: {}", tm_plain(lang, "errNotFile")));
-    }
-    let size = stat.len();
-    if is_image_ext(&ext) {
-        if size > ATTACHABLE_IMAGE_MAX_BYTES {
-            return Err(format!("{name}: {}", tm_plain(lang, "errImageTooLarge")));
-        }
-    } else if exceeds_max_bytes(size, &ext) {
-        return Err(format!("{name}: {}", tm_too_large(lang)));
-    }
-    Ok(AttachmentMeta {
-        path: path.to_owned(),
-        name,
-        ext,
-        size_bytes: size,
-    })
-}
-
-fn collect_attachments<'a>(
-    engine: &dyn HwpEngine,
-    lang: Lang,
-    paths: impl IntoIterator<Item = &'a str>,
-) -> AttachmentAddResult {
-    let mut result = AttachmentAddResult {
-        accepted: Vec::new(),
-        rejected: Vec::new(),
-    };
-    for path in paths {
-        match stat_attachment(engine, lang, path) {
-            Ok(meta) => result.accepted.push(meta),
-            Err(error) => result.rejected.push(error),
-        }
-    }
-    result
-}
-
-// ---- pasted images ----
-
-/// `new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')`,
-/// `Date.now()` being the shell's clock
-fn pasted_stamp(ms: f64) -> String {
-    jscompat::to_iso_string(ms)
-        .unwrap_or_default()
-        .chars()
-        .take(19)
-        .filter(|c| *c != '-' && *c != ':')
-        .map(|c| if c == 'T' { '-' } else { c })
-        .collect()
-}
-
-enum PasteRefused {
-    TooLarge,
-    Invalid,
-}
-
-/// `savePastedImage(data, ext)`: bytes of a clipboard picture to a temp file
-fn save_pasted_image(
-    temp: &std::path::Path,
-    seq: &Cell<u64>,
-    now_ms: f64,
-    data: &IpcValue,
-    ext: &IpcValue,
-) -> Result<Result<String, PasteRefused>, IpcError> {
-    let clean_ext = kit::as_str(ext).map(str::to_lowercase).unwrap_or_default();
-    if !is_image_ext(&clean_ext) {
-        return Ok(Err(PasteRefused::Invalid));
-    }
-    let bytes = match kit::as_bytes(data) {
-        Some(bytes) if !bytes.is_empty() => bytes,
-        _ => return Ok(Err(PasteRefused::Invalid)),
-    };
-    // Renderer-driven clipboard bytes hit the temp disk: the same 5MB image
-    // cap as file attachments so pastes cannot fill the disk.
-    if bytes.len() as u64 > ATTACHABLE_IMAGE_MAX_BYTES {
-        return Ok(Err(PasteRefused::TooLarge));
-    }
-    let dir = temp.join("seuoffice-pasted");
-    fs::create_dir_all(&dir)
-        .map_err(|e| kit::error(node_error(&e, "mkdir", &dir.to_string_lossy()).message))?;
-    seq.set(seq.get() + 1);
-    let file = dir.join(format!(
-        "pasted-{}-{}.{clean_ext}",
-        pasted_stamp(now_ms),
-        seq.get()
-    ));
-    fs::write(&file, bytes)
-        .map_err(|e| kit::error(node_error(&e, "open", &file.to_string_lossy()).message))?;
-    Ok(Ok(file.to_string_lossy().into_owned()))
-}
-
-// ---- extracted-text cache ----
-
-struct CacheEntry {
-    path: String,
-    /// `${mtimeMs}:${size}`: the file changed when this does
-    stamp: String,
-    text: Rc<str>,
-}
-
-/// `attachmentTextCache`: a `Map` in insertion order, bounded by dropping the
-/// oldest key. Setting a key that is there keeps its place, as `Map.set` does.
-#[derive(Default)]
-struct TextCache(Vec<CacheEntry>);
-
-impl TextCache {
-    fn get(&self, path: &str, stamp: &str) -> Option<Rc<str>> {
-        self.0
-            .iter()
-            .find(|e| e.path == path && e.stamp == stamp)
-            .map(|e| Rc::clone(&e.text))
-    }
-
-    fn set(&mut self, path: &str, stamp: String, text: Rc<str>) {
-        match self.0.iter_mut().find(|e| e.path == path) {
-            Some(entry) => {
-                entry.stamp = stamp;
-                entry.text = text;
-            }
-            None => self.0.push(CacheEntry {
-                path: path.to_owned(),
-                stamp,
-                text,
-            }),
-        }
-        if self.0.len() > TEXT_CACHE_FILES {
-            self.0.remove(0);
-        }
-    }
-}
-
-/// `${stat.mtimeMs}:${stat.size}`
-fn stamp_of(stat: &fs::Metadata) -> String {
-    let mtime = stat
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    format!("{mtime}:{}", stat.len())
-}
-
-// ---- reading ----
-
-/// `assertFileSaved(filePath)` over the host's open documents
-fn assert_saved(
-    files: Option<
-        Result<
-            Vec<main_core::packages::electron_utils::unsaved_files::OpenFileState>,
-            main_core::packages::electron_utils::unsaved_files::OpenFilesSourceFailed,
-        >,
-    >,
-    path: &str,
-) -> Result<(), String> {
-    let Some(files) = files else {
-        return Ok(());
-    };
-    let mut holder = OpenFilesHolder::new();
-    holder.set_open_files_source(Some(Box::new(move || files.clone())));
-    assert_file_saved(&holder, path).map_err(str::to_owned)
-}
-
-/// What `extractAttachmentText` needs before it parses
-enum TextSource {
-    Cached(Rc<str>),
-    Parse { stamp: String },
-}
-
-/// `extractAttachmentText` up to the parse: unsaved check, stat, cache, size cap
-fn text_source(
-    files: Option<
-        Result<
-            Vec<main_core::packages::electron_utils::unsaved_files::OpenFileState>,
-            main_core::packages::electron_utils::unsaved_files::OpenFilesSourceFailed,
-        >,
-    >,
-    lang: Lang,
-    cache: &RefCell<TextCache>,
-    path: &str,
-) -> Result<TextSource, String> {
-    // a file open with unsaved changes is not read (before the cache): a
-    // withholding mark only reaches the file on save
-    assert_saved(files, path)?;
-    let stat = fs::metadata(path).map_err(|e| node_error(&e, "stat", path).message)?;
-    let stamp = stamp_of(&stat);
-    if let Some(text) = cache.borrow().get(path, &stamp) {
-        return Ok(TextSource::Cached(text));
-    }
-    let cap_ext = diagram_picture_ext_of_name(path).map_or_else(|| extname(path), str::to_owned);
-    if exceeds_max_bytes(stat.len(), &cap_ext) {
-        return Err(tm_plain(lang, "errFileTooLarge"));
-    }
-    Ok(TextSource::Parse { stamp })
-}
-
-/// The text of a parse that worked, else what the reader throws
 fn parsed_text(parsed: ParsedFile, lang: Lang) -> Result<String, String> {
     match parsed {
         ParsedFile {
@@ -427,66 +81,10 @@ fn parsed_text(parsed: ParsedFile, lang: Lang) -> Result<String, String> {
         } => Ok(text),
         ParsedFile { damaged, error, .. } => Err(error
             .filter(|e| !damaged && !e.is_empty())
-            .unwrap_or_else(|| tm_plain(lang, "errParseFailed"))),
+            .unwrap_or_else(|| tm(lang, "errParseFailed").to_owned())),
     }
 }
 
-/// `Math.floor(x) || fallback`
-fn floor_or(x: f64, fallback: f64) -> f64 {
-    let floor = x.floor();
-    if floor.is_nan() || floor == 0.0 {
-        fallback
-    } else {
-        floor
-    }
-}
-
-/// `Number(value)` of what a renderer may send in a number's place
-fn to_number(v: &IpcValue) -> f64 {
-    match v {
-        IpcValue::Number(n) => *n,
-        IpcValue::Date(ms) => *ms,
-        IpcValue::Bool(b) => f64::from(u8::from(*b)),
-        IpcValue::Null => 0.0,
-        IpcValue::String(s) => jscompat::to_number(s),
-        // `String([])` is empty and `String([x])` is `String(x)`
-        IpcValue::Array(items) => match items.as_slice() {
-            [] => 0.0,
-            [IpcValue::Null | IpcValue::Undefined] => 0.0,
-            [one] => to_number(one),
-            _ => f64::NAN,
-        },
-        IpcValue::Undefined | IpcValue::Bytes(..) | IpcValue::Object(_) => f64::NAN,
-    }
-}
-
-/// `{ ok: true, name, totalChars, offset, text: text.slice(start, start + size) }`.
-/// A JavaScript string counts and slices in UTF-16 units.
-fn read_reply(name: &str, text: &str, offset: f64, max_chars: f64) -> IpcValue {
-    let start = floor_or(offset, 0.0).max(0.0);
-    let size = floor_or(max_chars, 1.0).clamp(1.0, READ_MAX_CHARS);
-    let total = text.encode_utf16().count();
-    let slice = if start >= total as f64 {
-        String::new()
-    } else {
-        let units: Vec<u16> = text
-            .encode_utf16()
-            .skip(start as usize)
-            .take(size as usize)
-            .collect();
-        // a cut inside a surrogate pair cannot be a Rust string
-        String::from_utf16_lossy(&units)
-    };
-    obj([
-        ("ok", true.into_ipc()),
-        ("name", name.into_ipc()),
-        ("totalChars", (total as f64).into_ipc()),
-        ("offset", start.into_ipc()),
-        ("text", slice.into_ipc()),
-    ])
-}
-
-/// `readFileSync(path)` with Node's error messages
 fn read_file_sync(path: &str) -> Result<Vec<u8>, String> {
     let mut file = fs::File::open(path).map_err(|e| node_error(&e, "open", path).message)?;
     let mut bytes = Vec::new();
@@ -495,306 +93,164 @@ fn read_file_sync(path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The `TypeError` `path.basename` throws for a value that is not a string
-fn not_a_string_path(v: &IpcValue) -> IpcError {
-    let received = match v {
-        IpcValue::Undefined => "undefined".to_owned(),
-        IpcValue::Null => "null".to_owned(),
-        IpcValue::Bool(b) => format!("type boolean ({b})"),
-        IpcValue::Number(n) => format!("type number ({})", jscompat::number_to_string(*n)),
-        IpcValue::String(_) => unreachable!("a string is a path"),
-        IpcValue::Bytes(kind, _) => match kind {
-            shell_contract::BytesKind::ArrayBuffer => "an instance of ArrayBuffer".to_owned(),
-            shell_contract::BytesKind::Uint8Array => "an instance of Uint8Array".to_owned(),
-        },
-        IpcValue::Date(_) => "an instance of Date".to_owned(),
-        IpcValue::Array(_) => "an instance of Array".to_owned(),
-        IpcValue::Object(_) => "an instance of Object".to_owned(),
-    };
-    kit::named_error(
-        "TypeError [ERR_INVALID_ARG_TYPE]",
-        format!("The \"path\" argument must be of type string. Received {received}"),
-    )
+#[derive(Clone)]
+struct HwpAttach {
+    services: Services,
+    dialog_memory: Arc<Mutex<DialogMemory>>,
+    engine: HwpEngineHost,
+    dialogs: DialogsHost,
+    contents: ContentsHost,
+    shell: HwpShellHost,
+    state: Rc<RefCell<AttachState>>,
 }
 
-// ---- the open dialog ----
-
-/// `getUiLang()` as `tm` takes it
-fn lang_of(shell: &dyn HwpShell) -> Lang {
-    normalize_lang(Some(&shell.ui_lang()))
-}
-
-fn strings_of(value: Option<&JsonValue>) -> Vec<String> {
-    match value {
-        Some(JsonValue::Array(items)) => items
-            .iter()
-            .filter_map(|item| match item {
-                JsonValue::String(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn string_array(items: impl IntoIterator<Item = String>) -> JsonValue {
-    JsonValue::Array(items.into_iter().map(JsonValue::String).collect())
-}
-
-fn pick_options(lang: Lang) -> JsObject<JsonValue> {
-    let filter = |name: String, extensions: Vec<String>| {
-        let mut f = JsObject::new();
-        f.set("name", JsonValue::String(name));
-        f.set("extensions", string_array(extensions));
-        JsonValue::Object(f)
-    };
-    let mut options = JsObject::new();
-    options.set(
-        "title",
-        JsonValue::String(tm_plain(lang, "dlgAddAttachment")),
-    );
-    options.set(
-        "filters",
-        JsonValue::Array(vec![
-            filter(
-                tm_plain(lang, "filterSupported"),
-                attachable_exts().map(str::to_owned).collect(),
-            ),
-            filter(tm_plain(lang, "filterAll"), vec!["*".to_owned()]),
-        ]),
-    );
-    options.set(
-        "properties",
-        string_array(["openFile".to_owned(), "multiSelections".to_owned()]),
-    );
-    options
-}
-
-/// `r.canceled || r.filePaths.length === 0 ? null : r.filePaths`
-fn picked_paths(result: &JsonValue) -> Option<Vec<String>> {
-    let JsonValue::Object(result) = result else {
-        return None;
-    };
-    if result.get("canceled").is_some_and(JsonValue::truthy) {
-        return None;
-    }
-    let paths = strings_of(result.get("filePaths"));
-    (!paths.is_empty()).then_some(paths)
-}
-
-// ---- registration ----
-
-/// The open dialog uses the shell's one dialog memory: the TypeScript keeps one
-/// memory per `dialog` object, so every file dialog starts in the directory of
-/// the last confirmed pick.
 pub(super) fn entries(services: &Services) -> Result<Vec<Entry>, RegisterError> {
-    let dialog_memory = services.hosts.need::<Arc<Mutex<DialogMemory>>>(Batch::D2)?;
-    let engine = services.hosts.need::<HwpEngineHost>(Batch::D2)?;
-    let dialogs = services.hosts.need::<DialogsHost>(Batch::D2)?;
-    let contents = services.hosts.need::<ContentsHost>(Batch::D2)?;
-    let shell = services.hosts.need::<HwpShellHost>(Batch::D2)?;
-    let cache: Rc<RefCell<TextCache>> = Rc::default();
-    let pasted_seq: Rc<Cell<u64>> = Rc::default();
-    let mut entries = Vec::with_capacity(6);
+    let shared = HwpAttach {
+        services: services.clone(),
+        dialog_memory: services.hosts.need::<Arc<Mutex<DialogMemory>>>(Batch::D2)?,
+        engine: services.hosts.need::<HwpEngineHost>(Batch::D2)?,
+        dialogs: services.hosts.need::<DialogsHost>(Batch::D2)?,
+        contents: services.hosts.need::<ContentsHost>(Batch::D2)?,
+        shell: services.hosts.need::<HwpShellHost>(Batch::D2)?,
+        state: Rc::default(),
+    };
 
-    entries.push(kit::invoke("hwp:files-pick", {
-        let engine = Arc::clone(&engine);
-        let shell = Arc::clone(&shell);
-        move |cx, _args| {
-            let lang = lang_of(&*shell);
-            // `BrowserWindow.fromWebContents(sender) ?? BrowserWindow.getFocusedWindow()`
-            let parent = contents
+    Ok(shell_ipc_common::ipc_routes!(shared, {
+        invoke "hwp:files-pick" => |s, cx, _args| {
+            let lang = lang_of(&*s.shell);
+            let parent = s
+                .contents
                 .window_of(cx.sender.view)
-                .or_else(|| shell.focused_window());
+                .or_else(|| s.shell.focused_window());
             let picked = show_open_dialog_with_memory(
-                &mut dialog_memory.lock().unwrap_or_else(|e| e.into_inner()),
-                &mut FileDialogs(Arc::clone(&dialogs)),
+                &mut s.dialog_memory.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut FileDialogs(Arc::clone(&s.dialogs)),
                 parent.as_ref(),
-                &pick_options(lang),
+                &pick_dialog_options(lang),
                 None,
             );
             Ok(match picked_paths(&picked) {
                 Some(paths) => {
-                    collect_attachments(&*engine, lang, paths.iter().map(String::as_str)).into_ipc()
+                    collect_attachments(&paths, lang, |p| diagram_picture_ext_of(&*s.engine, p))
                 }
                 None => IpcValue::Null,
             })
-        }
-    }));
-
-    entries.push(kit::invoke("hwp:files-add", {
-        let engine = Arc::clone(&engine);
-        let shell = Arc::clone(&shell);
-        move |_cx, args| {
-            let paths: Vec<&str> = match args.get(0) {
-                IpcValue::Array(items) => items.iter().filter_map(kit::as_str).collect(),
-                _ => Vec::new(),
+        },
+        invoke "hwp:files-add" => |s, _cx, args| {
+            let paths = match args.get(0) {
+                IpcValue::Array(items) => items.as_slice(),
+                _ => &[],
             };
-            Ok(collect_attachments(&*engine, lang_of(&*shell), paths).into_ipc())
-        }
-    }));
-
-    entries.push(kit::invoke("hwp:files-add-pasted-image", {
-        let engine = Arc::clone(&engine);
-        let shell = Arc::clone(&shell);
-        let temp = Arc::clone(&services.paths);
-        move |_cx, args| {
-            let lang = lang_of(&*shell);
-            let saved = save_pasted_image(
-                &temp.path(PathName::Temp),
-                &pasted_seq,
-                shell.now_ms(),
-                args.get(0),
-                args.get(1),
-            )?;
-            Ok(match saved {
-                Err(refused) => AttachmentAddResult {
-                    accepted: Vec::new(),
-                    rejected: vec![tm_plain(
-                        lang,
-                        match refused {
-                            PasteRefused::TooLarge => "errImageTooLarge",
-                            PasteRefused::Invalid => "errNotImage",
-                        },
-                    )],
-                },
-                Ok(path) => collect_attachments(&*engine, lang, [path.as_str()]),
-            }
-            .into_ipc())
-        }
-    }));
-
-    entries.push(kit::invoke_later("hwp:files-read", {
-        let engine = Arc::clone(&engine);
-        let shell = Arc::clone(&shell);
-        let services = services.clone();
-        move |cx, args, responder| {
+            Ok(collect_attachments(paths, lang_of(&*s.shell), |p| {
+                diagram_picture_ext_of(&*s.engine, p)
+            }))
+        },
+        invoke "hwp:files-add-pasted-image" => |s, _cx, args| {
+            let lang = lang_of(&*s.shell);
+            let temp = s.services.paths.path(PathName::Temp);
+            let now = s.shell.now_ms();
+            let mut state = s.state.borrow_mut();
+            paste_attachment(&mut state, &temp, now, lang, args.get(0), args.get(1), |p| {
+                diagram_picture_ext_of(&*s.engine, p)
+            })
+        },
+        later "hwp:files-read" => |s, cx, args, responder| {
             let Some(path) = args.str(0) else {
-                return responder.reply(Err(not_a_string_path(args.get(0))));
+                return responder.reply(Err(path_type_error(args.get(0))));
             };
             let path = path.to_owned();
-            let lang = lang_of(&*shell);
+            let lang = lang_of(&*s.shell);
             let name = basename(&path, None);
-            let ext = attachment_ext(&*engine, &path, &name);
+            let ext = diagram_picture_ext_of(&*s.engine, &path)
+                .map_or_else(|| last_ext(&name), str::to_owned);
             if !is_attachable(&ext) {
-                return responder.reply(Ok(fail(tm_ext(lang, &ext))));
+                return responder.reply(Ok(read_error(tm_ext(lang, &ext))));
             }
-            if is_image_ext(&ext) {
-                return responder.reply(Ok(fail(tm_plain(lang, "errImageNoText"))));
+            if is_image(&ext) {
+                return responder.reply(Ok(read_error(tm(lang, "errImageNoText"))));
             }
-            let (offset, max_chars) = (to_number(args.get(1)), to_number(args.get(2)));
+            let (offset, max_chars) = (js_number(args.get(1)), js_number(args.get(2)));
             let view = cx.sender.view;
-            let services = services.clone();
-            let cache = Rc::clone(&cache);
-            let parser = Arc::clone(&engine);
-            engine.open_files(Box::new(move |files| {
+            let services = s.services.clone();
+            let state = Rc::clone(&s.state);
+            let parser = Arc::clone(&s.engine);
+            s.engine.open_files(Box::new(move |files| {
                 if services.views.sender_of(view).is_none() {
                     return;
                 }
-                match text_source(files, lang, &cache, &path) {
-                    Err(error) => responder.reply(Ok(fail(error))),
-                    Ok(TextSource::Cached(text)) => {
-                        responder.reply(Ok(read_reply(&name, &text, offset, max_chars)))
-                    }
-                    Ok(TextSource::Parse { stamp }) => {
-                        let parse_path = path.clone();
-                        let views = services.views.clone();
-                        kit::on_worker(
-                            &services,
-                            move || parser.parse_file_to_text(parse_path),
-                            move |parsed| {
-                                if views.sender_of(view).is_none() {
-                                    return;
-                                }
-                                responder.reply(Ok(match parsed_text(parsed, lang) {
-                                    Err(error) => fail(error),
-                                    Ok(text) => {
-                                        let text: Rc<str> = text.into();
-                                        cache.borrow_mut().set(&path, stamp, Rc::clone(&text));
-                                        read_reply(&name, &text, offset, max_chars)
-                                    }
-                                }))
-                            },
-                        )
-                    }
+                if let Err(error) = assert_open_files_saved(files, &path) {
+                    return responder.reply(Ok(read_error(error)));
                 }
+                let stat = match fs::metadata(&path) {
+                    Ok(stat) => stat,
+                    Err(e) => return responder.reply(Ok(read_error(node_error(&e, "stat", &path).message))),
+                };
+                let stamp = stamp_of(&stat);
+                if let Some(text) = state.borrow().text_cache.get(&path, &stamp) {
+                    return responder.reply(Ok(format_text_page(&name, &text, offset, max_chars)));
+                }
+                let cap_ext = diagram_picture_ext_of_name(&path)
+                    .map_or_else(|| extname(&path), str::to_owned);
+                if exceeds_max_bytes(stat.len(), &cap_ext) {
+                    return responder.reply(Ok(read_error(tm(lang, "errFileTooLarge"))));
+                }
+                let parse_path = path.clone();
+                let views = services.views.clone();
+                kit::on_worker(
+                    &services,
+                    move || parser.parse_file_to_text(parse_path),
+                    move |parsed| {
+                        if views.sender_of(view).is_none() {
+                            return;
+                        }
+                        responder.reply(Ok(match parsed_text(parsed, lang) {
+                            Err(error) => read_error(error),
+                            Ok(text) => {
+                                state.borrow_mut().text_cache.put(&path, stamp, text.clone());
+                                format_text_page(&name, &text, offset, max_chars)
+                            }
+                        }))
+                    },
+                );
             }));
-        }
-    }));
-
-    // Image attachments read raw bytes -> base64; the AI panel puts them into
-    // the user message's images for a multimodal request
-    entries.push(kit::invoke("hwp:files-read-image", {
-        let shell = Arc::clone(&shell);
-        move |_cx, args| {
+        },
+        invoke "hwp:files-read-image" => |s, _cx, args| {
             let Some(path) = args.str(0) else {
-                return Err(not_a_string_path(args.get(0)));
+                return Err(path_type_error(args.get(0)));
             };
-            let lang = lang_of(&*shell);
-            let name = basename(path, None);
-            let mime = match last_ext(&name).as_str() {
-                "png" => "image/png",
-                "jpg" | "jpeg" => "image/jpeg",
-                "gif" => "image/gif",
-                "webp" => "image/webp",
-                _ => {
-                    return Ok(fail(format!("{name}: {}", tm_plain(lang, "errNotImage"))));
-                }
-            };
-            let read = fs::metadata(path).ok().and_then(|stat| {
-                if stat.len() > ATTACHABLE_IMAGE_MAX_BYTES {
-                    Some(Err("errImageTooLarge"))
-                } else {
-                    fs::read(path).ok().map(Ok)
-                }
-            });
-            Ok(match read {
-                Some(Ok(bytes)) => obj([
-                    ("ok", true.into_ipc()),
-                    ("base64", jscompat::base64(&bytes).into_ipc()),
-                    ("mime", mime.into_ipc()),
-                ]),
-                Some(Err(key)) => fail(format!("{name}: {}", tm_plain(lang, key))),
-                None => fail(format!("{name}: {}", tm_plain(lang, "errUnreadable"))),
-            })
-        }
-    }));
-
-    // An attached HWP / HWPX whole, for the editor's engine to read its
-    // formatting: the same saved-file, size and content checks as its text
-    entries.push(kit::invoke_later("hwp:files-read-document", {
-        let engine = Arc::clone(&engine);
-        let shell = Arc::clone(&shell);
-        let services = services.clone();
-        move |cx, args, responder| {
+            Ok(read_image_attachment(path, lang_of(&*s.shell), true))
+        },
+        later "hwp:files-read-document" => |s, cx, args, responder| {
             let Some(path) = args.str(0) else {
-                return responder.reply(Err(not_a_string_path(args.get(0))));
+                return responder.reply(Err(path_type_error(args.get(0))));
             };
             let path = path.to_owned();
-            let lang = lang_of(&*shell);
+            let lang = lang_of(&*s.shell);
             let name = basename(&path, None);
             let ext = last_ext(&name);
             if ext != "hwp" && ext != "hwpx" {
-                // read back by the model, not shown: read_attachment reads the text of other files
-                return responder.reply(Ok(fail(format!(
+                return responder.reply(Ok(read_error(format!(
                     "{name} is not an .hwp or .hwpx file: only those can be read for their formatting (read_attachment reads its text)"
                 ))));
             }
             let view = cx.sender.view;
-            let services = services.clone();
-            let checker = Arc::clone(&engine);
-            engine.open_files(Box::new(move |files| {
-                if services.views.sender_of(view).is_none() { return; }
+            let services = s.services.clone();
+            let checker = Arc::clone(&s.engine);
+            s.engine.open_files(Box::new(move |files| {
+                if services.views.sender_of(view).is_none() {
+                    return;
+                }
                 let checked = (|| {
-                    assert_saved(files, &path)?;
-                    let stat = fs::metadata(&path).map_err(|e| node_error(&e, "stat", &path).message)?;
+                    assert_open_files_saved(files, &path)?;
+                    let stat =
+                        fs::metadata(&path).map_err(|e| node_error(&e, "stat", &path).message)?;
                     if exceeds_max_bytes(stat.len(), &ext) {
-                        return Err(tm_plain(lang, "errFileTooLarge"));
+                        return Err(tm(lang, "errFileTooLarge").to_owned());
                     }
                     Ok(())
                 })();
                 if let Err(error) = checked {
-                    return responder.reply(Ok(fail(error)));
+                    return responder.reply(Ok(read_error(error)));
                 }
                 let views = services.views.clone();
                 kit::on_worker(
@@ -805,18 +261,18 @@ pub(super) fn entries(services: &Services) -> Result<Vec<Entry>, RegisterError> 
                         Ok::<_, String>(jscompat::base64(&bytes))
                     },
                     move |result| {
-                        if views.sender_of(view).is_none() { return; }
+                        if views.sender_of(view).is_none() {
+                            return;
+                        }
                         responder.reply(Ok(match result {
                             Ok(base64) => obj([("ok", true.into_ipc()), ("base64", base64.into_ipc())]),
-                            Err(error) => fail(error),
+                            Err(error) => read_error(error),
                         }))
                     },
-                )
+                );
             }));
-        }
-    }));
-
-    Ok(entries)
+        },
+    }))
 }
 
 #[cfg(test)]

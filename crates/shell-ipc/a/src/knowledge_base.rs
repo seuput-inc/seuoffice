@@ -739,7 +739,7 @@ pub fn factory() -> crate::Factory<dyn KnowledgeBase> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -749,24 +749,14 @@ mod tests {
     use main_core::packages::electron_utils::unsaved_files::UNSAVED_CHANGES_MESSAGE;
     use main_core::packages::project_store::ProjectReadRefusal;
     use main_core::shell::knowledge_base::{KB_DOWNLOAD_DECLINED, KB_SCOPE_UNKNOWN};
-    use shell_contract::ipc::{Reply, Sender};
-    use shell_contract::runtime::CancelToken;
-    use shell_contract::{Surface, WindowId};
+    use shell_contract::Surface;
+    use shell_contract::ipc::Reply;
 
     use super::*;
-
-    fn s(text: &str) -> IpcValue {
-        IpcValue::String(text.into())
-    }
-
-    fn obj(entries: &[(&str, IpcValue)]) -> IpcValue {
-        IpcValue::Object(
-            entries
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.clone()))
-                .collect(),
-        )
-    }
+    use crate::testkit::{
+        CondvarQueue, InlineThread, InlineWorkers, SubPaths, call_context, capture_reply, obj, s,
+        temp_dir,
+    };
 
     fn with_scope(id: &str) -> IpcValue {
         obj(&[("scope", s(id))])
@@ -778,59 +768,6 @@ mod tests {
             Box::new(move || format!("scope-{}", n.fetch_add(1, Ordering::SeqCst) + 1)),
             KB_SCOPES_MAX,
         )
-    }
-
-    /// Runs every job at once, on the caller's thread
-    struct Inline;
-    impl Thread for Inline {
-        fn post(&self, job: Box<dyn FnOnce() + Send>) {
-            job()
-        }
-        fn is_current(&self) -> bool {
-            true
-        }
-    }
-    impl Workers for Inline {
-        fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-            job()
-        }
-    }
-
-    /// Keeps every job until the test runs it: the core thread and a worker
-    #[derive(Default)]
-    struct Queued(Mutex<VecDeque<Box<dyn FnOnce() + Send>>>);
-    impl Queued {
-        /// runs the oldest job, `false` when there is none
-        fn run_next(&self) -> bool {
-            let job = lock(&self.0).pop_front();
-            job.map(|job| job()).is_some()
-        }
-        fn len(&self) -> usize {
-            lock(&self.0).len()
-        }
-    }
-    impl Thread for Queued {
-        fn post(&self, job: Box<dyn FnOnce() + Send>) {
-            lock(&self.0).push_back(job);
-        }
-        fn is_current(&self) -> bool {
-            true
-        }
-    }
-    impl Workers for Queued {
-        fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-            lock(&self.0).push_back(job);
-        }
-    }
-
-    struct Dir(PathBuf);
-    impl AppPaths for Dir {
-        fn path(&self, name: PathName) -> PathBuf {
-            match name {
-                PathName::Temp => self.0.join("tmp"),
-                _ => self.0.clone(),
-            }
-        }
     }
 
     #[derive(Default)]
@@ -1004,14 +941,13 @@ mod tests {
     }
 
     fn rig_on(name: &str, workers: Arc<dyn Workers>, core: Arc<dyn Thread>) -> Rig {
-        let dir = std::env::temp_dir().join(format!("shell-a-kb-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = temp_dir("shell-a-kb", name);
         fs::create_dir_all(dir.join("files")).unwrap();
         let host = Arc::new(Fake::default());
         host.state().save_dir = dir.join("saved").to_string_lossy().into_owned();
         fs::create_dir_all(dir.join("saved")).unwrap();
         let port = KnowledgeBasePort::with_scopes(
-            Arc::new(Dir(dir.clone())),
+            Arc::new(SubPaths::tmp(dir.clone())),
             workers,
             core,
             host.clone(),
@@ -1021,7 +957,11 @@ mod tests {
     }
 
     fn rig(name: &str) -> Rig {
-        rig_on(name, Arc::new(Inline), Arc::new(Inline))
+        rig_on(
+            name,
+            Arc::new(InlineWorkers),
+            Arc::new(InlineThread::current()),
+        )
     }
 
     impl Rig {
@@ -1047,23 +987,13 @@ mod tests {
     type Slot = Arc<Mutex<Option<Reply>>>;
 
     fn cx(view: u32) -> CallContext {
-        CallContext {
-            sender: Sender {
-                view: ViewId(view),
-                window: WindowId(2),
-                surface: Surface::Docs,
-            },
-            request: None,
-            cancel: CancelToken::default(),
-            native: None,
-        }
+        call_context(view, 2, Surface::Docs)
     }
 
     /// Starts a call; the answer lands in the slot whenever the port gives it
     fn begin_as(view: u32, f: impl FnOnce(&CallContext, Responder)) -> Slot {
-        let slot: Slot = Arc::new(Mutex::new(None));
-        let out = slot.clone();
-        f(&cx(view), Responder::new(move |r| *lock(&out) = Some(r)));
+        let (responder, slot) = capture_reply();
+        f(&cx(view), responder);
         slot
     }
 
@@ -1727,7 +1657,7 @@ mod tests {
 
     #[test]
     fn a_read_parses_on_a_worker_and_answers_from_the_core_thread() {
-        let queue = Arc::new(Queued::default());
+        let queue = Arc::new(CondvarQueue::always_current());
         let r = rig_on("threads-read", queue.clone(), queue.clone());
         let a = r.file("a.md", "x");
         r.star(&[(&a, None)]);
@@ -1760,7 +1690,7 @@ mod tests {
 
     #[test]
     fn a_search_runs_the_index_on_a_worker_and_answers_from_the_core_thread() {
-        let queue = Arc::new(Queued::default());
+        let queue = Arc::new(CondvarQueue::always_current());
         let r = rig_on("threads-search", queue.clone(), queue.clone());
         let a = r.file("a.md", "");
         r.star(&[(&a, None)]);
@@ -1783,7 +1713,7 @@ mod tests {
 
     #[test]
     fn a_new_document_is_made_on_a_worker_and_the_recent_list_is_told_on_the_core_thread() {
-        let queue = Arc::new(Queued::default());
+        let queue = Arc::new(CondvarQueue::always_current());
         let r = rig_on("threads-create", queue.clone(), queue.clone());
         let saved = r.host.state().save_dir.clone();
 
@@ -1818,7 +1748,7 @@ mod tests {
 
     #[test]
     fn opening_a_project_scope_asks_the_host_on_a_worker_and_opens_it_on_the_core_thread() {
-        let queue = Arc::new(Queued::default());
+        let queue = Arc::new(CondvarQueue::always_current());
         let r = rig_on("threads-scope", queue.clone(), queue.clone());
         r.host.state().available = true;
 

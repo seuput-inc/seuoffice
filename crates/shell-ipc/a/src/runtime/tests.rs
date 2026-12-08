@@ -5,9 +5,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, ThreadId};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use jscompat::JsonValue;
@@ -18,47 +17,21 @@ use serde_json::json;
 
 use super::testing::{FakeNet, Log};
 use super::*;
-
-type Job = Box<dyn FnOnce() + Send>;
-
-struct Core {
-    jobs: Sender<Job>,
-    owner: ThreadId,
-}
-
-impl Thread for Core {
-    fn post(&self, job: Job) {
-        let _ = self.jobs.send(job);
-    }
-    fn is_current(&self) -> bool {
-        thread::current().id() == self.owner
-    }
-}
-
-struct Threads;
-
-impl Workers for Threads {
-    fn spawn(&self, job: Job) {
-        thread::spawn(job);
-    }
-}
+use crate::testkit::{BackgroundWorkers, ChannelThread, JobPump};
 
 struct Fixture {
     driver: Driver,
     core: Arc<dyn Thread>,
-    jobs: Receiver<Job>,
+    jobs: JobPump,
 }
 
 impl Fixture {
     fn new(net: NetHost) -> Fixture {
-        let (jobs_tx, jobs) = mpsc::channel();
-        let core: Arc<dyn Thread> = Arc::new(Core {
-            jobs: jobs_tx,
-            owner: thread::current().id(),
-        });
+        let (core, jobs) = ChannelThread::pair();
+        let core: Arc<dyn Thread> = core;
         let driver = Driver::from_parts(
             core.clone(),
-            Arc::new(Threads),
+            Arc::new(BackgroundWorkers),
             Path::new("/tmp/seuoffice-tmp"),
             Path::new("/home/seuoffice"),
             net,
@@ -70,7 +43,7 @@ impl Fixture {
     fn another(&self, net: NetHost) -> Driver {
         Driver::from_parts(
             self.core.clone(),
-            Arc::new(Threads),
+            Arc::new(BackgroundWorkers),
             Path::new("/tmp/seuoffice-tmp"),
             Path::new("/home/seuoffice"),
             net,
@@ -78,21 +51,13 @@ impl Fixture {
     }
 
     /// Runs the jobs posted to the core thread until `done`
-    fn run_until(&self, mut done: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(20);
-        while !done() {
-            assert!(Instant::now() < end, "timed out");
-            if let Ok(job) = self.jobs.recv_timeout(Duration::from_millis(5)) {
-                job();
-            }
-        }
+    fn run_until(&self, done: impl FnMut() -> bool) {
+        self.jobs.run_until(Duration::from_secs(20), done);
     }
 
     /// Runs the jobs already posted
     fn drain(&self) {
-        while let Ok(job) = self.jobs.try_recv() {
-            job();
-        }
+        self.jobs.drain();
     }
 
     /// Runs `future` on `driver` to its end; its output. The `then` ran once,

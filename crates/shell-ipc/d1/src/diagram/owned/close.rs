@@ -1,26 +1,23 @@
 use super::*;
+use crate::owned_close::{self, CloseChoice, OwnedCloseEntry};
 use shell_contract::WindowId;
 
-pub(in crate::diagram) struct PendingClose {
-    scope: OwnedSave,
-    then: Then<bool>,
-    _subscriptions: Vec<CancelSubscription>,
-}
+pub(in crate::diagram) struct PendingClose(OwnedCloseEntry);
 
 impl PendingClose {
     pub(in crate::diagram) fn cancel_and_finish(self) {
-        self.scope.pending.cancel();
-        (self.then)(Err(thrown("The diagram view was closed")));
+        self.0.cancel_and_finish("The diagram view was closed");
     }
 }
 
 impl DiagramViews {
     fn finish_owned_close(&self, view: ViewId, id: &str, result: Result<bool, IpcError>) {
-        let close = self.with_state(|state| state.views.get_mut(&view)?.owned_closes.remove(id));
-        if let Some(close) = close {
-            let result = close.scope.effect(|| result);
-            (close.then)(result);
-            close.scope.pending.cancel();
+        if let Some(close) =
+            self.with_state(|state| state.views.get_mut(&view)?.owned_closes.remove(id))
+        {
+            let result = close.0.scope.effect(|| result);
+            (close.0.done)(result);
+            close.0.scope.pending.cancel();
         }
     }
 
@@ -74,85 +71,55 @@ impl DiagramViews {
             return then(Err(thrown("Duplicate diagram close request")));
         }
         let instance = self.0.id;
-        let mut subscriptions = Vec::new();
-        let mut losses = vec![scope.cancel.clone(), scope.document.loss_token()];
-        for owner in [&origin, &scope.destination] {
-            if let Some(loss) = owner.loss_token() {
-                losses.push(loss);
-            }
-        }
-        for loss in losses {
-            let pending = scope.pending.clone();
-            let core = self.0.services.core.clone();
-            let request = id.clone();
-            subscriptions.push(loss.on_cancel(move || {
-                pending.cancel();
-                core.post(Box::new(move || {
-                    if let Some(views) = super::super::lookup(instance) {
-                        views.finish_owned_close(
-                            view,
-                            &request,
-                            Err(thrown("The close owner was released")),
-                        );
-                    }
-                }));
+        let core = self.0.services.core.clone();
+        let req_id = id.clone();
+        let subscriptions = owned_close::watch_losses(&scope, true, move || {
+            let req = req_id.clone();
+            core.post(Box::new(move || {
+                if let Some(views) = super::super::lookup(instance) {
+                    views.finish_owned_close(
+                        view,
+                        &req,
+                        Err(thrown("The close owner was released")),
+                    );
+                }
             }));
-        }
+        });
         self.with_state(|state| {
             state.view(view).owned_closes.insert(
                 id.clone(),
-                PendingClose {
-                    scope: scope.clone(),
-                    then,
-                    _subscriptions: subscriptions,
-                },
+                PendingClose(OwnedCloseEntry::new(scope.clone(), then, subscriptions)),
             );
         });
-        let options = shell_contract::hosts::MessageBox {
-            kind: Some("warning".into()),
-            message: self.tm("closeUnsavedMsg"),
-            detail: Some(self.tm("closeUnsavedDetail")),
-            buttons: vec![
-                self.tm("btnSave"),
-                self.tm("btnDontSave"),
-                self.tm("btnCancel"),
-            ],
-            default_id: Some(0),
-            cancel_id: Some(2),
-            ..Default::default()
-        };
-        let choice = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2));
-        let selected = choice.clone();
-        let dialogs = self.0.dialogs.clone();
+        let options = owned_close::unsaved_dialog(
+            self.tm("closeUnsavedMsg"),
+            self.tm("closeUnsavedDetail"),
+            self.tm("btnSave"),
+            self.tm("btnDontSave"),
+            self.tm("btnCancel"),
+        );
         let core = self.0.services.core.clone();
         let completion_scope = scope.clone();
-        scope.effects.post_ui_owned(
-            origin.clone(),
-            scope.destination.clone(),
-            scope.cancel.clone(),
-            scope.pending.clone(),
-            Box::new(move || {
-                selected.store(
-                    dialogs.message(parent, &options).response,
-                    std::sync::atomic::Ordering::SeqCst,
-                );
-                Ok(())
-            }),
-            Box::new(move |result| {
+        owned_close::prompt_via_ui(
+            &scope,
+            self.0.dialogs.clone(),
+            parent,
+            options,
+            Box::new(move |choice| {
                 core.post(Box::new(move || {
                     let Some(views) = super::super::lookup(instance) else {
                         return;
                     };
-                    if let Err(error) = result {
-                        return views.finish_owned_close(view, &id, Err(thrown(error)));
-                    }
-                    if let Err(error) = completion_scope.check() {
-                        return views.finish_owned_close(view, &id, Err(error));
-                    }
-                    match choice.load(std::sync::atomic::Ordering::SeqCst) {
-                        2 => views.finish_owned_close(view, &id, Ok(false)),
-                        1 => views.discard_owned_close(view, id, completion_scope),
-                        _ => {
+                    let choice = match choice.and_then(|c| completion_scope.check().map(|()| c)) {
+                        Ok(c) => c,
+                        Err(error) => return views.finish_owned_close(view, &id, Err(error)),
+                    };
+                    match choice {
+                        CloseChoice::Cancel => views.finish_owned_close(view, &id, Ok(false)),
+                        CloseChoice::DontSave => {
+                            views.discard_owned_close(view, id, completion_scope)
+                        }
+                        CloseChoice::Save => {
                             let close_id = id.clone();
                             views.request_owned_save_in(
                                 view,
@@ -189,33 +156,55 @@ impl DiagramViews {
         self.0.services.workers.spawn(Box::new(move || {
             let result = with_recovery(&shared, &dir, |store| {
                 for identity in owned {
-                    let _ = store.delete_copy_authorized(&identity,
+                    let _ = store.delete_copy_authorized(
+                        &identity,
                         main_core::packages::electron_utils::recovery_store::RecoveryDeleteReason::DontSave,
-                        &mut |effect| scope.effect(|| { effect(); Ok(()) }).map_err(|error| main_core::node_fs::NodeError { code: None, message: error.message }));
+                        &mut |effect| {
+                            scope
+                                .effect(|| {
+                                    effect();
+                                    Ok(())
+                                })
+                                .map_err(|error| main_core::node_fs::NodeError {
+                                    code: None,
+                                    message: error.message,
+                                })
+                        },
+                    );
                     scope.check()?;
                 }
                 scope.check()
             });
             core.post(Box::new(move || {
-                let Some(views) = super::super::lookup(instance) else { return; };
-                let result = result.and_then(|()| scope.effect(|| {
-                    Ok(views.with_state(|state| {
-                        let generation = state.next_generation();
-                        state.recovery_of(view).dropped = Some(generation);
-                        generation
-                    }))
-                }));
-                let generation = match result { Ok(generation) => generation, Err(error) => return views.finish_owned_close(view, &id, Err(error)) };
+                let Some(views) = super::super::lookup(instance) else {
+                    return;
+                };
+                let result = result.and_then(|()| {
+                    scope.effect(|| {
+                        Ok(views.with_state(|state| {
+                            let generation = state.next_generation();
+                            state.recovery_of(view).dropped = Some(generation);
+                            generation
+                        }))
+                    })
+                });
+                let generation = match result {
+                    Ok(generation) => generation,
+                    Err(error) => return views.finish_owned_close(view, &id, Err(error)),
+                };
                 let mut hold = scope.clone();
                 // This is the original recovery hold, not a child save or its parent close.
                 hold.pending = CancelToken::default();
                 views.after(super::super::recovery::DONT_SAVE_HOLD, move |views| {
-                    let held = hold.effect(|| Ok(views.with_state(|state| {
-                        match state.recovery.get_mut(&view) {
-                            Some(entry) if entry.dropped == Some(generation) => { entry.dropped = None; true }
+                    let held = hold.effect(|| {
+                        Ok(views.with_state(|state| match state.recovery.get_mut(&view) {
+                            Some(entry) if entry.dropped == Some(generation) => {
+                                entry.dropped = None;
+                                true
+                            }
                             _ => false,
-                        }
-                    })));
+                        }))
+                    });
                     if matches!(held, Ok(true)) {
                         let _ = hold.emit(&hold.destination, "diagram:recovery-reset", vec![]);
                     }

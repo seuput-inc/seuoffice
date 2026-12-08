@@ -42,7 +42,7 @@ use main_core::shell::user_skills::user_skills_service::{
 use serde_json::{Value, json};
 use shell_contract::ViewId;
 
-use super::{Log, push};
+use super::{CaseView, Log, hex, push};
 use crate::user_skills::{
     OpenedCopy, Pinned, SkillImporter, SkillImporterHost, SkillsShell, SkillsShellHost,
     TemplateCopyTabs, TemplateCopyTabsHost,
@@ -89,11 +89,7 @@ impl SkillsShell for FakeShell {
 }
 
 fn text(value: &Value, fallback: &str) -> String {
-    value.as_str().unwrap_or(fallback).to_owned()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    CaseView(value).str_or(fallback)
 }
 
 /// the kinds a case may reject with (`SkillImportError.kind` is a static name)
@@ -313,14 +309,7 @@ impl SkillImporter for FakeImporter {
                 replaced: false,
             })
             .collect();
-        let skipped = spec["skipped"]
-            .as_array()
-            .map(|keys| {
-                keys.iter()
-                    .filter_map(|key| key.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let skipped = super::CaseView(&spec["skipped"]).strings();
         Ok(InstallImportedSkillsResult { installed, skipped })
     }
 

@@ -43,15 +43,7 @@ pub(super) fn rt_with(case: Value) -> (Rt, Arc<FakeShell>) {
 
 #[test]
 fn generate_image_snapshots_status_before_worker_dispatch() {
-    use shell_contract::runtime::Workers;
-
-    #[derive(Default)]
-    struct DeferredWorkers(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
-    impl Workers for DeferredWorkers {
-        fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-            self.0.lock().unwrap().push(job);
-        }
-    }
+    use shell_ipc_common::testkit::DeferredWorkers;
 
     let case = json!({"engine": {
         "imageSubscriptionStatuses": [
@@ -89,8 +81,7 @@ fn generate_image_snapshots_status_before_worker_dispatch() {
         jscompat::json_value_to_serde(&live),
         json!({"codex":{"state":"ready"}})
     );
-    let job = workers.0.lock().unwrap().remove(0);
-    job();
+    assert!(workers.run_next());
     rt.drain();
     assert_eq!(
         pending.take().unwrap().unwrap(),
@@ -1540,22 +1531,7 @@ fn saved_signatures_persist_and_ignore_bad_input() {
 
 #[test]
 fn signing_stops_before_certificate_open_when_renderer_is_replaced() {
-    use shell_contract::runtime::Workers;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    #[derive(Default)]
-    struct DeferredWorkers {
-        defer: AtomicBool,
-        jobs: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
-    }
-    impl Workers for DeferredWorkers {
-        fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-            if self.defer.load(Ordering::SeqCst) {
-                self.jobs.lock().unwrap().push(job);
-            } else {
-                job();
-            }
-        }
-    }
+    use shell_ipc_common::testkit::HeldWorkers;
     let fake_shell = shell(&Value::Null);
     let shell_host = fake_shell.clone();
     let mut rt = Rt::new(move |hosts| {
@@ -1564,7 +1540,7 @@ fn signing_stops_before_certificate_open_when_renderer_is_replaced() {
         hosts.insert(Arc::new(Mutex::new(SharedRecoveryState::new("test"))));
         crate::pdf::tools::fakes(hosts, &Value::Null);
     });
-    let workers = Arc::new(DeferredWorkers::default());
+    let workers = Arc::new(HeldWorkers::default());
     rt.services.workers = workers.clone();
     rt.register(crate::pdf::entries).unwrap();
     let file = rt.dir.join("doc.pdf").to_string_lossy().into_owned();
@@ -1575,7 +1551,7 @@ fn signing_stops_before_certificate_open_when_renderer_is_replaced() {
     std::fs::write(&p12, b"p12").unwrap();
     rt.script().open.push_back(Some(vec![p12]));
     let picked = rt.invoke_now("pdf:pick-certificate", view, vec![]).unwrap();
-    workers.defer.store(true, Ordering::SeqCst);
+    workers.hold();
     let pending = rt.invoke(
         "pdf:sign-with-certificate",
         view,
@@ -1586,35 +1562,21 @@ fn signing_stops_before_certificate_open_when_renderer_is_replaced() {
         ])],
     );
     rt.replace_renderer(view.view);
-    let worker = workers.jobs.lock().unwrap().remove(0);
-    worker();
+    let mut held = workers.take_held();
+    workers.hold();
+    held.remove(0)();
     rt.drain();
     let response = pending.take().unwrap().unwrap();
     assert_eq!(
         field(&response, "message"),
         &s("pdf: signing request expired")
     );
-    assert!(workers.jobs.lock().unwrap().is_empty());
+    assert!(workers.take_held().is_empty());
 }
 
 #[test]
 fn signing_uses_native_snapshot_when_source_is_replaced_after_capture() {
-    use shell_contract::runtime::Workers;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    #[derive(Default)]
-    struct DeferredWorkers {
-        defer: AtomicBool,
-        jobs: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
-    }
-    impl Workers for DeferredWorkers {
-        fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-            if self.defer.load(Ordering::SeqCst) {
-                self.jobs.lock().unwrap().push(job);
-            } else {
-                job();
-            }
-        }
-    }
+    use shell_ipc_common::testkit::HeldWorkers;
     let fake_shell = shell(&Value::Null);
     let mut rt = Rt::new(move |hosts| {
         hosts.insert::<PdfEngineHost>(engine(&Value::Null));
@@ -1622,7 +1584,7 @@ fn signing_uses_native_snapshot_when_source_is_replaced_after_capture() {
         hosts.insert(Arc::new(Mutex::new(SharedRecoveryState::new("test"))));
         crate::pdf::tools::fakes(hosts, &Value::Null);
     });
-    let workers = Arc::new(DeferredWorkers::default());
+    let workers = Arc::new(HeldWorkers::default());
     rt.services.workers = workers.clone();
     rt.register(crate::pdf::entries).unwrap();
     let file = rt.dir.join("source.pdf");
@@ -1635,7 +1597,7 @@ fn signing_uses_native_snapshot_when_source_is_replaced_after_capture() {
     rt.script().open.push_back(Some(vec![p12]));
     let picked = rt.invoke_now("pdf:pick-certificate", view, vec![]).unwrap();
     rt.script().save.push_back(Some(target.clone()));
-    workers.defer.store(true, Ordering::SeqCst);
+    workers.hold();
     let pending = rt.invoke(
         "pdf:sign-with-certificate",
         view,
@@ -1645,22 +1607,13 @@ fn signing_uses_native_snapshot_when_source_is_replaced_after_capture() {
             ("password", s("pw")),
         ])],
     );
-    let capture = workers.jobs.lock().unwrap().remove(0);
-    capture();
+    let mut held = workers.take_held();
+    workers.hold();
+    held.remove(0)();
     std::fs::write(&file, b"%PDF externally replaced").unwrap();
     rt.drain();
-    workers.defer.store(false, Ordering::SeqCst);
-    while let Some(job) = {
-        let mut jobs = workers.jobs.lock().unwrap();
-        if jobs.is_empty() {
-            None
-        } else {
-            Some(jobs.remove(0))
-        }
-    } {
-        job();
-        rt.drain();
-    }
+    workers.release();
+    rt.drain();
     let response = pending.take().unwrap().unwrap();
     assert!(ok(&response));
     assert_eq!(

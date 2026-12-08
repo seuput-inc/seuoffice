@@ -10,16 +10,18 @@
 
 // The app modules are public for the shell (crates/shell): it implements
 // their host traits and calls their editors' shell-facing methods.
+mod attachments;
 pub mod docs;
 pub mod epub;
-mod generated_mailbox;
+#[cfg(any(test, feature = "probe"))]
+pub(crate) mod fake_support;
+pub(crate) use shell_ipc_common::{generated_mailbox, saved_slots, staged};
 pub mod html;
 pub mod hwp;
 mod kit;
 pub mod markdown;
+mod owned_authority;
 pub mod pdf;
-mod saved_slots;
-mod staged;
 #[cfg(test)]
 mod testing;
 mod text_recovery;

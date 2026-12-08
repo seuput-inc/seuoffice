@@ -35,7 +35,7 @@ use main_core::shell::renderer_disposal::Failure;
 use serde_json::{Value, json};
 use shell_contract::ViewId;
 
-use super::{Log, push};
+use super::{CaseView, Log, push};
 use crate::knowledge_base::{KbScopeIds, KbServices, KbServicesHost, Placement, VisibleTest};
 
 /// Inserts this port's factory and the fakes of its hosts, answering from
@@ -60,14 +60,7 @@ struct FakeKb {
 }
 
 fn strings(value: &Value) -> Vec<String> {
-    value
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
+    CaseView(value).strings()
 }
 
 /// A JavaScript number as the log writes it: whole numbers without a fraction

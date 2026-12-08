@@ -545,7 +545,7 @@ impl RendererGeneration {
     /// Hold the same canonical gates as an ordinary commit, with a restricted
     /// retirement capability. Callers must notify only after ALL outer gates drop.
     pub fn with_active_all_retiring<T, const N: usize>(
-        mut generations: [Option<&Self>; N],
+        generations: [Option<&Self>; N],
         documents: [Option<&Self>; 2],
         notifications: &mut [Option<CancelToken>; 2],
         commit: impl FnOnce(&mut AdmittedDocumentRetirement<'_>) -> T,
@@ -558,38 +558,14 @@ impl RendererGeneration {
         }) {
             return None;
         }
-        generations.sort_unstable_by_key(|generation| {
-            generation.map(|generation| Arc::as_ptr(&generation.0))
-        });
-        let _guards: [Option<_>; N] = std::array::from_fn(|index| {
-            let generation = generations[index]?;
-            if index > 0
-                && generations[index - 1]
-                    .is_some_and(|previous| previous.same_generation(generation))
-            {
-                return None;
-            }
-            Some(
-                generation
-                    .0
-                    .gate
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()),
-            )
-        });
-        if !generations
-            .iter()
-            .flatten()
-            .all(|generation| generation.is_active())
-        {
-            return None;
-        }
-        let mut renewed = [false, false];
-        Some(commit(&mut AdmittedDocumentRetirement {
-            documents: &documents,
-            notifications,
-            renewed: &mut renewed,
-        }))
+        Self::with_active_all(generations, || {
+            let mut renewed = [false, false];
+            commit(&mut AdmittedDocumentRetirement {
+                documents: &documents,
+                notifications,
+                renewed: &mut renewed,
+            })
+        })
     }
 }
 

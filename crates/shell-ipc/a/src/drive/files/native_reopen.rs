@@ -396,29 +396,24 @@ impl Transaction {
     pub(in crate::drive) fn rollback(&mut self) -> Result<(), String> {
         while let Some(step) = self.inverse.last_mut() {
             if step.from_private {
-                rename_no_replace(path_text(&step.from)?, path_text(&step.to)?)
-                    .map_err(|error| error.message)?;
+                rename_checked(&step.from, &step.to)?;
                 self.inverse.pop();
                 continue;
             }
             if let Some(held) = step.held.as_ref() {
-                rename_no_replace(path_text(held)?, path_text(&step.from)?)
-                    .map_err(|error| error.message)?;
+                rename_checked(held, &step.from)?;
                 step.held = None;
                 return Err("A Drive rollback source was replaced".into());
             }
             let held = reserve_name(&self.quarantine.join("rollback"))?;
-            rename_no_replace(path_text(&step.from)?, path_text(&held)?)
-                .map_err(|error| error.message)?;
+            rename_checked(&step.from, &held)?;
             step.held = Some(held.clone());
             if digest(&held)?.as_ref() != Some(&step.expected) {
-                rename_no_replace(path_text(&held)?, path_text(&step.from)?)
-                    .map_err(|error| error.message)?;
+                rename_checked(&held, &step.from)?;
                 step.held = None;
                 return Err("A Drive rollback source was replaced".into());
             }
-            rename_no_replace(path_text(&held)?, path_text(&step.to)?)
-                .map_err(|error| error.message)?;
+            rename_checked(&held, &step.to)?;
             self.inverse.pop();
         }
         self.cleanup()
@@ -432,18 +427,22 @@ impl Transaction {
             .map(|(path, _)| path)
             .chain([&self.staged_content, &self.staged_index])
         {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.to_string()),
-            }
+            ignore_not_found(fs::remove_file(path))?;
         }
-        match fs::remove_dir(&self.quarantine) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
+        ignore_not_found(fs::remove_dir(&self.quarantine))?;
         self.backups.clear();
         Ok(())
+    }
+}
+
+fn rename_checked(from: &Path, to: &Path) -> Result<(), String> {
+    rename_no_replace(path_text(from)?, path_text(to)?).map_err(|error| error.message)
+}
+
+fn ignore_not_found(result: std::io::Result<()>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
     }
 }

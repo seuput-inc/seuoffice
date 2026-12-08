@@ -17,12 +17,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use jscompat::{JsonValue, json_value_from_serde};
+use jscompat::JsonValue;
 use main_core::packages::ai_provider::task::JsError;
 use serde_json::{Value, json};
 use shell_contract::runtime::CancelToken;
 
-use super::{Log, push};
+use super::{CaseView, Log, push};
 use crate::app_ai_image::{
     AppAiImageHost, AppAiImageHostHandle, CodexImage, CodexImageRequest, CodexImageRoute,
 };
@@ -35,17 +35,14 @@ struct FakeHost {
 
 impl AppAiImageHost for FakeHost {
     fn shared_subscription_statuses(&self) -> JsonValue {
-        match &self.case["statuses"] {
-            Value::Null => JsonValue::Object(Default::default()),
-            statuses => json_value_from_serde(statuses),
-        }
+        CaseView(&self.case).get("statuses").json_or_empty_obj()
     }
 
     fn codex_image_route(&self) -> CodexImageRoute {
-        let codex = &self.case["codex"];
+        let codex = CaseView(&self.case["codex"]);
         CodexImageRoute {
-            available: codex["available"].as_bool().unwrap_or(false),
-            registered: codex["registered"].as_bool().unwrap_or(false),
+            available: codex.get("available").bool_or(false),
+            registered: codex.get("registered").bool_or(false),
         }
     }
 

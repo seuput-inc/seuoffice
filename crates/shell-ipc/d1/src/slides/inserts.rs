@@ -16,9 +16,12 @@ use shell_contract::ipc::{CallContext, Responder};
 use shell_contract::{IpcError, IpcValue, ViewId};
 
 use super::dialog::{filter_of, jstr, jstrs, options};
-use super::engine::TxnRequest;
+use super::edits::scale_of;
+use super::engine::{RenderOwner, TxnRequest, TxnResult};
 use super::lifecycle::read_file;
-use super::session::{EMU_PER_PX_96, Obj, js_round, null, number, op, prop, slide_index, target};
+use super::session::{
+    EMU_PER_PX_96, Obj, js_round, null, number, op, prop, render_owner, slide_index, target,
+};
 use super::state::{App, SlideSession};
 use super::{Route, later, now_render as now};
 use crate::value::{
@@ -28,9 +31,7 @@ use crate::value::{
 
 type Reply = Result<IpcValue, IpcError>;
 
-/// The largest model, recording or media read whole (`ATTACHABLE_MAX_BYTES`)
 const MAX_BYTES: usize = 50 * 1024 * 1024;
-/// The largest picture (`ATTACHABLE_IMAGE_MAX_BYTES`)
 const IMAGE_MAX_BYTES: usize = 5 * 1024 * 1024;
 
 const IMAGE_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff"];
@@ -60,24 +61,20 @@ pub fn routes(app: &App) -> Vec<Route> {
 
 // ---- helpers ----
 
-/// `path.split('.').pop()!.toLowerCase()`
 fn file_ext(path: &str) -> String {
     path.rsplit('.').next().unwrap_or("").to_lowercase()
 }
 
-/// `baseName(filePath)`
 fn base_name(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or("").to_owned()
 }
 
-/// `boundedBase64Size(value, limit)`: the decoded size, `None` past the
-/// limit (checked on the encoded text first)
+/// `boundedBase64Size(value, limit)`: decoded size, or `None` past the limit.
 fn bounded_base64_size(value: &str, limit: usize) -> Option<usize> {
     let length = value.encode_utf16().count();
     if length > 4 * limit.div_ceil(3) {
         return None;
     }
-    // Buffer.byteLength(value, 'base64')
     let padding = if value.ends_with("==") {
         2
     } else {
@@ -114,14 +111,25 @@ fn frame_value(frame: Frame) -> IpcValue {
     ])
 }
 
-/// `{ slide, sourceId: txn.records[0].created[0] }` of an insert
+fn slide_count(app: &App, s: &SlideSession) -> Result<usize, IpcError> {
+    Ok(app
+        .engine
+        .slide_paths(s.deck())
+        .map_err(|e| thrown(e.0))?
+        .len())
+}
+
+fn has_slide(app: &App, s: &SlideSession, slide: &IpcValue) -> Result<bool, IpcError> {
+    Ok(slide_index(slide, slide_count(app, s)?).is_some())
+}
+
 fn inserted(
     app: &App,
     s: &SlideSession,
-    owner: &super::engine::RenderOwner,
+    owner: &RenderOwner,
     slide: &IpcValue,
-    r: &super::engine::TxnResult,
-) -> Result<IpcValue, IpcError> {
+    r: &TxnResult,
+) -> Reply {
     let created = r
         .records
         .as_ref()
@@ -141,14 +149,12 @@ fn unsupported(ext: &IpcValue) -> IpcValue {
     obj([("error", string("unsupported")), ("ext", ext.clone())])
 }
 
-fn scale_of(app: &App, s: &SlideSession, fit: &IpcValue) -> Result<f64, IpcError> {
-    Ok(number(fit)
-        / (app
-            .engine
-            .size(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .cx
-            / EMU_PER_PX_96))
+fn landed_media_path(r: &TxnResult) -> Option<IpcValue> {
+    r.records
+        .as_ref()
+        .and_then(|r| r.first())
+        .map(|rec| field(&rec.after, "mediaPath").clone())
+        .filter(truthy)
 }
 
 // ---- backgrounds and fills ----
@@ -156,10 +162,7 @@ fn scale_of(app: &App, s: &SlideSession, fit: &IpcValue) -> Result<f64, IpcError
 pub fn edit_background(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
     app.with_session(cx.sender.view, |app, s| {
-        let before = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?;
+        let before = app.engine.slide_paths(s.deck()).map_err(|e| thrown(e.0))?;
         let slide = prop(op_value, "slideIndex")?;
         let targets: Vec<usize> = if as_num(slide) == Some(-1.0) {
             (0..before.len()).collect()
@@ -169,14 +172,17 @@ pub fn edit_background(app: &App, cx: &CallContext, args: Args) -> Reply {
         if targets.is_empty() {
             return null();
         }
+        let owner = render_owner(cx)?;
         let tile = as_str(field(op_value, "mode")) == Some("tile");
         if as_str(field(op_value, "kind")) == Some("image") {
             let source = if !matches!(field(op_value, "pick"), IpcValue::Bool(false)) {
                 let Some(path) = app.pick_open_first(&image_options(app, "dlgInsertImage")) else {
                     return null();
                 };
-                let bytes = read_file(&path)?;
-                obj([("bytes", buffer(bytes)), ("ext", string(file_ext(&path)))])
+                obj([
+                    ("bytes", buffer(read_file(&path)?)),
+                    ("ext", string(file_ext(&path))),
+                ])
             } else {
                 // reuse an already-landed background image (mode change / apply-to-all)
                 let source_slide = match field(op_value, "sourceSlideIndex") {
@@ -186,16 +192,15 @@ pub fn edit_background(app: &App, cx: &CallContext, args: Args) -> Reply {
                 let Some(media) = slide_index(source_slide, before.len())
                     .map(|i| app.engine.background_image(s.deck(), i))
                     .transpose()
-                    .map_err(|error| thrown(error.0))?
+                    .map_err(|e| thrown(e.0))?
                     .flatten()
                 else {
                     return null();
                 };
                 obj([("mediaPath", string(media))])
             };
-            s.core.push_history().map_err(|error| thrown(error.0))?;
-            // the picked bytes land as one media part; further slides only add a
-            // rel to it (each op reports the landed media path)
+            s.core.push_history().map_err(|e| thrown(e.0))?;
+            // the picked bytes land as one media part; further slides only add a rel to it
             let mut landed: Option<IpcValue> = None;
             for i in &targets {
                 let o = op("setBackground")
@@ -210,21 +215,12 @@ pub fn edit_background(app: &App, cx: &CallContext, args: Args) -> Reply {
                     )
                     .set("tile", IpcValue::Bool(tile))
                     .build();
-                let r = app.journaled_txn(
-                    s,
-                    &super::session::render_owner(cx)?,
-                    OpSource::Edit,
-                    &TxnRequest::atomic(vec![o]),
-                )?;
-                if r.applied {
-                    let used = r
-                        .records
-                        .as_ref()
-                        .and_then(|r| r.first())
-                        .map(|rec| field(&rec.after, "mediaPath").clone());
-                    if let Some(used) = used.filter(truthy) {
-                        landed = Some(used);
-                    }
+                let r =
+                    app.journaled_txn(s, &owner, OpSource::Edit, &TxnRequest::atomic(vec![o]))?;
+                if r.applied
+                    && let Some(used) = landed_media_path(&r)
+                {
+                    landed = Some(used);
                 }
             }
             if landed.is_none() {
@@ -262,21 +258,18 @@ pub fn edit_background(app: &App, cx: &CallContext, args: Args) -> Reply {
                     common(op("setBackground").set("target", target(&num(*i as f64), None))).build()
                 })
                 .collect();
-            s.core.push_history().map_err(|error| thrown(error.0))?;
-            let r = app.journaled_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                OpSource::Edit,
-                &TxnRequest::atomic(ops),
-            )?;
-            if !r.applied {
+            s.core.push_history().map_err(|e| thrown(e.0))?;
+            if !app
+                .journaled_txn(s, &owner, OpSource::Edit, &TxnRequest::atomic(ops))?
+                .applied
+            {
                 s.core.undo_stack.pop();
                 return null();
             }
         }
         s.fit_width_px = number(field(op_value, "fitWidthPx"));
         let changed: Vec<f64> = targets.iter().map(|i| *i as f64).collect();
-        app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &changed)
+        app.build_slide_update(s, &owner, &before, &changed)
     })
 }
 
@@ -284,11 +277,7 @@ pub fn edit_image_fill(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
     app.with_session(cx.sender.view, |app, s| {
         let slide = prop(op_value, "slideIndex")?;
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
+        let len = slide_count(app, s)?;
         let targets = match prop(op_value, "targets")? {
             IpcValue::Array(items) => items.clone(),
             _ => return Err(prop(&IpcValue::Undefined, "length").unwrap_err()),
@@ -309,7 +298,8 @@ pub fn edit_image_fill(app: &App, cx: &CallContext, args: Args) -> Reply {
             };
             (read_file(&path)?, file_ext(&path))
         };
-        s.core.push_history().map_err(|error| thrown(error.0))?;
+        let owner = render_owner(cx)?;
+        s.core.push_history().map_err(|e| thrown(e.0))?;
         let tile = as_str(field(op_value, "mode")) == Some("tile");
         let mut landed: Option<IpcValue> = None;
         let mut applied = 0;
@@ -329,20 +319,10 @@ pub fn edit_image_fill(app: &App, cx: &CallContext, args: Args) -> Reply {
                     field(t, "groupId").clone()
                 })
                 .build();
-            let r = app.journaled_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                OpSource::Edit,
-                &TxnRequest::atomic(vec![o]),
-            )?;
+            let r = app.journaled_txn(s, &owner, OpSource::Edit, &TxnRequest::atomic(vec![o]))?;
             if r.applied {
                 applied += 1;
-                let used = r
-                    .records
-                    .as_ref()
-                    .and_then(|r| r.first())
-                    .map(|rec| field(&rec.after, "mediaPath").clone());
-                if let Some(used) = used.filter(truthy) {
+                if let Some(used) = landed_media_path(&r) {
                     landed = Some(used);
                 }
             }
@@ -351,11 +331,7 @@ pub fn edit_image_fill(app: &App, cx: &CallContext, args: Args) -> Reply {
             s.core.undo_stack.pop();
             return null();
         }
-        Ok(or_null(app.rebuild_slide(
-            s,
-            &super::session::render_owner(cx)?,
-            slide,
-        )?))
+        Ok(or_null(app.rebuild_slide(s, &owner, slide)?))
     })
 }
 
@@ -373,15 +349,9 @@ pub fn pick_picture_file(app: &App, _cx: &CallContext, _args: Args) -> Reply {
 // ---- pictures ----
 
 pub fn insert_image(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let slide = args.get(0);
-    let fit = args.get(1);
+    let (slide, fit) = (args.get(0), args.get(1));
     app.with_session(cx.sender.view, |app, s| {
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
-        if slide_index(slide, len).is_none() {
+        if !has_slide(app, s, slide)? {
             return null();
         }
         let Some(path) = app.pick_open_first(&image_options(app, "dlgInsertImage")) else {
@@ -389,11 +359,11 @@ pub fn insert_image(app: &App, cx: &CallContext, args: Args) -> Reply {
         };
         let bytes = read_file(&path)?;
         let ext = file_ext(&path);
-        let size = app.engine.size(s.deck()).map_err(|error| thrown(error.0))?;
+        let size = app.engine.size(s.deck()).map_err(|e| thrown(e.0))?;
         let info = app
             .engine
             .image_info(&bytes, &ext, Some(&path))
-            .map_err(|error| thrown(error.0))?;
+            .map_err(|e| thrown(e.0))?;
         let offset = picture_frame(
             Size {
                 width: size.cx,
@@ -410,17 +380,13 @@ pub fn insert_image(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set("ext", string(ext.as_str()))
             .set("offset", frame_value(offset))
             .build();
-        let Some(r) = app.session_txn(
-            s,
-            &super::session::render_owner(cx)?,
-            TxnRequest::atomic(vec![o]),
-            OpSource::Edit,
-        )?
+        let owner = render_owner(cx)?;
+        let Some(r) = app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
         else {
             return Ok(unsupported(&string(ext)));
         };
         s.fit_width_px = number(fit);
-        inserted(app, s, &super::session::render_owner(cx)?, slide, &r)
+        inserted(app, s, &owner, slide, &r)
     })
 }
 
@@ -428,35 +394,24 @@ pub fn add_image_bytes(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
     app.with_session(cx.sender.view, |app, s| {
         let slide = prop(op_value, "slideIndex")?;
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
-        if slide_index(slide, len).is_none() {
+        if !has_slide(app, s, slide)? {
             return null();
         }
-        let size = app.engine.size(s.deck()).map_err(|error| thrown(error.0))?;
+        let size = app.engine.size(s.deck()).map_err(|e| thrown(e.0))?;
         let scale = scale_of(app, s, field(op_value, "fitWidthPx"))?;
         let to_emu = |v: &IpcValue| js_round((number(v) / scale) * EMU_PER_PX_96);
         let bytes = decode(field(op_value, "base64"));
-        let has = |key: &str| match op_value {
-            IpcValue::Object(entries) => entries.iter().any(|(k, _)| k == key),
-            _ => false,
-        };
-        let offset = if has("naturalPx") {
+        let has_natural = matches!(op_value, IpcValue::Object(entries) if entries.iter().any(|(k, _)| k == "naturalPx"));
+        let offset = if has_natural {
             let natural = field(op_value, "naturalPx");
             let center = field(op_value, "centerPx");
             let ext = as_str(field(op_value, "ext")).unwrap_or("");
             let info = app
                 .engine
                 .image_info(&bytes, ext, None)
-                .map_err(|error| thrown(error.0))?;
+                .map_err(|e| thrown(e.0))?;
             picture_frame(
-                Size {
-                    width: size.cx,
-                    height: size.cy,
-                },
+                Size { width: size.cx, height: size.cy },
                 Some(Size {
                     width: number(field(natural, "width")),
                     height: number(field(natural, "height")),
@@ -488,17 +443,13 @@ pub fn add_image_bytes(app: &App, cx: &CallContext, args: Args) -> Reply {
                 field(op_value, "name").clone()
             })
             .build();
-        let Some(r) = app.session_txn(
-            s,
-            &super::session::render_owner(cx)?,
-            TxnRequest::atomic(vec![o]),
-            OpSource::Edit,
-        )?
+        let owner = render_owner(cx)?;
+        let Some(r) = app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
         else {
             return Ok(unsupported(field(op_value, "ext")));
         };
         s.fit_width_px = number(field(op_value, "fitWidthPx"));
-        inserted(app, s, &super::session::render_owner(cx)?, slide, &r)
+        inserted(app, s, &owner, slide, &r)
     })
 }
 
@@ -506,12 +457,7 @@ pub fn replace_picture_bytes(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
     app.with_session(cx.sender.view, |app, s| {
         let slide = prop(op_value, "slideIndex")?;
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
-        if slide_index(slide, len).is_none() {
+        if !has_slide(app, s, slide)? {
             return null();
         }
         let o = op("replacePicture")
@@ -524,22 +470,14 @@ pub fn replace_picture_bytes(app: &App, cx: &CallContext, args: Args) -> Reply {
                 || IpcValue::Bool(true),
             )
             .build();
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
             .is_none()
         {
             return Ok(unsupported(field(op_value, "ext")));
         }
-        Ok(or_null(app.rebuild_slide(
-            s,
-            &super::session::render_owner(cx)?,
-            slide,
-        )?))
+        Ok(or_null(app.rebuild_slide(s, &owner, slide)?))
     })
 }
 
@@ -547,12 +485,7 @@ pub fn add_ink(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
     app.with_session(cx.sender.view, |app, s| {
         let slide = prop(op_value, "slideIndex")?;
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
-        if slide_index(slide, len).is_none() {
+        if !has_slide(app, s, slide)? {
             return null();
         }
         let scale = scale_of(app, s, field(op_value, "fitWidthPx"))?;
@@ -576,17 +509,13 @@ pub fn add_ink(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set("name", string(format!("aislides-ink {}", base36(stamp))))
             .set("descr", field(op_value, "payload").clone())
             .build();
-        let Some(r) = app.session_txn(
-            s,
-            &super::session::render_owner(cx)?,
-            TxnRequest::atomic(vec![o]),
-            OpSource::Edit,
-        )?
+        let owner = render_owner(cx)?;
+        let Some(r) = app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
         else {
             return null();
         };
         s.fit_width_px = number(field(op_value, "fitWidthPx"));
-        inserted(app, s, &super::session::render_owner(cx)?, slide, &r)
+        inserted(app, s, &owner, slide, &r)
     })
 }
 
@@ -607,7 +536,6 @@ fn base36(mut n: u64) -> String {
 
 // ---- audio and video ----
 
-/// `mediaPlaybackWarning(kind, ext, bytes)`: in-app playback caveats
 fn media_playback_warning(app: &App, kind: &str, ext: &str, bytes: &[u8]) -> Option<String> {
     if kind != "video" {
         return None;
@@ -634,16 +562,14 @@ struct Embed<'a> {
     fit: IpcValue,
 }
 
-/// `embedMedia(session, slideIndex, kind, bytes, ext, name, opts)`: the
-/// rebuilt slide, the new element and the playback warning
 fn embed_media(
     app: &App,
     s: &mut SlideSession,
-    owner: &super::engine::RenderOwner,
+    owner: &RenderOwner,
     slide: &IpcValue,
     e: Embed<'_>,
 ) -> Result<Option<(IpcValue, IpcValue, Option<String>)>, IpcError> {
-    let size = app.engine.size(s.deck()).map_err(|error| thrown(error.0))?;
+    let size = app.engine.size(s.deck()).map_err(|e| thrown(e.0))?;
     let slide_size = Size {
         width: size.cx,
         height: size.cy,
@@ -695,7 +621,7 @@ fn embed_media(
 }
 
 pub fn insert_media(app: &App, cx: &CallContext, args: Args, responder: Responder) {
-    let owner = match super::session::render_owner(cx) {
+    let owner = match render_owner(cx) {
         Ok(owner) => owner,
         Err(error) => return responder.reply(Err(error)),
     };
@@ -708,38 +634,32 @@ pub fn insert_media(app: &App, cx: &CallContext, args: Args, responder: Responde
         let Some(s) = state.session(view) else {
             return responder.reply(null());
         };
-        let paths = match app.engine.slide_paths(s.deck()) {
-            Ok(paths) => paths,
-            Err(error) => return responder.reply(Err(thrown(error.0))),
-        };
-        if slide_index(&slide, paths.len()).is_none() {
-            return responder.reply(null());
+        match has_slide(app, s, &slide) {
+            Ok(true) => {}
+            Ok(false) => return responder.reply(null()),
+            Err(error) => return responder.reply(Err(error)),
         }
     }
-    let exts: Vec<String> = if kind == "video" {
-        VIDEO_EXTS.iter().map(|e| (*e).to_owned()).collect()
+    let (exts, filter_key, title_key): (&[&str], _, _) = if kind == "video" {
+        (&VIDEO_EXTS, "filterVideo", "dlgInsertVideo")
     } else {
-        AUDIO_EXTS.iter().map(|e| (*e).to_owned()).collect()
-    };
-    let (filter_name, title) = if kind == "video" {
-        (app.tm("filterVideo", &[]), app.tm("dlgInsertVideo", &[]))
-    } else {
-        (app.tm("filterAudio", &[]), app.tm("dlgInsertAudio", &[]))
+        (&AUDIO_EXTS, "filterAudio", "dlgInsertAudio")
     };
     let picked = app.pick_open_first(&options([
-        ("title", jstr(title)),
+        ("title", jstr(app.tm(title_key, &[]))),
         ("properties", jstrs(&["openFile"])),
         (
             "filters",
-            JsonValue::Array(vec![filter_of(filter_name, exts)]),
+            JsonValue::Array(vec![filter_of(
+                app.tm(filter_key, &[]),
+                exts.iter().map(|e| (*e).to_owned()).collect(),
+            )]),
         ),
     ]));
     let Some(path) = picked else {
         return responder.reply(null());
     };
-    let engine = app.engine.clone();
-    let index = app.registry_index;
-    let services = app.services.clone();
+    let (engine, index, services) = (app.engine.clone(), app.registry_index, app.services.clone());
     app.services.workers.spawn(Box::new(move || {
         let bytes = match read_file(&path) {
             Ok(bytes) => bytes,
@@ -797,7 +717,7 @@ pub fn insert_media(app: &App, cx: &CallContext, args: Args, responder: Responde
 }
 
 pub fn add_media_bytes(app: &App, cx: &CallContext, args: Args, responder: Responder) {
-    let owner = match super::session::render_owner(cx) {
+    let owner = match render_owner(cx) {
         Ok(owner) => owner,
         Err(error) => return responder.reply(Err(error)),
     };
@@ -808,13 +728,10 @@ pub fn add_media_bytes(app: &App, cx: &CallContext, args: Args, responder: Respo
         let Some(s) = state.session(view) else {
             return responder.reply(null());
         };
-        let slide = field(&op_value, "slideIndex");
-        let paths = match app.engine.slide_paths(s.deck()) {
-            Ok(paths) => paths,
-            Err(error) => return responder.reply(Err(thrown(error.0))),
-        };
-        if slide_index(slide, paths.len()).is_none() {
-            return responder.reply(null());
+        match has_slide(app, s, field(&op_value, "slideIndex")) {
+            Ok(true) => {}
+            Ok(false) => return responder.reply(null()),
+            Err(error) => return responder.reply(Err(error)),
         }
         (state.slot_of(view), s.core.ai_run)
     };
@@ -824,15 +741,12 @@ pub fn add_media_bytes(app: &App, cx: &CallContext, args: Args, responder: Respo
         }
         _ => None,
     };
-    let engine = app.engine.clone();
-    let index = app.registry_index;
-    let services = app.services.clone();
+    let (engine, index, services) = (app.engine.clone(), app.registry_index, app.services.clone());
     app.services.workers.spawn(Box::new(move || {
         let (bytes, poster) = match &path {
             Some(path) => match read_file(path) {
                 Ok(bytes) => {
-                    let video = as_str(field(&op_value, "kind")) == Some("video");
-                    let poster = if video {
+                    let poster = if as_str(field(&op_value, "kind")) == Some("video") {
                         match engine.video_poster(path) {
                             Ok(poster) => poster,
                             Err(error) => return responder.reply(Err(thrown(error.0))),
@@ -861,14 +775,13 @@ pub fn add_media_bytes(app: &App, cx: &CallContext, args: Args, responder: Respo
                 let to_emu = |v: &IpcValue| js_round((number(v) / scale) * EMU_PER_PX_96);
                 let center = field(&op_value, "centerPx");
                 let natural = field(&op_value, "natural");
-                let kind = as_str(field(&op_value, "kind")).unwrap_or("");
                 let embedded = embed_media(
                     app,
                     s,
                     &owner,
                     slide,
                     Embed {
-                        kind,
+                        kind: as_str(field(&op_value, "kind")).unwrap_or(""),
                         bytes,
                         ext: as_str(field(&op_value, "ext")).unwrap_or(""),
                         name: as_str(field(&op_value, "name")).map(str::to_owned),
@@ -885,13 +798,13 @@ pub fn add_media_bytes(app: &App, cx: &CallContext, args: Args, responder: Respo
                     },
                 )?;
                 Ok(match embedded {
-                    Some((slide, id, warning)) => {
-                        let mut o = Obj::new().set("slide", slide).set("sourceId", id);
-                        if let Some(warning) = warning {
-                            o = o.set("warning", string(warning));
-                        }
-                        o.build()
-                    }
+                    Some((slide, id, warning)) => Obj::new()
+                        .set("slide", slide)
+                        .set("sourceId", id)
+                        .set_if(warning.is_some(), "warning", || {
+                            string(warning.clone().unwrap_or_default())
+                        })
+                        .build(),
                     None => IpcValue::Null,
                 })
             });
@@ -925,7 +838,7 @@ pub fn pick_model3d(app: &App, _cx: &CallContext, _args: Args, responder: Respon
     let size = match std::fs::metadata(&path) {
         Ok(meta) => meta.len() as usize,
         Err(e) => {
-            return responder.reply(Err(crate::value::thrown(
+            return responder.reply(Err(thrown(
                 main_core::node_fs::node_error(&e, "stat", &path).message,
             )));
         }
@@ -934,8 +847,7 @@ pub fn pick_model3d(app: &App, _cx: &CallContext, _args: Args, responder: Respon
         app.refuse_oversized_media(MAX_BYTES);
         return responder.reply(null());
     }
-    let index = app.registry_index;
-    let services = app.services.clone();
+    let (index, services) = (app.registry_index, app.services.clone());
     app.services.workers.spawn(Box::new(move || {
         let bytes = match read_file(&path) {
             Ok(bytes) => bytes,
@@ -954,20 +866,24 @@ pub fn pick_model3d(app: &App, _cx: &CallContext, _args: Args, responder: Respon
     }));
 }
 
+fn with_oversize_check(
+    app: &App,
+    view: ViewId,
+    f: impl FnOnce(&App, &mut SlideSession, &mut Option<usize>) -> Reply,
+) -> Reply {
+    let mut refused = None;
+    let reply = app.with_session(view, |app, s| f(app, s, &mut refused));
+    if let Some(limit) = refused {
+        app.refuse_oversized_media(limit);
+    }
+    reply
+}
+
 pub fn add_model3d(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
-    let mut refused: Option<usize> = None;
-    let reply = app.with_session(cx.sender.view, |app, s| {
+    with_oversize_check(app, cx.sender.view, |app, s, refused| {
         let slide = prop(op_value, "slideIndex")?;
-        if slide_index(
-            slide,
-            app.engine
-                .slide_paths(s.deck())
-                .map_err(|error| thrown(error.0))?
-                .len(),
-        )
-        .is_none()
-        {
+        if !has_slide(app, s, slide)? {
             return null();
         }
         let bytes = prop(op_value, "bytes")?;
@@ -975,17 +891,17 @@ pub fn add_model3d(app: &App, cx: &CallContext, args: Args) -> Reply {
             return Err(prop(&IpcValue::Undefined, "byteLength").unwrap_err());
         };
         if model.len() > MAX_BYTES {
-            refused = Some(MAX_BYTES);
+            *refused = Some(MAX_BYTES);
             return null();
         }
         let poster = field(op_value, "posterBase64");
         if truthy(poster)
             && bounded_base64_size(as_str(poster).unwrap_or(""), IMAGE_MAX_BYTES).is_none()
         {
-            refused = Some(IMAGE_MAX_BYTES);
+            *refused = Some(IMAGE_MAX_BYTES);
             return null();
         }
-        let size = app.engine.size(s.deck()).map_err(|error| thrown(error.0))?;
+        let size = app.engine.size(s.deck()).map_err(|e| thrown(e.0))?;
         let cy = js_round(size.cy * 0.5);
         let width = js_round(cy * number(field(op_value, "aspect")));
         let o = op("addModel3d")
@@ -1006,50 +922,32 @@ pub fn add_model3d(app: &App, cx: &CallContext, args: Args) -> Reply {
             )
             .set("name", field(op_value, "name").clone())
             .build();
-        let Some(r) = app.session_txn(
-            s,
-            &super::session::render_owner(cx)?,
-            TxnRequest::atomic(vec![o]),
-            OpSource::Edit,
-        )?
+        let owner = render_owner(cx)?;
+        let Some(r) = app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)?
         else {
             return null();
         };
         s.fit_width_px = number(field(op_value, "fitWidthPx"));
-        inserted(app, s, &super::session::render_owner(cx)?, slide, &r)
-    });
-    if let Some(limit) = refused {
-        app.refuse_oversized_media(limit);
-    }
-    reply
+        inserted(app, s, &owner, slide, &r)
+    })
 }
 
 pub fn set_model3d_view(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
-    let mut refused = false;
-    let reply = app.with_session(cx.sender.view, |app, s| {
+    with_oversize_check(app, cx.sender.view, |app, s, refused| {
         let slide = prop(op_value, "slideIndex")?;
-        if slide_index(
-            slide,
-            app.engine
-                .slide_paths(s.deck())
-                .map_err(|error| thrown(error.0))?
-                .len(),
-        )
-        .is_none()
-        {
+        if !has_slide(app, s, slide)? {
             return null();
         }
         let poster = field(op_value, "posterBase64");
         if truthy(poster)
             && bounded_base64_size(as_str(poster).unwrap_or(""), IMAGE_MAX_BYTES).is_none()
         {
-            refused = true;
+            *refused = Some(IMAGE_MAX_BYTES);
             return null();
         }
         let mut o =
             op("setModel3dView").set("target", target(slide, Some(field(op_value, "sourceId"))));
-        // ...op.rot
         if let IpcValue::Object(entries) = field(op_value, "rot") {
             for (key, value) in entries {
                 o = o.set(key, value.clone());
@@ -1059,33 +957,32 @@ pub fn set_model3d_view(app: &App, cx: &CallContext, args: Args) -> Reply {
             .set_if(truthy(poster), "poster", || poster.clone())
             .set_if(truthy(poster), "posterExt", || string("png"))
             .build();
+        let owner = render_owner(cx)?;
         Ok(
-            match app.session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(vec![o]),
-                OpSource::Edit,
-            )? {
-                Some(_) => {
-                    or_null(app.rebuild_slide(s, &super::session::render_owner(cx)?, slide)?)
-                }
+            match app.session_txn(s, &owner, TxnRequest::atomic(vec![o]), OpSource::Edit)? {
+                Some(_) => or_null(app.rebuild_slide(s, &owner, slide)?),
                 None => IpcValue::Null,
             },
         )
-    });
-    if refused {
-        app.refuse_oversized_media(IMAGE_MAX_BYTES);
-    }
-    reply
+    })
 }
 
 // ---- narration ----
 
+fn rebuild_all_txn(app: &App, s: &mut SlideSession, cx: &CallContext, ops: Vec<IpcValue>) -> Reply {
+    let owner = render_owner(cx)?;
+    Ok(
+        match app.session_txn(s, &owner, TxnRequest::atomic(ops), OpSource::Edit)? {
+            Some(_) => app.rebuild_every_slide(s, &owner)?,
+            None => IpcValue::Null,
+        },
+    )
+}
+
 pub fn save_recording(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
     app.close_narration_microphone(cx.sender.view);
-    let mut refused = false;
-    let reply = app.with_session(cx.sender.view, |app, s| {
+    with_oversize_check(app, cx.sender.view, |app, s, refused| {
         let recorded_slides = match prop(op_value, "slides")? {
             IpcValue::Array(items) => items.clone(),
             _ => Vec::new(),
@@ -1096,16 +993,12 @@ pub fn save_recording(app: &App, cx: &CallContext, args: Args) -> Reply {
             match bounded_base64_size(wav, MAX_BYTES.saturating_sub(total)) {
                 Some(size) => total += size,
                 None => {
-                    refused = true;
+                    *refused = Some(MAX_BYTES);
                     return null();
                 }
             }
         }
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
+        let len = slide_count(app, s)?;
         let recorded: Vec<&IpcValue> = recorded_slides
             .iter()
             .filter(|r| slide_index(field(r, "slideIndex"), len).is_some())
@@ -1131,31 +1024,13 @@ pub fn save_recording(app: &App, cx: &CallContext, args: Args) -> Reply {
                     .build(),
             );
         }
-        Ok(
-            match app.session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )? {
-                Some(_) => app.rebuild_every_slide(s, &super::session::render_owner(cx)?)?,
-                None => IpcValue::Null,
-            },
-        )
-    });
-    if refused {
-        app.refuse_oversized_media(MAX_BYTES);
-    }
-    reply
+        rebuild_all_txn(app, s, cx, ops)
+    })
 }
 
 pub fn clear_narration(app: &App, cx: &CallContext, args: Args) -> Reply {
     app.with_session(cx.sender.view, |app, s| {
-        let len = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?
-            .len();
+        let len = slide_count(app, s)?;
         let indexes = match args.get(0) {
             IpcValue::Array(items) => items.clone(),
             _ => Vec::new(),
@@ -1166,7 +1041,7 @@ pub fn clear_narration(app: &App, cx: &CallContext, args: Args) -> Reply {
                 && app
                     .engine
                     .has_narration(s.deck(), idx)
-                    .map_err(|error| thrown(error.0))?
+                    .map_err(|e| thrown(e.0))?
             {
                 targets.push(i);
             }
@@ -1178,17 +1053,7 @@ pub fn clear_narration(app: &App, cx: &CallContext, args: Args) -> Reply {
             .iter()
             .map(|i| op("clearNarration").set("target", target(i, None)).build())
             .collect();
-        Ok(
-            match app.session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )? {
-                Some(_) => app.rebuild_every_slide(s, &super::session::render_owner(cx)?)?,
-                None => IpcValue::Null,
-            },
-        )
+        rebuild_all_txn(app, s, cx, ops)
     })
 }
 
@@ -1222,13 +1087,11 @@ fn plan_slide_moves(count: usize, selected: &[f64], insert_at: f64) -> Vec<(i64,
     let mut cur: Vec<f64> = (0..count).map(|i| i as f64).collect();
     let mut steps = Vec::new();
     for (t, id) in fin.iter().enumerate() {
-        // `cur.indexOf(id)` is -1 for a slide that is not there
         let from: i64 = cur.iter().position(|c| c == id).map_or(-1, |p| p as i64);
         if from == t as i64 {
             continue;
         }
         steps.push((from, t));
-        // `splice(-1, 1)` drops the last item, `splice(t, 0, id)` appends past the end
         if from >= 0 {
             cur.remove(from as usize);
         } else {
@@ -1239,72 +1102,65 @@ fn plan_slide_moves(count: usize, selected: &[f64], insert_at: f64) -> Vec<(i64,
     steps
 }
 
-pub fn move_slides(app: &App, cx: &CallContext, args: Args) -> Reply {
-    let op_value = args.get(0);
+fn slide_update_with_sections(
+    app: &App,
+    cx: &CallContext,
+    build: impl FnOnce(&App, &SlideSession, &[String]) -> Result<Vec<IpcValue>, IpcError>,
+) -> Reply {
     app.with_session(cx.sender.view, |app, s| {
-        let before = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?;
-        let indexes: Vec<f64> = match prop(op_value, "slideIndexes")? {
-            IpcValue::Array(items) => items.iter().map(number).collect(),
-            _ => Vec::new(),
-        };
-        let steps = plan_slide_moves(before.len(), &indexes, number(field(op_value, "insertAt")));
-        if steps.is_empty() {
+        let before = app.engine.slide_paths(s.deck()).map_err(|e| thrown(e.0))?;
+        let ops = build(app, s, &before)?;
+        if ops.is_empty() {
             return null();
         }
-        let ops = steps
-            .iter()
-            .map(|(from, to)| {
-                op("moveSlide")
-                    .set("target", target(&num(*from as f64), None))
-                    .set("to", num(*to as f64))
-                    .build()
-            })
-            .collect();
+        let owner = render_owner(cx)?;
         if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )?
+            .session_txn(s, &owner, TxnRequest::atomic(ops), OpSource::Edit)?
             .is_none()
         {
             return null();
         }
         s.core.mark_meta_dirty();
-        let update = app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &[])?;
-        Ok(Obj::from_value(update)
-            .set(
-                "sections",
-                app.engine
-                    .sections(s.deck())
-                    .map_err(|error| thrown(error.0))?,
-            )
-            .build())
+        let update = app.build_slide_update(s, &owner, &before, &[])?;
+        let sections = app.engine.sections(s.deck()).map_err(|e| thrown(e.0))?;
+        Ok(Obj::from_value(update).set("sections", sections).build())
+    })
+}
+
+pub fn move_slides(app: &App, cx: &CallContext, args: Args) -> Reply {
+    let op_value = args.get(0);
+    slide_update_with_sections(app, cx, |_, _, before| {
+        let indexes: Vec<f64> = match prop(op_value, "slideIndexes")? {
+            IpcValue::Array(items) => items.iter().map(number).collect(),
+            _ => Vec::new(),
+        };
+        Ok(
+            plan_slide_moves(before.len(), &indexes, number(field(op_value, "insertAt")))
+                .into_iter()
+                .map(|(from, to)| {
+                    op("moveSlide")
+                        .set("target", target(&num(from as f64), None))
+                        .set("to", num(to as f64))
+                        .build()
+                })
+                .collect(),
+        )
     })
 }
 
 pub fn remove_section_slides(app: &App, cx: &CallContext, args: Args) -> Reply {
     let op_value = args.get(0);
-    app.with_session(cx.sender.view, |app, s| {
-        let before = app
-            .engine
-            .slide_paths(s.deck())
-            .map_err(|error| thrown(error.0))?;
-        let total = before.len();
+    slide_update_with_sections(app, cx, |app, s, before| {
         let id = prop(op_value, "id")?;
         let Some(indices) = app
             .engine
             .section_slide_indices(s.deck(), id)
-            .map_err(|error| thrown(error.0))?
+            .map_err(|e| thrown(e.0))?
         else {
-            return null();
+            return Ok(Vec::new());
         };
-        if indices.len() >= total {
-            return null();
+        if indices.len() >= before.len() {
+            return Ok(Vec::new());
         }
         // highest index first so the numeric targets stay valid as the deck shrinks
         let mut ops: Vec<IpcValue> = indices
@@ -1319,29 +1175,6 @@ pub fn remove_section_slides(app: &App, cx: &CallContext, args: Args) -> Reply {
         if !is_nullish(id) {
             ops.push(op("removeSection").set("id", id.clone()).build());
         }
-        if ops.is_empty() {
-            return null();
-        }
-        if app
-            .session_txn(
-                s,
-                &super::session::render_owner(cx)?,
-                TxnRequest::atomic(ops),
-                OpSource::Edit,
-            )?
-            .is_none()
-        {
-            return null();
-        }
-        s.core.mark_meta_dirty();
-        let update = app.build_slide_update(s, &super::session::render_owner(cx)?, &before, &[])?;
-        Ok(Obj::from_value(update)
-            .set(
-                "sections",
-                app.engine
-                    .sections(s.deck())
-                    .map_err(|error| thrown(error.0))?,
-            )
-            .build())
+        Ok(ops)
     })
 }

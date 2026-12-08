@@ -23,11 +23,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use jscompat::{JsonValue, json_value_from_serde};
-use main_core::packages::ai_provider::settings_secrets::CodecThrow;
 use main_core::packages::i18n::Lang;
 use main_core::packages::mcp_sdk::client::OutputCheck;
 use main_core::packages::mcp_sdk::client::net::{FetchError, FetchInit, Headers};
-use main_core::shell::ai_secrets::SafeStorageLike;
 use main_core::shell::mcp::tools::document_tools::McpEditorCommandName;
 use main_core::shell::mcp::tools::sheets_tools::SheetsCommandName;
 use serde_json::{Value, json};
@@ -36,7 +34,7 @@ use shell_contract::provided::Provided;
 use shell_contract::runtime::Services;
 use shell_contract::{IpcValue, ViewId};
 
-use super::{Log, push};
+use super::{Log, fake_safe_storage, push};
 use crate::mcp::{
     McpBridgeControl, McpNet, McpNetHost, McpSafeStorage, McpShell, McpShellHost, McpTabs,
     McpTabsHost, NetBody, NetResponse,
@@ -182,29 +180,6 @@ impl McpShell for ProbeShell {
     }
 }
 
-struct ProbeStorage {
-    available: bool,
-}
-
-impl SafeStorageLike for ProbeStorage {
-    fn is_encryption_available(&self) -> bool {
-        self.available
-    }
-
-    fn encrypt_string(&self, plain: &str) -> Result<Vec<u8>, CodecThrow> {
-        Ok(plain.bytes().map(|b| b ^ 0x5a).collect())
-    }
-
-    fn decrypt_string(&self, sealed: &[u8]) -> Result<String, CodecThrow> {
-        let plain: Vec<u8> = sealed.iter().map(|b| b ^ 0x5a).collect();
-        Ok(String::from_utf8_lossy(&plain).into_owned())
-    }
-
-    fn get_selected_storage_backend(&self) -> Option<String> {
-        Some("gnome_libsecret".to_owned())
-    }
-}
-
 struct ProbeTabs {
     docs: Mutex<VecDeque<u32>>,
     sheets: Mutex<VecDeque<u32>>,
@@ -266,9 +241,7 @@ pub fn insert(hosts: &mut shell_contract::Hosts, case: &serde_json::Value, log: 
         lang: super::case_lang(case),
         version: world["version"].as_str().unwrap_or("9.9.9").to_owned(),
     }));
-    hosts.insert::<McpSafeStorage>(Arc::new(ProbeStorage {
-        available: world["storage"]["available"] != json!(false),
-    }));
+    hosts.insert::<McpSafeStorage>(Arc::new(fake_safe_storage(&world["storage"], true)));
     let views = |key: &str| -> VecDeque<u32> {
         world["tabs"][key]
             .as_array()

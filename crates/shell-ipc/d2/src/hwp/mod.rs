@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use main_core::packages::electron_utils::unsaved_files::{OpenFileState, OpenFilesSourceFailed};
-use shell_contract::hosts::{FileDialog, FileFilter};
+use shell_contract::hosts::FileDialog;
 use shell_contract::ipc::RegisterError;
 use shell_contract::runtime::{CancelToken, Services};
 use shell_contract::{Provided, ViewId, WindowId};
@@ -243,48 +243,14 @@ pub(crate) fn entries(
 /// The open and save dialogs of `main-core`'s `dialog_memory`, over the
 /// shared dialog host: its options are the Electron object, its answer
 /// `{ canceled, filePaths }` or `{ canceled, filePath }`.
+pub(crate) use shell_ipc_common::adapters::Parent;
+
+/// `dialog.showOpenDialog` / `showSaveDialog` over the shared dialogs host.
 pub struct FileDialogs(pub shell_contract::DialogsHost);
 
 impl FileDialogs {
-    fn options(options: &jscompat::JsObject<jscompat::JsonValue>) -> FileDialog {
-        use jscompat::JsonValue;
-        let text = |key: &str| match options.get(key) {
-            Some(JsonValue::String(s)) => Some(s.clone()),
-            _ => None,
-        };
-        let strings = |v: &JsonValue| match v {
-            JsonValue::Array(items) => items
-                .iter()
-                .filter_map(|i| match i {
-                    JsonValue::String(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let filters = match options.get("filters") {
-            Some(JsonValue::Array(items)) => items
-                .iter()
-                .filter_map(|f| match f {
-                    JsonValue::Object(o) => Some(FileFilter {
-                        name: match o.get("name") {
-                            Some(JsonValue::String(s)) => s.clone(),
-                            _ => String::new(),
-                        },
-                        extensions: o.get("extensions").map(strings).unwrap_or_default(),
-                    }),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        FileDialog {
-            title: text("title"),
-            default_path: text("defaultPath").map(PathBuf::from),
-            button_label: text("buttonLabel"),
-            filters,
-            properties: options.get("properties").map(strings).unwrap_or_default(),
-        }
+    pub(crate) fn options(options: &jscompat::JsObject<jscompat::JsonValue>) -> FileDialog {
+        shell_ipc_common::adapters::file_dialog(options)
     }
 }
 
@@ -296,21 +262,8 @@ impl main_core::packages::electron_utils::dialog_memory::Dialog for FileDialogs 
         parent: Option<&WindowId>,
         options: &jscompat::JsObject<jscompat::JsonValue>,
     ) -> jscompat::JsonValue {
-        use jscompat::JsonValue;
-        let picked = self.0.open(parent.copied(), &Self::options(options));
-        let mut answer = jscompat::JsObject::new();
-        answer.set("canceled", JsonValue::Bool(picked.is_none()));
-        answer.set(
-            "filePaths",
-            JsonValue::Array(
-                picked
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|p| JsonValue::String(p.to_string_lossy().into_owned()))
-                    .collect(),
-            ),
-        );
-        JsonValue::Object(answer)
+        shell_ipc_common::adapters::HostDialog::none_only_cancel(&*self.0)
+            .show_open_dialog(parent, options)
     }
 
     fn show_save_dialog(
@@ -318,56 +271,13 @@ impl main_core::packages::electron_utils::dialog_memory::Dialog for FileDialogs 
         parent: Option<&WindowId>,
         options: &jscompat::JsObject<jscompat::JsonValue>,
     ) -> jscompat::JsonValue {
-        use jscompat::JsonValue;
-        let picked = self.0.save(parent.copied(), &Self::options(options));
-        let mut answer = jscompat::JsObject::new();
-        answer.set("canceled", JsonValue::Bool(picked.is_none()));
-        if let Some(path) = picked {
-            answer.set(
-                "filePath",
-                JsonValue::String(path.to_string_lossy().into_owned()),
-            );
-        }
-        JsonValue::Object(answer)
+        shell_ipc_common::adapters::HostDialog::none_only_cancel(&*self.0)
+            .show_save_dialog(parent, options)
     }
 }
 
-/// A window a message box sits over. The shell's dialogs show it unparented
-/// when the window is gone, so it never reads as destroyed here.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Parent(pub WindowId);
-
-impl main_core::packages::electron_utils::message_box::ParentWindow for Parent {
-    fn is_destroyed(&self) -> bool {
-        false
-    }
-}
-
-/// `dialog.showMessageBox` as `main-core` calls it, over the shared dialogs
+/// `dialog.showMessageBox` over the shared dialogs host.
 pub(crate) struct Boxes(pub shell_contract::DialogsHost);
-
-impl Boxes {
-    fn shown(
-        &self,
-        parent: Option<WindowId>,
-        options: &main_core::packages::electron_utils::message_box::MessageBoxOptions,
-    ) -> f64 {
-        let answer = self.0.message(
-            parent,
-            &shell_contract::hosts::MessageBox {
-                kind: Some(options.kind.to_owned()),
-                title: options.title.clone(),
-                message: options.message.clone(),
-                detail: options.detail.clone(),
-                buttons: options.buttons.clone(),
-                default_id: Some(options.default_id as usize),
-                cancel_id: options.cancel_id.map(|id| id as usize),
-                checkbox_label: None,
-            },
-        );
-        answer.response as f64
-    }
-}
 
 impl main_core::packages::electron_utils::message_box::MessageBox<Parent> for Boxes {
     fn show_message_box_over(
@@ -375,19 +285,18 @@ impl main_core::packages::electron_utils::message_box::MessageBox<Parent> for Bo
         parent: &Parent,
         options: &main_core::packages::electron_utils::message_box::MessageBoxOptions,
     ) -> f64 {
-        self.shown(Some(parent.0), options)
+        shell_ipc_common::adapters::HostMessageBox(&*self.0).show_message_box_over(parent, options)
     }
 
     fn show_message_box(
         &self,
         options: &main_core::packages::electron_utils::message_box::MessageBoxOptions,
     ) -> f64 {
-        self.shown(None, options)
+        shell_ipc_common::adapters::HostMessageBox(&*self.0).show_message_box(options)
     }
 }
 
-/// `app.getPath(name)` for the `main-core` functions that take Electron's
-/// `app` (`readHwpDefaultFormat`, `configuredDefaultSaveDir`)
+/// `app.getPath(name)` over the shell's paths host.
 pub(crate) struct AppPaths(pub Arc<dyn shell_contract::runtime::AppPaths>);
 
 impl main_core::packages::electron_utils::default_save_dir::PathProvider for AppPaths {
@@ -395,26 +304,7 @@ impl main_core::packages::electron_utils::default_save_dir::PathProvider for App
         &self,
         name: &str,
     ) -> Result<String, main_core::packages::electron_utils::default_save_dir::Thrown> {
-        use shell_contract::runtime::PathName;
-        let name = match name {
-            "home" => PathName::Home,
-            "appData" => PathName::AppData,
-            "userData" => PathName::UserData,
-            "temp" => PathName::Temp,
-            "exe" => PathName::Exe,
-            "desktop" => PathName::Desktop,
-            "documents" => PathName::Documents,
-            "downloads" => PathName::Downloads,
-            "logs" => PathName::Logs,
-            other => {
-                return Err(
-                    main_core::packages::electron_utils::default_save_dir::Thrown(format!(
-                        "Failed to get '{other}' path"
-                    )),
-                );
-            }
-        };
-        Ok(self.0.path(name).to_string_lossy().into_owned())
+        shell_ipc_common::adapters::Paths(&*self.0).get_path(name)
     }
 }
 
@@ -453,7 +343,7 @@ pub(crate) mod fake {
     }
 
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use main_core::packages::electron_utils::unsaved_files::{
         OpenFileState, OpenFilesSourceFailed,
@@ -466,20 +356,15 @@ pub(crate) mod fake {
     use super::{FetchedImage, HwpEngine, HwpMemo, HwpShell, ParsedFile, TrackedChanges};
 
     /// `case[method]`, consumed in order
-    pub(crate) struct Answers(Mutex<serde_json::Map<String, Value>>);
+    pub(crate) struct Answers(crate::fake_support::CaseAnswers);
 
     impl Answers {
         pub fn new(case: &Value) -> Self {
-            Answers(Mutex::new(case.as_object().cloned().unwrap_or_default()))
+            Answers(crate::fake_support::CaseAnswers::new(case, None))
         }
 
         pub fn next(&self, method: &str) -> Option<Value> {
-            let mut map = self.0.lock().unwrap();
-            match map.get_mut(method)? {
-                Value::Array(items) if items.len() > 1 => Some(items.remove(0)),
-                Value::Array(items) => items.first().cloned(),
-                other => Some(other.clone()),
-            }
+            self.0.next_repeat(method)
         }
     }
 
@@ -493,18 +378,16 @@ pub(crate) mod fake {
 
     /// The case's host log in ipc-probe (`ProbeLog` there); none in unit tests
     #[derive(Clone, Default)]
-    pub(crate) struct Log(pub Option<Arc<Mutex<Vec<Value>>>>);
+    pub(crate) struct Log(pub Option<crate::fake_support::ProbeLog>);
 
     impl Log {
         pub fn of(hosts: &shell_contract::Hosts) -> Self {
-            Log(hosts.get::<Arc<Mutex<Vec<Value>>>>().cloned())
+            Log(hosts.get::<crate::fake_support::ProbeLog>().cloned())
         }
 
         /// one line, named after the TypeScript function the host method stands for
         pub fn push(&self, line: Value) {
-            if let Some(log) = &self.0 {
-                log.lock().unwrap().push(line)
-            }
+            crate::fake_support::push_log(&self.0, line);
         }
     }
 

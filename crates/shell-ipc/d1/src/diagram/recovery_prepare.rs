@@ -2,9 +2,7 @@ use main_core::packages::electron_utils::atomic_write::owned::{Admission, admitt
 use main_core::packages::electron_utils::recovery_contract::{
     RecoveryOpenDecision, RecoveryOpenFileRequest, RecoveryOpenUntitledRequest,
 };
-use main_core::packages::electron_utils::recovery_store::{
-    RecoveryCopyState, RecoveryStore, recovery_copy_path,
-};
+use main_core::packages::electron_utils::recovery_store::{RecoveryCopyState, recovery_copy_path};
 use main_core::packages::electron_utils::save_conflict::record_disk_state;
 use shell_contract::IpcValue;
 
@@ -17,29 +15,6 @@ use crate::value::{buffer, obj, string};
 
 fn admit(admission: &Admission) -> Result<(), String> {
     admitted(admission, || ()).map_err(|error| error.message)
-}
-
-fn set_restore_chosen(
-    identity: &main_core::packages::electron_utils::recovery_store::RecoveryIdentity,
-    path: &str,
-    admission: &Admission,
-) -> Result<(), String> {
-    if let Some(plan) = RecoveryStore::prepare_copy_state_from_path(
-        identity,
-        path,
-        RecoveryCopyState::RestoreChosen,
-    ) {
-        plan.write_via(&mut |path, json| {
-            main_core::packages::electron_utils::atomic_write::owned::write_json(
-                path,
-                json,
-                admission.clone(),
-            )
-            .map(|()| true)
-        })
-        .map_err(|error| error.message)?;
-    }
-    Ok(())
 }
 
 pub(super) fn file(
@@ -102,7 +77,12 @@ pub(super) fn file(
         let copy_path = recovery_copy_path(&directory, &identity).map_err(|error| error.message)?;
         if let Ok(bytes) = std::fs::read(&copy_path) {
             let restored = (|| -> Result<(), String> {
-                set_restore_chosen(&identity, &copy_path, &admission)?;
+                crate::owned_recovery::set_copy_state_admitted(
+                    &identity,
+                    &copy_path,
+                    RecoveryCopyState::RestoreChosen,
+                    &admission,
+                )?;
                 crate::owned_recovery::mark_loaded(&shared, &directory, &identity, &admission)
                     .map_err(|error| error.message)?;
                 Ok(())

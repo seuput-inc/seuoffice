@@ -177,7 +177,7 @@ pub trait DocsEngine: Send + Sync {
 pub type DocsEngineHost = Arc<dyn DocsEngine>;
 
 pub type OwnedMenuRefresh = Box<dyn FnOnce(Box<dyn FnOnce(Result<(), String>)>) + Send>;
-pub type GeneratedActorWake = Arc<dyn Fn(Box<dyn FnOnce(Result<(), String>) + Send>) + Send + Sync>;
+pub use shell_ipc_common::generated_mailbox::GeneratedActorWake;
 
 /// What the shell does for the Word editor that the shared hosts do not:
 /// the hooks `setDocsShellHooks` and friends injected, the app menu, and the
@@ -414,9 +414,7 @@ mod fake {
     use serde_json::{Value, json};
 
     use super::*;
-
-    /// The case's host log (tools/ipc-diff/README.md, "Batch hosts")
-    type ProbeLog = Arc<Mutex<Vec<Value>>>;
+    use crate::fake_support::{ProbeLog, error_of, hex, push_log};
     type QueryRuntime = (
         Arc<dyn shell_contract::runtime::Views>,
         shell_contract::hosts::OwnedEffectsHost,
@@ -481,9 +479,7 @@ mod fake {
         }
 
         fn log(&self, line: Value) {
-            if let Some(probe) = &self.probe {
-                probe.lock().unwrap().push(line.clone());
-            }
+            push_log(&self.probe, line.clone());
             self.calls.lock().unwrap().push(line)
         }
 
@@ -496,6 +492,34 @@ mod fake {
                     (!items.is_empty()).then(|| items.remove(0))
                 }
                 other => Some(other.clone()),
+            }
+        }
+
+        fn unlock_answer(
+            &self,
+            key: &str,
+            label: &str,
+        ) -> Result<Option<(Vec<u8>, String)>, String> {
+            match self.answer(key) {
+                Some(Value::Null) => Ok(None),
+                Some(Value::Object(value)) if value.contains_key("error") => {
+                    Err(error_of(&Value::Object(value))
+                        .unwrap_or_else(|| format!("synthetic {label} decryption failed")))
+                }
+                Some(Value::Object(value)) => {
+                    let bytes = value
+                        .get("plaintext")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("synthetic {label} plaintext is missing"))?;
+                    let password = value
+                        .get("password")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("synthetic {label} password is missing"))?;
+                    Ok(Some((bytes.as_bytes().to_vec(), password.to_owned())))
+                }
+                _ => Err(format!(
+                    "synthetic {label} password response is not configured"
+                )),
             }
         }
     }
@@ -512,10 +536,6 @@ mod fake {
         }
     }
 
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
     /// a number as JavaScript prints it (an integer has no fraction)
     fn num(n: f64) -> Value {
         if n.fract() == 0.0 && n.abs() < 9e15 {
@@ -523,10 +543,6 @@ mod fake {
         } else {
             json!(n)
         }
-    }
-
-    fn error_of(v: &Value) -> Option<String> {
-        v.get("error").and_then(Value::as_str).map(str::to_owned)
     }
 
     fn bytes_or_error(v: Option<Value>, default: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -996,50 +1012,14 @@ mod fake {
             _title: String,
             _bytes: &[u8],
         ) -> Result<Option<(Vec<u8>, String)>, String> {
-            match self.answer("unlock_recovery_prepared") {
-                Some(Value::Null) => Ok(None),
-                Some(Value::Object(value)) if value.contains_key("error") => {
-                    Err(error_of(&Value::Object(value))
-                        .unwrap_or_else(|| "synthetic recovery decryption failed".into()))
-                }
-                Some(Value::Object(value)) => {
-                    let bytes = value
-                        .get("plaintext")
-                        .and_then(Value::as_str)
-                        .ok_or("synthetic recovery plaintext is missing")?;
-                    let password = value
-                        .get("password")
-                        .and_then(Value::as_str)
-                        .ok_or("synthetic recovery password is missing")?;
-                    Ok(Some((bytes.as_bytes().to_vec(), password.to_owned())))
-                }
-                _ => Err("synthetic recovery password response is not configured".into()),
-            }
+            self.unlock_answer("unlock_recovery_prepared", "recovery")
         }
         fn unlock_saved_document(
             &self,
             _document: shell_contract::ipc::NativeSavedDocument,
             _title: String,
         ) -> Result<Option<(Vec<u8>, String)>, String> {
-            match self.answer("unlock_saved_document") {
-                Some(Value::Null) => Ok(None),
-                Some(Value::Object(value)) if value.contains_key("error") => {
-                    Err(error_of(&Value::Object(value))
-                        .unwrap_or_else(|| "synthetic saved decryption failed".into()))
-                }
-                Some(Value::Object(value)) => {
-                    let bytes = value
-                        .get("plaintext")
-                        .and_then(Value::as_str)
-                        .ok_or("synthetic saved plaintext is missing")?;
-                    let password = value
-                        .get("password")
-                        .and_then(Value::as_str)
-                        .ok_or("synthetic saved password is missing")?;
-                    Ok(Some((bytes.as_bytes().to_vec(), password.to_owned())))
-                }
-                _ => Err("synthetic saved password response is not configured".into()),
-            }
+            self.unlock_answer("unlock_saved_document", "saved")
         }
         /// `00000000-0000-4000-8000-<n>`: the n-th id of the case
         fn random_uuid(&self) -> String {

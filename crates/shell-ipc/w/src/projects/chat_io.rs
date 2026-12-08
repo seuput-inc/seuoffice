@@ -200,33 +200,12 @@ impl Projects {
                 (operation, ChatFinish::Append(owner))
             }
         };
-        let token = NEXT_SETTINGS.with(|next| {
-            let token = next.get();
-            next.set(
-                token
-                    .checked_add(1)
-                    .expect("project settings token exhausted"),
-            );
-            token
-        });
-        PENDING_SETTINGS.with(|pending| {
-            pending
-                .borrow_mut()
-                .insert(token, (self.this.clone(), reply));
-        });
-        let path = self.shell.settings_path();
-        let core = self.core.clone();
+        let (token, _, _, path, core) = self.enqueue_settings(reply);
         main_core::shell::app_settings::queue::for_path(&path).submit(move |completion| {
             core.post(Box::new(move || {
-                let projects = PENDING_SETTINGS.with(|pending| {
-                    pending
-                        .borrow()
-                        .get(&token)
-                        .and_then(|(projects, _)| projects.upgrade())
-                });
-                let Some(projects) = projects else {
-                    PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                    drop(completion);
+                let Some((projects, completion)) =
+                    upgrade_pending_settings(token, completion, true)
+                else {
                     return;
                 };
                 let project_id = match operation.project_id() {
@@ -277,13 +256,7 @@ impl Projects {
         authority: ChatGuideAuthority,
         completion: Completion,
     ) {
-        let request = PENDING_SETTINGS.with(|pending| {
-            pending
-                .borrow()
-                .get(&token)
-                .and_then(|(_, reply)| reply.owner.clone())
-        });
-        let Some(request_owner) = request else {
+        let Some(request_owner) = pending_settings_owner(token) else {
             let error = self.cancel_chat_snapshot(io, "chat request is no longer active".into());
             self.shell
                 .host
@@ -338,15 +311,9 @@ impl Projects {
                 None
             };
             core.post(Box::new(move || {
-                let projects = PENDING_SETTINGS.with(|pending| {
-                    pending
-                        .borrow()
-                        .get(&token)
-                        .and_then(|(projects, _)| projects.upgrade())
-                });
-                let Some(projects) = projects else {
-                    PENDING_SETTINGS.with(|pending| pending.borrow_mut().remove(&token));
-                    drop(completion);
+                let Some((projects, completion)) =
+                    upgrade_pending_settings(token, completion, true)
+                else {
                     return;
                 };
                 projects.ack_chat_io(token, finish, authority, ack, legacy_chat, completion);
@@ -454,12 +421,7 @@ impl Projects {
                 self.resume_chat_io(token, finish, io, authority, completion)
             }
             InstallIdPreparation::Write(write) => {
-                let owner = PENDING_SETTINGS.with(|pending| {
-                    pending
-                        .borrow()
-                        .get(&token)
-                        .and_then(|(_, reply)| reply.owner.clone())
-                });
+                let owner = pending_settings_owner(token);
                 let host = self.shell.host.clone();
                 let path = self.shell.settings_path();
                 let core = self.core.clone();
@@ -470,14 +432,9 @@ impl Projects {
                         })
                         .map_err(|error| error.message());
                     core.post(Box::new(move || {
-                        let projects = PENDING_SETTINGS.with(|pending| {
-                            pending
-                                .borrow()
-                                .get(&token)
-                                .and_then(|(projects, _)| projects.upgrade())
-                        });
-                        let Some(projects) = projects else {
-                            drop(completion);
+                        let Some((projects, completion)) =
+                            upgrade_pending_settings(token, completion, false)
+                        else {
                             return;
                         };
                         let result = PENDING_SETTINGS.with(|pending| {

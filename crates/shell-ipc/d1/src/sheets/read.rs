@@ -17,10 +17,11 @@ use super::session::SessionInfo;
 use crate::value::{field, num, obj, string, thrown};
 
 const MAX_RANGE_CELLS: f64 = 100_000.0;
+const PART_PATTERN: &str = "/^xl\\/[A-Za-z0-9._/-]+\\.xml$/";
 
-fn session_id_of(input: &IpcValue) -> String {
-    match field(input, "sessionId") {
-        IpcValue::String(id) => id.clone(),
+fn str_field(input: &IpcValue, key: &str) -> String {
+    match field(input, key) {
+        IpcValue::String(s) => s.clone(),
         _ => String::new(),
     }
 }
@@ -48,7 +49,7 @@ fn bound_with(
     env.core(move |core| core.require_tab(view))?;
     schema::parse(schema, input)?;
     refine(input)?;
-    session_for(env, view, &session_id_of(input))
+    session_for(env, view, &str_field(input, "sessionId"))
 }
 
 fn only_session() -> Ty {
@@ -63,19 +64,15 @@ fn session_and_sheet() -> Ty {
 }
 
 fn range_bounds(max_row: Option<usize>, max_col: Option<usize>) -> Ty {
-    let row = |t: Ty| match max_row {
-        Some(max) => t.max(max),
-        None => t,
-    };
-    let col = |t: Ty| match max_col {
+    let cap = |t: Ty, max: Option<usize>| match max {
         Some(max) => t.max(max),
         None => t,
     };
     schema::strict(vec![
-        ("startRow", row(schema::int().nonneg())),
-        ("endRow", row(schema::int().nonneg())),
-        ("startColumn", col(schema::int().nonneg())),
-        ("endColumn", col(schema::int().nonneg())),
+        ("startRow", cap(schema::int().nonneg(), max_row)),
+        ("endRow", cap(schema::int().nonneg(), max_row)),
+        ("startColumn", cap(schema::int().nonneg(), max_col)),
+        ("endColumn", cap(schema::int().nonneg(), max_col)),
     ])
 }
 
@@ -87,6 +84,90 @@ fn bounds_of(range: &IpcValue) -> (f64, f64, f64, f64) {
         number_of(field(range, "endColumn")),
     )
 }
+
+fn external_link_base_dir(session: &SessionInfo) -> String {
+    dirname(session.restore_target.as_deref().unwrap_or(&session.path))
+}
+
+macro_rules! session_reader {
+    // Forward `&input` to `env.engine.$method(&input)`.
+    ($fn_name:ident, input, $schema:expr, $method:ident) => {
+        pub fn $fn_name(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
+            bound(env, view, &input, &$schema)?;
+            env.engine.$method(&input)
+        }
+    };
+    // Forward `&session.snapshot_path` to `env.engine.$method(&session.snapshot_path)`.
+    ($fn_name:ident, snapshot, $method:ident) => {
+        pub fn $fn_name(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
+            let session = bound(env, view, &input, &only_session())?;
+            env.engine.$method(&session.snapshot_path)
+        }
+    };
+    // Forward `(&session.path, &external_link_base_dir(&session))`.
+    ($fn_name:ident, ext_links, $method:ident) => {
+        pub fn $fn_name(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
+            let session = bound(env, view, &input, &only_session())?;
+            env.engine
+                .$method(&session.path, &external_link_base_dir(&session))
+        }
+    };
+}
+
+session_reader!(
+    read_formulas,
+    input,
+    session_and_sheet(),
+    read_formula_cells
+);
+session_reader!(
+    read_row_outline,
+    input,
+    session_and_sheet(),
+    read_row_outline
+);
+session_reader!(
+    read_media,
+    input,
+    schema::strict(vec![
+        ("sessionId", schema::uuid()),
+        ("visualId", schema::string().min(1)),
+    ]),
+    read_media
+);
+session_reader!(
+    find_cells,
+    input,
+    schema::strict(vec![
+        ("sessionId", schema::uuid()),
+        ("sheetId", schema::string().min(1).optional()),
+        ("query", schema::string().min(1).max(10_000)),
+        ("matchCase", schema::boolean()),
+        ("matchEntireCell", schema::boolean()),
+        (
+            "lookIn",
+            schema::one_of(&["values", "formulas", "formulas_only", "both"]),
+        ),
+        ("wildcards", schema::boolean()),
+        (
+            "resumeAt",
+            schema::strict(vec![
+                ("sheetId", schema::string().min(1)),
+                ("row", schema::int().nonneg()),
+                ("column", schema::int().nonneg()),
+            ])
+            .optional(),
+        ),
+        ("limit", schema::int().at_least(1).max(100_000)),
+    ]),
+    find_cells
+);
+session_reader!(list_external_links, ext_links, list_external_links);
+session_reader!(update_external_links, ext_links, update_external_links);
+session_reader!(read_slicer_state, snapshot, read_slicer_state);
+session_reader!(list_connections, snapshot, list_connections);
+session_reader!(read_queries, snapshot, read_queries);
+session_reader!(read_redactions, snapshot, read_redactions);
 
 /// `readWorkbookRange`
 pub fn read_range(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
@@ -114,60 +195,6 @@ pub fn read_range(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, 
         },
     )?;
     env.engine.read_range(&input)
-}
-
-pub fn read_formulas(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
-    bound(env, view, &input, &session_and_sheet())?;
-    env.engine.read_formula_cells(&input)
-}
-
-pub fn read_row_outline(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
-    bound(env, view, &input, &session_and_sheet())?;
-    env.engine.read_row_outline(&input)
-}
-
-pub fn find_cells(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
-    bound(
-        env,
-        view,
-        &input,
-        &schema::strict(vec![
-            ("sessionId", schema::uuid()),
-            ("sheetId", schema::string().min(1).optional()),
-            ("query", schema::string().min(1).max(10_000)),
-            ("matchCase", schema::boolean()),
-            ("matchEntireCell", schema::boolean()),
-            (
-                "lookIn",
-                schema::one_of(&["values", "formulas", "formulas_only", "both"]),
-            ),
-            ("wildcards", schema::boolean()),
-            (
-                "resumeAt",
-                schema::strict(vec![
-                    ("sheetId", schema::string().min(1)),
-                    ("row", schema::int().nonneg()),
-                    ("column", schema::int().nonneg()),
-                ])
-                .optional(),
-            ),
-            ("limit", schema::int().at_least(1).max(100_000)),
-        ]),
-    )?;
-    env.engine.find_cells(&input)
-}
-
-pub fn read_media(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
-    bound(
-        env,
-        view,
-        &input,
-        &schema::strict(vec![
-            ("sessionId", schema::uuid()),
-            ("visualId", schema::string().min(1)),
-        ]),
-    )?;
-    env.engine.read_media(&input)
 }
 
 /// `recalcWorkbook`
@@ -226,25 +253,26 @@ pub fn recalc(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcE
             .map(|(_, name)| name.clone())
             .ok_or_else(|| thrown(format!("Unknown sheet for recalculation: {id}")))
     };
-    let mut edits = Vec::new();
-    for edit in items("edits") {
-        edits.push(RecalcEdit {
-            sheet: file_sheet_name(field(&edit, "sheetId"))?,
-            row: number_of(field(&edit, "row")),
-            column: number_of(field(&edit, "column")),
-            input: match field(&edit, "input") {
-                IpcValue::String(text) => text.clone(),
-                _ => String::new(),
-            },
-        });
-    }
-    let mut read_list = Vec::new();
-    for read in &reads {
-        read_list.push(RecalcRead {
-            sheet: file_sheet_name(field(read, "sheetId"))?,
-            range: field(read, "range").clone(),
-        });
-    }
+    let edits = items("edits")
+        .into_iter()
+        .map(|edit| {
+            Ok(RecalcEdit {
+                sheet: file_sheet_name(field(&edit, "sheetId"))?,
+                row: number_of(field(&edit, "row")),
+                column: number_of(field(&edit, "column")),
+                input: str_field(&edit, "input"),
+            })
+        })
+        .collect::<Result<Vec<_>, IpcError>>()?;
+    let read_list = reads
+        .iter()
+        .map(|read| {
+            Ok(RecalcRead {
+                sheet: file_sheet_name(field(read, "sheetId"))?,
+                range: field(read, "range").clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, IpcError>>()?;
     // The snapshot, not the live path: recalculated values come from the session's own bytes
     let result = env
         .engine
@@ -282,27 +310,6 @@ pub fn recalc(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcE
         cells.push(IpcValue::Object(entries));
     }
     Ok(obj([("cells", IpcValue::Array(cells))]))
-}
-
-/// the folder a workbook's relative link targets start from
-fn external_link_base_dir(session: &SessionInfo) -> String {
-    dirname(session.restore_target.as_deref().unwrap_or(&session.path))
-}
-
-pub fn list_external_links(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
-    let session = bound(env, view, &input, &only_session())?;
-    env.engine
-        .list_external_links(&session.path, &external_link_base_dir(&session))
-}
-
-pub fn update_external_links(
-    env: &Env,
-    view: ViewId,
-    input: IpcValue,
-) -> Result<IpcValue, IpcError> {
-    let session = bound(env, view, &input, &only_session())?;
-    env.engine
-        .update_external_links(&session.path, &external_link_base_dir(&session))
 }
 
 pub fn read_external_link_usage(
@@ -345,8 +352,6 @@ fn part_path(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
 }
 
-const PART_PATTERN: &str = "/^xl\\/[A-Za-z0-9._/-]+\\.xml$/";
-
 /// `readPivotDefinition`: read from the session snapshot
 pub fn read_pivot_definition(
     env: &Env,
@@ -363,22 +368,11 @@ pub fn read_pivot_definition(
             ("cachePath", schema::pattern(part_path, PART_PATTERN)),
         ]),
     )?;
-    let get = |key: &str| match field(&input, key) {
-        IpcValue::String(text) => text.clone(),
-        _ => String::new(),
-    };
-    env.engine
-        .read_pivot_definition(&session.snapshot_path, &get("path"), &get("cachePath"))
-}
-
-pub fn read_slicer_state(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
-    let session = bound(env, view, &input, &only_session())?;
-    env.engine.read_slicer_state(&session.snapshot_path)
-}
-
-pub fn list_connections(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
-    let session = bound(env, view, &input, &only_session())?;
-    env.engine.list_connections(&session.snapshot_path)
+    env.engine.read_pivot_definition(
+        &session.snapshot_path,
+        &str_field(&input, "path"),
+        &str_field(&input, "cachePath"),
+    )
 }
 
 pub fn refresh_connection(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
@@ -391,19 +385,6 @@ pub fn refresh_connection(env: &Env, view: ViewId, input: IpcValue) -> Result<Ip
             ("connectionId", schema::string().min(1).max(200)),
         ]),
     )?;
-    let id = match field(&input, "connectionId") {
-        IpcValue::String(id) => id.clone(),
-        _ => String::new(),
-    };
-    env.engine.refresh_connection(&session.snapshot_path, &id)
-}
-
-pub fn read_queries(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
-    let session = bound(env, view, &input, &only_session())?;
-    env.engine.read_queries(&session.snapshot_path)
-}
-
-pub fn read_redactions(env: &Env, view: ViewId, input: IpcValue) -> Result<IpcValue, IpcError> {
-    let session = bound(env, view, &input, &only_session())?;
-    env.engine.read_redactions(&session.snapshot_path)
+    env.engine
+        .refresh_connection(&session.snapshot_path, &str_field(&input, "connectionId"))
 }

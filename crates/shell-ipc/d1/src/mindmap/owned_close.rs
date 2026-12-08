@@ -1,12 +1,9 @@
 use super::*;
 use crate::mindmap::app::{DONT_SAVE_HOLD, TimerJob};
+use crate::owned_close::{self, CloseChoice, OwnedCloseEntry};
 use shell_contract::WindowId;
 
-pub(in crate::mindmap) struct PendingClose {
-    request: OwnedSave,
-    done: Then<bool>,
-    _losses: Vec<CancelSubscription>,
-}
+pub(in crate::mindmap) type PendingClose = OwnedCloseEntry;
 
 impl MindmapApp {
     pub(in crate::mindmap) fn request_close_owned(
@@ -28,60 +25,39 @@ impl MindmapApp {
             return done(request.effect(|| Ok(true)));
         }
         let id = self.new_gen();
-        let mut losses = Vec::new();
-        for loss in [
-            request.authority.loss_token(),
-            request.destination.loss_token(),
-            Some(request.cancel.clone()),
-            Some(request.document.loss_token()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let pending = request.pending.clone();
-            let core = self.0.services.core.clone();
-            losses.push(loss.on_cancel(move || {
-                pending.cancel();
-                core.post(Box::new(move || {
-                    crate::mindmap::with_app(|app| {
-                        app.finish_owned_close(id, Err(thrown("The close owner was released")))
-                    })
-                }));
-            }));
-        }
-        self.0.state.borrow_mut().owned_closes.insert(
-            id,
-            PendingClose {
-                request: request.clone(),
-                done,
-                _losses: losses,
-            },
-        );
-        let options = MessageBox {
-            kind: Some("warning".into()),
-            message: self.tm("closeUnsavedMsg"),
-            detail: Some(self.tm("closeUnsavedDetail")),
-            buttons: vec![
-                self.tm("btnSave"),
-                self.tm("btnDontSave"),
-                self.tm("btnCancel"),
-            ],
-            default_id: Some(0),
-            cancel_id: Some(2),
-            ..Default::default()
-        };
         let core = self.0.services.core.clone();
-        request.message_dialog(
+        let losses = owned_close::watch_losses(&request, true, move || {
+            core.post(Box::new(move || {
+                crate::mindmap::with_app(|app| {
+                    app.finish_owned_close(id, Err(thrown("The close owner was released")))
+                })
+            }));
+        });
+        self.0
+            .state
+            .borrow_mut()
+            .owned_closes
+            .insert(id, OwnedCloseEntry::new(request.clone(), done, losses));
+        let options = owned_close::unsaved_dialog(
+            self.tm("closeUnsavedMsg"),
+            self.tm("closeUnsavedDetail"),
+            self.tm("btnSave"),
+            self.tm("btnDontSave"),
+            self.tm("btnCancel"),
+        );
+        let core = self.0.services.core.clone();
+        owned_close::prompt_dialog(
+            &request,
             &self.0.dialogs,
             parent,
             options,
-            Box::new(move |answer| {
+            Box::new(move |choice| {
                 core.post(Box::new(move || {
-                    crate::mindmap::with_app(|app| match answer {
-                        Err(error) => app.finish_owned_close(id, Err(thrown(error))),
-                        Ok(answer) if answer.response == 2 => app.finish_owned_close(id, Ok(false)),
-                        Ok(answer) if answer.response == 1 => app.discard_owned_close(id),
-                        Ok(_) => app.save_owned_close(id),
+                    crate::mindmap::with_app(|app| match choice {
+                        Err(error) => app.finish_owned_close(id, Err(error)),
+                        Ok(CloseChoice::Cancel) => app.finish_owned_close(id, Ok(false)),
+                        Ok(CloseChoice::DontSave) => app.discard_owned_close(id),
+                        Ok(CloseChoice::Save) => app.save_owned_close(id),
                     })
                 }))
             }),
@@ -89,14 +65,16 @@ impl MindmapApp {
     }
 
     fn save_owned_close(&self, id: u64) {
-        let request = self
+        let Some(request) = self
             .0
             .state
             .borrow()
             .owned_closes
             .get(&id)
-            .map(|close| close.request.clone());
-        let Some(request) = request else { return };
+            .map(|close| close.scope.clone())
+        else {
+            return;
+        };
         let app = self.clone();
         let origin = match request.authority.renderer() {
             Ok(origin) => origin.clone(),
@@ -113,14 +91,16 @@ impl MindmapApp {
     }
 
     fn discard_owned_close(&self, id: u64) {
-        let request = self
+        let Some(request) = self
             .0
             .state
             .borrow()
             .owned_closes
             .get(&id)
-            .map(|close| close.request.clone());
-        let Some(request) = request else { return };
+            .map(|close| close.scope.clone())
+        else {
+            return;
+        };
         let view = request.destination.view;
         let revision = match MapRevision::capture(self, &request) {
             Ok(revision) => revision,
@@ -180,16 +160,18 @@ impl MindmapApp {
     }
 
     fn finish_owned_close(&self, id: u64, answer: Result<bool, IpcError>) {
-        let close = self.0.state.borrow_mut().owned_closes.remove(&id);
-        let Some(close) = close else { return };
-        let answer = answer.and_then(|ok| close.request.effect(|| Ok(ok)));
-        close.request.pending.cancel();
+        let Some(close) = self.0.state.borrow_mut().owned_closes.remove(&id) else {
+            return;
+        };
+        let answer = answer.and_then(|ok| close.scope.effect(|| Ok(ok)));
+        close.scope.pending.cancel();
         (close.done)(answer);
     }
 
     pub(in crate::mindmap) fn owned_hold_ended(&self, hold: u64) {
-        let owner = self.0.state.borrow_mut().owned_holds.remove(&hold);
-        let Some(owner) = owner else { return };
+        let Some(owner) = self.0.state.borrow_mut().owned_holds.remove(&hold) else {
+            return;
+        };
         let Some(lease) = owner.context.document_lease() else {
             return;
         };

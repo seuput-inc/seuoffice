@@ -116,15 +116,7 @@ struct Core {
     signals: RefCell<Vec<(AttemptId, CancelToken)>>,
 }
 
-thread_local! {
-    static CORES: RefCell<Vec<Rc<Core>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Runs `f` with the core registered at `index`, on the core thread
-fn with_core<R>(index: usize, f: impl FnOnce(&Rc<Core>) -> R) -> Option<R> {
-    let core = CORES.with(|cores| cores.borrow().get(index).cloned())?;
-    Some(f(&core))
-}
+crate::core_table!(Core);
 
 impl Core {
     /// `abort()` of an attempt: its signal fires

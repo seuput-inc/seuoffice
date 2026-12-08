@@ -497,12 +497,8 @@ impl Docs {
 }
 
 pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
-    let mut all = Vec::new();
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:save",
-        move |cx, mut args, responder| {
+    shell_ipc_common::ipc_routes!(docs.clone(), {
+        later "docs:save" => |d, cx, mut args, responder| {
             let view = cx.sender.view;
             let scope = match d.owned_save_scope(cx, args.get(3)) {
                 Ok(scope) => scope,
@@ -580,12 +576,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:save-as-pick",
-        move |cx, args, responder| {
+        later "docs:save-as-pick" => |d, cx, args, responder| {
             let view = cx.sender.view;
             let scope = match d.owned_save_scope(cx, args.get(4)) {
                 Ok(scope) => scope,
@@ -635,7 +626,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
             if let Some(owned) = scope.clone() {
                 let docs = d.clone();
                 owned_save::save_dialog(
-                    &d,
+                    d,
                     owned,
                     options,
                     Some((current, exports)),
@@ -647,15 +638,10 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 );
             } else {
                 let result = d.save_dialog(view, options);
-                responder.reply(save_pick(&d, view, current, exports, result, None));
+                responder.reply(save_pick(d, view, current, exports, result, None));
             }
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:save-as",
-        move |cx, mut args, responder| {
+        later "docs:save-as" => |d, cx, mut args, responder| {
             let view = cx.sender.view;
             let scope = match d.owned_save_scope(cx, args.get(3)) {
                 Ok(scope) => scope,
@@ -746,12 +732,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:save-new",
-        move |cx, mut args, responder| {
+        later "docs:save-new" => |d, cx, mut args, responder| {
             let view = cx.sender.view;
             let scope = match d.owned_save_scope(cx, args.get(2)) {
                 Ok(scope) => scope,
@@ -784,7 +765,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
             let d2 = d.clone();
             let worker_scope = scope.clone();
             let admission = scope.as_ref().map(|scope| {
-                owned_write::admission(&d, scope.clone(), &path, Permission::RequestTarget)
+                owned_write::admission(d, scope.clone(), &path, Permission::RequestTarget)
             });
             let cancel = cx.cancel.clone();
             kit::on_worker(
@@ -817,12 +798,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:save-into-project",
-        move |cx, mut args, responder| {
+        later "docs:save-into-project" => |d, cx, mut args, responder| {
             let view = cx.sender.view;
             let scope = match d.owned_save_scope(cx, args.get(3)) {
                 Ok(scope) => scope,
@@ -979,12 +955,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:save-to",
-        move |cx, mut args, responder| {
+        later "docs:save-to" => |d, cx, mut args, responder| {
             let view = cx.sender.view;
             let scope = match d.owned_save_scope(cx, args.get(3)) {
                 Ok(scope) => scope,
@@ -1014,7 +985,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
             }
             if let Some(scope) = &scope
                 && scope.target().is_none()
-                && let Err(error) = scope.capture_current_destination(&d, &path)
+                && let Err(error) = scope.capture_current_destination(d, &path)
             {
                 return responder.reply(Err(kit::error(error)));
             }
@@ -1037,7 +1008,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 } else {
                     Permission::ExistingDocument
                 };
-                owned_write::admission(&d, scope.clone(), &path, permission)
+                owned_write::admission(d, scope.clone(), &path, permission)
             });
             let cancel = cx.cancel.clone();
             kit::on_worker(
@@ -1077,12 +1048,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:write-recovery",
-        move |cx, mut args, responder| {
+        later "docs:write-recovery" => |d, cx, mut args, responder| {
             let view = cx.sender.view;
             if d.is_torn_down(view) || array_buffer(args.get(1)).is_none() {
                 return responder.reply(Ok(not_ok()));
@@ -1218,12 +1184,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::send(
-        "docs:write-recovery-now-done",
-        move |cx, args| {
+        send "docs:write-recovery-now-done" => |d, cx, args| {
             if let (Some(token), Some(generation)) = (
                 args.str(0),
                 cx.native.as_ref().and_then(|native| native.renderer()),
@@ -1238,49 +1199,37 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
             }
             Ok(())
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke("docs:set-password", move |cx, args| {
-        let view = cx.sender.view;
-        if d.is_torn_down(view) {
-            return Ok(not_ok());
-        }
-        let path = match args.get(0) {
-            IpcValue::Null => None,
-            IpcValue::String(p) => Some(p.as_str()),
-            _ => return Ok(not_ok()),
-        };
-        let password = match args.get(1) {
-            IpcValue::Null => None,
-            IpcValue::String(p) if !p.is_empty() => Some(p.as_str()),
-            _ => return Ok(not_ok()),
-        };
-        // only the document this renderer has open (the grant of a save)
-        if let Some(p) = path.filter(|p| !p.is_empty())
-            && !d.can_doc_write(view, p)
-        {
-            return Ok(not_ok());
-        }
-        d.passwords.borrow_mut().set(view, path, password);
-        Ok(Obj::new().set("ok", true).done())
-    }));
-
-    let d = docs.clone();
-    all.push(kit::invoke(
-        "docs:password-intent-revision",
-        move |cx, _args| {
+        invoke "docs:set-password" => |d, cx, args| {
+            let view = cx.sender.view;
+            if d.is_torn_down(view) {
+                return Ok(not_ok());
+            }
+            let path = match args.get(0) {
+                IpcValue::Null => None,
+                IpcValue::String(p) => Some(p.as_str()),
+                _ => return Ok(not_ok()),
+            };
+            let password = match args.get(1) {
+                IpcValue::Null => None,
+                IpcValue::String(p) if !p.is_empty() => Some(p.as_str()),
+                _ => return Ok(not_ok()),
+            };
+            // only the document this renderer has open (the grant of a save)
+            if let Some(p) = path.filter(|p| !p.is_empty())
+                && !d.can_doc_write(view, p)
+            {
+                return Ok(not_ok());
+            }
+            d.passwords.borrow_mut().set(view, path, password);
+            Ok(Obj::new().set("ok", true).done())
+        },
+        invoke "docs:password-intent-revision" => |d, cx, _args| {
             if d.is_torn_down(cx.sender.view) {
                 return Ok((-1.0).into_ipc());
             }
             Ok((d.passwords.borrow().current_revision() as f64).into_ipc())
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke(
-        "docs:discard-password-intents",
-        move |cx, args| {
+        invoke "docs:discard-password-intents" => |d, cx, args| {
             let view = cx.sender.view;
             if d.is_torn_down(view) {
                 return Ok(not_ok());
@@ -1294,12 +1243,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
             d.passwords.borrow_mut().discard(view, through as u64);
             Ok(Obj::new().set("ok", true).done())
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:confirm-marked-export",
-        move |cx, args, responder| {
+        later "docs:confirm-marked-export" => |d, cx, args, responder| {
             let view = cx.sender.view;
             let scope = match d.owned_save_scope(cx, args.get(1)) {
                 Ok(scope) => scope,
@@ -1334,35 +1278,35 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 cancel: d.tm("btnCancel"),
             });
             let options = MessageBox {
-                    kind: Some(b.kind.into()),
-                    title: Some(b.title),
-                    message: b.message,
-                    detail: Some(b.detail),
-                    buttons: b.buttons,
-                    default_id: Some(b.default_id as usize),
-                    cancel_id: Some(b.cancel_id),
-                    checkbox_label: None,
+                kind: Some(b.kind.into()),
+                title: Some(b.title),
+                message: b.message,
+                detail: Some(b.detail),
+                buttons: b.buttons,
+                default_id: Some(b.default_id as usize),
+                cancel_id: Some(b.cancel_id),
+                checkbox_label: None,
             };
             let complete = move |response: Result<usize, String>| {
-                responder.reply(response.map(|response| {
-                    match marked_odt_choice(response as f64, true) {
-                        main_core::packages::electron_utils::marked_odt::MarkedOdtChoice::Docx => "docx",
-                        main_core::packages::electron_utils::marked_odt::MarkedOdtChoice::Clear => "clear",
-                        main_core::packages::electron_utils::marked_odt::MarkedOdtChoice::Cancel => "cancel",
-                    }.into_ipc()
-                }).map_err(kit::error));
+                responder.reply(
+                    response
+                        .map(|response| {
+                            match marked_odt_choice(response as f64, true) {
+                                main_core::packages::electron_utils::marked_odt::MarkedOdtChoice::Docx => "docx",
+                                main_core::packages::electron_utils::marked_odt::MarkedOdtChoice::Clear => "clear",
+                                main_core::packages::electron_utils::marked_odt::MarkedOdtChoice::Cancel => "cancel",
+                            }
+                            .into_ipc()
+                        })
+                        .map_err(kit::error),
+                );
             };
             match scope {
-                Some(scope) => owned_save::message(&d, scope, options, Box::new(complete)),
+                Some(scope) => owned_save::message(d, scope, options, Box::new(complete)),
                 None => complete(Ok(d.message(d.parent(view), options))),
             }
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:materialize-docx",
-        move |cx, mut args, responder| {
+        later "docs:materialize-docx" => |d, cx, mut args, responder| {
             if d.is_torn_down(cx.sender.view) || array_buffer(args.get(0)).is_none() {
                 return responder.reply(Ok(IpcValue::Null));
             }
@@ -1401,6 +1345,5 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-    all
+    })
 }

@@ -5,24 +5,14 @@ use super::super::{
 };
 use crate::testing::Rt;
 use shell_contract::{
-    Surface,
-    editors::DocumentEditors,
-    hosts::OwnedEffectsHost,
-    runtime::{CancelToken, Workers},
+    Surface, editors::DocumentEditors, hosts::OwnedEffectsHost, runtime::CancelToken,
 };
+use shell_ipc_common::testkit::DeferredWorkers as Deferred;
 use std::{
     cell::RefCell,
     rc::Rc,
     sync::{Arc, Mutex},
 };
-
-#[derive(Default)]
-struct Deferred(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
-impl Workers for Deferred {
-    fn spawn(&self, job: Box<dyn FnOnce() + Send>) {
-        self.0.lock().unwrap().push(job);
-    }
-}
 
 #[test]
 fn rename_retains_every_captured_participant_through_worker_and_renderer_publication() {

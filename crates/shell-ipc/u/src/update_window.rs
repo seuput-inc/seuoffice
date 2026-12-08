@@ -14,13 +14,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use main_core::shell::updater::{UpdateAction, UpdatePhase, UpdateStatePatch, UpdateUiState};
-use shell_contract::ipc::{
-    CallContext, ChannelKind, EventSink, RegisterError, Registry, Responder, Target,
-};
+use shell_contract::ipc::{EventSink, RegisterError, Registry, Responder, Target};
 use shell_contract::{Batch, IpcError, IpcValue, MainWindowHost, WindowId};
-
-use crate::handler;
-use crate::value::to_ipc;
+use shell_ipc_common::route::{register_invoke, register_invoke_later};
+use shell_ipc_common::value::to_ipc_serialized as to_ipc;
 
 pub const GET_STATE: &str = "update:get-state";
 pub const OPEN_FOR_UPDATE: &str = "update:open-for-update";
@@ -289,24 +286,13 @@ pub(crate) fn register(
     CURRENT.with(|current| *current.borrow_mut() = Some(window.clone()));
 
     let w = window.clone();
-    registry.register(
-        Batch::U,
-        GET_STATE,
-        ChannelKind::Invoke,
-        handler(move |_: &CallContext, _, reply: Responder| {
-            let state = w.current_state();
-            reply.reply(Ok(state.as_ref().map_or(IpcValue::Null, to_ipc)));
-        }),
-    )?;
+    register_invoke(registry, Batch::U, GET_STATE, move |_, _| {
+        Ok(w.current_state().as_ref().map_or(IpcValue::Null, to_ipc))
+    })?;
     let w = window.clone();
-    registry.register(
-        Batch::U,
-        OPEN_FOR_UPDATE,
-        ChannelKind::Invoke,
-        handler(move |_: &CallContext, _, reply: Responder| {
-            reply.reply(Ok(IpcValue::Bool(w.open_for_update())));
-        }),
-    )?;
+    register_invoke(registry, Batch::U, OPEN_FOR_UPDATE, move |_, _| {
+        Ok(IpcValue::Bool(w.open_for_update()))
+    })?;
     for (channel, action) in [
         (DOWNLOAD, UpdateAction::Download),
         (INSTALL, UpdateAction::Install),
@@ -314,12 +300,9 @@ pub(crate) fn register(
         (OPEN_DOWNLOAD, UpdateAction::OpenDownload),
     ] {
         let w = window.clone();
-        registry.register(
-            Batch::U,
-            channel,
-            ChannelKind::Invoke,
-            handler(move |_: &CallContext, _, reply: Responder| w.dialog(channel, action, reply)),
-        )?;
+        register_invoke_later(registry, Batch::U, channel, move |_, _, reply| {
+            w.dialog(channel, action, reply)
+        })?;
     }
     Ok(())
 }

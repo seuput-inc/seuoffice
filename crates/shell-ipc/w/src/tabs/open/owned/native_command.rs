@@ -1,29 +1,86 @@
 use super::{
-    Completion, DIAGRAM_CHECKING, DIAGRAM_WAITERS, DiagramCheckGuard, Done, PendingOwnedOpen, Step,
-    TabsState, document_kind, editor_request_for_path, native_open_surface, surface_for_kind,
+    Completion, DIAGRAM_CHECKING, DIAGRAM_WAITERS, DiagramCheckGuard, Done, Step, TabsState,
+    document_kind, editor_request_for_path, native_open_surface, surface_for_kind,
+    to_closure_binding,
 };
 use crate::tabs::{
     activation::TabActivationAuthority,
-    host::{EditorSeedRollbackStore, ViewClosureBinding},
+    host::{EditorSeedRollbackStore, NativeBrowserRegistration},
 };
 use main_core::shell::split_layout::SplitDropIntent;
-use main_core::shell::tab_manager::{EditorOpen, ViewCreationCleanupState};
-use shell_contract::ipc::{
-    NativeEditorCommand, NativeInvocationOperation, NativeInvocationSelection,
+use main_core::shell::tab_manager::{EditorOpen, OpenDocsOptions, TabKind};
+use shell_contract::{
+    Surface, ViewId,
+    hosts::OwnedEffectsHost,
+    ipc::{
+        NativeBrowserOwner, NativeClosureReceipt, NativeClosureReservation, NativeEditorCommand,
+        NativeInvocationOperation, NativeInvocationSelection, NativeRequestOwner,
+    },
+    runtime::{CancelToken, RendererGeneration},
 };
+use std::path::PathBuf;
 use std::rc::Rc;
 
 /// An opened imported-PDF Hangul tab with the native closure watch of that exact view.
 pub type HwpCopyReady = main_core::shell::tab_manager::ViewCreationReady<
-    (
-        shell_contract::ViewId,
-        shell_contract::runtime::RendererGeneration,
-    ),
-    shell_contract::ipc::NativeClosureReceipt,
-    shell_contract::ipc::NativeClosureReservation,
+    (ViewId, RendererGeneration),
+    NativeClosureReceipt,
+    NativeClosureReservation,
 >;
 
+fn blank_docs_open() -> EditorOpen {
+    EditorOpen::Docs {
+        path: None,
+        options: Some(OpenDocsOptions {
+            new_blank: true,
+            ai_content: None,
+        }),
+    }
+}
+
 impl TabsState {
+    fn capture_view_owner(
+        &self,
+        effects: &OwnedEffectsHost,
+        view: ViewId,
+        no_gen: &'static str,
+        no_owner: &'static str,
+    ) -> Result<NativeRequestOwner, String> {
+        let generation = self
+            .services
+            .views
+            .renderer_generation(view)
+            .ok_or(no_gen)?;
+        effects
+            .capture_owner(view, &generation)
+            .map_err(|_| no_owner.into())
+    }
+
+    fn issue_and_open_native(
+        &self,
+        expected: NativeEditorCommand,
+        request: EditorOpen,
+        on_done: impl FnOnce(Result<super::Opened, String>) + 'static,
+    ) {
+        let cancel = CancelToken::default();
+        let operation = match self
+            .hooks
+            .issue_native_command(expected.clone(), cancel.clone())
+        {
+            Ok(operation) => operation,
+            Err(error) => return on_done(Err(error)),
+        };
+        self.open_native_editor(
+            request,
+            operation,
+            expected,
+            Box::new(move |result| {
+                drop(cancel);
+                on_done(result);
+            }),
+        );
+    }
+
     pub fn route_document_path_native(
         &self,
         path: String,
@@ -32,7 +89,7 @@ impl TabsState {
     ) {
         let expected = NativeEditorCommand::OpenFile {
             surface: native_open_surface(&path),
-            path: std::path::PathBuf::from(&path),
+            path: PathBuf::from(&path),
         };
         if !operation.is_root_native_command()
             || operation.selection() != &NativeInvocationSelection::NativeCommand(expected.clone())
@@ -52,32 +109,14 @@ impl TabsState {
         backing: String,
         done: Box<dyn FnOnce(Result<bool, String>)>,
     ) {
-        let cancel = shell_contract::runtime::CancelToken::default();
         let expected = NativeEditorCommand::OpenFile {
             surface: native_open_surface(&backing),
-            path: std::path::PathBuf::from(&backing),
+            path: PathBuf::from(&backing),
         };
-        let operation = match self
-            .hooks
-            .issue_native_command(expected.clone(), cancel.clone())
-        {
-            Ok(operation) => operation,
-            Err(error) => return done(Err(error)),
-        };
-        let Some(request) =
-            editor_request_for_path(main_core::shell::tab_manager::TabKind::Sheets, &backing)
-        else {
+        let Some(request) = editor_request_for_path(TabKind::Sheets, &backing) else {
             return done(Ok(false));
         };
-        self.open_native_editor(
-            request,
-            operation,
-            expected,
-            Box::new(move |result| {
-                drop(cancel);
-                done(result.map(|_| true));
-            }),
-        );
+        self.issue_and_open_native(expected, request, move |r| done(r.map(|_| true)));
     }
 
     fn route_native_selected(
@@ -89,13 +128,9 @@ impl TabsState {
         done: Box<dyn FnOnce(Result<bool, String>)>,
     ) {
         let cancel = operation.cancel().clone();
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Native command effects are unavailable".into()));
+        let effects = match self.owned_effects("Native command effects are unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return done(Err(error)),
         };
         if let Err(error) = effects.with_native_command_preparation_effect(
             &operation,
@@ -118,19 +153,14 @@ impl TabsState {
             detached.find_detached_tab_by_path(bridge, &path)
         };
         if let Some(detached) = detached {
-            let captured = self
-                .services
-                .views
-                .renderer_generation(detached.view)
-                .ok_or("The detached editor renderer is unavailable")
-                .and_then(|generation| {
-                    effects
-                        .capture_owner(detached.view, &generation)
-                        .map_err(|_| "The detached editor owner is unavailable")
-                });
-            let target = match captured {
+            let target = match self.capture_view_owner(
+                &effects,
+                detached.view,
+                "The detached editor renderer is unavailable",
+                "The detached editor owner is unavailable",
+            ) {
                 Ok(target) => target,
-                Err(error) => return done(Err(error.into())),
+                Err(error) => return done(Err(error)),
             };
             let authority = TabActivationAuthority::NativeCommand {
                 operation,
@@ -281,29 +311,18 @@ impl TabsState {
         diagram: Option<DiagramCheckGuard>,
         done: Box<dyn FnOnce(Result<bool, String>)>,
     ) {
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Native command effects are unavailable".into()));
+        let effects = match self.owned_effects("Native command effects are unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return done(Err(error)),
         };
         let cancel = operation.cancel().clone();
-        let Some(shell) = self.shell_window() else {
-            return done(Err("The shell window is unavailable".into()));
-        };
-        let captured = self
-            .services
-            .views
-            .renderer_generation(shell.view)
-            .ok_or("The shell renderer is unavailable")
-            .and_then(|generation| {
-                effects
-                    .capture_owner(shell.view, &generation)
+        let shell_owner = match self
+            .shell_window()
+            .ok_or("The shell window is unavailable")
+            .and_then(|shell| {
+                crate::tabs::activation::driver::capture_shell_owner(self, &effects, shell)
                     .map_err(|_| "The shell owner is unavailable")
-            });
-        let shell_owner = match captured {
+            }) {
             Ok(owner) => owner,
             Err(error) => return done(Err(error.into())),
         };
@@ -332,53 +351,43 @@ impl TabsState {
             return done(Err("The native tab activation was not admitted".into()));
         };
         if let Some(plan) = plan {
-            let operation_id = match self.owned_id() {
-                Ok(value) => value,
+            let setup = (|| -> Result<_, String> {
+                let operation_id = self.owned_id()?;
+                let generation = shell_owner
+                    .context
+                    .renderer()
+                    .cloned()
+                    .ok_or("The shell owner has no renderer")?;
+                self.begin_creation(operation_id)?;
+                Ok((operation_id, generation))
+            })();
+            let (operation_id, generation) = match setup {
+                Ok(v) => v,
                 Err(error) => {
-                    self.inner
-                        .borrow_mut()
-                        .manager_call(|manager, _| manager.cancel_tab_load(plan));
+                    self.cancel_tab_load(plan);
                     return done(Err(error));
                 }
             };
             let opener = *plan.opener();
             let context = plan.context().clone();
-            let generation = match shell_owner.context.renderer().cloned() {
-                Some(generation) => generation,
-                None => {
-                    self.inner
-                        .borrow_mut()
-                        .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                    return done(Err("The shell owner has no renderer".into()));
-                }
-            };
-            if let Err(error) = self.begin_creation(operation_id) {
-                self.inner
-                    .borrow_mut()
-                    .manager_call(|manager, _| manager.cancel_tab_load(plan));
-                return done(Err(error));
-            }
             let completed = self.rc();
             let completion: Done = Box::new(move |result| {
                 completed.finish_creation(operation_id);
                 done(result.map(|_| true));
             });
-            self.pending_owned.borrow_mut().insert(
+            self.insert_pending_open(
                 operation_id,
-                PendingOwnedOpen {
-                    epoch: self.manager_epoch.get(),
-                    cancel: cancel.clone(),
-                    generation,
-                    step: Step::NativeHydrate {
-                        plan,
-                        command: operation.clone(),
-                        shell: shell_owner,
-                        prepared: None,
-                    },
-                    done: Completion::Plain(completion),
-                    generated_cleanup: None,
-                    diagram,
+                self.manager_epoch.get(),
+                cancel.clone(),
+                generation,
+                Step::NativeHydrate {
+                    plan,
+                    command: operation.clone(),
+                    shell: shell_owner,
+                    prepared: None,
                 },
+                Completion::Plain(completion),
+                diagram,
             );
             let state = self.rc();
             self.hooks.open_opener_native_command(
@@ -388,8 +397,7 @@ impl TabsState {
                 cancel.clone(),
                 cancel,
                 Box::new(move |result| {
-                    let pending = state.pending_owned.borrow().contains_key(&operation_id);
-                    if pending {
+                    if state.pending_owned.borrow().contains_key(&operation_id) {
                         state.finish_owned_open(
                             operation_id,
                             result.map(super::NativeOpened::Hydrated),
@@ -399,8 +407,8 @@ impl TabsState {
                             loaded.attempt,
                             loaded.discard,
                             "The native tab activation was cancelled".into(),
-                            Box::new(|result| {
-                                if let Err(error) = result {
+                            Box::new(|r| {
+                                if let Err(error) = r {
                                     eprintln!("[recovery] {error}");
                                 }
                             }),
@@ -414,18 +422,14 @@ impl TabsState {
         let Some(view) = view else {
             return done(Err("The target tab has no editor view".into()));
         };
-        let target = match self
-            .services
-            .views
-            .renderer_generation(view)
-            .ok_or("The target editor renderer is unavailable")
-            .and_then(|generation| {
-                effects
-                    .capture_owner(view, &generation)
-                    .map_err(|_| "The target editor owner is unavailable")
-            }) {
+        let target = match self.capture_view_owner(
+            &effects,
+            view,
+            "The target editor renderer is unavailable",
+            "The target editor owner is unavailable",
+        ) {
             Ok(target) => target,
-            Err(error) => return done(Err(error.into())),
+            Err(error) => return done(Err(error)),
         };
         let authority = TabActivationAuthority::NativeCommand {
             operation,
@@ -447,114 +451,85 @@ impl TabsState {
             None,
         );
     }
-    pub fn open_mcp_blank_docs_native(
+    fn open_mcp_blank_native(
         &self,
+        surface: shell_contract::Surface,
+        label: &str,
+        request: EditorOpen,
+        blank: crate::tabs::state::McpBlank,
         operation: NativeInvocationOperation,
         done: Box<dyn FnOnce(Result<shell_contract::ViewId, String>)>,
     ) {
         let expected = match operation.selection() {
             NativeInvocationSelection::NativeCommand(
-                command @ NativeEditorCommand::NewDocument {
-                    surface: shell_contract::Surface::Docs,
-                    ..
-                },
-            ) => command.clone(),
+                command @ NativeEditorCommand::NewDocument { surface: s, .. },
+            ) if *s == surface => command.clone(),
             _ => {
-                return done(Err(
-                    "The selected native command is not a new Docs document".into(),
-                ));
+                return done(Err(format!(
+                    "The selected native command is not a new {label} document"
+                )));
             }
         };
-        let request = EditorOpen::Docs {
-            path: None,
-            options: Some(main_core::shell::tab_manager::OpenDocsOptions {
-                new_blank: true,
-                ai_content: None,
-            }),
-        };
-        self.open_native_editor(request, operation, expected, {
-            let state = self.rc();
+        let state = self.rc();
+        self.open_native_editor(
+            request,
+            operation,
+            expected,
             Box::new(move |result| {
                 done(result.map(|(_, view, _)| {
-                    state
-                        .inner
-                        .borrow_mut()
-                        .mcp_blank
-                        .insert(view, crate::tabs::state::McpBlank::Docs);
+                    state.inner.borrow_mut().mcp_blank.insert(view, blank);
                     view
                 }))
-            })
-        });
+            }),
+        );
+    }
+
+    pub fn open_mcp_blank_docs_native(
+        &self,
+        operation: NativeInvocationOperation,
+        done: Box<dyn FnOnce(Result<ViewId, String>)>,
+    ) {
+        self.open_mcp_blank_native(
+            Surface::Docs,
+            "Docs",
+            blank_docs_open(),
+            crate::tabs::state::McpBlank::Docs,
+            operation,
+            done,
+        );
     }
 
     pub fn open_mcp_blank_slides_native(
         &self,
         operation: NativeInvocationOperation,
-        done: Box<dyn FnOnce(Result<shell_contract::ViewId, String>)>,
+        done: Box<dyn FnOnce(Result<ViewId, String>)>,
     ) {
-        let expected = match operation.selection() {
-            NativeInvocationSelection::NativeCommand(
-                command @ NativeEditorCommand::NewDocument {
-                    surface: shell_contract::Surface::Slides,
-                    ..
-                },
-            ) => command.clone(),
-            _ => {
-                return done(Err(
-                    "The selected native command is not a new Slides document".into(),
-                ));
-            }
-        };
-        self.open_native_editor(EditorOpen::Slides { path: None }, operation, expected, {
-            let state = self.rc();
-            Box::new(move |result| {
-                done(result.map(|(_, view, _)| {
-                    state
-                        .inner
-                        .borrow_mut()
-                        .mcp_blank
-                        .insert(view, crate::tabs::state::McpBlank::Slides);
-                    view
-                }))
-            })
-        });
+        self.open_mcp_blank_native(
+            Surface::Slides,
+            "Slides",
+            EditorOpen::Slides { path: None },
+            crate::tabs::state::McpBlank::Slides,
+            operation,
+            done,
+        );
     }
 
     pub fn open_mcp_blank_sheets_native(
         &self,
         operation: NativeInvocationOperation,
-        done: Box<dyn FnOnce(Result<shell_contract::ViewId, String>)>,
+        done: Box<dyn FnOnce(Result<ViewId, String>)>,
     ) {
-        let expected = match operation.selection() {
-            NativeInvocationSelection::NativeCommand(
-                command @ NativeEditorCommand::NewDocument {
-                    surface: shell_contract::Surface::Sheets,
-                    ..
-                },
-            ) => command.clone(),
-            _ => {
-                return done(Err(
-                    "The selected native command is not a new Sheets document".into(),
-                ));
-            }
-        };
-        let request = EditorOpen::Sheets {
-            path: None,
-            new_blank: true,
-        };
-        self.open_native_editor(request, operation, expected, {
-            let state = self.rc();
-            Box::new(move |result| {
-                done(result.map(|(_, view, _)| {
-                    state
-                        .inner
-                        .borrow_mut()
-                        .mcp_blank
-                        .insert(view, crate::tabs::state::McpBlank::Sheets);
-                    view
-                }))
-            })
-        });
+        self.open_mcp_blank_native(
+            Surface::Sheets,
+            "Sheets",
+            EditorOpen::Sheets {
+                path: None,
+                new_blank: true,
+            },
+            crate::tabs::state::McpBlank::Sheets,
+            operation,
+            done,
+        );
     }
 
     /// A blank document of `kind` through the native `NewDocument` command: the tab opens
@@ -562,18 +537,8 @@ impl TabsState {
     /// failure is shown, as a failed create-tab click must not look like a no-op.
     pub(in crate::tabs) fn open_new_native(&self, kind: crate::tabs::open::NewKind) {
         use crate::tabs::open::NewKind;
-        use shell_contract::Surface;
         let (surface, request) = match kind {
-            NewKind::Doc => (
-                Surface::Docs,
-                EditorOpen::Docs {
-                    path: None,
-                    options: Some(main_core::shell::tab_manager::OpenDocsOptions {
-                        new_blank: true,
-                        ai_content: None,
-                    }),
-                },
-            ),
+            NewKind::Doc => (Surface::Docs, blank_docs_open()),
             NewKind::Sheet => (
                 Surface::Sheets,
                 EditorOpen::Sheets {
@@ -597,30 +562,17 @@ impl TabsState {
                 return self.surface_new_tab_error("A blank PDF is a file, not a native document");
             }
         };
-        let cancel = shell_contract::runtime::CancelToken::default();
-        let expected = NativeEditorCommand::NewDocument {
-            surface,
-            directory: None,
-        };
-        let operation = match self
-            .hooks
-            .issue_native_command(expected.clone(), cancel.clone())
-        {
-            Ok(operation) => operation,
-            Err(error) => return self.surface_new_tab_error(&error),
-        };
         let state = self.rc();
-        self.open_native_editor(
+        self.issue_and_open_native(
+            NativeEditorCommand::NewDocument {
+                surface,
+                directory: None,
+            },
             request,
-            operation,
-            expected,
-            Box::new(move |result| {
-                drop(cancel);
-                match result {
-                    Ok((id, _, _)) => state.bind_pending_dir(kind.key(), Some(&id)),
-                    Err(error) => state.surface_new_tab_error(&error),
-                }
-            }),
+            move |result| match result {
+                Ok((id, _, _)) => state.bind_pending_dir(kind.key(), Some(&id)),
+                Err(error) => state.surface_new_tab_error(&error),
+            },
         );
     }
 
@@ -633,13 +585,12 @@ impl TabsState {
         tab_id: String,
         intent: Option<SplitDropIntent>,
     ) {
-        let duplicate = {
-            let inner = self.inner.borrow();
-            inner
-                .manager
-                .as_ref()
-                .and_then(|manager| manager.split_duplicate_pane(&tab_id, intent.as_ref()))
-        };
+        let duplicate = self
+            .inner
+            .borrow()
+            .manager
+            .as_ref()
+            .and_then(|manager| manager.split_duplicate_pane(&tab_id, intent.as_ref()));
         let Some(duplicate) = duplicate else {
             self.inner.borrow_mut().manager_call(|manager, host| {
                 let _ = manager.split_with(host, &tab_id, intent);
@@ -652,44 +603,24 @@ impl TabsState {
         let expected = match duplicate.file_path {
             Some(path) => NativeEditorCommand::OpenFile {
                 surface,
-                path: std::path::PathBuf::from(path),
+                path: PathBuf::from(path),
             },
             None => NativeEditorCommand::NewDocument {
                 surface,
                 directory: None,
             },
         };
-        let cancel = shell_contract::runtime::CancelToken::default();
-        let operation = match self
-            .hooks
-            .issue_native_command(expected.clone(), cancel.clone())
-        {
-            Ok(operation) => operation,
-            Err(error) => {
-                return self
-                    .hooks
-                    .warn("[tabs] a tab could not be duplicated to split:", &error);
-            }
-        };
         let state = self.rc();
-        self.open_native_editor(
-            duplicate.request,
-            operation,
-            expected,
-            Box::new(move |result| {
-                drop(cancel);
-                match result {
-                    Ok(_) => {
-                        state.inner.borrow_mut().manager_call(|manager, host| {
-                            let _ = manager.split_with(host, &tab_id, intent);
-                        });
-                    }
-                    Err(error) => state
-                        .hooks
-                        .warn("[tabs] a tab could not be duplicated to split:", &error),
-                }
-            }),
-        );
+        self.issue_and_open_native(expected, duplicate.request, move |result| match result {
+            Ok(_) => {
+                state.inner.borrow_mut().manager_call(|manager, host| {
+                    let _ = manager.split_with(host, &tab_id, intent);
+                });
+            }
+            Err(error) => state
+                .hooks
+                .warn("[tabs] a tab could not be duplicated to split:", &error),
+        });
     }
 
     /// The imported-PDF Hangul copy (`NativeEditorCommand::HwpCopy`) opened as a new untitled tab.
@@ -756,13 +687,9 @@ impl TabsState {
                 "The native editor command does not match its selection".into(),
             ));
         }
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Native command effects are unavailable".into()));
+        let effects = match self.owned_effects("Native command effects are unavailable") {
+            Ok(effects) => effects,
+            Err(error) => return done(Err(error)),
         };
         let cancel = operation.cancel().clone();
         let mut request = Some(request);
@@ -806,70 +733,24 @@ impl TabsState {
         let new_blank = plan.requires_sheets_new_blank();
         let (seed, docs_path, workbook, _) = plan.initialization_inputs();
         let rollback: EditorSeedRollbackStore = Rc::default();
-        if let Some(view) = plan.reserved_view().copied() {
-            let Some(retained) = plan.reserved_binding().cloned() else {
-                self.cancel_owned_step(Step::New(plan));
-                return done(Err("The spare binding is unavailable".into()));
-            };
-            let target = match &retained.browser.registration {
-                crate::tabs::host::NativeBrowserRegistration::Registered(owner)
-                    if owner.view == view =>
-                {
-                    owner.clone()
-                }
-                _ => {
-                    self.cancel_owned_step(Step::New(plan));
-                    return done(Err("The spare is not registered".into()));
-                }
-            };
-            let Some(generation) = target.context.renderer().cloned() else {
-                self.cancel_owned_step(Step::New(plan));
-                return done(Err("The spare renderer is unavailable".into()));
-            };
-            let staged_seed = match self.hooks.prepare_spare_editor_seed(
-                view, seed, docs_path, workbook, new_blank, &target, &retained, &rollback,
-            ) {
-                Ok(staged) => staged,
-                Err(error) => {
-                    self.cancel_owned_step(Step::New(plan));
-                    return done(Err(error.0));
-                }
-            };
-            let binding = ViewClosureBinding {
-                reservation: retained.browser.reservation.clone(),
-                owner: retained.browser.owner.clone(),
-                producer: retained.browser.producer.clone(),
-                closure: retained.browser.closure.clone(),
-                registration: crate::tabs::host::NativeBrowserRegistration::Registered(
-                    target.clone(),
-                ),
-            };
-            self.pending_owned.borrow_mut().insert(
+        if plan.reserved_view().is_some() {
+            return self.adopt_reserved_spare_editor(
                 id,
-                PendingOwnedOpen {
-                    epoch,
-                    cancel: cancel.clone(),
-                    generation,
-                    step: Step::New(plan),
-                    done: Completion::Plain(done),
-                    generated_cleanup: None,
-                    diagram: None,
-                },
-            );
-            let authority = TabActivationAuthority::NativeCommand {
-                operation,
-                expected,
-                owner: target.clone(),
-            };
-            return self.finish_new_editor(
-                id,
-                authority,
-                target,
-                None,
-                binding,
+                epoch,
+                cancel,
+                plan,
+                seed,
+                docs_path,
+                workbook,
+                new_blank,
                 rollback,
-                false,
-                Some(staged_seed),
+                None,
+                done,
+                move |target| TabActivationAuthority::NativeCommand {
+                    operation,
+                    expected,
+                    owner: target.clone(),
+                },
             );
         }
         let Some(spec) = plan.creation_spec() else {
@@ -878,16 +759,18 @@ impl TabsState {
                 "The native editor creation specification is unavailable".into(),
             ));
         };
-        let hooks = self.hooks.clone();
-        let selected = operation.clone();
-        let command = expected.clone();
-        let receipts = rollback.clone();
-        let cancellation = cancel.clone();
+        let (hooks, selected, command, receipts, cancellation) = (
+            self.hooks.clone(),
+            operation.clone(),
+            expected.clone(),
+            rollback.clone(),
+            cancel.clone(),
+        );
         let initialize = Box::new(
             move |view,
-                  created: &shell_contract::runtime::RendererGeneration,
-                  reservation: &shell_contract::ipc::NativeClosureReservation,
-                  browser_owner: &shell_contract::ipc::NativeBrowserOwner| {
+                  created: &RendererGeneration,
+                  reservation: &NativeClosureReservation,
+                  browser_owner: &NativeBrowserOwner| {
                 hooks.commit_native_editor_seed(
                     &selected,
                     &command,
@@ -924,17 +807,14 @@ impl TabsState {
             self.cancel_owned_step(Step::New(plan));
             return done(Err(error));
         }
-        self.pending_owned.borrow_mut().insert(
+        self.insert_pending_open(
             id,
-            PendingOwnedOpen {
-                epoch,
-                cancel,
-                generation,
-                step: Step::New(plan),
-                done: Completion::Plain(done),
-                generated_cleanup: None,
-                diagram: None,
-            },
+            epoch,
+            cancel,
+            generation,
+            Step::New(plan),
+            Completion::Plain(done),
+            None,
         );
         let state = self.rc();
         construct(Box::new(move |result| match result {
@@ -945,15 +825,11 @@ impl TabsState {
                     expected,
                     owner: target.clone(),
                 };
-                let binding = ViewClosureBinding {
-                    reservation: ready.reservation.reservation,
-                    owner: ready.reservation.owner,
-                    producer: ready.reservation.producer,
-                    closure: ready.closure,
-                    registration: crate::tabs::host::NativeBrowserRegistration::Registered(
-                        target.clone(),
-                    ),
-                };
+                let binding = to_closure_binding(
+                    &ready.reservation,
+                    ready.closure,
+                    NativeBrowserRegistration::Registered(target.clone()),
+                );
                 state.finish_new_editor(
                     id,
                     authority,
@@ -965,32 +841,7 @@ impl TabsState {
                     None,
                 );
             }
-            Err(failure) => {
-                let (cleanup, proof) = match failure.cleanup {
-                    ViewCreationCleanupState::Complete => (None, None),
-                    ViewCreationCleanupState::Acknowledged(proof) => (None, Some(proof)),
-                    ViewCreationCleanupState::Pending(cleanup) => (Some(cleanup), None),
-                };
-                let completed = state.clone();
-                let failed = state.clone();
-                let original = failure.error.0.clone();
-                state.retain_editor_cleanup(
-                    cleanup,
-                    proof,
-                    rollback,
-                    true,
-                    Box::new(move |error| {
-                        failed.notify_pending_creation_error(
-                            id,
-                            format!("{original}; cleanup failed: {error}"),
-                        );
-                    }),
-                    Box::new(move || {
-                        completed.finish_new_editor_failure(id, failure.error.0);
-                    }),
-                );
-                state.finish_creation(id);
-            }
+            Err(failure) => state.settle_creation_failure(id, failure, rollback),
         }));
     }
 }

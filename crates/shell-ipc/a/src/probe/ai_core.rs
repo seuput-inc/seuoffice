@@ -20,7 +20,6 @@
 //!
 //! `hosts.a.lang` is the UI language (`ko` by default).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use jscompat::{JsonValue, json_value_from_serde, json_value_to_serde};
@@ -29,9 +28,8 @@ use main_core::packages::i18n::Lang;
 use serde_json::{Value, json};
 use shell_contract::runtime::CancelToken;
 
-use super::{Log, push};
+use super::{CaseView, Log, case_lang, ensure_secret_codec, push, unhex};
 use crate::ai_core::{AiCoreHost, AiCoreHostHandle, PendingAiDocs, PendingAiDocsHost, RemoteImage};
-use crate::secrets::{KeyPlace, OsSafeStorage, SecretCodecHost, ShellSecretCodec};
 
 struct FakeHost {
     world: Value,
@@ -61,10 +59,7 @@ impl AiCoreHost for FakeHost {
     }
 
     fn subscription_statuses(&self) -> JsonValue {
-        match &self.world["statuses"] {
-            Value::Null => json_value_from_serde(&json!({})),
-            statuses => json_value_from_serde(statuses),
-        }
+        CaseView(&self.world).get("statuses").json_or_empty_obj()
     }
 
     fn is_headless_mode(&self) -> bool {
@@ -80,10 +75,9 @@ impl AiCoreHost for FakeHost {
                 json_value_to_serde(context)
             ]),
         );
-        match &self.world["capabilities"] {
-            Value::Null => json_value_from_serde(&json!({})),
-            capabilities => json_value_from_serde(capabilities),
-        }
+        CaseView(&self.world)
+            .get("capabilities")
+            .json_or_empty_obj()
     }
 
     fn web_search(&self, query: &str, max_results: f64, options: &SearchOptions) -> SearchAnswer {
@@ -128,9 +122,7 @@ impl AiCoreHost for FakeHost {
         let image = self.world["fetchImage"].as_object()?;
         let hex = image.get("hex")?.as_str()?;
         Some(RemoteImage {
-            bytes: (0..hex.len() / 2)
-                .filter_map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok())
-                .collect(),
+            bytes: unhex(hex),
             content_type: image
                 .get("contentType")
                 .and_then(Value::as_str)
@@ -148,9 +140,7 @@ pub fn insert(hosts: &mut shell_contract::Hosts, case: &Value, log: Option<Log>)
     hosts.insert(crate::ai_core::app_ai_factory());
     hosts.insert::<AiCoreHostHandle>(Arc::new(FakeHost {
         world: world.clone(),
-        lang: main_core::packages::i18n::normalize_lang(Some(
-            case["lang"].as_str().unwrap_or("ko"),
-        )),
+        lang: case_lang(case),
         log,
     }));
     let pending = Arc::new(PendingAiDocs::synthetic());
@@ -160,14 +150,5 @@ pub fn insert(hosts: &mut shell_contract::Hosts, case: &Value, log: Option<Log>)
         }
     }
     hosts.insert::<PendingAiDocsHost>(pending);
-    // the settings keys of a case are plain: the codec only opens sealed ones
-    if hosts.get::<SecretCodecHost>().is_none() {
-        let dir = PathBuf::from(case["dir"].as_str().unwrap_or("."));
-        hosts.insert::<SecretCodecHost>(Arc::new(ShellSecretCodec::new(Arc::new(
-            OsSafeStorage::new(KeyPlace {
-                app_name: "seuoffice".into(),
-                user_data: dir,
-            }),
-        ))));
-    }
+    ensure_secret_codec(hosts, case);
 }

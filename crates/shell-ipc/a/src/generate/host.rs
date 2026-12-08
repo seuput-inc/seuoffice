@@ -410,3 +410,131 @@ pub trait GenerateShell: Send + Sync {
 }
 
 pub type GenerateShellHost = Arc<dyn GenerateShell>;
+
+#[cfg(any(test, feature = "probe"))]
+pub(crate) struct ModeledCommittedTarget(
+    pub(crate) shell_contract::runtime::RendererGeneration,
+    pub(crate) CancelToken,
+);
+
+#[cfg(any(test, feature = "probe"))]
+impl GenerateCommittedTarget for ModeledCommittedTarget {
+    fn created(&self) -> &shell_contract::runtime::RendererGeneration {
+        &self.0
+    }
+
+    fn validate_target(&self) -> Result<(), String> {
+        if self.0.is_active() && !self.1.is_cancelled() {
+            Ok(())
+        } else {
+            Err("modeled generated target was replaced".into())
+        }
+    }
+
+    fn with_terminal_commit(
+        &self,
+        effect: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.0
+            .with_active(|| self.1.with_active(effect))
+            .flatten()
+            .ok_or("modeled generated target was replaced")?
+    }
+}
+
+#[cfg(any(test, feature = "probe"))]
+macro_rules! synthetic_generate_shell_stubs {
+    ($conv_err:expr) => {
+        fn show_open_dialog(
+            &self,
+            authority: &crate::generate::host::GenerateAuthority,
+            dialogs: shell_contract::hosts::DialogsHost,
+            parent: shell_contract::WindowId,
+            options: &shell_contract::hosts::FileDialog,
+        ) -> Result<Option<Vec<std::path::PathBuf>>, String> {
+            self.check_authority(authority)?;
+            Ok(dialogs.open(Some(parent), options))
+        }
+        fn open_external(
+            &self,
+            authority: &crate::generate::host::GenerateAuthority,
+            os: shell_contract::hosts::OsShellHost,
+            url: &str,
+        ) -> Result<(), String> {
+            self.check_authority(authority)?;
+            os.open_external(url)
+        }
+        fn send_state(
+            &self,
+            authority: &crate::generate::host::GenerateAuthority,
+            events: std::sync::Arc<dyn shell_contract::ipc::EventSink>,
+            view: shell_contract::ViewId,
+            state: &main_core::shell::generate::generate_api::GenerateWindowState,
+        ) -> Result<(), String> {
+            self.check_authority(authority)?;
+            let value = serde_json::to_value(state).map_err(|error| error.to_string())?;
+            events.emit(
+                shell_contract::ipc::Target::View(view),
+                "generate:state",
+                vec![crate::generate::ipc_of(&value)],
+            );
+            Ok(())
+        }
+        fn can_open_converted(&self) -> bool {
+            false
+        }
+        fn open_converted_tab(
+            &self,
+            _: &crate::generate::host::GenerateAuthority,
+            _: main_core::shell::generate::convert::ConvertedDocument,
+            _: Option<main_core::shell::generate::generate_window::NewDocumentOpener>,
+            _: crate::generate::host::GenerateOpenRequest,
+            then: Box<dyn FnOnce(crate::generate::host::GenerateOpenResult) + Send>,
+        ) {
+            then(Err($conv_err.to_owned()))
+        }
+        fn not_topic_marks(&self) -> [String; 2] {
+            ["(boundary)".to_owned(), "(relationship)".to_owned()]
+        }
+        fn first_sheet_root(
+            &self,
+            _: &crate::generate::host::GenerateAuthority,
+            _: &str,
+            _: &str,
+        ) -> Result<main_core::shell::generate::convert::XmindTopic, String> {
+            Err($conv_err.to_owned())
+        }
+        fn create_xmind_document_from_outline(
+            &self,
+            _: &crate::generate::host::GenerateAuthority,
+            _: &str,
+            _: &str,
+        ) -> Result<(), String> {
+            Err($conv_err.to_owned())
+        }
+        fn open_blank_deck(
+            &self,
+            _: &crate::generate::host::GenerateAuthority,
+        ) -> Result<u64, String> {
+            Err($conv_err.to_owned())
+        }
+        fn apply_deck_op(
+            &self,
+            _: &crate::generate::host::GenerateAuthority,
+            _: u64,
+            _: &jscompat::JsonValue,
+        ) -> Result<main_core::shell::generate::convert::OpOutcome, String> {
+            Err($conv_err.to_owned())
+        }
+        fn save_deck(
+            &self,
+            _: &crate::generate::host::GenerateAuthority,
+            _: u64,
+        ) -> Result<Vec<u8>, String> {
+            Err($conv_err.to_owned())
+        }
+    };
+}
+
+#[cfg(any(test, feature = "probe"))]
+pub(crate) use synthetic_generate_shell_stubs;

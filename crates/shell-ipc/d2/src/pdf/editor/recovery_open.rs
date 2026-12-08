@@ -1,31 +1,70 @@
-use super::{
-    Editor,
-    recovery::{RecoveryCleanup, Store, file_identity, matches_native_copy_selection},
+use std::cell::{Cell, RefCell};
+use std::io::Write;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+
+use main_core::node_fs::{NodeError, node_error};
+use main_core::packages::electron_utils::recovery_contract::{
+    RecoveryOpenDecision, RecoveryOpenDone, RecoveryOpenFileRequest, RecoveryOpenUntitledRequest,
 };
-use crate::kit;
-use main_core::{
-    node_fs::NodeError,
-    packages::electron_utils::{
-        recovery_contract::{
-            RecoveryOpenDecision, RecoveryOpenDone, RecoveryOpenFileRequest,
-            RecoveryOpenUntitledRequest,
-        },
-        recovery_store::{
-            RecoveryCopyState, RecoveryStore, RecoveryWriteTicket, recovery_copy_path,
-        },
-    },
-    shell::renderer_disposal::Failure,
+use main_core::packages::electron_utils::recovery_store::{
+    RecoveryCopyState, RecoveryDeleteReason, RecoveryIdentity, RecoveryStore, RecoveryWriteTicket,
+    recovery_copy_path,
 };
-use shell_contract::{
-    ViewId,
-    hosts::OwnedEffectsHost,
-    ipc::{
-        NativeInvocationSelection, NativeRecoveryDecision, RecoveryOpenContext, RecoveryOpenTarget,
-    },
+use main_core::shell::renderer_disposal::Failure;
+use shell_contract::hosts::OwnedEffectsHost;
+use shell_contract::ipc::{
+    CallContext, NativeBrowserOwner, NativeBrowserSuperseded, NativeBrowserTransition,
+    NativeClosureOutcome, NativeClosureReceipt, NativeInvocationSelection, NativeRecoveryDecision,
+    NativeRequestOwner, PdfDocumentLease, RecoveryAuthoritySnapshot, RecoveryOpenContext,
+    RecoveryOpenTarget, RecoverySeedReceipt, RecoveryWorkTicket,
 };
-use std::{io::Write, path::Path, rc::Rc};
+use shell_contract::runtime::{CancelSubscription, CancelToken};
+use shell_contract::{IpcValue, Surface, ViewId};
+
+use super::recovery::{RecoveryCleanup, Store, file_identity, matches_native_copy_selection};
+use super::{Editor, View};
+use crate::kit::{self, IntoIpc};
+use crate::owned_authority::owned_effects;
+
+const NO_ADMISSION: &str = "PDF recovery admission unavailable";
 
 type RetirementDone = Box<dyn FnOnce(Result<(), String>)>;
+
+fn slot_matches_target(slot: &View, target: &RecoveryOpenTarget) -> bool {
+    slot.recovery_preparing
+        .as_ref()
+        .is_some_and(|current| current.same_binding(target))
+        || slot
+            .recovery_seed
+            .as_ref()
+            .and_then(PendingSeed::unclosed_target)
+            .is_some_and(|current| current.same_binding(target))
+}
+
+fn grant_path(editor: &Editor, view: ViewId, path: &str) {
+    let granted = editor.grants.0.with(view, |set| match set {
+        Some(set) => {
+            set.insert(path.to_owned());
+            true
+        }
+        None => false,
+    });
+    if !granted {
+        editor.grant_only(view, path);
+    }
+}
+
+fn check_ticket(store: &Store, ticket: &RecoveryWriteTicket) -> Result<(), String> {
+    store.try_with(|store| {
+        if store.write_ticket_is_current(ticket) {
+            Ok(())
+        } else {
+            Err("PDF recovery copy was superseded".to_owned())
+        }
+    })?
+}
 
 #[derive(Clone)]
 pub struct PdfRecoveryRetirement(Rc<RetirementState>);
@@ -33,8 +72,8 @@ pub struct PdfRecoveryRetirement(Rc<RetirementState>);
 struct RetirementState {
     editor: Rc<Editor>,
     target: RecoveryOpenTarget,
-    running: std::cell::Cell<bool>,
-    finished: std::cell::Cell<bool>,
+    running: Cell<bool>,
+    finished: Cell<bool>,
 }
 
 struct RetirementCompletion {
@@ -73,15 +112,15 @@ impl PdfRecoveryRetirement {
         Self(Rc::new(RetirementState {
             editor,
             target,
-            running: std::cell::Cell::new(false),
-            finished: std::cell::Cell::new(false),
+            running: Cell::new(false),
+            finished: Cell::new(false),
         }))
     }
 
     pub fn claim_close_in_transition(
         &self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
-        owner: &shell_contract::ipc::NativeBrowserOwner,
+        transition: &NativeBrowserTransition<'_>,
+        owner: &NativeBrowserOwner,
     ) -> Result<(), String> {
         let target = &self.0.target;
         if !self.0.editor.services.core.is_current()
@@ -95,16 +134,7 @@ impl PdfRecoveryRetirement {
         let Some(slot) = state.views.get_mut(&target.view()) else {
             return Ok(());
         };
-        let matches_target = slot
-            .recovery_preparing
-            .as_ref()
-            .is_some_and(|current| current.same_binding(target))
-            || slot
-                .recovery_seed
-                .as_ref()
-                .and_then(PendingSeed::unclosed_target)
-                .is_some_and(|current| current.same_binding(target));
-        if !matches_target
+        if !slot_matches_target(slot, target)
             || !slot
                 .browser_owner
                 .as_ref()
@@ -117,27 +147,15 @@ impl PdfRecoveryRetirement {
         Ok(())
     }
 
-    pub fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
+    pub fn retire_closed(&self, proof: NativeClosureReceipt, done: RetirementDone) {
         self.retire(proof, false, done);
     }
 
-    pub fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
+    pub fn retire_adopted(&self, proof: NativeClosureReceipt, done: RetirementDone) {
         self.retire(proof, true, done);
     }
 
-    pub fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
+    pub fn retire_superseded(&self, proof: NativeBrowserSuperseded, done: RetirementDone) {
         if !proof.matches(
             self.0.target.closure_reservation(),
             self.0.target.browser_owner(),
@@ -146,61 +164,32 @@ impl PdfRecoveryRetirement {
                 "PDF recovery supersession does not match its original browser owner".into(),
             ));
         }
-        if self.0.finished.get() {
-            return done(Ok(()));
-        }
-        if self.0.running.replace(true) {
-            return done(Err("PDF recovery cleanup is already running".into()));
-        }
-        let finish = Rc::new(std::cell::RefCell::new(Some(RetirementCompletion {
-            state: self.0.clone(),
-            done: Some(done),
-        })));
-        let pending = finish.clone();
-        let back = kit::back_on_core(&self.0.editor.services, move |()| {
-            if let Some(completion) = pending.borrow_mut().take() {
-                let old_slot_still_present = completion
-                    .state
-                    .editor
-                    .st
-                    .borrow()
-                    .views
-                    .get(&completion.state.target.view())
-                    .is_some_and(|slot| {
-                        slot.recovery_preparing
-                            .as_ref()
-                            .is_some_and(|target| target.same_binding(&completion.state.target))
-                            || slot
-                                .recovery_seed
-                                .as_ref()
-                                .and_then(PendingSeed::unclosed_target)
-                                .is_some_and(|target| target.same_binding(&completion.state.target))
-                    });
-                if old_slot_still_present {
-                    return completion.finish(Err("PDF recovery slot was not superseded".into()));
-                }
-                let plan = completion
-                    .state
-                    .editor
-                    .rec
-                    .borrow()
-                    .superseded_cleanup(&completion.state.target, &proof);
-                match plan {
-                    Ok(work) => cleanup_work(completion, work, None),
-                    Err(error) => completion.finish(Err(error)),
-                }
+        self.run_retirement(done, move |completion| {
+            let old_slot_still_present = completion
+                .state
+                .editor
+                .st
+                .borrow()
+                .views
+                .get(&completion.state.target.view())
+                .is_some_and(|slot| slot_matches_target(slot, &completion.state.target));
+            if old_slot_still_present {
+                return completion.finish(Err("PDF recovery slot was not superseded".into()));
+            }
+            let plan = completion
+                .state
+                .editor
+                .rec
+                .borrow()
+                .superseded_cleanup(&completion.state.target, &proof);
+            match plan {
+                Ok(work) => cleanup_work(completion, work, None),
+                Err(error) => completion.finish(Err(error)),
             }
         });
-        if let Err(error) = self.0.target.drain_work(
-            self.0.editor.services.core.clone(),
-            Box::new(move || back(())),
-        ) && let Some(completion) = finish.borrow_mut().take()
-        {
-            completion.finish(Err(error));
-        }
     }
 
-    pub fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
+    pub fn rollback(&self, done: RetirementDone) {
         if self.0.finished.get() {
             done(Ok(()));
         } else {
@@ -210,37 +199,42 @@ impl PdfRecoveryRetirement {
         }
     }
 
-    fn retire(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        adopted: bool,
-        done: RetirementDone,
-    ) {
+    fn retire(&self, proof: NativeClosureReceipt, adopted: bool, done: RetirementDone) {
         let target = &self.0.target;
         if !proof.matches(
             target.closure_reservation(),
             target.view(),
             target.created(),
-        ) || (adopted && proof.outcome() != shell_contract::ipc::NativeClosureOutcome::Closed)
+        ) || (adopted && proof.outcome() != NativeClosureOutcome::Closed)
         {
             return done(Err(
                 "PDF recovery close receipt does not match its reservation".into(),
             ));
         }
+        self.run_retirement(done, move |completion| {
+            cleanup_closed(completion, proof, adopted);
+        });
+    }
+
+    fn run_retirement(
+        &self,
+        done: RetirementDone,
+        on_core: impl FnOnce(RetirementCompletion) + 'static,
+    ) {
         if self.0.finished.get() {
             return done(Ok(()));
         }
         if self.0.running.replace(true) {
             return done(Err("PDF recovery cleanup is already running".into()));
         }
-        let finish = Rc::new(std::cell::RefCell::new(Some(RetirementCompletion {
+        let finish = Rc::new(RefCell::new(Some(RetirementCompletion {
             state: self.0.clone(),
             done: Some(done),
         })));
         let pending = finish.clone();
         let back = kit::back_on_core(&self.0.editor.services, move |()| {
             if let Some(completion) = pending.borrow_mut().take() {
-                cleanup_closed(completion, proof, adopted);
+                on_core(completion);
             }
         });
         if let Err(error) = self.0.target.drain_work(
@@ -253,11 +247,7 @@ impl PdfRecoveryRetirement {
     }
 }
 
-fn cleanup_closed(
-    completion: RetirementCompletion,
-    proof: shell_contract::ipc::NativeClosureReceipt,
-    adopted: bool,
-) {
+fn cleanup_closed(completion: RetirementCompletion, proof: NativeClosureReceipt, adopted: bool) {
     let state = completion.state.clone();
     let ed = state.editor.clone();
     let view = state.target.view();
@@ -302,10 +292,7 @@ fn cleanup_closed(
 fn cleanup_work(
     completion: RetirementCompletion,
     work: Vec<String>,
-    deletion: Option<(
-        main_core::packages::electron_utils::recovery_store::RecoveryIdentity,
-        main_core::packages::electron_utils::recovery_store::RecoveryDeleteReason,
-    )>,
+    deletion: Option<(RecoveryIdentity, RecoveryDeleteReason)>,
 ) {
     let ed = completion.state.editor.clone();
     let store = ed.rec.borrow().store.clone();
@@ -316,9 +303,7 @@ fn cleanup_work(
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(main_core::node_fs::node_error(&error, "unlink", &path).message);
-                    }
+                    Err(error) => return Err(node_error(&error, "unlink", &path).message),
                 }
             }
             if let Some((identity, reason)) = deletion {
@@ -333,21 +318,19 @@ fn cleanup_work(
 }
 
 pub(super) struct PendingSeed {
-    receipt: Option<shell_contract::ipc::RecoverySeedReceipt>,
-    document: shell_contract::ipc::PdfDocumentLease,
-    revision: shell_contract::ipc::PdfDocumentLease,
+    receipt: Option<RecoverySeedReceipt>,
+    document: PdfDocumentLease,
+    revision: PdfDocumentLease,
     path: String,
     token: String,
     consumed: bool,
-    created_loss: Option<shell_contract::runtime::CancelSubscription>,
-    revision_loss: Option<shell_contract::runtime::CancelSubscription>,
-    receiver_loss: Option<shell_contract::runtime::CancelSubscription>,
+    created_loss: Option<CancelSubscription>,
+    revision_loss: Option<CancelSubscription>,
+    receiver_loss: Option<CancelSubscription>,
 }
 
 impl PendingSeed {
-    pub(super) fn take_revision_loss(
-        &mut self,
-    ) -> Option<shell_contract::runtime::CancelSubscription> {
+    pub(super) fn take_revision_loss(&mut self) -> Option<CancelSubscription> {
         self.revision_loss.take()
     }
     pub(super) fn completed(&self) -> bool {
@@ -369,36 +352,41 @@ impl PendingSeed {
 }
 
 fn observe_loss(
-    receipt: &shell_contract::ipc::RecoverySeedReceipt,
-    loss: &shell_contract::runtime::CancelToken,
-) -> shell_contract::runtime::CancelSubscription {
+    receipt: &RecoverySeedReceipt,
+    loss: &CancelToken,
+    reason: &'static str,
+) -> CancelSubscription {
     let receipt = receipt.clone();
     loss.on_cancel(move || {
-        if let Ok(notification) = receipt.fail_after_loss("PDF recovery document was lost".into()) {
+        if let Ok(notification) = receipt.fail_after_loss(reason.into()) {
             notification.notify();
         }
     })
 }
 
 pub(super) struct RevisionHandoff {
-    receipt: shell_contract::ipc::RecoverySeedReceipt,
-    old: shell_contract::ipc::PdfDocumentLease,
-    successor: shell_contract::ipc::PdfDocumentLease,
-    successor_loss: Option<shell_contract::runtime::CancelSubscription>,
-    old_loss: Option<shell_contract::runtime::CancelSubscription>,
+    receipt: RecoverySeedReceipt,
+    old: PdfDocumentLease,
+    successor: PdfDocumentLease,
+    successor_loss: Option<CancelSubscription>,
+    old_loss: Option<CancelSubscription>,
     old_path: String,
     path: Option<String>,
 }
 
 impl RevisionHandoff {
     pub(super) fn prepare(
-        receipt: &shell_contract::ipc::RecoverySeedReceipt,
-        old: &shell_contract::ipc::PdfDocumentLease,
+        receipt: &RecoverySeedReceipt,
+        old: &PdfDocumentLease,
         old_path: String,
         path: String,
     ) -> Self {
-        let successor = shell_contract::ipc::PdfDocumentLease::new();
-        let successor_loss = Some(observe_loss(receipt, &successor.loss_token()));
+        let successor = PdfDocumentLease::new();
+        let successor_loss = Some(observe_loss(
+            receipt,
+            &successor.loss_token(),
+            "PDF recovery document was lost",
+        ));
         Self {
             receipt: receipt.clone(),
             old: old.clone(),
@@ -410,7 +398,7 @@ impl RevisionHandoff {
         }
     }
 
-    pub(super) fn successor(&self) -> &shell_contract::ipc::PdfDocumentLease {
+    pub(super) fn successor(&self) -> &PdfDocumentLease {
         &self.successor
     }
 
@@ -471,14 +459,7 @@ impl RevisionHandoff {
     }
 }
 
-fn commit(
-    ed: &Editor,
-    view: ViewId,
-    target: &RecoveryOpenTarget,
-    snapshot: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-    effects: &OwnedEffectsHost,
-    path: &str,
-) -> Result<(), String> {
+fn commit(ed: &Editor, view: ViewId, guard: &SeedGuard, path: &str) -> Result<(), String> {
     let (document, revision) = {
         let state = ed.st.borrow();
         let slot = state
@@ -488,62 +469,74 @@ fn commit(
         let document = slot
             .document_lease
             .clone()
-            .filter(|document| document.is_live())
+            .filter(PdfDocumentLease::is_live)
             .ok_or("PDF recovery document is unavailable")?;
         let revision = slot
             .document_revision
             .clone()
-            .filter(|revision| revision.is_live())
+            .filter(PdfDocumentLease::is_live)
             .ok_or("PDF recovery document is unavailable")?;
         (document, revision)
     };
     let token = jscompat::random_uuid();
-    let receipt = effects.commit_recovery_seed_snapshot(target, snapshot, &mut || {
-        target
-            .closure_reservation()
-            .with_owner(target.browser_owner(), |_| {
-                let mut state = ed.st.borrow_mut();
-                let slot = state
-                    .views
-                    .get_mut(&view)
-                    .ok_or("PDF recovery document is unavailable")?;
-                if slot.open_path.as_deref() != Some(path)
-                    || !slot.document_lease.as_ref().is_some_and(|current| {
-                        current.same_document(&document) && current.is_live()
+    let receipt =
+        guard
+            .effects
+            .commit_recovery_seed_snapshot(&guard.target, &guard.snapshot, &mut || {
+                guard
+                    .target
+                    .closure_reservation()
+                    .with_owner(guard.target.browser_owner(), |_| {
+                        let mut state = ed.st.borrow_mut();
+                        let slot = state
+                            .views
+                            .get_mut(&view)
+                            .ok_or("PDF recovery document is unavailable")?;
+                        if slot.open_path.as_deref() != Some(path)
+                            || !slot.document_lease.as_ref().is_some_and(|current| {
+                                current.same_document(&document) && current.is_live()
+                            })
+                            || !slot.document_revision.as_ref().is_some_and(|current| {
+                                current.same_document(&revision) && current.is_live()
+                            })
+                        {
+                            return Err("PDF recovery document was replaced".into());
+                        }
+                        if slot.recovery_seed.is_some() {
+                            return Err("PDF recovery seed already exists".into());
+                        }
+                        if !slot
+                            .recovery_preparing
+                            .as_ref()
+                            .is_some_and(|preparing| preparing.same_binding(&guard.target))
+                        {
+                            return Err("PDF recovery preparation was replaced".into());
+                        }
+                        slot.recovery_preparing = None;
+                        slot.recovery_seed = Some(PendingSeed {
+                            receipt: None,
+                            document: document.clone(),
+                            revision: revision.clone(),
+                            path: path.to_owned(),
+                            token: token.clone(),
+                            consumed: false,
+                            created_loss: None,
+                            revision_loss: None,
+                            receiver_loss: None,
+                        });
+                        Ok(())
                     })
-                    || !slot.document_revision.as_ref().is_some_and(|current| {
-                        current.same_document(&revision) && current.is_live()
-                    })
-                {
-                    return Err("PDF recovery document was replaced".into());
-                }
-                if slot.recovery_seed.is_some() {
-                    return Err("PDF recovery seed already exists".into());
-                }
-                if !slot
-                    .recovery_preparing
-                    .as_ref()
-                    .is_some_and(|preparing| preparing.same_binding(target))
-                {
-                    return Err("PDF recovery preparation was replaced".into());
-                }
-                slot.recovery_preparing = None;
-                slot.recovery_seed = Some(PendingSeed {
-                    receipt: None,
-                    document: document.clone(),
-                    revision: revision.clone(),
-                    path: path.to_owned(),
-                    token: token.clone(),
-                    consumed: false,
-                    created_loss: None,
-                    revision_loss: None,
-                    receiver_loss: None,
-                });
-                Ok(())
-            })
-    })?;
-    let created_loss = observe_loss(&receipt, &target.created().loss_token());
-    let revision_loss = observe_loss(&receipt, &revision.loss_token());
+            })?;
+    let created_loss = observe_loss(
+        &receipt,
+        &guard.target.created().loss_token(),
+        "PDF recovery document was lost",
+    );
+    let revision_loss = observe_loss(
+        &receipt,
+        &revision.loss_token(),
+        "PDF recovery document was lost",
+    );
     let mut state = ed.st.borrow_mut();
     let pending = state
         .views
@@ -559,14 +552,14 @@ fn commit(
 
 fn owner(
     ed: &Editor,
-    cx: &shell_contract::ipc::CallContext,
-    revision: &shell_contract::ipc::PdfDocumentLease,
-) -> Result<shell_contract::ipc::NativeRequestOwner, String> {
+    cx: &CallContext,
+    revision: &PdfDocumentLease,
+) -> Result<NativeRequestOwner, String> {
     let context = cx
         .native
         .clone()
         .ok_or("PDF recovery renderer is not authenticated")?;
-    let native = shell_contract::ipc::NativeRequestOwner {
+    let native = NativeRequestOwner {
         view: cx.sender.view,
         context,
     };
@@ -590,13 +583,49 @@ fn owner(
     Ok(current)
 }
 
+fn active_seed(
+    ed: &Editor,
+    view: ViewId,
+    expected_path: Option<&str>,
+) -> Result<Option<(RecoverySeedReceipt, PdfDocumentLease)>, String> {
+    let state = ed.st.borrow();
+    if state
+        .views
+        .get(&view)
+        .is_some_and(|slot| slot.recovery_preparing.is_some())
+    {
+        return Err("PDF recovery input is still preparing".into());
+    }
+    let Some(seed) = state
+        .views
+        .get(&view)
+        .and_then(|slot| slot.recovery_seed.as_ref())
+    else {
+        return Ok(None);
+    };
+    if seed.completed() {
+        return Ok(None);
+    }
+    if let Some(path) = expected_path
+        && (!seed.consumed || seed.path != path)
+    {
+        return Err("PDF recovery input does not match its captured seed".into());
+    }
+    Ok(Some((
+        seed.receipt
+            .clone()
+            .ok_or("PDF recovery seed has not committed")?,
+        seed.revision.clone(),
+    )))
+}
+
 #[derive(Clone)]
 pub(super) struct ReadScope {
-    receipt: shell_contract::ipc::RecoverySeedReceipt,
-    owner: shell_contract::ipc::NativeRequestOwner,
+    receipt: RecoverySeedReceipt,
+    owner: NativeRequestOwner,
     effects: OwnedEffectsHost,
-    cancel: shell_contract::runtime::CancelToken,
-    _work: shell_contract::ipc::RecoveryWorkTicket,
+    cancel: CancelToken,
+    _work: RecoveryWorkTicket,
 }
 
 impl ReadScope {
@@ -611,45 +640,14 @@ impl ReadScope {
 
 pub(super) fn read_scope(
     ed: &Editor,
-    cx: &shell_contract::ipc::CallContext,
+    cx: &CallContext,
     path: &str,
 ) -> Result<Option<ReadScope>, String> {
-    let (receipt, revision) = {
-        let state = ed.st.borrow();
-        if state
-            .views
-            .get(&cx.sender.view)
-            .is_some_and(|slot| slot.recovery_preparing.is_some())
-        {
-            return Err("PDF recovery input is still preparing".into());
-        }
-        let Some(seed) = state
-            .views
-            .get(&cx.sender.view)
-            .and_then(|slot| slot.recovery_seed.as_ref())
-        else {
-            return Ok(None);
-        };
-        if seed.completed() {
-            return Ok(None);
-        }
-        if !seed.consumed || seed.path != path {
-            return Err("PDF recovery input does not match its captured seed".into());
-        }
-        (
-            seed.receipt
-                .clone()
-                .ok_or("PDF recovery seed has not committed")?,
-            seed.revision.clone(),
-        )
+    let Some((receipt, revision)) = active_seed(ed, cx.sender.view, Some(path))? else {
+        return Ok(None);
     };
     let owner = owner(ed, cx, &revision)?;
-    let effects = ed
-        .services
-        .hosts
-        .get::<OwnedEffectsHost>()
-        .cloned()
-        .ok_or("PDF recovery admission unavailable")?;
+    let effects = owned_effects(&ed.services, NO_ADMISSION)?;
     effects.with_recovery_open_effect(&receipt, &owner, &cx.cancel, &mut || Ok(()))?;
     let work = receipt.begin_work()?;
     Ok(Some(ReadScope {
@@ -661,36 +659,9 @@ pub(super) fn read_scope(
     }))
 }
 
-pub(super) fn consume(
-    ed: &Editor,
-    cx: &shell_contract::ipc::CallContext,
-) -> Result<shell_contract::IpcValue, String> {
-    use crate::kit::IntoIpc;
-    let (receipt, revision) = {
-        let state = ed.st.borrow();
-        if state
-            .views
-            .get(&cx.sender.view)
-            .is_some_and(|slot| slot.recovery_preparing.is_some())
-        {
-            return Err("PDF recovery input is still preparing".into());
-        }
-        let Some(seed) = state
-            .views
-            .get(&cx.sender.view)
-            .and_then(|slot| slot.recovery_seed.as_ref())
-        else {
-            return Ok(shell_contract::IpcValue::Null);
-        };
-        if seed.completed() {
-            return Ok(shell_contract::IpcValue::Null);
-        }
-        (
-            seed.receipt
-                .clone()
-                .ok_or("PDF recovery seed has not committed")?,
-            seed.revision.clone(),
-        )
+pub(super) fn consume(ed: &Editor, cx: &CallContext) -> Result<IpcValue, String> {
+    let Some((receipt, revision)) = active_seed(ed, cx.sender.view, None)? else {
+        return Ok(IpcValue::Null);
     };
     let owner = owner(ed, cx, &revision)?;
     let snapshot = receipt.target().authority_snapshot()?;
@@ -699,11 +670,7 @@ pub(super) fn consume(
         .as_ref()
         .and_then(|registered| registered.loss_token())
         .ok_or("PDF recovery renderer lifetime is unavailable")?;
-    let effects = ed
-        .services
-        .hosts
-        .get::<OwnedEffectsHost>()
-        .ok_or("PDF recovery admission unavailable")?;
+    let effects = owned_effects(&ed.services, NO_ADMISSION)?;
     let mut answer = None;
     effects.with_recovery_open_snapshot(
         &receipt,
@@ -736,14 +703,7 @@ pub(super) fn consume(
             Ok(())
         },
     )?;
-    let lost_receipt = receipt.clone();
-    let subscription = loss.on_cancel(move || {
-        if let Ok(notification) =
-            lost_receipt.fail_after_loss("PDF recovery renderer was revoked".into())
-        {
-            notification.notify();
-        }
-    });
+    let subscription = observe_loss(&receipt, &loss, "PDF recovery renderer was revoked");
     let mut state = ed.st.borrow_mut();
     let seed = state
         .views
@@ -763,7 +723,7 @@ pub(super) fn consume(
 
 pub(super) fn settle(
     ed: &Editor,
-    cx: &shell_contract::ipc::CallContext,
+    cx: &CallContext,
     token: &str,
     result: Result<(), String>,
 ) -> Result<(), String> {
@@ -783,87 +743,114 @@ pub(super) fn settle(
         )
     };
     let owner = owner(ed, cx, &revision)?;
-    let effects = ed
-        .services
-        .hosts
-        .get::<OwnedEffectsHost>()
-        .ok_or("PDF recovery admission unavailable")?;
-    effects.settle_recovery_seed(&receipt, &owner, &cx.cancel, result)?;
-    Ok(())
+    let effects = owned_effects(&ed.services, NO_ADMISSION)?;
+    effects.settle_recovery_seed(&receipt, &owner, &cx.cancel, result)
 }
 
-fn seed(
-    effects: &OwnedEffectsHost,
-    target: &RecoveryOpenTarget,
-    snapshot: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-    effect: &mut dyn FnMut() -> Result<(), String>,
-) -> Result<(), String> {
-    let mut used = false;
-    effects.with_recovery_seed_snapshot(target, snapshot, &mut || {
+#[derive(Clone)]
+struct SeedGuard {
+    effects: OwnedEffectsHost,
+    target: RecoveryOpenTarget,
+    snapshot: RecoveryAuthoritySnapshot,
+}
+
+impl SeedGuard {
+    fn admit(&self, effect: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        let mut used = false;
+        self.effects
+            .with_recovery_seed_snapshot(&self.target, &self.snapshot, &mut || {
+                if used {
+                    return Err("PDF recovery admission was invoked twice".into());
+                }
+                used = true;
+                effect()
+            })?;
         if used {
-            return Err("PDF recovery admission was invoked twice".into());
+            Ok(())
+        } else {
+            Err("PDF recovery admission did not run".into())
         }
-        used = true;
-        effect()
-    })?;
-    if used {
-        Ok(())
-    } else {
-        Err("PDF recovery admission did not run".into())
+    }
+
+    fn admit_browser(&self, action: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let mut action = Some(action);
+        self.admit(&mut || {
+            let run = action
+                .take()
+                .ok_or("PDF recovery admission was invoked twice")?;
+            self.target
+                .closure_reservation()
+                .with_owner(self.target.browser_owner(), |_| run())
+        })
+    }
+
+    fn mark_undecided(
+        &self,
+        identity: &RecoveryIdentity,
+        source: &str,
+        store: &Store,
+        ticket: &RecoveryWriteTicket,
+    ) -> Result<(), String> {
+        let Some(plan) = RecoveryStore::prepare_copy_state_from_path(
+            identity,
+            source,
+            RecoveryCopyState::Undecided,
+        ) else {
+            return Ok(());
+        };
+        plan.write_authorized(&mut |effect| {
+            self.admit(&mut || {
+                check_ticket(store, ticket)?;
+                effect();
+                Ok(())
+            })
+            .map_err(|message| NodeError {
+                code: Some("ECANCELED"),
+                message,
+            })
+        })
+        .map_err(|error| error.message)
+        .map(|_| ())
     }
 }
 
-fn file_admission(
-    effects: &OwnedEffectsHost,
-    target: &RecoveryOpenTarget,
-    snapshot: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-    store: &Store,
-    ticket: &RecoveryWriteTicket,
-    effect: &mut dyn FnMut(),
-) -> Result<(), NodeError> {
-    seed(effects, target, snapshot, &mut || {
-        store.try_with(|store| {
-            if !store.write_ticket_is_current(ticket) {
-                return Err("PDF recovery copy was superseded".to_owned());
-            }
-            effect();
-            Ok(())
-        })?
-    })
-    .map_err(|message| NodeError {
-        code: Some("ECANCELED"),
-        message,
-    })
-}
-
-fn begin(
+fn prepare_open(
     ed: &Editor,
     view: ViewId,
-    target: &RecoveryOpenTarget,
-    snapshot: &shell_contract::ipc::RecoveryAuthoritySnapshot,
-    effects: &OwnedEffectsHost,
-) -> Result<(), String> {
-    seed(effects, target, snapshot, &mut || {
-        // the host committed the browser's owner when it made the view: the slot is made
-        // under that owner, not by a second first adoption
-        target
-            .closure_reservation()
-            .with_owner(target.browser_owner(), |_| {
-                if ed.rec.borrow().has_view_state(view) {
-                    return Err("PDF recovery target already has document state".into());
-                }
-                let mut state = ed.st.borrow_mut();
-                if state.views.contains_key(&view) {
-                    return Err("PDF recovery target is already registered".into());
-                }
-                let slot = state.views.entry(view).or_default();
-                slot.document_lease = Some(shell_contract::ipc::PdfDocumentLease::new());
-                slot.document_revision = Some(shell_contract::ipc::PdfDocumentLease::new());
-                slot.browser_owner = Some(target.browser_owner().clone());
-                slot.recovery_preparing = Some(target.clone());
-                Ok(())
-            })
-    })
+    target: RecoveryOpenTarget,
+    check_selection: impl FnOnce(&NativeInvocationSelection) -> bool,
+) -> Result<(SeedGuard, RecoveryWorkTicket), String> {
+    let snapshot = target.authority_snapshot()?;
+    if let RecoveryOpenContext::NativeStartup(operation) = &snapshot.context
+        && !check_selection(operation.selection())
+    {
+        return Err("PDF recovery selection mismatch".into());
+    }
+    let effects = owned_effects(&ed.services, NO_ADMISSION)?;
+    let guard = SeedGuard {
+        effects,
+        target,
+        snapshot,
+    };
+    // the host committed the browser's owner when it made the view: the slot is made
+    // under that owner, not by a second first adoption
+    guard.admit_browser(|| {
+        if ed.rec.borrow().has_view_state(view) {
+            return Err("PDF recovery target already has document state".into());
+        }
+        let mut state = ed.st.borrow_mut();
+        if state.views.contains_key(&view) {
+            return Err("PDF recovery target is already registered".into());
+        }
+        let slot = state.views.entry(view).or_default();
+        slot.document_lease = Some(PdfDocumentLease::new());
+        slot.document_revision = Some(PdfDocumentLease::new());
+        slot.browser_owner = Some(guard.target.browser_owner().clone());
+        slot.recovery_preparing = Some(guard.target.clone());
+        Ok(())
+    })?;
+    let preparation = guard.target.begin_preparation_work()?;
+    Ok((guard, preparation))
 }
 
 pub(super) fn open_file(
@@ -876,33 +863,25 @@ pub(super) fn open_file(
     if target.view() != view {
         return done(Err(Failure("PDF recovery target mismatch".into())));
     }
-    let snapshot = match target.authority_snapshot() {
-        Ok(snapshot) => snapshot,
-        Err(error) => return done(Err(Failure(error))),
-    };
-    if let RecoveryOpenContext::NativeStartup(operation) = &snapshot.context {
-        let matches = matches!(operation.selection(), NativeInvocationSelection::RecoveryFile { surface: shell_contract::Surface::Pdf, path, decision }
-            if path == Path::new(&request.file_path) && (*decision == NativeRecoveryDecision::Restore) == (request.decision == RecoveryOpenDecision::Restore));
-        if !matches {
-            return done(Err(Failure("PDF recovery selection mismatch".into())));
-        }
-    }
-    let Some(effects) = ed.services.hosts.get::<OwnedEffectsHost>().cloned() else {
-        return done(Err(Failure("PDF recovery admission unavailable".into())));
-    };
-    if let Err(error) = begin(ed, view, &target, &snapshot, &effects) {
-        return done(Err(Failure(error)));
-    }
-    let preparation = match target.begin_preparation_work() {
-        Ok(ticket) => ticket,
+    let (guard, preparation) = match prepare_open(ed, view, target, |selection| {
+        matches!(
+            selection,
+            NativeInvocationSelection::RecoveryFile {
+                surface: Surface::Pdf,
+                path,
+                decision,
+            } if path == Path::new(&request.file_path)
+                && (*decision == NativeRecoveryDecision::Restore)
+                    == (request.decision == RecoveryOpenDecision::Restore)
+        )
+    }) {
+        Ok(prepared) => prepared,
         Err(error) => return done(Err(Failure(error))),
     };
     let worker_preparation = preparation.clone();
     let path = request.file_path.clone();
     let check_path = path.clone();
-    let check_effects = effects.clone();
-    let check_target = target.clone();
-    let check_snapshot = snapshot.clone();
+    let worker_guard = guard.clone();
     let store = ed.rec.borrow().store.clone();
     let decision = request.decision;
     let editor = ed.clone();
@@ -910,14 +889,12 @@ pub(super) fn open_file(
         &ed.services,
         move || -> Result<Option<Vec<u8>>, String> {
             let _preparation = worker_preparation;
-            seed(&check_effects, &check_target, &check_snapshot, &mut || {
-                Ok(())
-            })?;
+            worker_guard.admit(&mut || Ok(()))?;
             if !Path::new(&check_path).exists() {
                 return Err("The recovery file is unavailable".into());
             }
             let identity = file_identity(&check_path);
-            seed(&check_effects, &check_target, &check_snapshot, &mut || {
+            worker_guard.admit(&mut || {
                 store
                     .try_with(|store| store.clear_discarded(&identity))?
                     .map_err(|error| error.message)
@@ -926,7 +903,7 @@ pub(super) fn open_file(
                 return Ok(None);
             }
             let mut ticket = None;
-            seed(&check_effects, &check_target, &check_snapshot, &mut || {
+            worker_guard.admit(&mut || {
                 ticket = Some(
                     store
                         .try_with(|store| store.begin_write(&identity))?
@@ -937,36 +914,11 @@ pub(super) fn open_file(
             let ticket = ticket.ok_or("PDF recovery ticket was not captured")?;
             let source = recovery_copy_path(&store.user_data.to_string_lossy(), &identity)
                 .map_err(|error| error.message)?;
-            let bytes = match std::fs::read(&source) {
-                Ok(bytes) => bytes,
-                Err(_) => return Ok(None),
+            let Ok(bytes) = std::fs::read(&source) else {
+                return Ok(None);
             };
-            if let Some(plan) = RecoveryStore::prepare_copy_state_from_path(
-                &identity,
-                &source,
-                RecoveryCopyState::Undecided,
-            ) {
-                plan.write_authorized(&mut |effect| {
-                    file_admission(
-                        &check_effects,
-                        &check_target,
-                        &check_snapshot,
-                        &store,
-                        &ticket,
-                        effect,
-                    )
-                })
-                .map_err(|error| error.message)?;
-            }
-            seed(&check_effects, &check_target, &check_snapshot, &mut || {
-                store.try_with(|store| {
-                    if store.write_ticket_is_current(&ticket) {
-                        Ok(())
-                    } else {
-                        Err("PDF recovery copy was superseded".to_owned())
-                    }
-                })?
-            })?;
+            worker_guard.mark_undecided(&identity, &source, &store, &ticket)?;
+            worker_guard.admit(&mut || check_ticket(&store, &ticket))?;
             Ok(Some(bytes))
         },
         move |restored| {
@@ -975,29 +927,17 @@ pub(super) fn open_file(
                 Ok(restored) => restored,
                 Err(error) => return done(Err(Failure(error))),
             };
-            let result = seed(&effects, &target, &snapshot, &mut || {
-                target
-                    .closure_reservation()
-                    .with_owner(target.browser_owner(), |_| {
-                        editor.replace_recovery_document(view, Some(path.clone()), &target)?;
-                        editor
-                            .rec
-                            .borrow_mut()
-                            .accept_prepared_file(view, &path, restored.take());
-                        let granted = editor.grants.0.with(view, |set| match set {
-                            Some(set) => {
-                                set.insert(path.clone());
-                                true
-                            }
-                            None => false,
-                        });
-                        if !granted {
-                            editor.grant_only(view, &path);
-                        }
-                        Ok(())
-                    })
-            })
-            .and_then(|()| commit(&editor, view, &target, &snapshot, &effects, &path));
+            let result = guard
+                .admit_browser(|| {
+                    editor.replace_recovery_document(view, Some(path.clone()), &guard.target)?;
+                    editor
+                        .rec
+                        .borrow_mut()
+                        .accept_prepared_file(view, &path, restored.take());
+                    grant_path(&editor, view, &path);
+                    Ok(())
+                })
+                .and_then(|()| commit(&editor, view, &guard, &path));
             done(result.map_err(Failure));
         },
     );
@@ -1013,23 +953,10 @@ pub(super) fn open_copy(
     if target.view() != view || request.copy.kind() != "pdf" {
         return done(Err(Failure("Invalid PDF recovery target".into())));
     }
-    let snapshot = match target.authority_snapshot() {
-        Ok(snapshot) => snapshot,
-        Err(error) => return done(Err(Failure(error))),
-    };
-    if let RecoveryOpenContext::NativeStartup(operation) = &snapshot.context
-        && !matches_native_copy_selection(operation.selection(), &request)
-    {
-        return done(Err(Failure("PDF recovery selection mismatch".into())));
-    }
-    let Some(effects) = ed.services.hosts.get::<OwnedEffectsHost>().cloned() else {
-        return done(Err(Failure("PDF recovery admission unavailable".into())));
-    };
-    if let Err(error) = begin(ed, view, &target, &snapshot, &effects) {
-        return done(Err(Failure(error)));
-    }
-    let preparation = match target.begin_preparation_work() {
-        Ok(ticket) => ticket,
+    let (guard, preparation) = match prepare_open(ed, view, target, |selection| {
+        matches_native_copy_selection(selection, &request)
+    }) {
+        Ok(prepared) => prepared,
         Err(error) => return done(Err(Failure(error))),
     };
     let worker_preparation = preparation.clone();
@@ -1040,8 +967,8 @@ pub(super) fn open_copy(
         Err(error) => return done(Err(Failure(error.message))),
     };
     let mut staged = None;
-    if let Err(error) = seed(&effects, &target, &snapshot, &mut || {
-        staged = Some(ed.rec.borrow_mut().stage_work(&target, work.clone()));
+    if let Err(error) = guard.admit(&mut || {
+        staged = Some(ed.rec.borrow_mut().stage_work(&guard.target, work.clone()));
         Ok(())
     }) {
         return done(Err(Failure(error)));
@@ -1049,9 +976,7 @@ pub(super) fn open_copy(
     let Some(staged) = staged else {
         return done(Err(Failure("PDF recovery work was not staged".into())));
     };
-    let worker_target = target.clone();
-    let worker_effects = effects.clone();
-    let worker_snapshot = snapshot.clone();
+    let worker_guard = guard.clone();
     let worker_store = store.clone();
     let identity = request.copy.clone();
     let worker_work = work.clone();
@@ -1060,32 +985,22 @@ pub(super) fn open_copy(
         &ed.services,
         move || -> Result<(RecoveryWriteTicket, String), String> {
             let _preparation = worker_preparation;
-            seed(
-                &worker_effects,
-                &worker_target,
-                &worker_snapshot,
-                &mut || Ok(()),
-            )?;
+            worker_guard.admit(&mut || Ok(()))?;
             let bytes = std::fs::read(&source).map_err(|error| error.to_string())?;
             let parent = Path::new(&worker_work)
                 .parent()
                 .ok_or("PDF recovery work directory is unavailable")?;
-            let missing = parent
+            let missing: Vec<_> = parent
                 .ancestors()
                 .take_while(|path| !path.is_dir())
                 .map(Path::to_path_buf)
-                .collect::<Vec<_>>();
+                .collect();
             for directory in missing.into_iter().rev() {
                 let mut result = None;
-                seed(
-                    &worker_effects,
-                    &worker_target,
-                    &worker_snapshot,
-                    &mut || {
-                        result = Some(std::fs::create_dir(&directory));
-                        Ok(())
-                    },
-                )?;
+                worker_guard.admit(&mut || {
+                    result = Some(std::fs::create_dir(&directory));
+                    Ok(())
+                })?;
                 match result {
                     Some(Ok(())) => {}
                     Some(Err(error))
@@ -1096,80 +1011,39 @@ pub(super) fn open_copy(
                 }
             }
             let mut created = None;
-            seed(
-                &worker_effects,
-                &worker_target,
-                &worker_snapshot,
-                &mut || {
-                    created = Some(
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&worker_work),
-                    );
-                    if created.as_ref().is_some_and(|result| result.is_ok()) {
-                        staged.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    Ok(())
-                },
-            )?;
+            worker_guard.admit(&mut || {
+                created = Some(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&worker_work),
+                );
+                if created.as_ref().is_some_and(Result::is_ok) {
+                    staged.store(true, Ordering::Release);
+                }
+                Ok(())
+            })?;
             let mut file = created
                 .ok_or("PDF recovery work file was not admitted")?
                 .map_err(|error| error.to_string())?;
             file.write_all(&bytes).map_err(|error| error.to_string())?;
             drop(file);
-            (|| {
-                let mut ticket = None;
-                seed(
-                    &worker_effects,
-                    &worker_target,
-                    &worker_snapshot,
-                    &mut || {
-                        ticket = Some(
-                            worker_store
-                                .try_with(|store| {
-                                    store.clear_discarded(&identity)?;
-                                    store.begin_write(&identity)
-                                })?
-                                .map_err(|error| error.message)?,
-                        );
-                        Ok(())
-                    },
-                )?;
-                let ticket = ticket.ok_or("PDF recovery ticket was not captured")?;
-                seed(
-                    &worker_effects,
-                    &worker_target,
-                    &worker_snapshot,
-                    &mut || {
-                        worker_store.try_with(|store| {
-                            if store.write_ticket_is_current(&ticket) {
-                                Ok(())
-                            } else {
-                                Err("PDF recovery copy was superseded".to_owned())
-                            }
+            let mut ticket = None;
+            worker_guard.admit(&mut || {
+                ticket = Some(
+                    worker_store
+                        .try_with(|store| {
+                            store.clear_discarded(&identity)?;
+                            store.begin_write(&identity)
                         })?
-                    },
-                )?;
-                if let Some(plan) = RecoveryStore::prepare_copy_state_from_path(
-                    &identity,
-                    &source,
-                    RecoveryCopyState::Undecided,
-                ) {
-                    plan.write_authorized(&mut |effect| {
-                        file_admission(
-                            &worker_effects,
-                            &worker_target,
-                            &worker_snapshot,
-                            &worker_store,
-                            &ticket,
-                            effect,
-                        )
-                    })
-                    .map_err(|error| error.message)?;
-                }
-                Ok((ticket, worker_work.clone()))
-            })()
+                        .map_err(|error| error.message)?,
+                );
+                Ok(())
+            })?;
+            let ticket = ticket.ok_or("PDF recovery ticket was not captured")?;
+            worker_guard.admit(&mut || check_ticket(&worker_store, &ticket))?;
+            worker_guard.mark_undecided(&identity, &source, &worker_store, &ticket)?;
+            Ok((ticket, worker_work))
         },
         move |result| {
             let core_preparation = preparation;
@@ -1177,62 +1051,43 @@ pub(super) fn open_copy(
                 Ok(result) => result,
                 Err(error) => return done(Err(Failure(error))),
             };
-            let result = seed(&effects, &target, &snapshot, &mut || {
-                target
-                    .closure_reservation()
-                    .with_owner(target.browser_owner(), |_| {
-                        store.try_with(|store| {
-                            if store.write_ticket_is_current(&ticket) {
-                                Ok(())
-                            } else {
-                                Err("PDF recovery copy was superseded".to_owned())
+            let result = guard.admit_browser(|| {
+                check_ticket(&store, &ticket)?;
+                editor.replace_recovery_document(view, Some(path.clone()), &guard.target)?;
+                {
+                    let mut recovery = editor.rec.borrow_mut();
+                    let cleanup = recovery.acknowledge_untitled_owned(
+                        view,
+                        &request.copy,
+                        &request.title,
+                        request.save_as_default_path.as_deref(),
+                        &path,
+                    );
+                    recovery.adopt_work(&guard.target, &path);
+                    for effect in cleanup {
+                        match effect {
+                            RecoveryCleanup::WorkFile(old) => {
+                                recovery.stage_existing_work(&guard.target, old)
                             }
-                        })??;
-                        editor.replace_recovery_document(view, Some(path.clone()), &target)?;
-                        {
-                            let mut recovery = editor.rec.borrow_mut();
-                            let cleanup = recovery.acknowledge_untitled_owned(
-                                view,
-                                &request.copy,
-                                &request.title,
-                                request.save_as_default_path.as_deref(),
-                                &path,
-                            );
-                            recovery.adopt_work(&target, &path);
-                            for effect in cleanup {
-                                match effect {
-                                    RecoveryCleanup::WorkFile(old) => {
-                                        recovery.stage_existing_work(&target, old)
-                                    }
-                                    RecoveryCleanup::Copy(_, _) => {
-                                        return Err("Unexpected PDF recovery cleanup".into());
-                                    }
-                                }
+                            RecoveryCleanup::Copy(_, _) => {
+                                return Err("Unexpected PDF recovery cleanup".into());
                             }
                         }
-                        {
-                            let mut state = editor.st.borrow_mut();
-                            state.untitled_copy.insert(path.clone());
-                            state.unsaved_untitled_copy.insert(path.clone());
-                        }
-                        let granted = editor.grants.0.with(view, |set| match set {
-                            Some(set) => {
-                                set.insert(path.clone());
-                                true
-                            }
-                            None => false,
-                        });
-                        if !granted {
-                            editor.grant_only(view, &path);
-                        }
-                        Ok(())
-                    })
+                    }
+                }
+                {
+                    let mut state = editor.st.borrow_mut();
+                    state.untitled_copy.insert(path.clone());
+                    state.unsaved_untitled_copy.insert(path.clone());
+                }
+                grant_path(&editor, view, &path);
+                Ok(())
             });
             if let Err(error) = result {
                 return done(Err(Failure(error)));
             }
             let _preparation = core_preparation;
-            let result = commit(&editor, view, &target, &snapshot, &effects, &path);
+            let result = commit(&editor, view, &guard, &path);
             done(result.map_err(Failure));
         },
     );

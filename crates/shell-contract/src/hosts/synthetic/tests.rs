@@ -1,20 +1,343 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::ipc::{Sender, Target};
+use crate::editors::SaveMode;
+use crate::ipc::{
+    CommandRecoveryConstraint, NativeBrowserOwner, NativeClosureIssuer, NativeClosureReservation,
+    NativeEditorCommand, NativeExistingDocumentBinding, NativeInvocationIssuer,
+    NativeInvocationOperation, NativeInvocationSelection, NativeRecoveryDecision,
+    NativeSaveDestination, NativeSaveRevisionAuthority, NativeSaveRevisionSnapshot,
+    NativeSaveSelection, NativeSavedInput, NativeSavedPath, NativeSavedTarget, RecoveryOpenContext,
+    RecoveryOpenTarget, RecoveryRequestConstraint, SavedPublication, Sender,
+    StartupRecoveryConstraint, Target,
+};
 use crate::{Surface, WindowId};
 
 fn closure_reservation(
     view: ViewId,
     created: &RendererGeneration,
-) -> (
-    crate::ipc::NativeClosureReservation,
-    crate::ipc::NativeBrowserOwner,
-) {
-    let (_, reservation, owner) =
-        crate::ipc::NativeClosureIssuer::new_with_owner(view, created.clone());
+) -> (NativeClosureReservation, NativeBrowserOwner) {
+    let (_, reservation, owner) = NativeClosureIssuer::new_with_owner(view, created.clone());
     (reservation, owner)
+}
+
+fn add_view(
+    effects: &SyntheticOwnedEffects,
+    views: &TestViews,
+    id: u32,
+) -> (RendererGeneration, NativeRequestOwner) {
+    let generation = RendererGeneration::new();
+    views.add(ViewId(id), generation.clone());
+    let owner = effects.capture_owner(ViewId(id), &generation).unwrap();
+    (generation, owner)
+}
+
+fn with_new_document_lease(owner: &mut NativeRequestOwner) -> RendererGeneration {
+    let document = RendererGeneration::new();
+    owner.context = owner.context.clone().with_document_lease(document.clone());
+    document
+}
+
+fn count_ok(count: &mut usize) -> impl FnMut() -> Result<(), String> + '_ {
+    move || {
+        *count += 1;
+        Ok(())
+    }
+}
+
+macro_rules! count_arg {
+    ($count:expr) => {
+        &mut |_| {
+            $count += 1;
+            Ok(())
+        }
+    };
+}
+
+macro_rules! assert_counted_err {
+    ($count:expr, $call:expr) => {{
+        let before = $count;
+        assert!($call(&mut count_ok(&mut $count)).is_err());
+        assert_eq!($count, before);
+    }};
+}
+
+fn run_ui_with<T: Send + 'static>(
+    ui: &Queue,
+    post: impl FnOnce(Box<dyn FnOnce(T) + Send>),
+    before_drain: impl FnOnce(),
+) -> T {
+    let result = Arc::new(Mutex::new(None));
+    let done = result.clone();
+    post(Box::new(move |value| *done.lock().unwrap() = Some(value)));
+    assert!(result.lock().unwrap().is_none());
+    before_drain();
+    ui.drain();
+    result.lock().unwrap().take().unwrap()
+}
+
+fn run_ui<T: Send + 'static>(ui: &Queue, post: impl FnOnce(Box<dyn FnOnce(T) + Send>)) -> T {
+    run_ui_with(ui, post, || ())
+}
+
+fn headless_export_operation(
+    shutdown: CancelToken,
+    cancel: CancelToken,
+) -> NativeInvocationOperation {
+    NativeInvocationIssuer::new(shutdown).issue(
+        NativeInvocationSelection::HeadlessExport {
+            surface: Surface::Shell,
+            input: "in".into(),
+            output: "out".into(),
+            format: "pdf".into(),
+            page: None,
+            ops: None,
+            batch: None,
+        },
+        cancel,
+    )
+}
+
+fn open_file_command(surface: Surface, path: &str) -> NativeEditorCommand {
+    NativeEditorCommand::OpenFile {
+        surface,
+        path: path.into(),
+    }
+}
+
+fn recovery_blank_selection() -> NativeInvocationSelection {
+    NativeInvocationSelection::RecoveryBlank {
+        surface: Surface::Docs,
+        title: "Recovery".into(),
+    }
+}
+
+fn renderer_recovery_target(
+    source: NativeRequestOwner,
+    participants: Vec<NativeRequestOwner>,
+    view: ViewId,
+    created: &RendererGeneration,
+    cancel: &CancelToken,
+) -> RecoveryOpenTarget {
+    let (reservation, browser) = closure_reservation(view, created);
+    RecoveryOpenTarget::bind(
+        RecoveryOpenContext::Renderer {
+            source,
+            participants,
+            cancel: cancel.clone(),
+            pending: cancel.clone(),
+        },
+        view,
+        created.clone(),
+        reservation,
+        browser,
+    )
+    .unwrap()
+}
+
+fn startup_root_fixture(
+    effects: &SyntheticOwnedEffects,
+    plain: &NativeRequestOwner,
+    shutdown: CancelToken,
+    startup_cancel: CancelToken,
+) -> (
+    RendererGeneration,
+    NativeRequestOwner,
+    NativeInvocationIssuer,
+    NativeInvocationOperation,
+) {
+    let generation = plain.context.renderer().unwrap().clone();
+    let owner = effects
+        .capture_invocation_root(plain.view, &generation, &SyntheticNativeOrigin::new())
+        .unwrap();
+    let issuer = NativeInvocationIssuer::new(shutdown);
+    let startup = issuer.issue_startup(vec![], false, owner.clone(), startup_cancel);
+    (generation, owner, issuer, startup)
+}
+
+fn command_recovery_fixture(
+    owner: &NativeRequestOwner,
+    path: &str,
+    participants: Vec<NativeRequestOwner>,
+) -> (
+    NativeInvocationIssuer,
+    NativeInvocationOperation,
+    RecoveryOpenTarget,
+    CancelToken,
+) {
+    let generation = owner.context.renderer().unwrap().clone();
+    let issuer = NativeInvocationIssuer::new(CancelToken::default());
+    let root = issuer.issue_command(
+        open_file_command(Surface::Docs, path),
+        CancelToken::default(),
+    );
+    let child = issuer
+        .issue_command_recovery_child(&root, recovery_blank_selection(), CancelToken::default())
+        .unwrap();
+    let cancel = CancelToken::default();
+    let (reservation, browser) = closure_reservation(owner.view, &generation);
+    let target = RecoveryOpenTarget::bind_command(
+        RecoveryOpenContext::NativeStartup(child),
+        owner.view,
+        generation,
+        reservation,
+        browser,
+        CommandRecoveryConstraint {
+            command: root.clone(),
+            participants,
+            cancel: cancel.clone(),
+            pending: cancel.clone(),
+        },
+    )
+    .unwrap();
+    (issuer, root, target, cancel)
+}
+
+fn existing_save_binding(
+    issuer: &NativeInvocationIssuer,
+    surface: Surface,
+    selection: NativeSaveSelection,
+    owner: NativeRequestOwner,
+) -> NativeExistingDocumentBinding {
+    issuer
+        .issue_existing_document_save(
+            surface,
+            owner.view,
+            selection,
+            owner,
+            CancelToken::default(),
+        )
+        .unwrap()
+}
+
+fn exact_save_selection(
+    surface: Surface,
+    owner: NativeRequestOwner,
+    path: std::path::PathBuf,
+) -> NativeSaveDestination {
+    let issuer = NativeInvocationIssuer::new(CancelToken::default());
+    let binding = existing_save_binding(
+        &issuer,
+        surface,
+        NativeSaveSelection::ExactPath(path),
+        owner,
+    );
+    NativeSaveDestination::from_exact_selection(binding).unwrap()
+}
+
+fn pdf_save_revision_fixture(
+    owner: &mut NativeRequestOwner,
+    owner_aliases: usize,
+) -> (
+    PdfDocumentLease,
+    NativeSaveRevisionAuthority,
+    NativeSaveRevisionSnapshot,
+) {
+    let old = PdfDocumentLease::new();
+    owner.context = owner
+        .context
+        .clone()
+        .with_document_lease(RendererGeneration::new())
+        .with_pdf_revision(old.clone());
+    let selection = exact_save_selection(Surface::Pdf, owner.clone(), "output.pdf".into());
+    let aliases = vec![owner.clone(); owner_aliases];
+    let authority = NativeSaveRevisionAuthority::new(selection, aliases);
+    let snapshot = authority.snapshot().unwrap();
+    (old, authority, snapshot)
+}
+
+#[cfg(unix)]
+struct TempDir(std::path::PathBuf);
+
+#[cfg(unix)]
+impl TempDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::AtomicU64;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "{label}-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn join(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+struct DirectFixture {
+    dir: TempDir,
+    path: std::path::PathBuf,
+    _save_cancel: CancelToken,
+    save_pending: CancelToken,
+    publication: SavedPublication,
+    input: NativeSavedInput,
+}
+
+#[cfg(unix)]
+fn publish_native_direct_fixture(
+    effects: &SyntheticOwnedEffects,
+    surface: Surface,
+    owner: NativeRequestOwner,
+    label: &str,
+    name: &str,
+    bytes: &[u8],
+) -> DirectFixture {
+    let dir = TempDir::new(label);
+    let path = dir.join(name);
+    let selection = exact_save_selection(surface, owner, path.clone());
+    let save_cancel = CancelToken::default();
+    let save_pending = CancelToken::default();
+    let parent = std::fs::File::open(dir.path()).unwrap();
+    let write = effects
+        .begin_native_direct_write(
+            &selection,
+            &[],
+            &save_cancel,
+            &save_pending,
+            &[],
+            file_commit::prepare_direct(&parent, &path).unwrap(),
+        )
+        .unwrap();
+    let Ok(written) = write.write_owned(bytes.to_vec()) else {
+        panic!("fixture write failed");
+    };
+    let crate::ipc::DirectWriteCompletion::Committed {
+        publication,
+        snapshot,
+    } = written.finish(effects)
+    else {
+        panic!("fixture publication failed");
+    };
+    let input = NativeSavedInput::from_written_snapshot(publication.clone(), snapshot).unwrap();
+    DirectFixture {
+        dir,
+        path,
+        _save_cancel: save_cancel,
+        save_pending,
+        publication,
+        input,
+    }
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -172,24 +495,20 @@ fn capture_requires_the_exact_current_generation_and_never_grants_native_authori
             .is_err()
     );
     let cancel = CancelToken::default();
-    let mut called = false;
+    let mut calls = 0;
     assert!(
         effects
-            .with_owned_effect(&owner, &owner, &cancel, &cancel, &mut || {
-                called = true;
-                Ok(())
-            })
+            .with_owned_effect(&owner, &owner, &cancel, &cancel, &mut count_ok(&mut calls))
             .is_err()
     );
-    assert!(!called);
+    assert_eq!(calls, 0);
 }
 
 #[test]
 fn exact_browser_admission_rejects_replacement_and_foreign_context() {
     let (effects, _, _, _, owner) = model();
     let created = owner.context.renderer().unwrap().clone();
-    let (_, reservation, first) =
-        crate::ipc::NativeClosureIssuer::new_with_owner(owner.view, created);
+    let (reservation, first) = closure_reservation(owner.view, &created);
     reservation
         .with_initial_owner(&first, |transition| {
             effects.bind_browser_fixture(&owner, &first, transition)
@@ -198,20 +517,14 @@ fn exact_browser_admission_rejects_replacement_and_foreign_context() {
     let cancel = CancelToken::default();
     let mut calls = 0;
     effects
-        .with_exact_browser_owner_effect(&first, &owner, &cancel, &mut || {
-            calls += 1;
-            Ok(())
-        })
+        .with_exact_browser_owner_effect(&first, &owner, &cancel, &mut count_ok(&mut calls))
         .unwrap();
     let foreign = effects
         .capture_owner(owner.view, owner.context.renderer().unwrap())
         .unwrap();
     assert!(
         effects
-            .with_exact_browser_owner_effect(&first, &foreign, &cancel, &mut || {
-                calls += 1;
-                Ok(())
-            })
+            .with_exact_browser_owner_effect(&first, &foreign, &cancel, &mut count_ok(&mut calls))
             .is_err()
     );
     let (next, _, ()) = reservation
@@ -221,25 +534,16 @@ fn exact_browser_admission_rejects_replacement_and_foreign_context() {
         .unwrap();
     assert!(
         effects
-            .with_exact_browser_owner_effect(&first, &owner, &cancel, &mut || {
-                calls += 1;
-                Ok(())
-            })
+            .with_exact_browser_owner_effect(&first, &owner, &cancel, &mut count_ok(&mut calls))
             .is_err()
     );
     effects
-        .with_exact_browser_owner_effect(&next, &owner, &cancel, &mut || {
-            calls += 1;
-            Ok(())
-        })
+        .with_exact_browser_owner_effect(&next, &owner, &cancel, &mut count_ok(&mut calls))
         .unwrap();
     cancel.cancel();
     assert!(
         effects
-            .with_exact_browser_owner_effect(&next, &owner, &cancel, &mut || {
-                calls += 1;
-                Ok(())
-            })
+            .with_exact_browser_owner_effect(&next, &owner, &cancel, &mut count_ok(&mut calls))
             .is_err()
     );
     assert_eq!(calls, 2);
@@ -258,16 +562,16 @@ fn aliased_generations_document_leases_pdf_leases_and_cancel_tokens_lock_once() 
     let cancel = owner.loss_token().unwrap();
     let mut count = 0;
     effects
-        .with_owned_effect(&owner, &owner, &cancel, &cancel, &mut || {
-            count += 1;
-            Ok(())
-        })
+        .with_owned_effect(&owner, &owner, &cancel, &cancel, &mut count_ok(&mut count))
         .unwrap();
     effects
-        .with_created_effect(&owner, &renderer, &cancel, &cancel, &mut || {
-            count += 1;
-            Ok(())
-        })
+        .with_created_effect(
+            &owner,
+            &renderer,
+            &cancel,
+            &cancel,
+            &mut count_ok(&mut count),
+        )
         .unwrap();
     assert_eq!(count, 2);
     assert_eq!(
@@ -287,10 +591,7 @@ fn canceled_pending_scope_and_replaced_pdf_revision_never_run_effects() {
     let mut count = 0;
     assert!(
         effects
-            .with_owned_effect(&owner, &owner, &cancel, &pending, &mut || {
-                count += 1;
-                Ok(())
-            })
+            .with_owned_effect(&owner, &owner, &cancel, &pending, &mut count_ok(&mut count))
             .is_err()
     );
     let revision = PdfDocumentLease::new();
@@ -303,10 +604,7 @@ fn canceled_pending_scope_and_replaced_pdf_revision_never_run_effects() {
                 &RendererGeneration::new(),
                 &cancel,
                 &cancel,
-                &mut || {
-                    count += 1;
-                    Ok(())
-                }
+                &mut count_ok(&mut count)
             )
             .is_err()
     );
@@ -457,27 +755,22 @@ fn accepted_ui_action_and_completion_run_after_admission_gates_drop() {
     let cancel = CancelToken::default();
     let cancel_in_action = cancel.clone();
     let renderer = owner.context.renderer().unwrap().clone();
-    let result = Arc::new(Mutex::new(None));
-    let done = result.clone();
-    effects.post_ui_owned(
-        owner.clone(),
-        owner,
-        cancel.clone(),
-        cancel.clone(),
-        Box::new(move || {
-            renderer.revoke();
-            cancel_in_action.cancel();
-            Err("actual constructor failed".into())
-        }),
-        Box::new(move |answer| *done.lock().unwrap() = Some(answer)),
-    );
-    assert!(result.lock().unwrap().is_none());
-    ui.drain();
+    let result = run_ui(&ui, |done| {
+        effects.post_ui_owned(
+            owner.clone(),
+            owner,
+            cancel.clone(),
+            cancel.clone(),
+            Box::new(move || {
+                renderer.revoke();
+                cancel_in_action.cancel();
+                Err("actual constructor failed".into())
+            }),
+            done,
+        );
+    });
     assert!(cancel.is_cancelled());
-    assert_eq!(
-        *result.lock().unwrap(),
-        Some(Err("actual constructor failed".into()))
-    );
+    assert_eq!(result, Err("actual constructor failed".into()));
 }
 
 #[test]
@@ -485,29 +778,33 @@ fn ui_admission_rechecks_pending_cancellation_and_replacement_at_actual_executio
     for replace in [false, true] {
         let (effects, ui, views, _, owner) = model();
         let pending = CancelToken::default();
-        let ran = Arc::new(Mutex::new(false));
+        let ran = Arc::new(AtomicBool::new(false));
         let action = ran.clone();
-        let result = Arc::new(Mutex::new(None));
-        let done = result.clone();
-        effects.post_ui_owned(
-            owner.clone(),
-            owner,
-            CancelToken::default(),
-            pending.clone(),
-            Box::new(move || {
-                *action.lock().unwrap() = true;
-                Ok(())
-            }),
-            Box::new(move |answer| *done.lock().unwrap() = Some(answer)),
+        let result = run_ui_with(
+            &ui,
+            |done| {
+                effects.post_ui_owned(
+                    owner.clone(),
+                    owner,
+                    CancelToken::default(),
+                    pending.clone(),
+                    Box::new(move || {
+                        action.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                    done,
+                );
+            },
+            || {
+                if replace {
+                    views.replace(ViewId(1));
+                } else {
+                    pending.cancel();
+                }
+            },
         );
-        if replace {
-            views.replace(ViewId(1));
-        } else {
-            pending.cancel();
-        }
-        ui.drain();
-        assert!(!*ran.lock().unwrap());
-        assert!(result.lock().unwrap().as_ref().unwrap().is_err());
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(result.is_err());
     }
 }
 
@@ -550,16 +847,11 @@ fn admitted_transition_retires_only_captured_documents_and_notifies_after_all_ga
 #[test]
 fn many_owner_transition_admits_the_whole_set_and_deduplicates_aliases() {
     let (effects, _, views, _, mut source) = model();
-    let mut documents = vec![RendererGeneration::new()];
-    source.context = source.context.with_document_lease(documents[0].clone());
+    let mut documents = vec![with_new_document_lease(&mut source)];
     let mut destinations = Vec::new();
     for id in 2..=4 {
-        let generation = RendererGeneration::new();
-        views.add(ViewId(id), generation.clone());
-        let mut owner = effects.capture_owner(ViewId(id), &generation).unwrap();
-        let document = RendererGeneration::new();
-        owner.context = owner.context.with_document_lease(document.clone());
-        documents.push(document);
+        let (_, mut owner) = add_view(&effects, &views, id);
+        documents.push(with_new_document_lease(&mut owner));
         destinations.push(owner);
     }
     destinations.push(source.clone());
@@ -595,12 +887,10 @@ fn many_owner_transition_admits_the_whole_set_and_deduplicates_aliases() {
 #[test]
 fn one_lost_destination_rejects_the_entire_many_owner_transition() {
     let (effects, _, views, _, source) = model();
-    let generation = RendererGeneration::new();
-    views.add(ViewId(2), generation.clone());
-    let target = effects.capture_owner(ViewId(2), &generation).unwrap();
+    let (_, target) = add_view(&effects, &views, 2);
     let cancel = CancelToken::default();
     target.loss_token().unwrap().cancel();
-    let mut ran = false;
+    let mut ran = 0;
     assert!(
         effects
             .with_owned_transition_many(
@@ -608,14 +898,11 @@ fn one_lost_destination_rejects_the_entire_many_owner_transition() {
                 &[source.clone(), target],
                 &cancel,
                 &cancel,
-                &mut |_| {
-                    ran = true;
-                    Ok(())
-                }
+                count_arg!(ran),
             )
             .is_err()
     );
-    assert!(!ran);
+    assert_eq!(ran, 0);
 }
 
 #[test]
@@ -666,12 +953,7 @@ fn published_docs_identity_is_exact_and_old_binding_drop_cannot_remove_its_succe
 #[test]
 fn many_owner_event_uses_the_exact_recipient_and_requires_every_captured_owner() {
     let (effects, _, views, events, source) = model();
-    let mut destinations = Vec::new();
-    for id in [2, 3] {
-        let generation = RendererGeneration::new();
-        views.add(ViewId(id), generation.clone());
-        destinations.push(effects.capture_owner(ViewId(id), &generation).unwrap());
-    }
+    let destinations = [2, 3].map(|id| add_view(&effects, &views, id).1);
     let cancel = CancelToken::default();
     effects
         .emit_owned_many(
@@ -725,70 +1007,60 @@ fn many_owner_event_uses_the_exact_recipient_and_requires_every_captured_owner()
 #[test]
 fn many_owner_ui_action_runs_after_all_gates_and_returns_its_real_error() {
     let (effects, ui, views, _, source) = model();
-    let generation = RendererGeneration::new();
-    views.add(ViewId(2), generation.clone());
-    let target = effects.capture_owner(ViewId(2), &generation).unwrap();
+    let (_, target) = add_view(&effects, &views, 2);
     let cancel = CancelToken::default();
     let target_loss = target.loss_token().unwrap();
     let action_loss = target_loss.clone();
-    let result = Arc::new(Mutex::new(None));
-    let answer = result.clone();
-    effects.post_ui_owned_many(
-        source.clone(),
-        vec![source, target],
-        cancel.clone(),
-        cancel,
-        Box::new(move || {
-            action_loss.cancel();
-            Err("actual native action failed".into())
-        }),
-        Box::new(move |value| *answer.lock().unwrap() = Some(value)),
-    );
-    assert!(result.lock().unwrap().is_none());
-    ui.drain();
+    let result = run_ui(&ui, |done| {
+        effects.post_ui_owned_many(
+            source.clone(),
+            vec![source, target],
+            cancel.clone(),
+            cancel,
+            Box::new(move || {
+                action_loss.cancel();
+                Err("actual native action failed".into())
+            }),
+            done,
+        );
+    });
     assert!(target_loss.is_cancelled());
-    assert_eq!(
-        *result.lock().unwrap(),
-        Some(Err("actual native action failed".into()))
-    );
+    assert_eq!(result, Err("actual native action failed".into()));
 }
 
 #[test]
 fn many_owner_ui_action_rechecks_every_owner_after_posting() {
     let (effects, ui, views, _, source) = model();
-    let generation = RendererGeneration::new();
-    views.add(ViewId(2), generation.clone());
-    let target = effects.capture_owner(ViewId(2), &generation).unwrap();
+    let (_, target) = add_view(&effects, &views, 2);
     let cancel = CancelToken::default();
-    let called = Arc::new(Mutex::new(false));
+    let called = Arc::new(AtomicBool::new(false));
     let action_called = called.clone();
-    let result = Arc::new(Mutex::new(None));
-    let answer = result.clone();
-    effects.post_ui_owned_many(
-        source.clone(),
-        vec![source, target],
-        cancel.clone(),
-        cancel,
-        Box::new(move || {
-            *action_called.lock().unwrap() = true;
-            Ok(())
-        }),
-        Box::new(move |value| *answer.lock().unwrap() = Some(value)),
+    let result = run_ui_with(
+        &ui,
+        |done| {
+            effects.post_ui_owned_many(
+                source.clone(),
+                vec![source, target],
+                cancel.clone(),
+                cancel,
+                Box::new(move || {
+                    action_called.store(true, Ordering::SeqCst);
+                    Ok(())
+                }),
+                done,
+            );
+        },
+        || views.replace(ViewId(2)),
     );
-    views.replace(ViewId(2));
-    ui.drain();
-    assert!(!*called.lock().unwrap());
-    assert!(result.lock().unwrap().as_ref().unwrap().is_err());
+    assert!(!called.load(Ordering::SeqCst));
+    assert!(result.is_err());
 }
 
 #[test]
 fn standalone_many_admission_requires_every_lifetime_and_releases_before_action() {
     let (effects, _, views, _, origin) = model();
-    let renderer = RendererGeneration::new();
-    views.add(ViewId(2), renderer.clone());
-    let mut target = effects.capture_owner(ViewId(2), &renderer).unwrap();
-    let document = RendererGeneration::new();
-    target.context = target.context.with_document_lease(document.clone());
+    let (_, mut target) = add_view(&effects, &views, 2);
+    let document = with_new_document_lease(&mut target);
     let cancel = CancelToken::default();
     let result = admit_many(
         &origin,
@@ -803,160 +1075,72 @@ fn standalone_many_admission_requires_every_lifetime_and_releases_before_action(
     .unwrap();
     assert_eq!(result, Err("actual dialog failed"));
     let mut called = false;
-    assert!(
-        admit_many(&origin, &[target], &cancel, &cancel, || {
-            called = true;
-        })
-        .is_err()
-    );
+    assert!(admit_many(&origin, &[target], &cancel, &cancel, || called = true).is_err());
     assert!(!called);
 }
 
 #[test]
 fn invocation_admission_requires_registered_identity_and_every_lifetime() {
-    use crate::ipc::{NativeInvocationIssuer, NativeInvocationSelection};
     let (effects, _, views, events, owner) = model();
     let cancel = CancelToken::default();
-    let operation = NativeInvocationIssuer::new(cancel.clone()).issue(
-        NativeInvocationSelection::HeadlessExport {
-            surface: Surface::Shell,
-            input: "in".into(),
-            output: "out".into(),
-            format: "pdf".into(),
-            page: None,
-            ops: None,
-            batch: None,
-        },
-        cancel.clone(),
-    );
+    let operation = headless_export_operation(cancel.clone(), cancel.clone());
     let target = operation
         .reserve_target(owner.view, owner.context.renderer().unwrap().clone())
         .unwrap();
     let document = register_native_invocation_fixture(&target, owner.clone()).unwrap();
     assert!(register_native_invocation_fixture(&target, owner.clone()).is_err());
     let mut count = 0;
-    effects
-        .with_native_invocation_effect(
+    let run_effect = |who, participants, f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_native_invocation_effect(&document, who, participants, &cancel, &cancel, f)
+    };
+    let emit_inv = |index, args| {
+        effects.emit_native_invocation_many(
             &document,
             &owner,
             std::slice::from_ref(&owner),
-            &cancel,
-            &cancel,
-            &mut || {
-                count += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
-    assert_eq!(count, 1);
-    effects
-        .emit_native_invocation_many(
-            &document,
-            &owner,
-            std::slice::from_ref(&owner),
-            0,
+            index,
             &cancel,
             &cancel,
             "generate:state",
-            vec![IpcValue::Undefined],
+            args,
         )
-        .unwrap();
+    };
+    run_effect(
+        &owner,
+        std::slice::from_ref(&owner),
+        &mut count_ok(&mut count),
+    )
+    .unwrap();
+    assert_eq!(count, 1);
+    emit_inv(0, vec![IpcValue::Undefined]).unwrap();
     assert_eq!(events.sent.lock().unwrap().len(), 1);
-    assert!(
-        effects
-            .emit_native_invocation_many(
-                &document,
-                &owner,
-                std::slice::from_ref(&owner),
-                1,
-                &cancel,
-                &cancel,
-                "generate:state",
-                vec![]
-            )
-            .is_err()
-    );
+    assert!(emit_inv(1, vec![]).is_err());
     assert_eq!(
-        effects.with_native_invocation_effect(
-            &document,
-            &owner,
-            &[],
-            &cancel,
-            &cancel,
-            &mut || Err("actual failure".into())
-        ),
+        run_effect(&owner, &[], &mut || Err("actual failure".into())),
         Err("actual failure".into())
     );
     let different = effects
         .capture_owner(owner.view, owner.context.renderer().unwrap())
         .unwrap();
-    assert!(
-        effects
-            .with_native_invocation_effect(
-                &document,
-                &different,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    count += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert_counted_err!(count, |f| run_effect(&different, &[], f));
     views.replace(owner.view);
-    assert!(
-        effects
-            .with_native_invocation_effect(&document, &owner, &[], &cancel, &cancel, &mut || {
-                count += 1;
-                Ok(())
-            })
-            .is_err()
-    );
-    assert!(
-        effects
-            .emit_native_invocation_many(
-                &document,
-                &owner,
-                std::slice::from_ref(&owner),
-                0,
-                &cancel,
-                &cancel,
-                "generate:state",
-                vec![]
-            )
-            .is_err()
-    );
+    assert_counted_err!(count, |f| run_effect(&owner, &[], f));
+    assert!(emit_inv(0, vec![]).is_err());
     assert_eq!(count, 1);
 }
 
 #[test]
 fn recovery_pdf_revision_transition_retains_successor_and_notifies_after_cleanup() {
-    use crate::ipc::{RecoveryOpenContext, RecoveryOpenTarget};
     let (effects, _, _, _, receiver) = model();
     let created = receiver.context.renderer().unwrap().clone();
     let cancel = CancelToken::default();
-    let (reservation, browser) = closure_reservation(receiver.view, &created);
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::Renderer {
-            source: receiver.clone(),
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-        receiver.view,
-        created.clone(),
-        reservation,
-        browser,
-    )
-    .unwrap();
+    let target =
+        renderer_recovery_target(receiver.clone(), vec![], receiver.view, &created, &cancel);
     let receipt = effects
         .commit_recovery_seed(&target, &mut || Ok(()))
         .unwrap();
     target.retain_native_registration(receiver.clone()).unwrap();
-    let old = PdfDocumentLease::new();
-    let next = PdfDocumentLease::new();
+    let (old, next) = (PdfDocumentLease::new(), PdfDocumentLease::new());
     let destination = NativeRequestOwner {
         view: receiver.view,
         context: receiver.context.clone().with_pdf_revision(old.clone()),
@@ -1008,30 +1192,16 @@ fn recovery_pdf_revision_transition_retains_successor_and_notifies_after_cleanup
 
 #[test]
 fn recovery_pdf_revision_transition_rejects_wrong_or_lost_participants_and_unwinds_safely() {
-    use crate::ipc::{RecoveryOpenContext, RecoveryOpenTarget};
     let (effects, _, views, _, receiver) = model();
     let created = receiver.context.renderer().unwrap().clone();
     let cancel = CancelToken::default();
-    let (reservation, browser) = closure_reservation(receiver.view, &created);
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::Renderer {
-            source: receiver.clone(),
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-        receiver.view,
-        created.clone(),
-        reservation,
-        browser,
-    )
-    .unwrap();
+    let target =
+        renderer_recovery_target(receiver.clone(), vec![], receiver.view, &created, &cancel);
     let receipt = effects
         .commit_recovery_seed(&target, &mut || Ok(()))
         .unwrap();
     target.retain_native_registration(receiver.clone()).unwrap();
-    let old = PdfDocumentLease::new();
-    let next = PdfDocumentLease::new();
+    let (old, next) = (PdfDocumentLease::new(), PdfDocumentLease::new());
     let destination = NativeRequestOwner {
         view: receiver.view,
         context: receiver.context.clone().with_pdf_revision(old.clone()),
@@ -1040,102 +1210,58 @@ fn recovery_pdf_revision_transition_rejects_wrong_or_lost_participants_and_unwin
     let mut renewal = snapshot
         .prepare_pdf_revision_renewal(std::slice::from_ref(&destination), &old, &next)
         .unwrap();
-    let (reservation, browser) = closure_reservation(receiver.view, &created);
-    let other_target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::Renderer {
-            source: receiver.clone(),
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-        receiver.view,
-        created.clone(),
-        reservation,
-        browser,
-    )
-    .unwrap();
+    let other_target =
+        renderer_recovery_target(receiver.clone(), vec![], receiver.view, &created, &cancel);
     let other_receipt = effects
         .commit_recovery_seed(&other_target, &mut || Ok(()))
         .unwrap();
     other_target
         .retain_native_registration(receiver.clone())
         .unwrap();
-    assert!(
-        effects
-            .with_recovery_pdf_revision_transition(
-                &other_receipt,
-                &receiver,
-                std::slice::from_ref(&destination),
-                &cancel,
-                &cancel,
-                &old,
-                &next,
-                &mut renewal,
-                &mut || {},
-                &mut |admitted, renewal| renewal.commit(admitted)
-            )
-            .is_err()
-    );
-    let wrong = PdfDocumentLease::new();
-    assert!(
-        effects
-            .with_recovery_pdf_revision_transition(
-                &receipt,
-                &receiver,
-                std::slice::from_ref(&destination),
-                &cancel,
-                &cancel,
-                &wrong,
-                &next,
-                &mut renewal,
-                &mut || {},
-                &mut |_, _| Ok(())
-            )
-            .is_err()
-    );
-    let mut wrong_successor = snapshot
-        .prepare_pdf_revision_renewal(
-            std::slice::from_ref(&destination),
-            &old,
-            &PdfDocumentLease::new(),
+    let try_transition = |r: &crate::ipc::RecoverySeedReceipt,
+                          dests: &[NativeRequestOwner],
+                          old_lease: &PdfDocumentLease,
+                          ren: &mut crate::ipc::PreparedRecoveryAuthorityRenewal,
+                          commit_flag: bool| {
+        effects.with_recovery_pdf_revision_transition(
+            r,
+            &receiver,
+            dests,
+            &cancel,
+            &cancel,
+            old_lease,
+            &next,
+            ren,
+            &mut || {},
+            &mut |admitted, ren| {
+                if commit_flag {
+                    ren.commit(admitted)
+                } else {
+                    Ok(())
+                }
+            },
         )
+    };
+    let dest_slice = std::slice::from_ref(&destination);
+    assert!(try_transition(&other_receipt, dest_slice, &old, &mut renewal, true).is_err());
+    let wrong = PdfDocumentLease::new();
+    assert!(try_transition(&receipt, dest_slice, &wrong, &mut renewal, false).is_err());
+    let mut wrong_successor = snapshot
+        .prepare_pdf_revision_renewal(dest_slice, &old, &PdfDocumentLease::new())
         .unwrap();
-    assert!(
-        effects
-            .with_recovery_pdf_revision_transition(
-                &receipt,
-                &receiver,
-                std::slice::from_ref(&destination),
-                &cancel,
-                &cancel,
-                &old,
-                &next,
-                &mut wrong_successor,
-                &mut || {},
-                &mut |admitted, renewal| renewal.commit(admitted)
-            )
-            .is_err()
-    );
+    assert!(try_transition(&receipt, dest_slice, &old, &mut wrong_successor, true).is_err());
     assert!(old.is_live());
-    let lost_generation = RendererGeneration::new();
-    views.add(ViewId(2), lost_generation.clone());
-    let lost = effects.capture_owner(ViewId(2), &lost_generation).unwrap();
+    let (lost_generation, lost) = add_view(&effects, &views, 2);
     lost_generation.revoke();
     assert!(
-        effects
-            .with_recovery_pdf_revision_transition(
-                &receipt,
-                &receiver,
-                &[destination.clone(), lost],
-                &cancel,
-                &cancel,
-                &old,
-                &next,
-                &mut renewal,
-                &mut || {},
-                &mut |_, _| Ok(())
-            )
-            .is_err()
+        try_transition(
+            &receipt,
+            &[destination.clone(), lost],
+            &old,
+            &mut renewal,
+            false
+        )
+        .is_err()
     );
     let order = Arc::new(Mutex::new(Vec::new()));
     let observed = order.clone();
@@ -1166,72 +1292,39 @@ fn recovery_pdf_revision_transition_rejects_wrong_or_lost_participants_and_unwin
 
 #[test]
 fn recovery_seed_and_final_effect_require_original_lineage() {
-    use crate::ipc::{RecoveryOpenContext, RecoveryOpenTarget};
     let (effects, _, views, events, source) = model();
-    let created = RendererGeneration::new();
-    views.add(ViewId(2), created.clone());
-    let receiver = effects.capture_owner(ViewId(2), &created).unwrap();
+    let (created, receiver) = add_view(&effects, &views, 2);
     let cancel = CancelToken::default();
-    let (reservation, browser) = closure_reservation(receiver.view, &created);
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::Renderer {
-            source: source.clone(),
-            participants: vec![source.clone()],
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
+    let target = renderer_recovery_target(
+        source.clone(),
+        vec![source.clone()],
         receiver.view,
-        created.clone(),
-        reservation,
-        browser,
-    )
-    .unwrap();
-    let mut count = 0;
-    effects
-        .with_recovery_seed_effect(&target, &mut || {
-            count += 1;
-            Ok(())
-        })
-        .unwrap();
-    assert!(
-        effects
-            .with_recovery_dialog_effect(
-                &target,
-                &receiver,
-                &RendererGeneration::new(),
-                &cancel,
-                &cancel,
-                &mut || {
-                    count += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
+        &created,
+        &cancel,
     );
-    effects
-        .with_recovery_dialog_effect(
+    let mut count = 0;
+    let renderer = receiver.context.renderer().unwrap();
+    let dialog_effect = |generation: &RendererGeneration,
+                         f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_recovery_dialog_effect(&target, &receiver, generation, &cancel, &cancel, f)
+    };
+    let emit_dialog = |args| {
+        effects.emit_recovery_dialog(
             &target,
             &receiver,
-            receiver.context.renderer().unwrap(),
-            &cancel,
-            &cancel,
-            &mut || {
-                count += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
-    effects
-        .emit_recovery_dialog(
-            &target,
-            &receiver,
-            receiver.context.renderer().unwrap(),
+            renderer,
             &cancel,
             &cancel,
             "generate:state",
-            vec![IpcValue::Undefined],
+            args,
         )
+    };
+    effects
+        .with_recovery_seed_effect(&target, &mut count_ok(&mut count))
         .unwrap();
+    assert_counted_err!(count, |f| dialog_effect(&RendererGeneration::new(), f));
+    dialog_effect(renderer, &mut count_ok(&mut count)).unwrap();
+    emit_dialog(vec![IpcValue::Undefined]).unwrap();
     assert_eq!(
         events.sent.lock().unwrap().as_slice(),
         &[(
@@ -1241,17 +1334,7 @@ fn recovery_seed_and_final_effect_require_original_lineage() {
         )]
     );
     *events.failure.lock().unwrap() = Some("delivery failed".into());
-    effects
-        .emit_recovery_dialog(
-            &target,
-            &receiver,
-            receiver.context.renderer().unwrap(),
-            &cancel,
-            &cancel,
-            "generate:state",
-            vec![],
-        )
-        .unwrap();
+    emit_dialog(vec![]).unwrap();
     assert_eq!(
         events.failed.lock().unwrap().as_slice(),
         &["delivery failed"]
@@ -1270,125 +1353,56 @@ fn recovery_seed_and_final_effect_require_original_lineage() {
             .is_err()
     );
     target.retain_native_registration(receiver.clone()).unwrap();
-    assert!(
-        effects
-            .with_recovery_dialog_effect(
-                &target,
-                &receiver,
-                receiver.context.renderer().unwrap(),
-                &cancel,
-                &cancel,
-                &mut || {
-                    count += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
-    assert!(
-        effects
-            .emit_recovery_dialog(
-                &target,
-                &receiver,
-                receiver.context.renderer().unwrap(),
-                &cancel,
-                &cancel,
-                "generate:state",
-                vec![]
-            )
-            .is_err()
-    );
-    assert!(
-        effects
-            .with_recovery_seed_effect(&target, &mut || {
-                count += 1;
-                Ok(())
-            })
-            .is_err()
-    );
-    let other = effects
-        .capture_owner(receiver.view, receiver.context.renderer().unwrap())
-        .unwrap();
+    assert_counted_err!(count, |f| dialog_effect(renderer, f));
+    assert!(emit_dialog(vec![]).is_err());
+    assert_counted_err!(count, |f| effects.with_recovery_seed_effect(&target, f));
+    let other = effects.capture_owner(receiver.view, renderer).unwrap();
     let request = CancelToken::default();
-    assert!(
-        effects
-            .with_recovery_open_effect(&receipt, &other, &request, &mut || {
-                count += 1;
-                Ok(())
-            })
-            .is_err()
-    );
+    assert_counted_err!(count, |f| effects
+        .with_recovery_open_effect(&receipt, &other, &request, f));
     cancel.cancel();
     effects
-        .with_recovery_open_effect(&receipt, &receiver, &request, &mut || {
-            count += 1;
-            Ok(())
-        })
+        .with_recovery_open_effect(&receipt, &receiver, &request, &mut count_ok(&mut count))
         .unwrap();
     let extra = CancelToken::default();
     extra.cancel();
     let fresh_pending = CancelToken::default();
-    assert!(
-        effects
-            .with_recovery_open_effect_many_extra(
-                &receipt,
-                &receiver,
-                &[],
-                &request,
-                &fresh_pending,
-                &[&extra],
-                &mut || {
-                    count += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert_counted_err!(count, |f| {
+        effects.with_recovery_open_effect_many_extra(
+            &receipt,
+            &receiver,
+            &[],
+            &request,
+            &fresh_pending,
+            &[&extra],
+            f,
+        )
+    });
     let pending = CancelToken::default();
     pending.cancel();
-    assert!(
-        effects
-            .with_recovery_open_effect_pending(&receipt, &receiver, &request, &pending, &mut || {
-                count += 1;
-                Ok(())
-            })
-            .is_err()
-    );
+    assert_counted_err!(count, |f| {
+        effects.with_recovery_open_effect_pending(&receipt, &receiver, &request, &pending, f)
+    });
     source.context.renderer().unwrap().revoke();
     let active = CancelToken::default();
-    assert!(
-        effects
-            .with_recovery_open_effect_many(
-                &receipt,
-                &receiver,
-                &[source],
-                &request,
-                &active,
-                &mut || {
-                    count += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert_counted_err!(count, |f| {
+        effects.with_recovery_open_effect_many(
+            &receipt,
+            &receiver,
+            std::slice::from_ref(&source),
+            &request,
+            &active,
+            f,
+        )
+    });
     request.cancel();
-    assert!(
-        effects
-            .with_recovery_open_effect(&receipt, &receiver, &request, &mut || {
-                count += 1;
-                Ok(())
-            })
-            .is_err()
-    );
+    assert_counted_err!(count, |f| effects
+        .with_recovery_open_effect(&receipt, &receiver, &request, f));
     assert_eq!(count, 3);
 }
 
 #[test]
 fn native_recovery_uses_the_reserved_target_and_operation_shutdown() {
-    use crate::ipc::{
-        NativeInvocationIssuer, NativeInvocationSelection, NativeRecoveryDecision,
-        RecoveryOpenContext, RecoveryOpenTarget,
-    };
     let (effects, _, _, _, owner) = model();
     let shutdown = CancelToken::default();
     let operation = NativeInvocationIssuer::new(shutdown.clone()).issue(
@@ -1410,28 +1424,29 @@ fn native_recovery_uses_the_reserved_target_and_operation_shutdown() {
     .unwrap();
     let mut count = 0;
     effects
-        .with_recovery_seed_effect(&target, &mut || {
-            count += 1;
-            Ok(())
-        })
+        .with_recovery_seed_effect(&target, &mut count_ok(&mut count))
         .unwrap();
     let receipt = effects
         .commit_recovery_seed(&target, &mut || Ok(()))
         .unwrap();
     register_recovery_fixture(&target, owner.clone()).unwrap();
     effects
-        .with_recovery_open_effect(&receipt, &owner, &CancelToken::default(), &mut || {
-            count += 1;
-            Ok(())
-        })
+        .with_recovery_open_effect(
+            &receipt,
+            &owner,
+            &CancelToken::default(),
+            &mut count_ok(&mut count),
+        )
         .unwrap();
     shutdown.cancel();
     assert!(
         effects
-            .with_recovery_open_effect(&receipt, &owner, &CancelToken::default(), &mut || {
-                count += 1;
-                Ok(())
-            })
+            .with_recovery_open_effect(
+                &receipt,
+                &owner,
+                &CancelToken::default(),
+                &mut count_ok(&mut count)
+            )
             .is_err()
     );
     assert_eq!(count, 2);
@@ -1439,42 +1454,38 @@ fn native_recovery_uses_the_reserved_target_and_operation_shutdown() {
 
 #[test]
 fn startup_constraint_survives_seed_and_final_recovery_admission() {
-    use crate::ipc::{
-        NativeInvocationIssuer, NativeInvocationSelection, RecoveryOpenContext, RecoveryOpenTarget,
-        StartupRecoveryConstraint,
-    };
     let (effects, _, _, _, plain) = model();
-    let created = plain.context.renderer().unwrap().clone();
-    let owner = effects
-        .capture_invocation_root(plain.view, &created, &SyntheticNativeOrigin::new())
-        .unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let startup = issuer.issue_startup(vec![], false, owner.clone(), CancelToken::default());
-    let selection = NativeInvocationSelection::RecoveryBlank {
-        surface: Surface::Docs,
-        title: "Recovery".into(),
-    };
+    let (created, owner, issuer, startup) = startup_root_fixture(
+        &effects,
+        &plain,
+        CancelToken::default(),
+        CancelToken::default(),
+    );
+    let bind_startup =
+        |startup: NativeInvocationOperation, cancel: CancelToken, pending: CancelToken| {
+            let child = issuer
+                .issue_recovery_child(&startup, recovery_blank_selection(), CancelToken::default())
+                .unwrap();
+            let (reservation, browser) = closure_reservation(owner.view, &created);
+            RecoveryOpenTarget::bind_startup(
+                RecoveryOpenContext::NativeStartup(child),
+                owner.view,
+                created.clone(),
+                reservation,
+                browser,
+                StartupRecoveryConstraint {
+                    startup,
+                    shell: owner.clone(),
+                    participants: vec![owner.clone()],
+                    cancel,
+                    pending,
+                },
+                None,
+            )
+            .unwrap()
+        };
     let cancelled = CancelToken::default();
-    let first = issuer
-        .issue_recovery_child(&startup, selection.clone(), CancelToken::default())
-        .unwrap();
-    let (reservation, browser) = closure_reservation(owner.view, &created);
-    let target = RecoveryOpenTarget::bind_startup(
-        RecoveryOpenContext::NativeStartup(first),
-        owner.view,
-        created.clone(),
-        reservation,
-        browser,
-        StartupRecoveryConstraint {
-            startup: startup.clone(),
-            shell: owner.clone(),
-            participants: vec![owner.clone()],
-            cancel: cancelled.clone(),
-            pending: CancelToken::default(),
-        },
-        None,
-    )
-    .unwrap();
+    let target = bind_startup(startup.clone(), cancelled.clone(), CancelToken::default());
     cancelled.cancel();
     assert!(
         effects
@@ -1482,27 +1493,8 @@ fn startup_constraint_survives_seed_and_final_recovery_admission() {
             .is_err()
     );
 
-    let child = issuer
-        .issue_recovery_child(&startup, selection, CancelToken::default())
-        .unwrap();
     let pending = CancelToken::default();
-    let (reservation, browser) = closure_reservation(owner.view, &created);
-    let target = RecoveryOpenTarget::bind_startup(
-        RecoveryOpenContext::NativeStartup(child),
-        owner.view,
-        created.clone(),
-        reservation,
-        browser,
-        StartupRecoveryConstraint {
-            startup,
-            shell: owner.clone(),
-            participants: vec![owner.clone()],
-            cancel: CancelToken::default(),
-            pending: pending.clone(),
-        },
-        None,
-    )
-    .unwrap();
+    let target = bind_startup(startup, CancelToken::default(), pending.clone());
     let receipt = effects
         .commit_recovery_seed(&target, &mut || Ok(()))
         .unwrap();
@@ -1525,46 +1517,8 @@ fn startup_constraint_survives_seed_and_final_recovery_admission() {
 
 #[test]
 fn command_recovery_keeps_command_authority_through_seed_and_acknowledgement() {
-    use crate::ipc::{
-        CommandRecoveryConstraint, NativeEditorCommand, NativeInvocationIssuer,
-        NativeInvocationSelection, RecoveryOpenContext, RecoveryOpenTarget,
-    };
     let (effects, _, _, _, owner) = model();
-    let generation = owner.context.renderer().unwrap().clone();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let root = issuer.issue_command(
-        NativeEditorCommand::OpenFile {
-            surface: Surface::Docs,
-            path: "recovery.docx".into(),
-        },
-        CancelToken::default(),
-    );
-    let child = issuer
-        .issue_command_recovery_child(
-            &root,
-            NativeInvocationSelection::RecoveryBlank {
-                surface: Surface::Docs,
-                title: "Recovery".into(),
-            },
-            CancelToken::default(),
-        )
-        .unwrap();
-    let cancel = CancelToken::default();
-    let (reservation, browser) = closure_reservation(owner.view, &generation);
-    let target = RecoveryOpenTarget::bind_command(
-        RecoveryOpenContext::NativeStartup(child),
-        owner.view,
-        generation.clone(),
-        reservation,
-        browser,
-        CommandRecoveryConstraint {
-            command: root.clone(),
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-    )
-    .unwrap();
+    let (issuer, root, target, cancel) = command_recovery_fixture(&owner, "recovery.docx", vec![]);
     let receipt = effects
         .commit_recovery_seed(&target, &mut || Ok(()))
         .unwrap();
@@ -1575,22 +1529,9 @@ fn command_recovery_keeps_command_authority_through_seed_and_acknowledgement() {
         .registered_document()
         .unwrap();
     let wrong_root = issuer.issue_command(NativeEditorCommand::OpenHome, CancelToken::default());
-    assert!(
-        effects
-            .with_command_recovery_target_effect(
-                &wrong_root,
-                &document,
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || Ok(())
-            )
-            .is_err()
-    );
-    effects
-        .with_command_recovery_target_effect(
-            &root,
+    let run_target = |op| {
+        effects.with_command_recovery_target_effect(
+            op,
             &document,
             &owner,
             &[],
@@ -1598,24 +1539,14 @@ fn command_recovery_keeps_command_authority_through_seed_and_acknowledgement() {
             &cancel,
             &mut || Ok(()),
         )
-        .unwrap();
+    };
+    assert!(run_target(&wrong_root).is_err());
+    run_target(&root).unwrap();
     effects
         .with_recovery_open_effect(&receipt, &owner, &cancel, &mut || Ok(()))
         .unwrap();
     root.finish();
-    assert!(
-        effects
-            .with_command_recovery_target_effect(
-                &root,
-                &document,
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || Ok(())
-            )
-            .is_err()
-    );
+    assert!(run_target(&root).is_err());
     assert!(
         effects
             .with_recovery_open_effect(&receipt, &owner, &cancel, &mut || Ok(()))
@@ -1630,46 +1561,8 @@ fn command_recovery_keeps_command_authority_through_seed_and_acknowledgement() {
 
 #[test]
 fn command_recovery_registration_rejects_root_revoked_after_seed() {
-    use crate::ipc::{
-        CommandRecoveryConstraint, NativeEditorCommand, NativeInvocationIssuer,
-        NativeInvocationSelection, RecoveryOpenContext, RecoveryOpenTarget,
-    };
     let (effects, _, _, _, owner) = model();
-    let generation = owner.context.renderer().unwrap().clone();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let root = issuer.issue_command(
-        NativeEditorCommand::OpenFile {
-            surface: Surface::Docs,
-            path: "recovery.docx".into(),
-        },
-        CancelToken::default(),
-    );
-    let child = issuer
-        .issue_command_recovery_child(
-            &root,
-            NativeInvocationSelection::RecoveryBlank {
-                surface: Surface::Docs,
-                title: "Recovery".into(),
-            },
-            CancelToken::default(),
-        )
-        .unwrap();
-    let control = CancelToken::default();
-    let (reservation, browser) = closure_reservation(owner.view, &generation);
-    let target = RecoveryOpenTarget::bind_command(
-        RecoveryOpenContext::NativeStartup(child),
-        owner.view,
-        generation.clone(),
-        reservation,
-        browser,
-        CommandRecoveryConstraint {
-            command: root.clone(),
-            participants: vec![],
-            cancel: control.clone(),
-            pending: control,
-        },
-    )
-    .unwrap();
+    let (_, root, target, _) = command_recovery_fixture(&owner, "recovery.docx", vec![]);
     effects
         .commit_recovery_seed(&target, &mut || Ok(()))
         .unwrap();
@@ -1680,48 +1573,9 @@ fn command_recovery_registration_rejects_root_revoked_after_seed() {
 
 #[test]
 fn command_recovery_retains_participant_until_final_admission() {
-    use crate::ipc::{
-        CommandRecoveryConstraint, NativeEditorCommand, NativeInvocationIssuer,
-        NativeInvocationSelection, RecoveryOpenContext, RecoveryOpenTarget,
-    };
     let (effects, _, views, _, owner) = model();
-    let other_generation = RendererGeneration::new();
-    views.add(ViewId(2), other_generation.clone());
-    let participant = effects.capture_owner(ViewId(2), &other_generation).unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let root = issuer.issue_command(
-        NativeEditorCommand::OpenFile {
-            surface: Surface::Docs,
-            path: "copy.docx".into(),
-        },
-        CancelToken::default(),
-    );
-    let child = issuer
-        .issue_command_recovery_child(
-            &root,
-            NativeInvocationSelection::RecoveryBlank {
-                surface: Surface::Docs,
-                title: "Recovery".into(),
-            },
-            CancelToken::default(),
-        )
-        .unwrap();
-    let cancel = CancelToken::default();
-    let (reservation, browser) = closure_reservation(owner.view, owner.context.renderer().unwrap());
-    let target = RecoveryOpenTarget::bind_command(
-        RecoveryOpenContext::NativeStartup(child),
-        owner.view,
-        owner.context.renderer().unwrap().clone(),
-        reservation,
-        browser,
-        CommandRecoveryConstraint {
-            command: root,
-            participants: vec![participant],
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-    )
-    .unwrap();
+    let (other_generation, participant) = add_view(&effects, &views, 2);
+    let (_, _, target, cancel) = command_recovery_fixture(&owner, "copy.docx", vec![participant]);
     let receipt = effects
         .commit_recovery_seed(&target, &mut || Ok(()))
         .unwrap();
@@ -1736,14 +1590,10 @@ fn command_recovery_retains_participant_until_final_admission() {
 
 #[test]
 fn native_command_event_enqueues_only_for_the_selected_live_generation() {
-    use crate::ipc::{NativeEditorCommand, NativeInvocationIssuer};
     let (effects, _, views, events, owner) = model();
     let created = owner.context.renderer().unwrap().clone();
     let cancel = CancelToken::default();
-    let command = NativeEditorCommand::OpenFile {
-        surface: Surface::Sheets,
-        path: "book.xlsx".into(),
-    };
+    let command = open_file_command(Surface::Sheets, "book.xlsx");
     let operation = NativeInvocationIssuer::new(CancelToken::default())
         .issue_command(command.clone(), CancelToken::default());
     effects
@@ -1781,184 +1631,85 @@ fn native_command_event_enqueues_only_for_the_selected_live_generation() {
 
 #[test]
 fn native_command_preparation_requires_the_selected_root_or_exact_startup_parent() {
-    use crate::ipc::{NativeEditorCommand, NativeInvocationIssuer};
     let (effects, _, _, _, plain) = model();
-    let generation = plain.context.renderer().unwrap().clone();
-    let owner = effects
-        .capture_invocation_root(plain.view, &generation, &SyntheticNativeOrigin::new())
-        .unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let command = NativeEditorCommand::OpenFile {
-        surface: Surface::Docs,
-        path: "selected.docx".into(),
-    };
-    let other = NativeEditorCommand::OpenFile {
-        surface: Surface::Docs,
-        path: "other.docx".into(),
-    };
+    let (generation, owner, issuer, startup) = startup_root_fixture(
+        &effects,
+        &plain,
+        CancelToken::default(),
+        CancelToken::default(),
+    );
+    let command = open_file_command(Surface::Docs, "selected.docx");
+    let other = open_file_command(Surface::Docs, "other.docx");
     let cancel = CancelToken::default();
     let root = issuer.issue_command(command.clone(), CancelToken::default());
-    let startup = issuer.issue_startup(vec![], false, owner.clone(), CancelToken::default());
     let other_startup = issuer.issue_startup(vec![], false, owner.clone(), CancelToken::default());
     let child = issuer
         .issue_command_child(&startup, command.clone(), CancelToken::default())
         .unwrap();
     let mut calls = 0;
-    effects
-        .with_native_command_preparation_effect(&root, &command, &[], &cancel, &cancel, &mut || {
-            calls += 1;
-            Ok(())
-        })
-        .unwrap();
-    assert!(
-        effects
-            .with_native_command_preparation_effect(
-                &child,
-                &command,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
-    assert!(
-        effects
-            .with_startup_command_preparation_effect(
-                &startup,
-                &owner,
-                &child,
-                &other,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
-    effects
-        .with_startup_command_preparation_effect(
+    let prep = |op, f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_native_command_preparation_effect(op, &command, &[], &cancel, &cancel, f)
+    };
+    let startup_prep = |cmd, f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_startup_command_preparation_effect(
             &startup,
             &owner,
             &child,
-            &command,
+            cmd,
             &[],
             &cancel,
             &cancel,
-            &mut || {
-                calls += 1;
-                Ok(())
-            },
+            f,
         )
-        .unwrap();
+    };
+    prep(&root, &mut count_ok(&mut calls)).unwrap();
+    assert_counted_err!(calls, |f| prep(&child, f));
+    assert_counted_err!(calls, |f| startup_prep(&other, f));
+    startup_prep(&command, &mut count_ok(&mut calls)).unwrap();
     let target = child.reserve_target(owner.view, generation).unwrap();
     let document = register_native_invocation_fixture(&target, owner.clone()).unwrap();
-    effects
-        .with_startup_command_target_effect(
-            &startup,
+    let startup_target = |root_op, cmd, f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_startup_command_target_effect(
+            root_op,
             &owner,
             &child,
-            &command,
+            cmd,
             &document,
             &owner,
             &[],
             &cancel,
             &cancel,
-            &mut || {
-                calls += 1;
-                Ok(())
-            },
+            f,
         )
-        .unwrap();
-    assert!(
-        effects
-            .with_startup_command_target_effect(
-                &other_startup,
-                &owner,
-                &child,
-                &command,
-                &document,
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
-    assert!(
-        effects
-            .with_startup_command_target_effect(
-                &startup,
-                &owner,
-                &child,
-                &other,
-                &document,
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    };
+    startup_target(&startup, &command, &mut count_ok(&mut calls)).unwrap();
+    assert_counted_err!(calls, |f| startup_target(&other_startup, &command, f));
+    assert_counted_err!(calls, |f| startup_target(&startup, &other, f));
     startup.finish();
-    assert!(
-        effects
-            .with_startup_command_target_effect(
-                &startup,
-                &owner,
-                &child,
-                &command,
-                &document,
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert_counted_err!(calls, |f| startup_target(&startup, &command, f));
     assert_eq!(calls, 3);
 }
 
 #[test]
 fn startup_command_target_rejects_lost_child_and_replaced_renderer() {
-    use crate::ipc::{NativeEditorCommand, NativeInvocationIssuer};
     let (effects, _, views, _, plain) = model();
-    let generation = plain.context.renderer().unwrap().clone();
-    let owner = effects
-        .capture_invocation_root(plain.view, &generation, &SyntheticNativeOrigin::new())
-        .unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let startup = issuer.issue_startup(vec![], false, owner.clone(), CancelToken::default());
-    let command = NativeEditorCommand::OpenFile {
-        surface: Surface::Docs,
-        path: "selected.docx".into(),
-    };
-    let child = issuer
-        .issue_command_child(&startup, command.clone(), CancelToken::default())
-        .unwrap();
-    let target = child
-        .reserve_target(owner.view, generation.clone())
-        .unwrap();
-    let document = register_native_invocation_fixture(&target, owner.clone()).unwrap();
+    let (generation, owner, issuer, startup) = startup_root_fixture(
+        &effects,
+        &plain,
+        CancelToken::default(),
+        CancelToken::default(),
+    );
+    let command = open_file_command(Surface::Docs, "selected.docx");
     let cancel = CancelToken::default();
+    let make_child_doc = |generation: RendererGeneration| {
+        let child = issuer
+            .issue_command_child(&startup, command.clone(), CancelToken::default())
+            .unwrap();
+        let target = child.reserve_target(owner.view, generation).unwrap();
+        let document = register_native_invocation_fixture(&target, owner.clone()).unwrap();
+        (child, document)
+    };
+    let (child, document) = make_child_doc(generation.clone());
     child.finish();
     assert!(
         effects
@@ -1976,11 +1727,7 @@ fn startup_command_target_rejects_lost_child_and_replaced_renderer() {
             )
             .is_err()
     );
-    let child = issuer
-        .issue_command_child(&startup, command.clone(), CancelToken::default())
-        .unwrap();
-    let target = child.reserve_target(owner.view, generation).unwrap();
-    let document = register_native_invocation_fixture(&target, owner.clone()).unwrap();
+    let (child, document) = make_child_doc(generation);
     views.replace(owner.view);
     assert!(
         effects
@@ -2002,7 +1749,6 @@ fn startup_command_target_rejects_lost_child_and_replaced_renderer() {
 
 #[test]
 fn invocation_fixture_preserves_explicit_lineage_across_docs_publication() {
-    use crate::ipc::{NativeInvocationIssuer, NativeInvocationSelection};
     let (effects, _, _, _, original) = model();
     let generation = original.context.renderer().unwrap().clone();
     let provenance = SyntheticNativeOrigin::new();
@@ -2010,18 +1756,7 @@ fn invocation_fixture_preserves_explicit_lineage_across_docs_publication() {
         .capture_invocation_root(original.view, &generation, &provenance)
         .unwrap();
     let cancel = CancelToken::default();
-    let operation = NativeInvocationIssuer::new(cancel.clone()).issue(
-        NativeInvocationSelection::HeadlessExport {
-            surface: Surface::Shell,
-            input: "in".into(),
-            output: "out".into(),
-            format: "pdf".into(),
-            page: None,
-            ops: None,
-            batch: None,
-        },
-        cancel.clone(),
-    );
+    let operation = headless_export_operation(cancel.clone(), cancel.clone());
     let target = operation
         .reserve_target(root.view, generation.clone())
         .unwrap();
@@ -2037,84 +1772,34 @@ fn invocation_fixture_preserves_explicit_lineage_across_docs_publication() {
         .capture_invocation_docs(original.view, &generation, &SyntheticNativeOrigin::new())
         .unwrap();
     let mut count = 0;
-    effects
-        .with_native_invocation_effect(&document, &candidate, &[], &cancel, &cancel, &mut || {
-            count += 1;
-            Ok(())
-        })
-        .unwrap();
-    effects
-        .with_same_native_origin_effect(
+    let inv_effect = |who, f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_native_invocation_effect(&document, who, &[], &cancel, &cancel, f)
+    };
+    let same_origin = |who, extra: &[&CancelToken]| {
+        effects.with_same_native_origin_effect(
             document.owner(),
-            &candidate,
+            who,
             &[],
             &cancel,
             &cancel,
-            &[&cancel],
+            extra,
             &mut || Ok(()),
         )
-        .unwrap();
-    assert!(
-        effects
-            .with_same_native_origin_effect(
-                document.owner(),
-                &foreign,
-                &[],
-                &cancel,
-                &cancel,
-                &[],
-                &mut || Ok(())
-            )
-            .is_err()
-    );
+    };
+    inv_effect(&candidate, &mut count_ok(&mut count)).unwrap();
+    same_origin(&candidate, &[&cancel]).unwrap();
+    assert!(same_origin(&foreign, &[]).is_err());
     let extra = CancelToken::default();
     extra.cancel();
-    assert!(
-        effects
-            .with_same_native_origin_effect(
-                document.owner(),
-                &candidate,
-                &[],
-                &cancel,
-                &cancel,
-                &[&extra],
-                &mut || Ok(())
-            )
-            .is_err()
-    );
-    assert!(
-        effects
-            .with_native_invocation_effect(&document, &foreign, &[], &cancel, &cancel, &mut || {
-                count += 1;
-                Ok(())
-            })
-            .is_err()
-    );
+    assert!(same_origin(&candidate, &[&extra]).is_err());
+    assert_counted_err!(count, |f| inv_effect(&foreign, f));
     document_lease.revoke();
-    assert!(
-        effects
-            .with_native_invocation_effect(
-                &document,
-                &candidate,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    count += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert_counted_err!(count, |f| inv_effect(&candidate, f));
     assert_eq!(count, 1);
 }
 
 #[test]
 fn prepared_dialog_fixture_binds_selection_and_refuses_expired_target() {
-    use crate::ipc::{
-        NativeInvocationIssuer, NativeInvocationSelection, NativeRecoveryDecision,
-        RecoveryOpenContext, RecoveryOpenTarget,
-    };
     let cancel = CancelToken::default();
     let operation = NativeInvocationIssuer::new(CancelToken::default()).issue(
         NativeInvocationSelection::RecoveryFile {
@@ -2129,7 +1814,7 @@ fn prepared_dialog_fixture_binds_selection_and_refuses_expired_target() {
     let target = RecoveryOpenTarget::bind(
         RecoveryOpenContext::NativeStartup(operation),
         ViewId(830),
-        created.clone(),
+        created,
         reservation,
         browser,
     )
@@ -2159,7 +1844,6 @@ fn prepared_dialog_fixture_binds_selection_and_refuses_expired_target() {
 
 #[test]
 fn recovery_seed_commit_requires_original_request_constraint() {
-    use crate::ipc::{RecoveryOpenContext, RecoveryOpenTarget, RecoveryRequestConstraint};
     let (effects, _, views, _, source) = model();
     let created = RendererGeneration::new();
     views.add(ViewId(2), created.clone());
@@ -2174,7 +1858,7 @@ fn recovery_seed_commit_requires_original_request_constraint() {
             pending: control,
         },
         ViewId(2),
-        created.clone(),
+        created,
         reservation,
         browser,
         RecoveryRequestConstraint {
@@ -2186,43 +1870,23 @@ fn recovery_seed_commit_requires_original_request_constraint() {
     )
     .unwrap();
     request.cancel();
-    let mut called = false;
+    let mut called = 0;
     assert!(
         effects
-            .commit_recovery_seed(&target, &mut || {
-                called = true;
-                Ok(())
-            })
+            .commit_recovery_seed(&target, &mut count_ok(&mut called))
             .is_err()
     );
-    assert!(!called);
+    assert_eq!(called, 0);
     assert!(!target.is_seed_committed());
 }
 
 #[test]
 fn recovery_commit_and_settlement_notify_after_admission_gates_drop() {
-    use crate::ipc::{RecoveryOpenContext, RecoveryOpenTarget};
-    use std::sync::atomic::{AtomicBool, Ordering};
     let (effects, _, views, _, source) = model();
     let source_generation = source.context.renderer().unwrap().clone();
-    let created = RendererGeneration::new();
-    views.add(ViewId(2), created.clone());
-    let receiver = effects.capture_owner(ViewId(2), &created).unwrap();
+    let (created, receiver) = add_view(&effects, &views, 2);
     let cancel = CancelToken::default();
-    let (reservation, browser) = closure_reservation(receiver.view, &created);
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::Renderer {
-            source,
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel.clone(),
-        },
-        receiver.view,
-        created.clone(),
-        reservation,
-        browser,
-    )
-    .unwrap();
+    let target = renderer_recovery_target(source, vec![], receiver.view, &created, &cancel);
     let notified = Arc::new(AtomicBool::new(false));
     let observed = notified.clone();
     let _preparation = target.preparation_loss_token().on_cancel(move || {
@@ -2255,26 +1919,11 @@ fn recovery_commit_and_settlement_notify_after_admission_gates_drop() {
 
 #[test]
 fn deferred_recovery_notifications_survive_unwind_after_admission() {
-    use crate::ipc::{RecoveryOpenContext, RecoveryOpenTarget};
-    use std::sync::atomic::{AtomicBool, Ordering};
     let (_, _, _, _, source) = model();
     let generation = source.context.renderer().unwrap().clone();
     let cancel = CancelToken::default();
     let created = RendererGeneration::new();
-    let (reservation, browser) = closure_reservation(ViewId(2), &created);
-    let target = RecoveryOpenTarget::bind(
-        RecoveryOpenContext::Renderer {
-            source,
-            participants: vec![],
-            cancel: cancel.clone(),
-            pending: cancel,
-        },
-        ViewId(2),
-        created.clone(),
-        reservation,
-        browser,
-    )
-    .unwrap();
+    let target = renderer_recovery_target(source, vec![], ViewId(2), &created, &cancel);
     let notified = Arc::new(AtomicBool::new(false));
     let observed = notified.clone();
     let reenter = generation.clone();
@@ -2315,15 +1964,10 @@ fn deferred_recovery_notifications_survive_unwind_after_admission() {
 
 #[test]
 fn native_operation_fixture_requires_explicit_origin_and_every_lifetime() {
-    use crate::ipc::{NativeInvocationIssuer, NativeInvocationSelection};
     let (effects, _, _, events, plain) = model();
-    let generation = plain.context.renderer().unwrap().clone();
-    let origin = effects
-        .capture_invocation_root(plain.view, &generation, &SyntheticNativeOrigin::new())
-        .unwrap();
     let shutdown = CancelToken::default();
-    let issuer = NativeInvocationIssuer::new(shutdown.clone());
-    let operation = issuer.issue_startup(vec![], false, origin.clone(), CancelToken::default());
+    let (generation, origin, issuer, operation) =
+        startup_root_fixture(&effects, &plain, shutdown.clone(), CancelToken::default());
     let unbound = issuer.issue(
         NativeInvocationSelection::StartupLaunch {
             paths: vec![],
@@ -2335,79 +1979,37 @@ fn native_operation_fixture_requires_explicit_origin_and_every_lifetime() {
         NativeInvocationSelection::RecoveryFile {
             surface: Surface::Shell,
             path: "copy".into(),
-            decision: crate::ipc::NativeRecoveryDecision::Restore,
+            decision: NativeRecoveryDecision::Restore,
         },
         CancelToken::default(),
     );
     let cancel = CancelToken::default();
     let mut calls = 0;
-    assert!(
-        effects
-            .with_native_operation_effect(&unbound, &origin, &[], &cancel, &cancel, &mut || {
-                calls += 1;
-                Ok(())
-            })
-            .is_err()
-    );
-    assert!(
-        effects
-            .with_native_operation_effect(&recovery, &origin, &[], &cancel, &cancel, &mut || {
-                calls += 1;
-                Ok(())
-            })
-            .is_err()
-    );
+    let op_effect = |op, who, participants, f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_native_operation_effect(op, who, participants, &cancel, &cancel, f)
+    };
+    assert_counted_err!(calls, |f| op_effect(&unbound, &origin, &[], f));
+    assert_counted_err!(calls, |f| op_effect(&recovery, &origin, &[], f));
     let foreign = effects
         .capture_invocation_root(plain.view, &generation, &SyntheticNativeOrigin::new())
         .unwrap();
-    assert!(
-        effects
-            .with_native_operation_effect(&operation, &foreign, &[], &cancel, &cancel, &mut || {
-                calls += 1;
-                Ok(())
-            })
-            .is_err()
-    );
+    assert_counted_err!(calls, |f| op_effect(&operation, &foreign, &[], f));
     let mut different_document = origin.clone();
-    different_document.context = different_document
-        .context
-        .with_document_lease(RendererGeneration::new());
-    assert!(
-        effects
-            .with_native_operation_effect(
-                &operation,
-                &different_document,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
-    assert!(
-        effects
-            .with_native_operation_effect(&operation, &plain, &[], &cancel, &cancel, &mut || {
-                calls += 1;
-                Ok(())
-            })
-            .is_err()
-    );
-    effects
-        .with_native_operation_effect(
-            &operation,
-            &origin,
-            std::slice::from_ref(&origin),
-            &cancel,
-            &cancel,
-            &mut || {
-                calls += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
+    with_new_document_lease(&mut different_document);
+    assert_counted_err!(calls, |f| op_effect(
+        &operation,
+        &different_document,
+        &[],
+        f
+    ));
+    assert_counted_err!(calls, |f| op_effect(&operation, &plain, &[], f));
+    op_effect(
+        &operation,
+        &origin,
+        std::slice::from_ref(&origin),
+        &mut count_ok(&mut calls),
+    )
+    .unwrap();
     effects
         .emit_native_operation_many(
             &operation,
@@ -2422,34 +2024,21 @@ fn native_operation_fixture_requires_explicit_origin_and_every_lifetime() {
         .unwrap();
     assert_eq!(events.sent.lock().unwrap().len(), 1);
     shutdown.cancel();
-    assert!(
-        effects
-            .with_native_operation_effect(&operation, &origin, &[], &cancel, &cancel, &mut || {
-                calls += 1;
-                Ok(())
-            })
-            .is_err()
-    );
+    assert_counted_err!(calls, |f| op_effect(&operation, &origin, &[], f));
     assert_eq!(calls, 1);
 }
 
 #[test]
 fn startup_recovery_requires_both_operation_lifetimes_and_registered_child() {
-    use crate::ipc::{NativeInvocationIssuer, NativeInvocationSelection};
     let (effects, _, _, events, plain) = model();
-    let generation = plain.context.renderer().unwrap().clone();
-    let owner = effects
-        .capture_invocation_root(plain.view, &generation, &SyntheticNativeOrigin::new())
-        .unwrap();
-    let shutdown = CancelToken::default();
-    let issuer = NativeInvocationIssuer::new(shutdown);
     let startup_cancel = CancelToken::default();
-    let startup = issuer.issue_startup(vec![], false, owner.clone(), startup_cancel.clone());
+    let (generation, owner, issuer, startup) =
+        startup_root_fixture(&effects, &plain, CancelToken::default(), startup_cancel);
     let child_cancel = CancelToken::default();
     let selection = NativeInvocationSelection::RecoveryFile {
         surface: Surface::Shell,
         path: "copy".into(),
-        decision: crate::ipc::NativeRecoveryDecision::Restore,
+        decision: NativeRecoveryDecision::Restore,
     };
     let operation = issuer
         .issue_recovery_child(&startup, selection.clone(), child_cancel.clone())
@@ -2464,107 +2053,57 @@ fn startup_recovery_requires_both_operation_lifetimes_and_registered_child() {
     let child = register_native_invocation_fixture(&target, owner.clone()).unwrap();
     let cancel = CancelToken::default();
     let mut calls = 0;
-    assert!(
-        effects
-            .with_startup_recovery_effect(
-                &startup,
-                &owner,
-                &unrelated_child,
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
-    effects
-        .with_startup_recovery_effect(
+    let run_rec = |doc: &crate::ipc::NativeInvocationDocument,
+                   participants: &[NativeRequestOwner],
+                   f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_startup_recovery_effect(
             &startup,
             &owner,
-            &child,
+            doc,
             &owner,
-            &[owner.clone(), owner.clone()],
+            participants,
             &cancel,
             &cancel,
-            &mut || {
-                calls += 1;
-                Ok(())
-            },
+            f,
         )
-        .unwrap();
-    effects
-        .emit_startup_recovery_many(
+    };
+    let emit_rec = |index, args| {
+        effects.emit_startup_recovery_many(
             &startup,
             &owner,
             &child,
             &owner,
             std::slice::from_ref(&owner),
-            0,
+            index,
             &cancel,
             &cancel,
             "generate:state",
-            vec![IpcValue::Undefined],
+            args,
         )
-        .unwrap();
+    };
+    assert_counted_err!(calls, |f| run_rec(&unrelated_child, &[], f));
+    run_rec(
+        &child,
+        &[owner.clone(), owner.clone()],
+        &mut count_ok(&mut calls),
+    )
+    .unwrap();
+    emit_rec(0, vec![IpcValue::Undefined]).unwrap();
     assert_eq!(events.sent.lock().unwrap().len(), 1);
-    assert!(
-        effects
-            .emit_startup_recovery_many(
-                &startup,
-                &owner,
-                &child,
-                &owner,
-                std::slice::from_ref(&owner),
-                1,
-                &cancel,
-                &cancel,
-                "generate:state",
-                vec![]
-            )
-            .is_err()
-    );
+    assert!(emit_rec(1, vec![]).is_err());
     child_cancel.cancel();
-    assert!(
-        effects
-            .with_startup_recovery_effect(
-                &startup,
-                &owner,
-                &child,
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert_counted_err!(calls, |f| run_rec(&child, &[], f));
     assert_eq!(calls, 1);
 }
 
 #[test]
 fn startup_recovery_creation_and_seed_require_the_selected_parent_and_reservation() {
-    use crate::ipc::{NativeInvocationIssuer, NativeInvocationSelection};
     let (effects, _, _, _, plain) = model();
-    let created = plain.context.renderer().unwrap().clone();
-    let owner = effects
-        .capture_invocation_root(plain.view, &created, &SyntheticNativeOrigin::new())
-        .unwrap();
-    let shutdown = CancelToken::default();
-    let issuer = NativeInvocationIssuer::new(shutdown);
     let cancel = CancelToken::default();
-    let startup = issuer.issue_startup(vec![], false, owner.clone(), cancel.clone());
+    let (created, owner, issuer, startup) =
+        startup_root_fixture(&effects, &plain, CancelToken::default(), cancel.clone());
     let other = issuer.issue_startup(vec![], false, owner.clone(), cancel.clone());
-    let selection = NativeInvocationSelection::RecoveryBlank {
-        surface: Surface::Docs,
-        title: "Recovery".into(),
-    };
+    let selection = recovery_blank_selection();
     let child = issuer
         .issue_recovery_child(&startup, selection.clone(), CancelToken::default())
         .unwrap();
@@ -2572,88 +2111,38 @@ fn startup_recovery_creation_and_seed_require_the_selected_parent_and_reservatio
         .issue_recovery_child(&other, selection, CancelToken::default())
         .unwrap();
     let mut effects_seen = 0;
-    assert!(
-        effects
-            .with_startup_recovery_creation_effect(
-                &startup,
-                &owner,
-                &unrelated,
-                &created,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    effects_seen += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
-    effects
-        .with_startup_recovery_creation_effect(
+    let create_effect = |op, f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_startup_recovery_creation_effect(
             &startup,
             &owner,
-            &child,
+            op,
             &created,
             &[],
             &cancel,
             &cancel,
-            &mut || {
-                effects_seen += 1;
-                Ok(())
-            },
+            f,
         )
-        .unwrap();
+    };
+    assert_counted_err!(effects_seen, |f| create_effect(&unrelated, f));
+    create_effect(&child, &mut count_ok(&mut effects_seen)).unwrap();
     let target = child.reserve_target(owner.view, created).unwrap();
-    effects
-        .with_startup_recovery_seed_effect(
+    let seed_effect = |pending, f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_startup_recovery_seed_effect(
             &startup,
             &owner,
             &target,
             &[],
             &cancel,
-            &cancel,
-            &mut || {
-                effects_seen += 1;
-                Ok(())
-            },
+            pending,
+            f,
         )
-        .unwrap();
+    };
+    seed_effect(&cancel, &mut count_ok(&mut effects_seen)).unwrap();
     let pending = CancelToken::default();
     pending.cancel();
-    assert!(
-        effects
-            .with_startup_recovery_seed_effect(
-                &startup,
-                &owner,
-                &target,
-                &[],
-                &cancel,
-                &pending,
-                &mut || {
-                    effects_seen += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert_counted_err!(effects_seen, |f| seed_effect(&pending, f));
     child.finish();
-    assert!(
-        effects
-            .with_startup_recovery_seed_effect(
-                &startup,
-                &owner,
-                &target,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    effects_seen += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert_counted_err!(effects_seen, |f| seed_effect(&cancel, f));
     assert_eq!(effects_seen, 2);
 }
 
@@ -2670,10 +2159,7 @@ fn created_many_rejects_lost_created_lifetime_without_running_effect() {
             &created,
             &cancel,
             &cancel,
-            &mut || {
-                calls += 1;
-                Ok(())
-            },
+            &mut count_ok(&mut calls),
         )
         .unwrap();
     created.revoke();
@@ -2685,10 +2171,7 @@ fn created_many_rejects_lost_created_lifetime_without_running_effect() {
                 &created,
                 &cancel,
                 &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
+                &mut count_ok(&mut calls)
             )
             .is_err()
     );
@@ -2697,77 +2180,33 @@ fn created_many_rejects_lost_created_lifetime_without_running_effect() {
 
 #[test]
 fn native_command_gates_the_exact_selection_target_and_pending_lifetime() {
-    use crate::ipc::{NativeEditorCommand, NativeInvocationIssuer, NativeInvocationSelection};
     let (effects, _, _, _, owner) = model();
     let generation = owner.context.renderer().unwrap().clone();
     let shutdown = CancelToken::default();
     let cancel = CancelToken::default();
     let issuer = NativeInvocationIssuer::new(shutdown.clone());
-    let command = NativeEditorCommand::OpenFile {
-        surface: crate::Surface::Docs,
-        path: "selected.docx".into(),
-    };
-    let other = NativeEditorCommand::OpenFile {
-        surface: crate::Surface::Docs,
-        path: "other.docx".into(),
-    };
+    let command = open_file_command(Surface::Docs, "selected.docx");
+    let other = open_file_command(Surface::Docs, "other.docx");
     let operation = issuer.issue_command(command.clone(), cancel.clone());
     let forged = issuer.issue(
         NativeInvocationSelection::NativeCommand(command.clone()),
         cancel.clone(),
     );
     let mut calls = 0;
-    assert!(
-        effects
-            .with_native_command_creation_effect(
-                &forged,
-                &command,
-                &generation,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
-    assert!(
-        effects
-            .with_native_command_creation_effect(
-                &operation,
-                &other,
-                &generation,
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
-    effects
-        .with_native_command_creation_effect(
-            &operation,
-            &command,
-            &generation,
-            &[],
-            &cancel,
-            &cancel,
-            &mut || {
-                calls += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
+    let create_cmd = |op: &NativeInvocationOperation,
+                      cmd: &NativeEditorCommand,
+                      generation: &RendererGeneration,
+                      f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_native_command_creation_effect(op, cmd, generation, &[], &cancel, &cancel, f)
+    };
+    assert_counted_err!(calls, |f| create_cmd(&forged, &command, &generation, f));
+    assert_counted_err!(calls, |f| create_cmd(&operation, &other, &generation, f));
+    create_cmd(&operation, &command, &generation, &mut count_ok(&mut calls)).unwrap();
     let target = operation.reserve_target(owner.view, generation).unwrap();
     let document = register_native_invocation_fixture(&target, owner.clone()).unwrap();
     let pending = CancelToken::default();
-    effects
-        .with_native_command_target_effect(
+    let target_cmd = |f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_native_command_target_effect(
             &operation,
             &command,
             &document,
@@ -2775,75 +2214,40 @@ fn native_command_gates_the_exact_selection_target_and_pending_lifetime() {
             &[],
             &cancel,
             &pending,
-            &mut || {
-                calls += 1;
-                Ok(())
-            },
+            f,
         )
-        .unwrap();
+    };
+    target_cmd(&mut count_ok(&mut calls)).unwrap();
     pending.cancel();
-    assert!(
-        effects
-            .with_native_command_target_effect(
-                &operation,
-                &command,
-                &document,
-                &owner,
-                &[],
-                &cancel,
-                &pending,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert_counted_err!(calls, target_cmd);
     shutdown.cancel();
-    assert!(
-        effects
-            .with_native_command_creation_effect(
-                &operation,
-                &command,
-                target.created(),
-                &[],
-                &cancel,
-                &cancel,
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert_counted_err!(calls, |f| create_cmd(
+        &operation,
+        &command,
+        target.created(),
+        f
+    ));
     assert_eq!(calls, 2);
 }
 
 #[test]
 fn existing_document_save_uses_the_exact_document_and_live_controls() {
-    use crate::ipc::{NativeEditorCommand, NativeInvocationIssuer, NativeSaveSelection};
     let (effects, ui, views, events, mut owner) = model();
-    let document = RendererGeneration::new();
-    owner.context = owner.context.with_document_lease(document.clone());
+    let document = with_new_document_lease(&mut owner);
     let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let binding = issuer
-        .issue_existing_document_save(
-            Surface::Docs,
-            owner.view,
-            NativeSaveSelection::ExactPath("chosen.docx".into()),
-            owner.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
+    let binding = existing_save_binding(
+        &issuer,
+        Surface::Docs,
+        NativeSaveSelection::ExactPath("chosen.docx".into()),
+        owner.clone(),
+    );
     let cancel = CancelToken::default();
     let pending = CancelToken::default();
     let mut count = 0;
-    effects
-        .with_existing_document_save_effect(&binding, &[], &cancel, &pending, &mut || {
-            count += 1;
-            Ok(())
-        })
-        .unwrap();
+    let save_effect = |c, p, f: &mut dyn FnMut() -> Result<(), String>| {
+        effects.with_existing_document_save_effect(&binding, &[], c, p, f)
+    };
+    save_effect(&cancel, &pending, &mut count_ok(&mut count)).unwrap();
     effects
         .emit_existing_document_save_many(
             &binding,
@@ -2858,79 +2262,50 @@ fn existing_document_save_uses_the_exact_document_and_live_controls() {
     assert_eq!(events.sent.lock().unwrap().len(), 1);
     let rejected = CancelToken::default();
     rejected.cancel();
-    assert!(
-        effects
-            .with_existing_document_save_effect(&binding, &[], &rejected, &pending, &mut || {
-                count += 1;
-                Ok(())
-            })
-            .is_err()
-    );
-    assert!(
-        effects
-            .with_existing_document_save_effect(&binding, &[], &cancel, &rejected, &mut || {
-                count += 1;
-                Ok(())
-            })
-            .is_err()
-    );
+    assert_counted_err!(count, |f| save_effect(&rejected, &pending, f));
+    assert_counted_err!(count, |f| save_effect(&cancel, &rejected, f));
     let command = NativeEditorCommand::SaveDocument {
         surface: Surface::Docs,
         view: owner.view,
         selection: NativeSaveSelection::ExactPath("chosen.docx".into()),
     };
-    assert!(
-        effects
-            .with_native_command_preparation_effect(
-                binding.operation(),
-                &command,
-                &[],
-                &cancel,
-                &pending,
-                &mut || {
-                    count += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
+    assert_counted_err!(count, |f| {
+        effects.with_native_command_preparation_effect(
+            binding.operation(),
+            &command,
+            &[],
+            &cancel,
+            &pending,
+            f,
+        )
+    });
+    assert_counted_err!(count, |f| {
+        effects.with_native_command_creation_effect(
+            binding.operation(),
+            &command,
+            owner.context.renderer().unwrap(),
+            &[],
+            &cancel,
+            &pending,
+            f,
+        )
+    });
+    let result = run_ui_with(
+        &ui,
+        |done| {
+            effects.post_ui_existing_document_save(
+                binding.clone(),
+                vec![],
+                cancel.clone(),
+                pending.clone(),
+                Box::new(|| Ok(())),
+                done,
+            );
+        },
+        || document.revoke(),
     );
-    assert!(
-        effects
-            .with_native_command_creation_effect(
-                binding.operation(),
-                &command,
-                owner.context.renderer().unwrap(),
-                &[],
-                &cancel,
-                &pending,
-                &mut || {
-                    count += 1;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
-    let result = Arc::new(Mutex::new(None));
-    let completed = result.clone();
-    effects.post_ui_existing_document_save(
-        binding.clone(),
-        vec![],
-        cancel.clone(),
-        pending.clone(),
-        Box::new(|| Ok(())),
-        Box::new(move |value| *completed.lock().unwrap() = Some(value)),
-    );
-    document.revoke();
-    ui.drain();
-    assert!(result.lock().unwrap().as_ref().unwrap().is_err());
-    assert!(
-        effects
-            .with_existing_document_save_effect(&binding, &[], &cancel, &pending, &mut || {
-                count += 1;
-                Ok(())
-            })
-            .is_err()
-    );
+    assert!(result.is_err());
+    assert_counted_err!(count, |f| save_effect(&cancel, &pending, f));
     views.replace(owner.view);
     assert!(
         effects
@@ -2941,19 +2316,12 @@ fn existing_document_save_uses_the_exact_document_and_live_controls() {
                 &cancel,
                 &pending,
                 "generate:state",
-                vec![]
+                vec![],
             )
             .is_err()
     );
     binding.operation().finish();
-    assert!(
-        effects
-            .with_existing_document_save_effect(&binding, &[], &cancel, &pending, &mut || {
-                count += 1;
-                Ok(())
-            })
-            .is_err()
-    );
+    assert_counted_err!(count, |f| save_effect(&cancel, &pending, f));
     assert_eq!(count, 1);
     assert_eq!(events.sent.lock().unwrap().len(), 1);
 }
@@ -2961,35 +2329,14 @@ fn existing_document_save_uses_the_exact_document_and_live_controls() {
 #[cfg(unix)]
 #[test]
 fn stale_actor_revision_cannot_truncate_native_save() {
-    use crate::ipc::{NativeInvocationIssuer, NativeSaveDestination, NativeSaveSelection};
-    use std::{
-        fs::{self, File},
-        time::{SystemTime, UNIX_EPOCH},
-    };
-    let dir = std::env::temp_dir().join(format!(
-        "synthetic-save-revision-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
+    use std::fs::{self, File};
+    let dir = TempDir::new("synthetic-save-revision");
     let path = dir.join("output.pdf");
     fs::write(&path, b"original").unwrap();
     let (effects, _, _, _, mut owner) = model();
-    owner.context = owner.context.with_document_lease(RendererGeneration::new());
-    let binding = NativeInvocationIssuer::new(CancelToken::default())
-        .issue_existing_document_save(
-            Surface::Pdf,
-            owner.view,
-            NativeSaveSelection::ExactPath(path.clone()),
-            owner,
-            CancelToken::default(),
-        )
-        .unwrap();
-    let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
-    let parent = File::open(&dir).unwrap();
+    with_new_document_lease(&mut owner);
+    let selection = exact_save_selection(Surface::Pdf, owner, path.clone());
+    let parent = File::open(dir.path()).unwrap();
     let prepared = file_commit::prepare_direct(&parent, &path).unwrap();
     let mut validated = false;
     let rejected = effects.begin_native_direct_write_validated(
@@ -3010,25 +2357,12 @@ fn stale_actor_revision_cannot_truncate_native_save() {
         Err(crate::ipc::DirectWriteStartError::Admission(_))
     ));
     assert_eq!(fs::read(&path).unwrap(), b"original");
-    let directory = file_commit::PrivateDirectory::create(&parent).unwrap();
-    let pending = directory.create_stage(0o600).unwrap();
-    let written = match pending.write_owned(b"replacement".to_vec()) {
-        Ok(written) => written,
-        Err((error, _, _)) => panic!("{error}"),
-    };
-    let written = match written.quarantine() {
-        Ok(written) => written,
-        Err((error, _)) => panic!("{error}"),
-    };
-    let stage = match written.prepare(
-        &parent,
-        &std::ffi::CString::new("output.pdf").unwrap(),
-        &path,
+    let (directory, stage) = staged_replacement(
+        dir.path(),
+        "output.pdf",
+        b"replacement",
         file_commit::PublicationMode::Replace,
-    ) {
-        Ok(stage) => stage,
-        Err((error, _)) => panic!("{error}"),
-    };
+    );
     let mut validated = false;
     let rejected = effects.publish_native_staged_write_validated(
         &selection,
@@ -3051,29 +2385,12 @@ fn stale_actor_revision_cannot_truncate_native_save() {
     let (stage, _) = (*stage).into_parts();
     assert!(stage.remove().is_ok());
     directory.remove().unwrap();
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
 #[test]
 fn native_reload_retires_both_pdf_leases_before_deferred_notification() {
     use crate::hosts::{CommittedPdfReload, PreparedAcceptedPdfReload};
-    use crate::ipc::{NativeInvocationIssuer, NativeSaveDestination, NativeSaveSelection};
-    use std::{
-        fs::{self, File},
-        time::{SystemTime, UNIX_EPOCH},
-    };
-    let dir = std::env::temp_dir().join(format!(
-        "synthetic-reload-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
-    let path = dir.join("output.pdf");
-    use std::sync::atomic::{AtomicBool, Ordering};
     let (effects, _, views, _, mut old) = model();
     let slot = PdfDocumentLease::new();
     let revision = PdfDocumentLease::new();
@@ -3082,46 +2399,19 @@ fn native_reload_retires_both_pdf_leases_before_deferred_notification() {
         .with_document_lease(RendererGeneration::new())
         .with_pdf_document(slot.clone())
         .with_pdf_revision(revision.clone());
-    let binding = NativeInvocationIssuer::new(CancelToken::default())
-        .issue_existing_document_save(
-            Surface::Pdf,
-            old.view,
-            NativeSaveSelection::ExactPath(path.clone()),
-            old.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
-    let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
-    let write_cancel = CancelToken::default();
-    let write_pending = CancelToken::default();
-    let write = effects
-        .begin_native_direct_write(
-            &selection,
-            &[],
-            &write_cancel,
-            &write_pending,
-            &[],
-            file_commit::prepare_direct(&File::open(&dir).unwrap(), &path).unwrap(),
-        )
-        .unwrap();
-    let written = match write.write_owned(b"synthetic pdf".to_vec()) {
-        Ok(written) => written,
-        Err(_) => panic!("fixture write failed"),
-    };
-    let (publication, snapshot) = match written.finish(&effects) {
-        crate::ipc::DirectWriteCompletion::Committed {
-            publication,
-            snapshot,
-        } => (publication, snapshot),
-        _ => panic!("fixture publication failed"),
-    };
-    let input =
-        crate::ipc::NativeSavedInput::from_written_snapshot(publication.clone(), snapshot).unwrap();
+    let fixture = publish_native_direct_fixture(
+        &effects,
+        Surface::Pdf,
+        old.clone(),
+        "synthetic-reload",
+        "output.pdf",
+        b"synthetic pdf",
+    );
     let next_generation = RendererGeneration::new();
-    let saved_path = crate::ipc::NativeSavedPath::Selected(publication);
-    let make_prepared = || {
-        PreparedAcceptedPdfReload::new(
-            input.clone(),
+    let saved_path = NativeSavedPath::Selected(fixture.publication);
+    let accept = || {
+        let mut prepared = PreparedAcceptedPdfReload::new(
+            fixture.input.clone(),
             saved_path.clone(),
             old.clone(),
             next_generation.clone(),
@@ -3133,42 +2423,26 @@ fn native_reload_retires_both_pdf_leases_before_deferred_notification() {
             CancelToken::default(),
             Vec::new(),
         )
-        .unwrap()
+        .unwrap();
+        let mut accepted = None;
+        effects
+            .with_saved_reload_acceptance(
+                &fixture.input,
+                &saved_path,
+                &[old.clone()],
+                &CancelToken::default(),
+                &CancelToken::default(),
+                &[],
+                &mut |permit| {
+                    accepted = Some(prepared.commit(permit)?);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        accepted.unwrap()
     };
-    let mut prepared = make_prepared();
-    let mut accepted = None;
-    effects
-        .with_saved_reload_acceptance(
-            &input,
-            &saved_path,
-            &[old.clone()],
-            &CancelToken::default(),
-            &CancelToken::default(),
-            &[],
-            &mut |permit| {
-                accepted = Some(prepared.commit(permit)?);
-                Ok(())
-            },
-        )
-        .unwrap();
-    let (marker, handoff) = accepted.unwrap();
-    let mut other_prepared = make_prepared();
-    let mut other_accepted = None;
-    effects
-        .with_saved_reload_acceptance(
-            &input,
-            &saved_path,
-            &[old.clone()],
-            &CancelToken::default(),
-            &CancelToken::default(),
-            &[],
-            &mut |permit| {
-                other_accepted = Some(other_prepared.commit(permit)?);
-                Ok(())
-            },
-        )
-        .unwrap();
-    let (_, unchecked) = other_accepted.unwrap();
+    let (marker, handoff) = accept();
+    let (_, unchecked) = accept();
     views.add(old.view, next_generation.clone());
     let mut successor = effects.capture_owner(old.view, &next_generation).unwrap();
     successor.context = successor
@@ -3181,9 +2455,9 @@ fn native_reload_retires_both_pdf_leases_before_deferred_notification() {
     assert!(unchecked.complete(loaded).is_err());
     let notified = Arc::new(AtomicBool::new(false));
     let observed = notified.clone();
-    let _subscription = slot.loss_token().on_cancel(move || {
-        observed.store(true, Ordering::SeqCst);
-    });
+    let _subscription = slot
+        .loss_token()
+        .on_cancel(move || observed.store(true, Ordering::SeqCst));
     let before = notified.clone();
     effects
         .with_native_save_reload_completion_effect(
@@ -3198,10 +2472,12 @@ fn native_reload_retires_both_pdf_leases_before_deferred_notification() {
     stopped.cancel();
     assert!(
         effects
-            .with_native_save_reload_parser_effect(&handoff, &successor, &stopped, &mut |_| {
-                parser_calls += 1;
-                Ok(())
-            })
+            .with_native_save_reload_parser_effect(
+                &handoff,
+                &successor,
+                &stopped,
+                count_arg!(parser_calls),
+            )
             .is_err()
     );
     effects
@@ -3223,28 +2499,20 @@ fn native_reload_retires_both_pdf_leases_before_deferred_notification() {
     assert!(!revision.is_live());
     assert!(notified.load(Ordering::SeqCst));
     assert!(slot.with_live(|| ()).is_none());
-    fs::remove_dir_all(dir).unwrap();
+    drop(fixture.dir);
 }
 
 #[test]
 fn native_selection_swap_fences_old_snapshot_before_loss_notification() {
-    use crate::editors::SaveMode;
-    use crate::ipc::{
-        NativeInvocationIssuer, NativeSaveDestination, NativeSaveRevisionAuthority,
-        NativeSaveSelection,
-    };
     let (effects, _, _, events, mut owner) = model();
-    owner.context = owner.context.with_document_lease(RendererGeneration::new());
+    with_new_document_lease(&mut owner);
     let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let binding = issuer
-        .issue_existing_document_save(
-            Surface::Docs,
-            owner.view,
-            NativeSaveSelection::Mode(SaveMode::SaveAs),
-            owner.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
+    let binding = existing_save_binding(
+        &issuer,
+        Surface::Docs,
+        NativeSaveSelection::Mode(SaveMode::SaveAs),
+        owner.clone(),
+    );
     let first =
         NativeSaveDestination::from_native_save_dialog(binding.clone(), "first.docx".into())
             .unwrap();
@@ -3252,15 +2520,12 @@ fn native_selection_swap_fences_old_snapshot_before_loss_notification() {
         NativeSaveDestination::from_native_save_dialog(binding, "second.docx".into()).unwrap();
     let authority = NativeSaveRevisionAuthority::new(first, Vec::new());
     let snapshot = authority.snapshot().unwrap();
-    let foreign = issuer
-        .issue_existing_document_save(
-            Surface::Docs,
-            owner.view,
-            NativeSaveSelection::Mode(SaveMode::SaveAs),
-            owner.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
+    let foreign = existing_save_binding(
+        &issuer,
+        Surface::Docs,
+        NativeSaveSelection::Mode(SaveMode::SaveAs),
+        owner.clone(),
+    );
     let foreign =
         NativeSaveDestination::from_native_save_dialog(foreign, "other.docx".into()).unwrap();
     assert!(snapshot.prepare_selection(foreign).is_err());
@@ -3268,123 +2533,71 @@ fn native_selection_swap_fences_old_snapshot_before_loss_notification() {
     let cancel = CancelToken::default();
     let rejected = CancelToken::default();
     rejected.cancel();
-    assert!(
-        effects
-            .with_native_save_selection_transition(
-                &mut prepared,
-                &[],
-                &cancel,
-                &cancel,
-                &[&rejected],
-                &mut || {},
-                &mut |permit, prepared| {
-                    prepared.commit(permit)?;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    let swap = |prepared: &mut crate::ipc::PreparedNativeSaveSelection,
+                extra: &[&CancelToken],
+                before: &mut dyn FnMut()| {
+        effects.with_native_save_selection_transition(
+            prepared,
+            &[],
+            &cancel,
+            &cancel,
+            extra,
+            before,
+            &mut |permit, prepared| prepared.commit(permit).map(|_| ()),
+        )
+    };
+    assert!(swap(&mut prepared, &[&rejected], &mut || {}).is_err());
     assert!(!prepared.is_committed());
     let mut before_called = false;
-    effects
-        .with_native_save_selection_transition(
-            &mut prepared,
-            &[],
-            &cancel,
-            &cancel,
-            &[],
-            &mut || {
-                before_called = true;
-                assert!(!snapshot.loss_token().is_cancelled());
-                assert!(
-                    effects
-                        .with_native_save_revision_snapshot_effect(
-                            &snapshot,
-                            &[],
-                            &cancel,
-                            &cancel,
-                            &[],
-                            &mut || Ok(())
-                        )
-                        .is_err()
-                );
-                assert!(
-                    effects
-                        .emit_native_save_revision_snapshot(
-                            &snapshot,
-                            &[owner.clone()],
-                            0,
-                            &cancel,
-                            &cancel,
-                            &[],
-                            "generate:state",
-                            vec![]
-                        )
-                        .is_err()
-                );
-            },
-            &mut |permit, prepared| {
-                prepared.commit(permit)?;
-                Ok(())
-            },
-        )
-        .unwrap();
+    swap(&mut prepared, &[], &mut || {
+        before_called = true;
+        assert!(!snapshot.loss_token().is_cancelled());
+        assert!(
+            effects
+                .with_native_save_revision_snapshot_effect(
+                    &snapshot,
+                    &[],
+                    &cancel,
+                    &cancel,
+                    &[],
+                    &mut || Ok(()),
+                )
+                .is_err()
+        );
+        assert!(
+            effects
+                .emit_native_save_revision_snapshot(
+                    &snapshot,
+                    &[owner.clone()],
+                    0,
+                    &cancel,
+                    &cancel,
+                    &[],
+                    "generate:state",
+                    vec![],
+                )
+                .is_err()
+        );
+    })
+    .unwrap();
     assert!(before_called);
     assert!(snapshot.loss_token().is_cancelled());
     assert!(events.sent.lock().unwrap().is_empty());
-    assert!(
-        effects
-            .with_native_save_selection_transition(
-                &mut prepared,
-                &[],
-                &cancel,
-                &cancel,
-                &[],
-                &mut || {},
-                &mut |permit, prepared| {
-                    prepared.commit(permit)?;
-                    Ok(())
-                }
-            )
-            .is_err()
-    );
+    assert!(swap(&mut prepared, &[], &mut || {}).is_err());
 }
 
 #[test]
 fn native_save_revision_retires_aliases_and_non_renderer_pairs_atomically() {
-    use crate::ipc::{
-        NativeInvocationIssuer, NativeSaveDestination, NativeSaveRevisionAuthority,
-        NativeSaveSelection,
-    };
-    use std::sync::atomic::{AtomicBool, Ordering};
     let (effects, _, views, _, mut owner) = model();
-    let old = PdfDocumentLease::new();
-    let raw_old = PdfDocumentLease::new();
-    let next = PdfDocumentLease::new();
-    let raw_next = PdfDocumentLease::new();
-    owner.context = owner
-        .context
-        .with_document_lease(RendererGeneration::new())
-        .with_pdf_revision(old.clone());
-    let callback_generation = RendererGeneration::new();
+    let (raw_old, next, raw_next) = (
+        PdfDocumentLease::new(),
+        PdfDocumentLease::new(),
+        PdfDocumentLease::new(),
+    );
+    let (old, authority, snapshot) = pdf_save_revision_fixture(&mut owner, 2);
     let callback_view = ViewId(22);
-    views.add(callback_view, callback_generation.clone());
-    let mut callback = effects
-        .capture_owner(callback_view, &callback_generation)
-        .unwrap();
+    let (_, mut callback) = add_view(&effects, &views, 22);
     callback.context = callback.context.with_pdf_revision(old.clone());
-    let binding = NativeInvocationIssuer::new(CancelToken::default())
-        .issue_existing_document_save(
-            Surface::Pdf,
-            owner.view,
-            NativeSaveSelection::ExactPath("output.pdf".into()),
-            owner.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
-    let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
-    let authority = NativeSaveRevisionAuthority::new(selection, vec![owner.clone(), owner.clone()]);
-    let snapshot = authority.snapshot().unwrap();
     let pairs = vec![
         (old.clone(), next.clone()),
         (raw_old.clone(), raw_next.clone()),
@@ -3395,27 +2608,30 @@ fn native_save_revision_retires_aliases_and_non_renderer_pairs_atomically() {
     let mut stale = snapshot.prepare(pairs).unwrap();
     let notified = Arc::new(AtomicBool::new(false));
     let observed = notified.clone();
-    let _subscription = snapshot.loss_token().on_cancel(move || {
-        observed.store(true, Ordering::SeqCst);
-    });
+    let _subscription = snapshot
+        .loss_token()
+        .on_cancel(move || observed.store(true, Ordering::SeqCst));
     let before = notified.clone();
     let cancel = CancelToken::default();
     effects
         .with_native_save_revision_transition(
             &mut prepared,
-            &[owner.clone()],
+            &[owner],
             &cancel,
             &cancel,
             &[],
             &mut || assert!(!before.load(Ordering::SeqCst)),
-            &mut |admitted, prepared| {
-                prepared.commit(admitted)?;
-                Ok(())
-            },
+            &mut |admitted, prepared| prepared.commit(admitted).map(|_| ()),
         )
         .unwrap();
-    let renewed = prepared.renewed_request_owner(&callback).unwrap();
-    assert!(renewed.pdf_revision().unwrap().same_document(&next));
+    assert!(
+        prepared
+            .renewed_request_owner(&callback)
+            .unwrap()
+            .pdf_revision()
+            .unwrap()
+            .same_document(&next)
+    );
     assert!(
         authority
             .snapshot()
@@ -3424,10 +2640,8 @@ fn native_save_revision_retires_aliases_and_non_renderer_pairs_atomically() {
             .iter()
             .all(|owner| owner.view != callback_view)
     );
-    assert!(!old.is_live());
-    assert!(!raw_old.is_live());
-    assert!(next.is_live());
-    assert!(raw_next.is_live());
+    assert!(!old.is_live() && !raw_old.is_live());
+    assert!(next.is_live() && raw_next.is_live());
     assert!(notified.load(Ordering::SeqCst));
     assert!(
         effects
@@ -3438,10 +2652,7 @@ fn native_save_revision_retires_aliases_and_non_renderer_pairs_atomically() {
                 &cancel,
                 &[],
                 &mut || {},
-                &mut |admitted, prepared| {
-                    prepared.commit(admitted)?;
-                    Ok(())
-                }
+                &mut |admitted, prepared| prepared.commit(admitted).map(|_| ()),
             )
             .is_err()
     );
@@ -3449,32 +2660,9 @@ fn native_save_revision_retires_aliases_and_non_renderer_pairs_atomically() {
 
 #[test]
 fn native_save_revision_rejects_cancelled_extra_before_retirement() {
-    use crate::ipc::{
-        NativeInvocationIssuer, NativeSaveDestination, NativeSaveRevisionAuthority,
-        NativeSaveSelection,
-    };
     let (effects, _, _, _, mut owner) = model();
-    let old = PdfDocumentLease::new();
-    owner.context = owner
-        .context
-        .with_document_lease(RendererGeneration::new())
-        .with_pdf_revision(old.clone());
-    let binding = NativeInvocationIssuer::new(CancelToken::default())
-        .issue_existing_document_save(
-            Surface::Pdf,
-            owner.view,
-            NativeSaveSelection::ExactPath("output.pdf".into()),
-            owner,
-            CancelToken::default(),
-        )
-        .unwrap();
-    let authority = NativeSaveRevisionAuthority::new(
-        NativeSaveDestination::from_exact_selection(binding).unwrap(),
-        Vec::new(),
-    );
-    let mut prepared = authority
-        .snapshot()
-        .unwrap()
+    let (old, _authority, snapshot) = pdf_save_revision_fixture(&mut owner, 0);
+    let mut prepared = snapshot
         .prepare(vec![(old.clone(), PdfDocumentLease::new())])
         .unwrap();
     let cancel = CancelToken::default();
@@ -3492,8 +2680,7 @@ fn native_save_revision_rejects_cancelled_extra_before_retirement() {
                 &mut || {},
                 &mut |admitted, prepared| {
                     called = true;
-                    prepared.commit(admitted)?;
-                    Ok(())
+                    prepared.commit(admitted).map(|_| ())
                 }
             )
             .is_err()
@@ -3504,35 +2691,10 @@ fn native_save_revision_rejects_cancelled_extra_before_retirement() {
 
 #[test]
 fn native_save_revision_rejects_revoked_request_alias_without_retiring() {
-    use crate::ipc::{
-        NativeInvocationIssuer, NativeSaveDestination, NativeSaveRevisionAuthority,
-        NativeSaveSelection,
-    };
     let (effects, _, views, _, mut owner) = model();
-    let old = PdfDocumentLease::new();
-    owner.context = owner
-        .context
-        .with_document_lease(RendererGeneration::new())
-        .with_pdf_revision(old.clone());
-    let binding = NativeInvocationIssuer::new(CancelToken::default())
-        .issue_existing_document_save(
-            Surface::Pdf,
-            owner.view,
-            NativeSaveSelection::ExactPath("output.pdf".into()),
-            owner,
-            CancelToken::default(),
-        )
-        .unwrap();
-    let authority = NativeSaveRevisionAuthority::new(
-        NativeSaveDestination::from_exact_selection(binding).unwrap(),
-        Vec::new(),
-    );
-    let generation = RendererGeneration::new();
-    views.add(ViewId(22), generation.clone());
-    let callback = effects.capture_owner(ViewId(22), &generation).unwrap();
-    let mut prepared = authority
-        .snapshot()
-        .unwrap()
+    let (old, _authority, snapshot) = pdf_save_revision_fixture(&mut owner, 0);
+    let (generation, callback) = add_view(&effects, &views, 22);
+    let mut prepared = snapshot
         .prepare_with_request_aliases(vec![(old.clone(), PdfDocumentLease::new())], &[callback])
         .unwrap();
     generation.revoke();
@@ -3549,8 +2711,7 @@ fn native_save_revision_rejects_revoked_request_alias_without_retiring() {
                 &mut || {},
                 &mut |admitted, prepared| {
                     called = true;
-                    prepared.commit(admitted)?;
-                    Ok(())
+                    prepared.commit(admitted).map(|_| ())
                 }
             )
             .is_err()
@@ -3561,39 +2722,16 @@ fn native_save_revision_rejects_revoked_request_alias_without_retiring() {
 
 #[test]
 fn native_save_revision_notifies_after_committed_callback_panics() {
-    use crate::ipc::{
-        NativeInvocationIssuer, NativeSaveDestination, NativeSaveRevisionAuthority,
-        NativeSaveSelection,
-    };
-    use std::sync::atomic::{AtomicBool, Ordering};
     let (effects, _, _, _, mut owner) = model();
-    let old = PdfDocumentLease::new();
-    owner.context = owner
-        .context
-        .with_document_lease(RendererGeneration::new())
-        .with_pdf_revision(old.clone());
-    let binding = NativeInvocationIssuer::new(CancelToken::default())
-        .issue_existing_document_save(
-            Surface::Pdf,
-            owner.view,
-            NativeSaveSelection::ExactPath("output.pdf".into()),
-            owner,
-            CancelToken::default(),
-        )
-        .unwrap();
-    let authority = NativeSaveRevisionAuthority::new(
-        NativeSaveDestination::from_exact_selection(binding).unwrap(),
-        Vec::new(),
-    );
-    let snapshot = authority.snapshot().unwrap();
+    let (old, _authority, snapshot) = pdf_save_revision_fixture(&mut owner, 0);
     let mut prepared = snapshot
         .prepare(vec![(old.clone(), PdfDocumentLease::new())])
         .unwrap();
     let notified = Arc::new(AtomicBool::new(false));
     let observed = notified.clone();
-    let _subscription = snapshot.loss_token().on_cancel(move || {
-        observed.store(true, Ordering::SeqCst);
-    });
+    let _subscription = snapshot
+        .loss_token()
+        .on_cancel(move || observed.store(true, Ordering::SeqCst));
     let cleaned = Arc::new(AtomicBool::new(false));
     let cleanup = cleaned.clone();
     let cancel = CancelToken::default();
@@ -3604,9 +2742,7 @@ fn native_save_revision_notifies_after_committed_callback_panics() {
             &cancel,
             &cancel,
             &[],
-            &mut || {
-                cleanup.store(true, Ordering::SeqCst);
-            },
+            &mut || cleanup.store(true, Ordering::SeqCst),
             &mut |admitted, prepared| {
                 prepared.commit(admitted)?;
                 panic!("synthetic actor panic");
@@ -3621,27 +2757,24 @@ fn native_save_revision_notifies_after_committed_callback_panics() {
 
 #[test]
 fn existing_save_rejects_a_different_native_origin_on_the_same_renderer() {
-    use crate::ipc::{NativeInvocationIssuer, NativeSaveSelection};
     let (effects, _, _, _, original) = model();
     let generation = original.context.renderer().unwrap().clone();
     let provenance = SyntheticNativeOrigin::new();
     let mut owner = effects
         .capture_invocation_root(original.view, &generation, &provenance)
         .unwrap();
-    owner.context = owner.context.with_document_lease(RendererGeneration::new());
+    with_new_document_lease(&mut owner);
     let foreign = effects
         .capture_invocation_root(original.view, &generation, &SyntheticNativeOrigin::new())
         .unwrap();
     let cancel = CancelToken::default();
-    let binding = NativeInvocationIssuer::new(CancelToken::default())
-        .issue_existing_document_save(
-            Surface::Docs,
-            owner.view,
-            NativeSaveSelection::Mode(crate::editors::SaveMode::Save),
-            owner.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
+    let issuer = NativeInvocationIssuer::new(CancelToken::default());
+    let binding = existing_save_binding(
+        &issuer,
+        Surface::Docs,
+        NativeSaveSelection::Mode(SaveMode::Save),
+        owner.clone(),
+    );
     let mut calls = 0;
     effects
         .with_existing_document_same_origin_effect(
@@ -3651,10 +2784,7 @@ fn existing_save_rejects_a_different_native_origin_on_the_same_renderer() {
             &cancel,
             &cancel,
             &[],
-            &mut || {
-                calls += 1;
-                Ok(())
-            },
+            &mut count_ok(&mut calls),
         )
         .unwrap();
     assert!(
@@ -3666,10 +2796,7 @@ fn existing_save_rejects_a_different_native_origin_on_the_same_renderer() {
                 &cancel,
                 &cancel,
                 &[],
-                &mut || {
-                    calls += 1;
-                    Ok(())
-                }
+                &mut count_ok(&mut calls)
             )
             .is_err()
     );
@@ -3678,19 +2805,15 @@ fn existing_save_rejects_a_different_native_origin_on_the_same_renderer() {
 
 #[test]
 fn existing_document_save_stops_when_only_the_native_operation_finishes() {
-    use crate::ipc::{NativeInvocationIssuer, NativeSaveSelection};
     let (effects, _, _, _, mut owner) = model();
-    owner.context = owner.context.with_document_lease(RendererGeneration::new());
+    with_new_document_lease(&mut owner);
     let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let binding = issuer
-        .issue_existing_document_save(
-            Surface::Docs,
-            owner.view,
-            NativeSaveSelection::ExactPath("chosen.docx".into()),
-            owner,
-            CancelToken::default(),
-        )
-        .unwrap();
+    let binding = existing_save_binding(
+        &issuer,
+        Surface::Docs,
+        NativeSaveSelection::ExactPath("chosen.docx".into()),
+        owner,
+    );
     let cancel = CancelToken::default();
     effects
         .with_existing_document_save_effect(&binding, &[], &cancel, &cancel, &mut || Ok(()))
@@ -3705,70 +2828,35 @@ fn existing_document_save_stops_when_only_the_native_operation_finishes() {
 
 #[test]
 fn native_generated_path_receipt_retains_selected_binding_and_participants() {
-    use crate::ipc::{NativeInvocationIssuer, NativeSaveDestination, NativeSaveSelection};
     let (effects, _, views, _, mut owner) = model();
-    let document = RendererGeneration::new();
-    owner.context = owner.context.with_document_lease(document.clone());
-    let other_generation = RendererGeneration::new();
-    views.add(ViewId(2), other_generation.clone());
-    let participant = effects.capture_owner(ViewId(2), &other_generation).unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let binding = issuer
-        .issue_existing_document_save(
-            Surface::Docs,
-            owner.view,
-            NativeSaveSelection::ExactPath("chosen.docx".into()),
-            owner.clone(),
-            CancelToken::default(),
-        )
-        .unwrap();
-    let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
+    let document = with_new_document_lease(&mut owner);
+    let (_, participant) = add_view(&effects, &views, 2);
+    let selection = exact_save_selection(Surface::Docs, owner.clone(), "chosen.docx".into());
     let host: crate::hosts::OwnedEffectsHost = Arc::new(effects);
-    let document_receipt = crate::hosts::CommittedGeneratedPath::from_existing_document_save(
-        selection.clone(),
-        owner.clone(),
-        Vec::new(),
-        CancelToken::default(),
-        CancelToken::default(),
-        Vec::new(),
-        host.clone(),
-    )
-    .unwrap();
+    let make_receipt = |participants, additional| {
+        crate::hosts::CommittedGeneratedPath::from_existing_document_save(
+            selection.clone(),
+            owner.clone(),
+            participants,
+            CancelToken::default(),
+            CancelToken::default(),
+            additional,
+            host.clone(),
+        )
+        .unwrap()
+    };
+    let document_receipt = make_receipt(Vec::new(), Vec::new());
     let additional = CancelToken::default();
-    let callback_receipt = crate::hosts::CommittedGeneratedPath::from_existing_document_save(
-        selection.clone(),
-        owner.clone(),
-        Vec::new(),
-        CancelToken::default(),
-        CancelToken::default(),
-        vec![additional.clone()],
-        host.clone(),
-    )
-    .unwrap();
-    let receipt = crate::hosts::CommittedGeneratedPath::from_existing_document_save(
-        selection,
-        owner,
-        vec![participant],
-        CancelToken::default(),
-        CancelToken::default(),
-        Vec::new(),
-        host,
-    )
-    .unwrap();
+    let callback_receipt = make_receipt(Vec::new(), vec![additional.clone()]);
+    let receipt = make_receipt(vec![participant], Vec::new());
     let mut committed = 0;
     receipt
-        .with_terminal_commit(&mut || {
-            committed += 1;
-            Ok(())
-        })
+        .with_terminal_commit(&mut count_ok(&mut committed))
         .unwrap();
     views.replace(ViewId(2));
     assert!(
         receipt
-            .with_terminal_commit(&mut || {
-                committed += 1;
-                Ok(())
-            })
+            .with_terminal_commit(&mut count_ok(&mut committed))
             .is_err()
     );
     additional.cancel();
@@ -3789,78 +2877,34 @@ fn native_generated_path_receipt_retains_selected_binding_and_participants() {
 #[cfg(unix)]
 #[test]
 fn native_saved_path_admits_only_live_selected_save_controls() {
-    use crate::ipc::{
-        NativeInvocationIssuer, NativeSaveDestination, NativeSaveSelection, NativeSavedPath,
-    };
-    use std::{
-        fs::{self, File},
-        time::{SystemTime, UNIX_EPOCH},
-    };
-    let dir = std::env::temp_dir().join(format!(
-        "synthetic-path-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
-    let selected = dir.join("chosen.docx");
-    let parent = File::open(&dir).unwrap();
     let (effects, _, views, _, mut owner) = model();
-    owner.context = owner.context.with_document_lease(RendererGeneration::new());
-    let generation = RendererGeneration::new();
-    views.add(ViewId(2), generation.clone());
-    let participant = effects.capture_owner(ViewId(2), &generation).unwrap();
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let binding = issuer
-        .issue_existing_document_save(
-            Surface::Docs,
-            owner.view,
-            NativeSaveSelection::ExactPath(selected.clone()),
-            owner,
-            CancelToken::default(),
-        )
-        .unwrap();
-    let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
-    let save_cancel = CancelToken::default();
-    let save_pending = CancelToken::default();
-    let write = effects
-        .begin_native_direct_write(
-            &selection,
-            &[],
-            &save_cancel,
-            &save_pending,
-            &[],
-            file_commit::prepare_direct(&parent, &selected).unwrap(),
-        )
-        .unwrap();
-    let written = match write.write_owned(b"saved".to_vec()) {
-        Ok(written) => written,
-        Err(_) => panic!("fixture write failed"),
-    };
-    let output = match written.finish(&effects) {
-        crate::ipc::DirectWriteCompletion::Committed { publication, .. } => publication,
-        _ => panic!("fixture publication failed"),
-    };
-    let path = NativeSavedPath::Selected(output);
+    with_new_document_lease(&mut owner);
+    let (_, participant) = add_view(&effects, &views, 2);
+    let fixture = publish_native_direct_fixture(
+        &effects,
+        Surface::Docs,
+        owner,
+        "synthetic-path",
+        "chosen.docx",
+        b"saved",
+    );
+    let path = NativeSavedPath::Selected(fixture.publication);
     let host: crate::hosts::OwnedEffectsHost = Arc::new(effects);
     let cancel = CancelToken::default();
     let pending = CancelToken::default();
     let extra = CancelToken::default();
     let mut calls = 0;
-    path.with_effect(
-        &host,
-        std::slice::from_ref(&participant),
-        &cancel,
-        &pending,
-        std::slice::from_ref(&extra),
-        &mut || {
-            calls += 1;
-            Ok(())
-        },
-    )
-    .unwrap();
+    let run_path = |extras: &[CancelToken], f: &mut dyn FnMut() -> Result<(), String>| {
+        path.with_effect(
+            &host,
+            std::slice::from_ref(&participant),
+            &cancel,
+            &pending,
+            extras,
+            f,
+        )
+    };
+    run_path(std::slice::from_ref(&extra), &mut count_ok(&mut calls)).unwrap();
     let mut plan_calls = 0;
     host.with_prepared_saved_publication(
         path.publication(),
@@ -3869,124 +2913,39 @@ fn native_saved_path_admits_only_live_selected_save_controls() {
         &pending,
         &[],
         &mut |admit| {
-            admit(&mut || {
-                plan_calls += 1;
-                Ok(())
-            })?;
-            assert!(
-                admit(&mut || {
-                    plan_calls += 1;
-                    Ok(())
-                })
-                .is_err()
-            );
+            admit(&mut count_ok(&mut plan_calls))?;
+            assert_counted_err!(plan_calls, admit);
             Ok(())
         },
     )
     .unwrap();
     assert_eq!(plan_calls, 1);
     extra.cancel();
-    assert!(
-        path.with_effect(
-            &host,
-            std::slice::from_ref(&participant),
-            &cancel,
-            &pending,
-            &[extra],
-            &mut || {
-                calls += 1;
-                Ok(())
-            }
-        )
-        .is_err()
-    );
-    save_pending.cancel();
-    assert!(
-        path.with_effect(
-            &host,
-            std::slice::from_ref(&participant),
-            &cancel,
-            &pending,
-            &[],
-            &mut || Ok(())
-        )
-        .is_err()
-    );
+    assert_counted_err!(calls, |f| run_path(std::slice::from_ref(&extra), f));
+    fixture.save_pending.cancel();
+    assert!(run_path(&[], &mut || Ok(())).is_err());
     views.replace(ViewId(2));
-    assert!(
-        path.with_effect(&host, &[participant], &cancel, &pending, &[], &mut || {
-            calls += 1;
-            Ok(())
-        })
-        .is_err()
-    );
+    assert_counted_err!(calls, |f| run_path(&[], f));
     assert_eq!(calls, 1);
-    fs::remove_dir_all(dir).unwrap();
+    drop(fixture.dir);
 }
 
 #[cfg(unix)]
 #[test]
 fn saved_document_admits_retained_bytes_only_for_exact_live_origin() {
-    use crate::ipc::{
-        NativeClosureIssuer, NativeInvocationIssuer, NativeSaveDestination, NativeSaveSelection,
-        NativeSavedInput, NativeSavedPath, NativeSavedTarget,
-    };
-    use std::{
-        fs::{self, File},
-        time::{SystemTime, UNIX_EPOCH},
-    };
-    let dir = std::env::temp_dir().join(format!(
-        "synthetic-saved-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
-    let path = dir.join("saved.pdf");
-    let parent = File::open(&dir).unwrap();
+    use std::fs;
     let (effects, _, views, _, mut source) = model();
-    source.context = source
-        .context
-        .with_document_lease(RendererGeneration::new());
-    let issuer = NativeInvocationIssuer::new(CancelToken::default());
-    let binding = issuer
-        .issue_existing_document_save(
-            Surface::Docs,
-            source.view,
-            NativeSaveSelection::ExactPath(path.clone()),
-            source,
-            CancelToken::default(),
-        )
-        .unwrap();
-    let selection = NativeSaveDestination::from_exact_selection(binding).unwrap();
-    let save_cancel = CancelToken::default();
-    let save_pending = CancelToken::default();
-    let write = effects
-        .begin_native_direct_write(
-            &selection,
-            &[],
-            &save_cancel,
-            &save_pending,
-            &[],
-            file_commit::prepare_direct(&parent, &path).unwrap(),
-        )
-        .unwrap();
-    let written = match write.write_owned(b"committed".to_vec()) {
-        Ok(written) => written,
-        Err(_) => panic!("fixture write failed"),
-    };
-    let (output, snapshot) = match written.finish(&effects) {
-        crate::ipc::DirectWriteCompletion::Committed {
-            publication,
-            snapshot,
-        } => (publication, snapshot),
-        _ => panic!("fixture publication failed"),
-    };
-    let input = NativeSavedInput::from_written_snapshot(output.clone(), snapshot).unwrap();
-    fs::rename(&path, dir.join("old.pdf")).unwrap();
-    fs::write(&path, b"replacement").unwrap();
+    with_new_document_lease(&mut source);
+    let fixture = publish_native_direct_fixture(
+        &effects,
+        Surface::Docs,
+        source,
+        "synthetic-saved",
+        "saved.pdf",
+        b"committed",
+    );
+    fs::rename(&fixture.path, fixture.dir.join("old.pdf")).unwrap();
+    fs::write(&fixture.path, b"replacement").unwrap();
     let generation = RendererGeneration::new();
     let view = ViewId(2);
     views.add(view, generation.clone());
@@ -4001,12 +2960,11 @@ fn saved_document_admits_retained_bytes_only_for_exact_live_origin() {
     let foreign = effects
         .capture_invocation_root(view, &generation, &SyntheticNativeOrigin::new())
         .unwrap();
-    let (_issuer, reservation, browser) =
-        NativeClosureIssuer::new_with_owner(view, generation.clone());
+    let (reservation, browser) = closure_reservation(view, &generation);
     let cancel = CancelToken::default();
     let target = NativeSavedTarget::prepare(
-        input,
-        NativeSavedPath::Selected(output),
+        fixture.input,
+        NativeSavedPath::Selected(fixture.publication),
         Surface::Pdf,
         view,
         generation,
@@ -4053,10 +3011,7 @@ fn saved_document_admits_retained_bytes_only_for_exact_live_origin() {
                 &cancel,
                 &cancel,
                 &[],
-                &mut |_| {
-                    calls += 1;
-                    Ok(())
-                }
+                count_arg!(calls),
             )
             .is_err()
     );
@@ -4064,127 +3019,110 @@ fn saved_document_admits_retained_bytes_only_for_exact_live_origin() {
     stopped.cancel();
     assert!(
         effects
-            .with_native_saved_document_input(&document, &[], &stopped, &cancel, &[], &mut |_| {
-                calls += 1;
-                Ok(())
-            })
+            .with_native_saved_document_input(
+                &document,
+                &[],
+                &stopped,
+                &cancel,
+                &[],
+                count_arg!(calls),
+            )
             .is_err()
     );
+    let stage_media = |req_cancel, stage: &SavedStageFixture| {
+        effects.stage_saved_docs_media(
+            &document,
+            &owner,
+            req_cancel,
+            &owner,
+            &[],
+            &cancel,
+            &cancel,
+            &[],
+            stage,
+        )
+    };
     let wrong_stage = SavedStageFixture {
         identity: (view, 99),
     };
-    assert!(
-        effects
-            .stage_saved_docs_media(
-                &document,
-                &owner,
-                &cancel,
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &[],
-                &wrong_stage
-            )
-            .is_err()
-    );
     let stage = SavedStageFixture {
         identity: (view, 41),
     };
-    assert!(
-        effects
-            .stage_saved_docs_media(
-                &document,
-                &owner,
-                &stopped,
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &[],
-                &stage
-            )
-            .is_err()
-    );
-    effects
-        .stage_saved_docs_media(
-            &document,
-            &owner,
-            &cancel,
-            &owner,
-            &[],
-            &cancel,
-            &cancel,
-            &[],
-            &stage,
-        )
-        .unwrap();
-    let transition = SavedMediaFixture {
-        old: docs_generation,
-        id: 41,
+    assert!(stage_media(&cancel, &wrong_stage).is_err());
+    assert!(stage_media(&stopped, &stage).is_err());
+    stage_media(&cancel, &stage).unwrap();
+    let media_fixture = |old, id| SavedMediaFixture {
+        old,
+        id,
         events: Mutex::new(Vec::new()),
     };
+    let transition = media_fixture(docs_generation, 41);
     let (actual, reply) = SyntheticReplyAuthority::attach(owner.clone(), &cancel);
+    let run_transition = |doc: &crate::ipc::NativeSavedDocument,
+                          req: &NativeRequestOwner,
+                          req_cancel: &CancelToken,
+                          fixture: &SavedMediaFixture,
+                          on_admit: crate::hosts::RetainAdmitRef<'_>,
+                          on_notify: &mut dyn FnMut(
+        &crate::ipc::NativeSavedDocument,
+        &NativeRequestOwner,
+    ) -> Result<(), String>| {
+        effects.transition_saved_docs_media(
+            doc,
+            req,
+            req_cancel,
+            doc.owner(),
+            &[],
+            &cancel,
+            &cancel,
+            &[],
+            fixture,
+            on_admit,
+            on_notify,
+        )
+    };
     assert!(
-        effects
-            .transition_saved_docs_media(
-                &document,
-                &foreign,
-                &cancel,
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &[],
-                &transition,
-                &mut |_, commit| commit(),
-                &mut |_, _| Ok(())
-            )
-            .is_err()
+        run_transition(
+            &document,
+            &foreign,
+            &cancel,
+            &transition,
+            &mut |_, c| c(),
+            &mut |_, _| Ok(())
+        )
+        .is_err()
     );
     assert!(
-        effects
-            .transition_saved_docs_media(
-                &document,
-                &actual,
-                &CancelToken::default(),
-                &owner,
-                &[],
-                &cancel,
-                &cancel,
-                &[],
-                &transition,
-                &mut |_, commit| commit(),
-                &mut |_, _| Ok(())
-            )
-            .is_err()
-    );
-    let (renewed, next_actual) = effects
-        .transition_saved_docs_media(
+        run_transition(
             &document,
             &actual,
-            &cancel,
-            &owner,
-            &[],
-            &cancel,
-            &cancel,
-            &[],
+            &CancelToken::default(),
             &transition,
-            &mut |_, commit| commit(),
-            &mut |next, next_actual| {
-                assert_eq!(
-                    effects.docs_document_identity(next.owner()),
-                    Some((view, 42))
-                );
-                assert_eq!(
-                    effects.docs_document_identity(next_actual),
-                    Some((view, 42))
-                );
-                transition.events.lock().unwrap().push("notified");
-                Ok(())
-            },
+            &mut |_, c| c(),
+            &mut |_, _| Ok(()),
         )
-        .unwrap();
+        .is_err()
+    );
+    let (renewed, next_actual) = run_transition(
+        &document,
+        &actual,
+        &cancel,
+        &transition,
+        &mut |_, commit| commit(),
+        &mut |next, next_actual| {
+            assert_eq!(
+                effects.docs_document_identity(next.owner()),
+                Some((view, 42))
+            );
+            assert_eq!(
+                effects.docs_document_identity(next_actual),
+                Some((view, 42))
+            );
+            transition.events.lock().unwrap().push("notified");
+            Ok(())
+        },
+    )
+    .unwrap();
     assert_eq!(
         *transition.events.lock().unwrap(),
         vec!["commit", "notified", "loss"]
@@ -4218,55 +3156,42 @@ fn saved_document_admits_retained_bytes_only_for_exact_live_origin() {
     effects
         .with_native_saved_document_input(&renewed, &[], &cancel, &cancel, &[], &mut |_| Ok(()))
         .unwrap();
-    let second = SavedMediaFixture {
-        old: renewed.owner().context.document_lease().unwrap().clone(),
-        id: 42,
-        events: Mutex::new(Vec::new()),
-    };
+    let second = media_fixture(
+        renewed.owner().context.document_lease().unwrap().clone(),
+        42,
+    );
     assert!(
-        effects
-            .transition_saved_docs_media(
-                &renewed,
-                &next_actual,
-                &cancel,
-                renewed.owner(),
-                &[],
-                &cancel,
-                &cancel,
-                &[],
-                &second,
-                &mut |_, commit| commit(),
-                &mut |_, _| Ok(())
-            )
-            .is_err()
+        run_transition(
+            &renewed,
+            &next_actual,
+            &cancel,
+            &second,
+            &mut |_, c| c(),
+            &mut |_, _| Ok(())
+        )
+        .is_err()
     );
     let mut after_error = None;
     let second_cancel = CancelToken::default();
     let (second_actual, second_reply) =
         SyntheticReplyAuthority::attach(renewed.owner().clone(), &second_cancel);
     assert!(
-        effects
-            .transition_saved_docs_media(
-                &renewed,
-                &second_actual,
-                &second_cancel,
-                renewed.owner(),
-                &[],
-                &cancel,
-                &cancel,
-                &[],
-                &second,
-                &mut |_, commit| {
-                    commit()?;
-                    Err("after commit".into())
-                },
-                &mut |next, _| {
-                    second.events.lock().unwrap().push("notified");
-                    after_error = Some(next.clone());
-                    Ok(())
-                }
-            )
-            .is_err()
+        run_transition(
+            &renewed,
+            &second_actual,
+            &second_cancel,
+            &second,
+            &mut |_, commit| {
+                commit()?;
+                Err("after commit".into())
+            },
+            &mut |next, _| {
+                second.events.lock().unwrap().push("notified");
+                after_error = Some(next.clone());
+                Ok(())
+            },
+        )
+        .is_err()
     );
     assert_eq!(
         *second.events.lock().unwrap(),
@@ -4281,28 +3206,22 @@ fn saved_document_admits_retained_bytes_only_for_exact_live_origin() {
     );
     let (third_actual, _third_reply) =
         SyntheticReplyAuthority::attach(after_error.owner().clone(), &cancel);
-    let third = SavedMediaFixture {
-        old: after_error
+    let third = media_fixture(
+        after_error
             .owner()
             .context
             .document_lease()
             .unwrap()
             .clone(),
-        id: 43,
-        events: Mutex::new(Vec::new()),
-    };
+        43,
+    );
     let mut after_panic = None;
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = effects.transition_saved_docs_media(
+            let _ = run_transition(
                 &after_error,
                 &third_actual,
                 &cancel,
-                after_error.owner(),
-                &[],
-                &cancel,
-                &cancel,
-                &[],
                 &third,
                 &mut |_, commit| {
                     commit()?;
@@ -4325,14 +3244,18 @@ fn saved_document_admits_retained_bytes_only_for_exact_live_origin() {
     views.replace(view);
     assert!(
         effects
-            .with_native_saved_document_input(&after_panic, &[], &cancel, &cancel, &[], &mut |_| {
-                calls += 1;
-                Ok(())
-            })
+            .with_native_saved_document_input(
+                &after_panic,
+                &[],
+                &cancel,
+                &cancel,
+                &[],
+                count_arg!(calls),
+            )
             .is_err()
     );
     assert_eq!(calls, 1);
-    fs::remove_dir_all(dir).unwrap();
+    drop(fixture.dir);
 }
 
 #[cfg(unix)]
@@ -4585,18 +3508,8 @@ fn prepared_docs_publication_is_invisible_until_exact_adoption() {
 fn committed_receipt_fixture(
     effects: &SyntheticOwnedEffects,
     owner: &NativeRequestOwner,
-) -> (std::path::PathBuf, file_commit::FileCommitReceipt) {
-    use std::fs::{self, File};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let dir = std::env::temp_dir().join(format!(
-        "renderer-commit-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
+) -> (TempDir, std::path::PathBuf, file_commit::FileCommitReceipt) {
+    let dir = TempDir::new("renderer-commit");
     let path = dir.join("project.xlsx");
     let cancel = CancelToken::default();
     let write = effects
@@ -4608,16 +3521,15 @@ fn committed_receipt_fixture(
             &cancel,
             &[],
             &path,
-            file_commit::prepare_direct(&File::open(&dir).unwrap(), &path).unwrap(),
+            file_commit::prepare_direct(&std::fs::File::open(dir.path()).unwrap(), &path).unwrap(),
         )
         .unwrap();
-    let written = match write.write_owned(b"project bytes".to_vec()) {
-        Ok(written) => written,
-        Err(_) => panic!("fixture write failed"),
+    let Ok(written) = write.write_owned(b"project bytes".to_vec()) else {
+        panic!("fixture write failed");
     };
     match written.finish(effects) {
         crate::ipc::DirectWriteCompletion::Committed { publication, .. } => {
-            (path, publication.commit().clone())
+            (dir, path, publication.commit().clone())
         }
         _ => panic!("fixture publication failed"),
     }
@@ -4634,9 +3546,9 @@ fn leased_owner(owner: &mut NativeRequestOwner) {
 fn renderer_commit_wraps_a_real_commit_of_the_destination_path() {
     let (effects, _, _, _, mut owner) = model();
     leased_owner(&mut owner);
-    let (path, receipt) = committed_receipt_fixture(&effects, &owner);
+    let (_dir, path, receipt) = committed_receipt_fixture(&effects, &owner);
     let cancel = CancelToken::default();
-    let publication = crate::ipc::SavedPublication::renderer_commit(
+    let publication = SavedPublication::renderer_commit(
         &effects,
         &owner,
         &owner,
@@ -4649,10 +3561,7 @@ fn renderer_commit_wraps_a_real_commit_of_the_destination_path() {
     )
     .unwrap();
     assert_eq!(publication.path(), path.as_path());
-    assert!(matches!(
-        publication,
-        crate::ipc::SavedPublication::Renderer(_)
-    ));
+    assert!(matches!(publication, SavedPublication::Renderer(_)));
 }
 
 #[cfg(unix)]
@@ -4660,7 +3569,7 @@ fn renderer_commit_wraps_a_real_commit_of_the_destination_path() {
 fn renderer_commit_refuses_a_cancelled_token_and_a_different_destination_path() {
     let (effects, _, _, _, mut owner) = model();
     leased_owner(&mut owner);
-    let (path, receipt) = committed_receipt_fixture(&effects, &owner);
+    let (_dir, path, receipt) = committed_receipt_fixture(&effects, &owner);
     let live = CancelToken::default();
     let cancelled = CancelToken::default();
     cancelled.cancel();
@@ -4670,7 +3579,7 @@ fn renderer_commit_refuses_a_cancelled_token_and_a_different_destination_path() 
         (&live, &live, vec![cancelled.clone()]),
     ] {
         assert!(
-            crate::ipc::SavedPublication::renderer_commit(
+            SavedPublication::renderer_commit(
                 &effects,
                 &owner,
                 &owner,
@@ -4686,7 +3595,7 @@ fn renderer_commit_refuses_a_cancelled_token_and_a_different_destination_path() 
     }
     let elsewhere = path.with_file_name("other.xlsx");
     assert!(
-        crate::ipc::SavedPublication::renderer_commit(
+        SavedPublication::renderer_commit(
             &effects,
             &owner,
             &owner,
@@ -4699,21 +3608,6 @@ fn renderer_commit_refuses_a_cancelled_token_and_a_different_destination_path() 
         )
         .is_err()
     );
-}
-
-#[cfg(unix)]
-fn staged_test_dir(label: &str) -> std::path::PathBuf {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let dir = std::env::temp_dir().join(format!(
-        "{label}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&dir).unwrap();
-    dir
 }
 
 #[cfg(unix)]
@@ -4755,13 +3649,7 @@ fn publish_renderer_stage(
     owner: &NativeRequestOwner,
     path: &std::path::Path,
     stage: file_commit::OwnedWrittenCommit,
-) -> Result<
-    (
-        crate::ipc::SavedPublication,
-        file_commit::CommittedWriteSnapshot,
-    ),
-    crate::ipc::StagedWriteError,
-> {
+) -> Result<(SavedPublication, file_commit::CommittedWriteSnapshot), crate::ipc::StagedWriteError> {
     let cancel = CancelToken::default();
     effects.publish_owned_staged_write(owner, owner, &[], &cancel, &cancel, &[], path, stage)
 }
@@ -4772,19 +3660,19 @@ fn refused_replacement_is_written_in_place() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let (effects, _, _, _, mut owner) = model();
     leased_owner(&mut owner);
-    let dir = staged_test_dir("staged-in-place");
+    let dir = TempDir::new("staged-in-place");
     let path = dir.join("report.xlsx");
     fs::write(&path, b"original").unwrap();
     let (private, stage) = staged_replacement(
-        &dir,
+        dir.path(),
         "report.xlsx",
         b"replacement",
         file_commit::PublicationMode::Replace,
     );
-    // a folder that refuses new names refuses the rename but not a write to the existing file
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // A folder that refuses new names refuses the rename but not a write to the existing file.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
     let result = publish_renderer_stage(&effects, &owner, &path, stage);
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
     match result {
         Ok((publication, snapshot)) => {
             assert_eq!(publication.path(), path.as_path());
@@ -4793,9 +3681,8 @@ fn refused_replacement_is_written_in_place() {
         _ => panic!("the in-place write did not save the output"),
     }
     assert_eq!(fs::read(&path).unwrap(), b"replacement");
-    // the stage is gone, so its private directory is empty
+    // The stage is gone, so its private directory is empty.
     private.remove().unwrap();
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -4804,13 +3691,13 @@ fn unwritable_destination_parks_the_bytes_in_one_stable_rescue_file() {
     use std::fs;
     let (effects, _, _, _, mut owner) = model();
     leased_owner(&mut owner);
-    let dir = staged_test_dir("staged-rescue");
+    let dir = TempDir::new("staged-rescue");
     let path = dir.join("report.xlsx");
-    // neither the rename nor an in-place write can target a directory
+    // Neither the rename nor an in-place write can target a directory.
     fs::create_dir(&path).unwrap();
     for bytes in [b"first".as_slice(), b"second".as_slice()] {
         let (private, stage) = staged_replacement(
-            &dir,
+            dir.path(),
             "report.xlsx",
             bytes,
             file_commit::PublicationMode::Replace,
@@ -4829,13 +3716,12 @@ fn unwritable_destination_parks_the_bytes_in_one_stable_rescue_file() {
         );
     }
     assert!(path.is_dir());
-    let mut names: Vec<_> = fs::read_dir(&dir)
+    let mut names: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
     assert_eq!(names, ["report.xlsx", "report.xlsx.unsaved.tmp"]);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -4844,11 +3730,11 @@ fn exclusive_publication_is_never_written_over_an_existing_output() {
     use std::fs;
     let (effects, _, _, _, mut owner) = model();
     leased_owner(&mut owner);
-    let dir = staged_test_dir("staged-exclusive");
+    let dir = TempDir::new("staged-exclusive");
     let path = dir.join("report.xlsx");
     fs::write(&path, b"original").unwrap();
     let (private, stage) = staged_replacement(
-        &dir,
+        dir.path(),
         "report.xlsx",
         b"replacement",
         file_commit::PublicationMode::Exclusive,
@@ -4864,7 +3750,6 @@ fn exclusive_publication_is_never_written_over_an_existing_output() {
     private.remove().unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"original");
     assert!(!dir.join("report.xlsx.unsaved.tmp").exists());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -4873,12 +3758,12 @@ fn landed_save_removes_a_stale_rescue_file() {
     use std::fs;
     let (effects, _, _, _, mut owner) = model();
     leased_owner(&mut owner);
-    let dir = staged_test_dir("staged-stale-rescue");
+    let dir = TempDir::new("staged-stale-rescue");
     let path = dir.join("report.xlsx");
     fs::write(&path, b"original").unwrap();
     fs::write(dir.join("report.xlsx.unsaved.tmp"), b"stale").unwrap();
     let (private, stage) = staged_replacement(
-        &dir,
+        dir.path(),
         "report.xlsx",
         b"replacement",
         file_commit::PublicationMode::Replace,
@@ -4890,5 +3775,4 @@ fn landed_save_removes_a_stale_rescue_file() {
     private.remove().unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"replacement");
     assert!(!dir.join("report.xlsx.unsaved.tmp").exists());
-    fs::remove_dir_all(dir).unwrap();
 }

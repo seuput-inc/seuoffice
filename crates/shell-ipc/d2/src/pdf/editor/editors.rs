@@ -235,6 +235,160 @@ impl Editor {
         }
     }
 
+    fn close_unsaved_box(&self) -> MessageBox {
+        let lang = self.lang();
+        crate::owned_authority::close_unsaved_box(
+            tm(&lang, Dlg::CloseUnsavedMsg).into(),
+            tm(&lang, Dlg::CloseUnsavedDetail).into(),
+            tm(&lang, Dlg::BtnSave).into(),
+            tm(&lang, Dlg::BtnDontSave).into(),
+            tm(&lang, Dlg::BtnCancel).into(),
+        )
+    }
+
+    fn pdf_save_dialog(&self, path: &str) -> FileDialog {
+        FileDialog {
+            default_path: Some(PathBuf::from(path)),
+            filters: vec![FileFilter {
+                name: tm(&self.lang(), Dlg::FilterPdf).into(),
+                extensions: vec!["pdf".into()],
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn begin_owned_save_scope<T: 'static>(
+        &self,
+        view: ViewId,
+        authority: super::owned_save::SaveAuthority,
+        then: Then<T>,
+    ) -> Option<(super::owned_save::SaveAuthority, Then<T>)> {
+        if let Err(err) = self.start_owned_save(view, authority.clone()) {
+            then(Err(error(err)));
+            return None;
+        }
+        let me = self.me.clone();
+        let completed = authority.clone();
+        let done: Then<T> = Box::new(move |result| {
+            let current = completed.current();
+            if let Some(editor) = me.upgrade() {
+                editor.end_owned_save(view, &completed.id);
+            }
+            then(current.map_err(error).and(result));
+        });
+        Some((authority, done))
+    }
+
+    fn run_owned_save_mode(
+        self: &Rc<Self>,
+        view: ViewId,
+        mode: SaveMode,
+        authority: super::owned_save::SaveAuthority,
+        native_binding: Option<shell_contract::ipc::NativeExistingDocumentBinding>,
+        then: Then<bool>,
+    ) {
+        let Some((authority, done)) = self.begin_owned_save_scope(view, authority, then) else {
+            return;
+        };
+        if mode == SaveMode::Save {
+            if self.services.views.sender_of(view).is_none() || !self.is_dirty(view) {
+                return done(Ok(true));
+            }
+            if let Some(binding) = native_binding
+                && let Some(path) = self.open_path(view)
+            {
+                let mut selection = None;
+                if let Err(message) = authority.commit(&mut || {
+                    selection = Some(
+                        shell_contract::ipc::NativeSaveDestination::from_current_document(
+                            binding.clone(),
+                            path.clone().into(),
+                        )?,
+                    );
+                    Ok(())
+                }) {
+                    return done(Err(error(message)));
+                }
+                if let Some(selection) = selection
+                    && let Err(message) = authority.set_selection(selection)
+                {
+                    return done(Err(error(message)));
+                }
+            }
+            return self.request_renderer_save_impl(
+                view,
+                false,
+                Some(authority),
+                Box::new(move |saved| done(Ok(saved))),
+            );
+        }
+        let Some(path) = self.open_path(view) else {
+            return done(Ok(false));
+        };
+        if let Err(message) = authority.begin_save_as_flow() {
+            return done(Err(error(message)));
+        }
+        let options = self.pdf_save_dialog(&path);
+        let editor = Rc::clone(self);
+        let dialog_authority = authority.clone();
+        let require_native = native_binding.is_some();
+        let back = kit::back_on_core(
+            &self.services,
+            move |picked: Result<Option<super::owned_save::SaveDestination>, String>| match picked {
+                Ok(Some(dest)) => {
+                    if !require_native && let Err(message) = authority.current() {
+                        return done(Err(error(message)));
+                    }
+                    let target = dest.path().to_string_lossy().into_owned();
+                    match dest {
+                        super::owned_save::SaveDestination::Native(selection) => {
+                            if let Err(message) = authority.set_selection(selection) {
+                                return done(Err(error(message)));
+                            }
+                        }
+                        super::owned_save::SaveDestination::Renderer(_) if require_native => {
+                            return done(Err(error("pdf: native save destination mismatch")));
+                        }
+                        super::owned_save::SaveDestination::Renderer(_) => {}
+                    }
+                    editor.request_save_as_outcome_impl(
+                        view,
+                        &target,
+                        Some(authority),
+                        Box::new(move |outcome| done(Ok(outcome == SaveAsOutcome::Saved))),
+                    );
+                }
+                Ok(None) => done(Ok(false)),
+                Err(message) => done(Err(error(message))),
+            },
+        );
+        dialog_authority.save_dialog(&self.dialogs, self.contents.window_of(view), options, back);
+    }
+
+    fn run_save_to_path_owned(
+        &self,
+        view: ViewId,
+        path: &Path,
+        authority: super::owned_save::SaveAuthority,
+        then: Then<()>,
+    ) {
+        let Some((authority, done)) = self.begin_owned_save_scope(view, authority, then) else {
+            return;
+        };
+        self.request_save_as_outcome_impl(
+            view,
+            &path.to_string_lossy(),
+            Some(authority),
+            Box::new(move |outcome| {
+                done(if outcome == SaveAsOutcome::Saved {
+                    Ok(())
+                } else {
+                    Err(error("pdf: could not save"))
+                });
+            }),
+        );
+    }
+
     /// `reopenView(contents, filePath)`
     fn reopen_view(&self, view: ViewId, path: &str) {
         self.grants.0.with(view, |set| {
@@ -660,35 +814,13 @@ impl DocumentEditors for PdfEditors {
             Ok(authority) => authority,
             Err(message) => return then(Err(error(message))),
         };
-        if let Err(message) = ed.start_owned_save(view, authority.clone()) {
-            return then(Err(error(message)));
-        }
-        let completed = authority.clone();
-        let me = ed.me.clone();
-        let done: Then<bool> = Box::new(move |result| {
-            let admitted = completed.current();
-            if let Some(editor) = me.upgrade() {
-                editor.end_owned_save(view, &completed.id);
-            }
-            then(admitted.map_err(error).and(result));
-        });
+        let Some((authority, done)) = ed.begin_owned_save_scope(view, authority, then) else {
+            return;
+        };
         if !ed.is_dirty(view) || ed.services.views.sender_of(view).is_none() {
             return done(Ok(true));
         }
-        let lang = ed.lang();
-        let options = MessageBox {
-            kind: Some("warning".into()),
-            message: tm(&lang, Dlg::CloseUnsavedMsg).into(),
-            detail: Some(tm(&lang, Dlg::CloseUnsavedDetail).into()),
-            buttons: vec![
-                tm(&lang, Dlg::BtnSave).into(),
-                tm(&lang, Dlg::BtnDontSave).into(),
-                tm(&lang, Dlg::BtnCancel).into(),
-            ],
-            default_id: Some(0),
-            cancel_id: Some(2),
-            ..Default::default()
-        };
+        let options = ed.close_unsaved_box();
         let editor = ed.clone();
         let checked = authority.clone();
         let back = kit::back_on_core(
@@ -904,18 +1036,9 @@ impl DocumentEditors for PdfEditors {
                     return then(Ok(false));
                 };
                 ed.set_save_as_in_flight(view, true);
-                let parent = ed.contents.window_of(view);
-                let picked = ed.dialogs.save(
-                    parent,
-                    &FileDialog {
-                        default_path: Some(PathBuf::from(&path)),
-                        filters: vec![FileFilter {
-                            name: tm(&ed.lang(), Dlg::FilterPdf).into(),
-                            extensions: vec!["pdf".into()],
-                        }],
-                        ..Default::default()
-                    },
-                );
+                let picked = ed
+                    .dialogs
+                    .save(ed.contents.window_of(view), &ed.pdf_save_dialog(&path));
                 let Some(target) = picked.map(|p| p.to_string_lossy().into_owned()) else {
                     ed.set_save_as_in_flight(view, false);
                     return then(Ok(false));
@@ -943,75 +1066,12 @@ impl DocumentEditors for PdfEditors {
         cancel: shell_contract::runtime::CancelToken,
         then: Then<bool>,
     ) {
-        let ed = &self.0;
-        let authority = match ed.capture_save_authority(view, origin, cancel) {
+        let authority = match self.0.capture_save_authority(view, origin, cancel) {
             Ok(authority) => authority,
             Err(message) => return then(Err(error(message))),
         };
-        if let Err(message) = ed.start_owned_save(view, authority.clone()) {
-            return then(Err(error(message)));
-        }
-        let me = ed.me.clone();
-        let done_authority = authority.clone();
-        let done: Then<bool> = Box::new(move |result| {
-            let current = done_authority.current();
-            if let Some(ed) = me.upgrade() {
-                ed.end_owned_save(view, &done_authority.id);
-            }
-            then(current.map_err(error).and(result))
-        });
-        if mode == SaveMode::Save {
-            if ed.services.views.sender_of(view).is_none() || !ed.is_dirty(view) {
-                return done(Ok(true));
-            }
-            return ed.request_renderer_save_impl(
-                view,
-                false,
-                Some(authority),
-                Box::new(move |saved| done(Ok(saved))),
-            );
-        }
-        let Some(path) = ed.open_path(view) else {
-            return done(Ok(false));
-        };
-        if let Err(message) = authority.begin_save_as_flow() {
-            return done(Err(error(message)));
-        }
-        let options = FileDialog {
-            default_path: Some(path.into()),
-            filters: vec![FileFilter {
-                name: tm(&ed.lang(), Dlg::FilterPdf).into(),
-                extensions: vec!["pdf".into()],
-            }],
-            ..Default::default()
-        };
-        let editor = ed.clone();
-        let dialog_authority = authority.clone();
-        let back = kit::back_on_core(
-            &ed.services,
-            move |picked: Result<Option<super::owned_save::SaveDestination>, String>| match picked {
-                Ok(Some(path)) => {
-                    if let Err(message) = authority.current() {
-                        return done(Err(error(message)));
-                    }
-                    let target = path.path().to_string_lossy().into_owned();
-                    if let super::owned_save::SaveDestination::Native(selection) = path
-                        && let Err(message) = authority.set_selection(selection)
-                    {
-                        return done(Err(error(message)));
-                    }
-                    editor.request_save_as_outcome_impl(
-                        view,
-                        &target,
-                        Some(authority),
-                        Box::new(move |outcome| done(Ok(outcome == SaveAsOutcome::Saved))),
-                    );
-                }
-                Ok(None) => done(Ok(false)),
-                Err(message) => done(Err(error(message))),
-            },
-        );
-        dialog_authority.save_dialog(&ed.dialogs, ed.contents.window_of(view), options, back);
+        self.0
+            .run_owned_save_mode(view, mode, authority, None, then);
     }
 
     fn request_save_native(
@@ -1024,96 +1084,28 @@ impl DocumentEditors for PdfEditors {
         then: Then<bool>,
     ) {
         use shell_contract::ipc::{
-            NativeEditorCommand, NativeInvocationSelection, NativeSaveDestination,
-            NativeSaveSelection,
+            NativeEditorCommand, NativeInvocationSelection, NativeSaveSelection,
         };
-        if !matches!(binding.operation().selection(), NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument { surface: shell_contract::Surface::Pdf, view: selected_view, selection: NativeSaveSelection::Mode(selected) }) if *selected_view == view && *selected == mode)
-        {
+        if !matches!(
+            binding.operation().selection(),
+            NativeInvocationSelection::NativeCommand(NativeEditorCommand::SaveDocument {
+                surface: shell_contract::Surface::Pdf,
+                view: selected_view,
+                selection: NativeSaveSelection::Mode(selected),
+            }) if *selected_view == view && *selected == mode
+        ) {
             return then(Err(error("pdf: native save selection mismatch")));
         }
-        let ed = &self.0;
         let authority =
-            match ed.capture_native_save_authority(view, binding.clone(), cancel, pending) {
+            match self
+                .0
+                .capture_native_save_authority(view, binding.clone(), cancel, pending)
+            {
                 Ok(authority) => authority,
                 Err(message) => return then(Err(error(message))),
             };
-        if let Err(message) = ed.start_owned_save(view, authority.clone()) {
-            return then(Err(error(message)));
-        }
-        let me = ed.me.clone();
-        let completed = authority.clone();
-        let done: Then<bool> = Box::new(move |result| {
-            let current = completed.current();
-            if let Some(ed) = me.upgrade() {
-                ed.end_owned_save(view, &completed.id);
-            }
-            then(current.map_err(error).and(result))
-        });
-        if mode == SaveMode::Save {
-            if ed.services.views.sender_of(view).is_none() || !ed.is_dirty(view) {
-                return done(Ok(true));
-            }
-            if let Some(path) = ed.open_path(view) {
-                let mut selection = None;
-                if let Err(message) = authority.commit(&mut || {
-                    selection = Some(NativeSaveDestination::from_current_document(
-                        binding.clone(),
-                        path.clone().into(),
-                    )?);
-                    Ok(())
-                }) {
-                    return done(Err(error(message)));
-                }
-                if let Some(selection) = selection
-                    && let Err(message) = authority.set_selection(selection)
-                {
-                    return done(Err(error(message)));
-                }
-            }
-            return ed.request_renderer_save_impl(
-                view,
-                false,
-                Some(authority),
-                Box::new(move |saved| done(Ok(saved))),
-            );
-        }
-        let Some(path) = ed.open_path(view) else {
-            return done(Ok(false));
-        };
-        if let Err(message) = authority.begin_save_as_flow() {
-            return done(Err(error(message)));
-        }
-        let options = FileDialog {
-            default_path: Some(path.into()),
-            filters: vec![FileFilter {
-                name: tm(&ed.lang(), Dlg::FilterPdf).into(),
-                extensions: vec!["pdf".into()],
-            }],
-            ..Default::default()
-        };
-        let editor = ed.clone();
-        let dialog_authority = authority.clone();
-        let back = kit::back_on_core(
-            &ed.services,
-            move |picked: Result<Option<super::owned_save::SaveDestination>, String>| match picked {
-                Ok(Some(super::owned_save::SaveDestination::Native(selection))) => {
-                    let target = selection.path().to_string_lossy().into_owned();
-                    if let Err(message) = authority.set_selection(selection) {
-                        return done(Err(error(message)));
-                    }
-                    editor.request_save_as_outcome_impl(
-                        view,
-                        &target,
-                        Some(authority),
-                        Box::new(move |outcome| done(Ok(outcome == SaveAsOutcome::Saved))),
-                    );
-                }
-                Ok(None) => done(Ok(false)),
-                Ok(Some(_)) => done(Err(error("pdf: native save destination mismatch"))),
-                Err(message) => done(Err(error(message))),
-            },
-        );
-        dialog_authority.save_dialog(&ed.dialogs, ed.contents.window_of(view), options, back);
+        self.0
+            .run_owned_save_mode(view, mode, authority, Some(binding), then);
     }
 
     fn save_to_path_native(
@@ -1125,8 +1117,16 @@ impl DocumentEditors for PdfEditors {
         pending: shell_contract::runtime::CancelToken,
         then: Then<()>,
     ) {
-        if !matches!(binding.operation().selection(), shell_contract::ipc::NativeInvocationSelection::NativeCommand(shell_contract::ipc::NativeEditorCommand::SaveDocument { surface: shell_contract::Surface::Pdf, view: selected_view, selection: shell_contract::ipc::NativeSaveSelection::ExactPath(selected_path) }) if *selected_view == view && selected_path == &path)
-        {
+        if !matches!(
+            binding.operation().selection(),
+            shell_contract::ipc::NativeInvocationSelection::NativeCommand(
+                shell_contract::ipc::NativeEditorCommand::SaveDocument {
+                    surface: shell_contract::Surface::Pdf,
+                    view: selected_view,
+                    selection: shell_contract::ipc::NativeSaveSelection::ExactPath(selected_path),
+                }
+            ) if *selected_view == view && selected_path == &path
+        ) {
             return then(Err(error("pdf: native save selection mismatch")));
         }
         let selection =
@@ -1136,37 +1136,17 @@ impl DocumentEditors for PdfEditors {
                 Ok(_) => return then(Err(error("pdf: native save destination mismatch"))),
                 Err(message) => return then(Err(error(message))),
             };
-        let ed = &self.0;
-        let authority = match ed.capture_native_save_authority(view, binding, cancel, pending) {
+        let authority = match self
+            .0
+            .capture_native_save_authority(view, binding, cancel, pending)
+        {
             Ok(authority) => authority,
             Err(message) => return then(Err(error(message))),
         };
         if let Err(message) = authority.set_selection(selection) {
             return then(Err(error(message)));
         }
-        if let Err(message) = ed.start_owned_save(view, authority.clone()) {
-            return then(Err(error(message)));
-        }
-        let me = ed.me.clone();
-        let request_authority = authority.clone();
-        ed.request_save_as_outcome_impl(
-            view,
-            &path.to_string_lossy(),
-            Some(request_authority),
-            Box::new(move |outcome| {
-                let current = authority.current();
-                if let Some(ed) = me.upgrade() {
-                    ed.end_owned_save(view, &authority.id);
-                }
-                then(current.map_err(error).and_then(|()| {
-                    if outcome == SaveAsOutcome::Saved {
-                        Ok(())
-                    } else {
-                        Err(error("pdf: could not save"))
-                    }
-                }));
-            }),
-        );
+        self.0.run_save_to_path_owned(view, &path, authority, then);
     }
 
     fn save_to_path_owned(
@@ -1177,34 +1157,11 @@ impl DocumentEditors for PdfEditors {
         cancel: shell_contract::runtime::CancelToken,
         then: Then<()>,
     ) {
-        let ed = &self.0;
-        let authority = match ed.capture_save_authority(view, origin, cancel) {
+        let authority = match self.0.capture_save_authority(view, origin, cancel) {
             Ok(authority) => authority,
             Err(message) => return then(Err(error(message))),
         };
-        if let Err(message) = ed.start_owned_save(view, authority.clone()) {
-            return then(Err(error(message)));
-        }
-        let me = ed.me.clone();
-        let request_authority = authority.clone();
-        ed.request_save_as_outcome_impl(
-            view,
-            &path.to_string_lossy(),
-            Some(request_authority),
-            Box::new(move |outcome| {
-                let current = authority.current();
-                if let Some(ed) = me.upgrade() {
-                    ed.end_owned_save(view, &authority.id);
-                }
-                then(current.map_err(error).and_then(|()| {
-                    if outcome == SaveAsOutcome::Saved {
-                        Ok(())
-                    } else {
-                        Err(error("pdf: could not save"))
-                    }
-                }));
-            }),
-        );
+        self.0.run_save_to_path_owned(view, &path, authority, then);
     }
 
     /// `requestPdfClose(contents, parent)`
@@ -1213,23 +1170,7 @@ impl DocumentEditors for PdfEditors {
         if !ed.is_dirty(view) || ed.services.views.sender_of(view).is_none() {
             return then(Ok(true));
         }
-        let lang = ed.lang();
-        let answer = ed.dialogs.message(
-            parent,
-            &MessageBox {
-                kind: Some("warning".into()),
-                message: tm(&lang, Dlg::CloseUnsavedMsg).into(),
-                detail: Some(tm(&lang, Dlg::CloseUnsavedDetail).into()),
-                buttons: vec![
-                    tm(&lang, Dlg::BtnSave).into(),
-                    tm(&lang, Dlg::BtnDontSave).into(),
-                    tm(&lang, Dlg::BtnCancel).into(),
-                ],
-                default_id: Some(0),
-                cancel_id: Some(2),
-                ..Default::default()
-            },
-        );
+        let answer = ed.dialogs.message(parent, &ed.close_unsaved_box());
         match answer.response {
             2 => then(Ok(false)),
             1 => {

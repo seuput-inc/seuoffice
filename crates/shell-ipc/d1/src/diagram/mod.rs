@@ -52,7 +52,7 @@ use shell_contract::runtime::{PathName, Services};
 use shell_contract::{Batch, IpcValue, ViewId, WindowId};
 
 use crate::host::{LocaleHost, RecoveryStateHost, Shared, path_string};
-use crate::route::{self, Route};
+use crate::route::Route;
 
 pub use attachments::{
     ATTACHMENT_IMAGE_MAX_BYTES, ATTACHMENT_MAX_BYTES, ATTACHMENT_READ_MAX_CHARS,
@@ -88,6 +88,7 @@ pub(crate) struct Inner {
 struct DetachedDiagram {
     view: state::ViewState,
     recovery: Option<state::RecoveryView>,
+    recovery_open: crate::owned_recovery::DetachedRecovery,
     reads: Vec<state::ReadWaiter>,
     applies: Vec<state::ApplyWaiter>,
     chain: Option<std::collections::VecDeque<state::ApplyJob>>,
@@ -287,6 +288,7 @@ impl DiagramViews {
                 Ok(Some(DetachedDiagram {
                     view: actor,
                     recovery: state.recovery.remove(&view),
+                    recovery_open: state.recovery_open.detach_cancel(view),
                     reads,
                     applies,
                     chain: state.apply_chains.remove(&view),
@@ -297,7 +299,7 @@ impl DiagramViews {
         let Some(mut detached) = detached? else {
             return Ok(());
         };
-        self.cancel_detached_recovery(&mut detached.view);
+        self.finish_detached_recovery_open(detached.recovery_open);
         let dirty = detached.view.dirty;
         self.finish_detached_recovery(detached.recovery.take(), dirty);
         for waiter in detached.reads {
@@ -465,67 +467,36 @@ pub fn routes(services: &Services, provided: &Rc<Provided>) -> Result<Vec<Route>
     let gone = views.clone();
     crate::host::on_view_gone(services, move |view| gone.view_gone(view));
 
-    macro_rules! invoke {
-        ($channel:literal, $method:ident) => {{
-            let views = views.clone();
-            route::invoke($channel, move |cx, args| views.$method(cx, args))
-        }};
-    }
-    macro_rules! later {
-        ($channel:literal, $method:ident) => {{
-            let views = views.clone();
-            route::invoke_later($channel, move |cx, args, reply| {
-                views.$method(cx, args, reply)
-            })
-        }};
-    }
-    macro_rules! send {
-        ($channel:literal, $method:ident) => {{
-            let views = views.clone();
-            route::send($channel, move |cx, args| views.$method(cx, args))
-        }};
-    }
-
-    Ok(vec![
-        {
-            let views = views.clone();
-            route::invoke_later("diagram:consume-pending", move |cx, args, reply| {
-                saved_load::consume_pending(&views, cx, args, reply)
-            })
-        },
-        {
-            let views = views.clone();
-            route::invoke_later("diagram:open-file", move |cx, args, reply| {
-                saved_load::open_file(&views, cx, args, reply)
-            })
-        },
-        invoke!("diagram:save-target", save_target),
-        later!("diagram:save", save_dispatch),
-        later!("diagram:save-into-project", save_into_project_owned),
-        invoke!("diagram:open-link", open_link),
-        send!("diagram:open-help", open_help),
-        invoke!("diagram:open-failed", open_failed),
-        send!("diagram:dirty-changed", dirty_changed),
-        send!("diagram:close-save-result", close_save_result),
-        send!("diagram:save-request-ack", save_request_ack),
-        invoke!("diagram:recovery-copy", recovery_copy),
-        send!("diagram:recovery-copy-now-done", recovery_copy_now_done),
-        invoke!("diagram:seed-take", seed_take),
-        invoke!("diagram:recovery-initialized", recovery_initialized),
-        invoke!("diagram:export-images", export_images),
-        later!("diagram:export-pdf", export_pdf),
-        invoke!("diagram:files-pick", files_pick),
-        invoke!("diagram:files-add", files_add),
-        invoke!("diagram:files-add-pasted-image", files_add_pasted_image),
-        later!("diagram:files-read", files_read),
-        invoke!("diagram:files-read-image", files_read_image),
-        send!("diagram:provisional-title", provisional_title),
-        send!("diagram:read-result", read_result),
-        send!("diagram:apply-result", apply_result),
-        send!("diagram:bytes-result", bytes_result),
-        invoke!("diagram:headless-job", headless_job),
-        send!("diagram:headless-done", headless_done),
-    ])
+    Ok(shell_ipc_common::ipc_routes!(views, {
+        later "diagram:consume-pending" => |v, cx, args, reply| saved_load::consume_pending(v, cx, args, reply),
+        later "diagram:open-file" => |v, cx, args, reply| saved_load::open_file(v, cx, args, reply),
+        invoke "diagram:save-target" => |v, cx, args| v.save_target(cx, args),
+        later "diagram:save" => |v, cx, args, reply| v.save_dispatch(cx, args, reply),
+        later "diagram:save-into-project" => |v, cx, args, reply| v.save_into_project_owned(cx, args, reply),
+        invoke "diagram:open-link" => |v, cx, args| v.open_link(cx, args),
+        send "diagram:open-help" => |v, cx, args| v.open_help(cx, args),
+        invoke "diagram:open-failed" => |v, cx, args| v.open_failed(cx, args),
+        send "diagram:dirty-changed" => |v, cx, args| v.dirty_changed(cx, args),
+        send "diagram:close-save-result" => |v, cx, args| v.close_save_result(cx, args),
+        send "diagram:save-request-ack" => |v, cx, args| v.save_request_ack(cx, args),
+        invoke "diagram:recovery-copy" => |v, cx, args| v.recovery_copy(cx, args),
+        send "diagram:recovery-copy-now-done" => |v, cx, args| v.recovery_copy_now_done(cx, args),
+        invoke "diagram:seed-take" => |v, cx, args| v.seed_take(cx, args),
+        invoke "diagram:recovery-initialized" => |v, cx, args| v.recovery_initialized(cx, args),
+        invoke "diagram:export-images" => |v, cx, args| v.export_images(cx, args),
+        later "diagram:export-pdf" => |v, cx, args, reply| v.export_pdf(cx, args, reply),
+        invoke "diagram:files-pick" => |v, cx, args| v.files_pick(cx, args),
+        invoke "diagram:files-add" => |v, cx, args| v.files_add(cx, args),
+        invoke "diagram:files-add-pasted-image" => |v, cx, args| v.files_add_pasted_image(cx, args),
+        later "diagram:files-read" => |v, cx, args, reply| v.files_read(cx, args, reply),
+        invoke "diagram:files-read-image" => |v, cx, args| v.files_read_image(cx, args),
+        send "diagram:provisional-title" => |v, cx, args| v.provisional_title(cx, args),
+        send "diagram:read-result" => |v, cx, args| v.read_result(cx, args),
+        send "diagram:apply-result" => |v, cx, args| v.apply_result(cx, args),
+        send "diagram:bytes-result" => |v, cx, args| v.bytes_result(cx, args),
+        invoke "diagram:headless-job" => |v, cx, args| v.headless_job(cx, args),
+        send "diagram:headless-done" => |v, cx, args| v.headless_done(cx, args),
+    }))
 }
 
 /// This app's fake hosts for [`crate::testkit::Kit`] and the probe; `case` is

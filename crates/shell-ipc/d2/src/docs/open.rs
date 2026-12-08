@@ -1530,7 +1530,7 @@ impl Docs {
                     let result = resolve_recovery_on_open(&ResolveRecoveryOnOpenOptions {
                         store,
                         identity: &identity,
-                        dialog: &HostMessageBox(&self.dialogs),
+                        dialog: &HostMessageBox(&*self.dialogs),
                         parent: parent.as_ref(),
                         lang: lang.as_str(),
                         document_name: Some(&name),
@@ -2270,12 +2270,8 @@ impl Drop for RecoveryReply {
 }
 
 pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
-    let mut all = Vec::new();
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:open",
-        move |cx, _args, responder| {
+    shell_ipc_common::ipc_routes!(docs.clone(), {
+        later "docs:open" => |d, cx, _args, responder| {
             let view = cx.sender.view;
             let authority = match d.capture_load_authority(cx) {
                 Ok(authority) => authority,
@@ -2299,12 +2295,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 Some(path) => d.open_into(view, path, responder, None, authority),
             }
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:open-path",
-        move |cx, args, responder| {
+        later "docs:open-path" => |d, cx, args, responder| {
             let authority = match d.capture_load_authority(cx) {
                 Ok(authority) => authority,
                 Err(error) => return responder.reply(Err(error)),
@@ -2318,12 +2309,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 None => responder.reply(Ok(IpcValue::Null)),
             }
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:open-decrypt",
-        move |cx, args, responder| {
+        later "docs:open-decrypt" => |d, cx, args, responder| {
             let (Some(path), Some(password)) = (args.str(0), args.str(1).filter(|p| !p.is_empty()))
             else {
                 return responder.reply(Ok(decrypt_failed("error", "invalid arguments")));
@@ -2393,17 +2379,12 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 }),
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:consume-pending-open",
-        move |cx, _args, responder| {
+        later "docs:consume-pending-open" => |d, cx, _args, responder| {
             let view = cx.sender.view;
-            let responder = match super::saved_load::queue_consumer(&d, cx, responder) {
+            let responder = match super::saved_load::queue_consumer(d, cx, responder) {
                 Ok(ready) => {
                     if ready {
-                        super::saved_load::start(&d, view);
+                        super::saved_load::start(d, view);
                     }
                     return;
                 }
@@ -2440,97 +2421,88 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 Some(path) => d.open_into(view, path, responder, recovery.zip(scope), authority),
             }
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke("docs:recovery-initialized", move |cx, args| {
-        let token = args
-            .str(0)
-            .ok_or_else(|| kit::error("the recovery receipt is missing"))?;
-        let ok = args
-            .bool(1)
-            .ok_or_else(|| kit::error("the recovery result is invalid"))?;
-        let result = if ok {
-            Ok(())
-        } else {
-            Err(args
-                .str(2)
-                .unwrap_or("the recovered document could not be initialized")
-                .to_owned())
-        };
-        if super::saved_load::settle(&d, cx, token, result.clone()).map_err(kit::error)? {
-            return Ok(IpcValue::Undefined);
-        }
-        d.settle_recovery(cx, token, result).map_err(kit::error)?;
-        Ok(IpcValue::Undefined)
-    }));
-
-    let d = docs.clone();
-    all.push(kit::invoke("docs:consume-new-blank", move |cx, _args| {
-        eprintln!(
-            "[docs] view {}: consume-new-blank (recovery blank token: {}, owned new blank: {}, plain new blank: {})",
-            cx.sender.view.0,
-            d.recovery_blank_token(cx.sender.view).is_some(),
-            d.owned_new_blank.get(cx.sender.view).is_some(),
-            d.new_blank.borrow().contains(&cx.sender.view)
-        );
-        if let Some(token) = d.recovery_blank_token(cx.sender.view) {
-            let scope = d
-                .capture_recovery_load_scope(cx, &token)
-                .map_err(kit::error)?;
-            let _work = d
-                .begin_recovery_work(cx.sender.view, &token)
-                .map_err(kit::error)?;
-            let consumed = d
-                .recovery_ingress(cx, || d.new_blank.borrow_mut().remove(&cx.sender.view))
-                .map_err(kit::error)?;
-            if !consumed {
-                return Err(kit::error("the blank recovery seed was already consumed"));
-            }
-            return Ok(d.recovery_response(
-                cx.sender.view,
-                &token,
-                Obj::new().set("blank", true).done(),
-                Some(scope.original_permit),
-            ));
-        }
-        let Some(created) = d.owned_new_blank.get(cx.sender.view) else {
-            return Ok(d.new_blank.borrow_mut().remove(&cx.sender.view).into_ipc());
-        };
-        let context = cx
-            .native
-            .clone()
-            .ok_or_else(|| kit::error("The initialized document has no native owner"))?;
-        let consumer = shell_contract::ipc::NativeRequestOwner {
-            view: cx.sender.view,
-            context,
-        };
-        let actual = consumer
-            .context
-            .renderer()
-            .ok_or_else(|| kit::error("The initialized document renderer is unavailable"))?;
-        let effects = d
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .ok_or_else(|| kit::error("Native initial document effects are unavailable"))?;
-        let mut consumed = false;
-        effects
-            .with_owned_effect(&consumer, &consumer, &cx.cancel, &cx.cancel, &mut || {
-                if !created.is_active() || !created.same_generation(actual) {
-                    return Err("The blank initializer belongs to another document".into());
-                }
-                consumed = d.owned_new_blank.remove(cx.sender.view).is_some();
+        invoke "docs:recovery-initialized" => |d, cx, args| {
+            let token = args
+                .str(0)
+                .ok_or_else(|| kit::error("the recovery receipt is missing"))?;
+            let ok = args
+                .bool(1)
+                .ok_or_else(|| kit::error("the recovery result is invalid"))?;
+            let result = if ok {
                 Ok(())
-            })
-            .map_err(kit::error)?;
-        Ok(consumed.into_ipc())
-    }));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:consume-copy",
-        move |cx, _args, responder| {
+            } else {
+                Err(args
+                    .str(2)
+                    .unwrap_or("the recovered document could not be initialized")
+                    .to_owned())
+            };
+            if super::saved_load::settle(d, cx, token, result.clone()).map_err(kit::error)? {
+                return Ok(IpcValue::Undefined);
+            }
+            d.settle_recovery(cx, token, result).map_err(kit::error)?;
+            Ok(IpcValue::Undefined)
+        },
+        invoke "docs:consume-new-blank" => |d, cx, _args| {
+            eprintln!(
+                "[docs] view {}: consume-new-blank (recovery blank token: {}, owned new blank: {}, plain new blank: {})",
+                cx.sender.view.0,
+                d.recovery_blank_token(cx.sender.view).is_some(),
+                d.owned_new_blank.get(cx.sender.view).is_some(),
+                d.new_blank.borrow().contains(&cx.sender.view)
+            );
+            if let Some(token) = d.recovery_blank_token(cx.sender.view) {
+                let scope = d
+                    .capture_recovery_load_scope(cx, &token)
+                    .map_err(kit::error)?;
+                let _work = d
+                    .begin_recovery_work(cx.sender.view, &token)
+                    .map_err(kit::error)?;
+                let consumed = d
+                    .recovery_ingress(cx, || d.new_blank.borrow_mut().remove(&cx.sender.view))
+                    .map_err(kit::error)?;
+                if !consumed {
+                    return Err(kit::error("the blank recovery seed was already consumed"));
+                }
+                return Ok(d.recovery_response(
+                    cx.sender.view,
+                    &token,
+                    Obj::new().set("blank", true).done(),
+                    Some(scope.original_permit),
+                ));
+            }
+            let Some(created) = d.owned_new_blank.get(cx.sender.view) else {
+                return Ok(d.new_blank.borrow_mut().remove(&cx.sender.view).into_ipc());
+            };
+            let context = cx
+                .native
+                .clone()
+                .ok_or_else(|| kit::error("The initialized document has no native owner"))?;
+            let consumer = shell_contract::ipc::NativeRequestOwner {
+                view: cx.sender.view,
+                context,
+            };
+            let actual = consumer
+                .context
+                .renderer()
+                .ok_or_else(|| kit::error("The initialized document renderer is unavailable"))?;
+            let effects = d
+                .services
+                .hosts
+                .get::<shell_contract::hosts::OwnedEffectsHost>()
+                .ok_or_else(|| kit::error("Native initial document effects are unavailable"))?;
+            let mut consumed = false;
+            effects
+                .with_owned_effect(&consumer, &consumer, &cx.cancel, &cx.cancel, &mut || {
+                    if !created.is_active() || !created.same_generation(actual) {
+                        return Err("The blank initializer belongs to another document".into());
+                    }
+                    consumed = d.owned_new_blank.remove(cx.sender.view).is_some();
+                    Ok(())
+                })
+                .map_err(kit::error)?;
+            Ok(consumed.into_ipc())
+        },
+        later "docs:consume-copy" => |d, cx, _args, responder| {
             let view = cx.sender.view;
             // from now on a document for this renderer goes out as docs:opened
             d.booted.borrow_mut().insert(view);
@@ -2586,7 +2558,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 };
                 let worker_permit = permit.clone();
                 let engine = d.engine.clone();
-                let docs = Rc::clone(&d);
+                let docs = Rc::clone(d);
                 let worker_work = work.clone();
                 let response = RecoveryReply { responder: Some(responder), docs: docs.clone(), view, token: recovery.clone(),
                     permit: recovery_scope.as_ref().map(|scope| scope.original_permit.clone()), _work: work };
@@ -2634,7 +2606,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
             };
             let worker_permit = permit.clone();
             let engine = d.engine.clone();
-            let docs = Rc::clone(&d);
+            let docs = Rc::clone(d);
             kit::on_worker(
                 &d.services,
                 move || {
@@ -2664,12 +2636,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke(
-        "docs:consume-headless-export",
-        move |cx, _args| {
+        invoke "docs:consume-headless-export" => |d, cx, _args| {
             Ok(
                 match d
                     .take_headless_ingress(cx, || d.headless_targets.remove(cx.sender.view))
@@ -2683,71 +2650,65 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             )
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::send("docs:headless-export-done", move |cx, args| {
-        let target = d
-            .headless_waiters
-            .borrow()
-            .get(&cx.sender.view)
-            .and_then(|(target, _)| target.clone());
-        let settle = if let Some((target, pending)) = target {
-            let native = cx
-                .native
-                .as_ref()
-                .ok_or_else(|| kit::error("the Docs export report has no native sender"))?;
-            let candidate = shell_contract::ipc::NativeRequestOwner {
-                view: cx.sender.view,
-                context: native.clone(),
-            };
-            d.checked_document_owner(cx.sender.view, candidate.clone())?;
-            let document = target.registered_document().map_err(kit::error)?;
-            let effects = d
-                .services
-                .hosts
-                .get::<shell_contract::hosts::OwnedEffectsHost>()
-                .ok_or_else(|| kit::error("the Docs export admission is unavailable"))?;
-            let mut waiter = None;
-            effects
-                .with_native_invocation_effect(
-                    &document,
-                    &candidate,
-                    &[],
-                    &cx.cancel,
-                    &pending,
-                    &mut || {
-                        waiter = d.headless_waiters.borrow_mut().remove(&cx.sender.view);
-                        Ok(())
-                    },
-                )
-                .map_err(kit::error)?;
-            waiter
-        } else {
-            d.headless_waiters.borrow_mut().remove(&cx.sender.view)
-        };
-        if let Some((_, settle)) = settle {
-            let state = args.get(0);
-            let ok = kit::field(state, "ok") == &IpcValue::Bool(true);
-            let error = kit::as_str(kit::field(state, "error")).map(str::to_owned);
-            settle(if ok {
-                Ok(())
+        send "docs:headless-export-done" => |d, cx, args| {
+            let target = d
+                .headless_waiters
+                .borrow()
+                .get(&cx.sender.view)
+                .and_then(|(target, _)| target.clone());
+            let settle = if let Some((target, pending)) = target {
+                let native = cx
+                    .native
+                    .as_ref()
+                    .ok_or_else(|| kit::error("the Docs export report has no native sender"))?;
+                let candidate = shell_contract::ipc::NativeRequestOwner {
+                    view: cx.sender.view,
+                    context: native.clone(),
+                };
+                d.checked_document_owner(cx.sender.view, candidate.clone())?;
+                let document = target.registered_document().map_err(kit::error)?;
+                let effects = d
+                    .services
+                    .hosts
+                    .get::<shell_contract::hosts::OwnedEffectsHost>()
+                    .ok_or_else(|| kit::error("the Docs export admission is unavailable"))?;
+                let mut waiter = None;
+                effects
+                    .with_native_invocation_effect(
+                        &document,
+                        &candidate,
+                        &[],
+                        &cx.cancel,
+                        &pending,
+                        &mut || {
+                            waiter = d.headless_waiters.borrow_mut().remove(&cx.sender.view);
+                            Ok(())
+                        },
+                    )
+                    .map_err(kit::error)?;
+                waiter
             } else {
-                Err(error.unwrap_or_else(|| "docs export failed".into()))
-            });
-        }
-        Ok(())
-    }));
-
-    let d = docs.clone();
-    all.push(kit::invoke("docs:recent", move |_cx, _args| {
-        Ok(match read_json(&d.recent_path()) {
-            Some(v) => kit::from_js_json(&v),
-            None => IpcValue::Array(Vec::new()),
-        })
-    }));
-
-    all
+                d.headless_waiters.borrow_mut().remove(&cx.sender.view)
+            };
+            if let Some((_, settle)) = settle {
+                let state = args.get(0);
+                let ok = kit::field(state, "ok") == &IpcValue::Bool(true);
+                let error = kit::as_str(kit::field(state, "error")).map(str::to_owned);
+                settle(if ok {
+                    Ok(())
+                } else {
+                    Err(error.unwrap_or_else(|| "docs export failed".into()))
+                });
+            }
+            Ok(())
+        },
+        invoke "docs:recent" => |d, _cx, _args| {
+            Ok(match read_json(&d.recent_path()) {
+                Some(v) => kit::from_js_json(&v),
+                None => IpcValue::Array(Vec::new()),
+            })
+        },
+    })
 }
 
 /// `{ ok: false, reason, error }` of `docs:open-decrypt`

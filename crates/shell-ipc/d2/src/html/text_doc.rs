@@ -203,8 +203,7 @@ pub(crate) struct TextDocs {
     close_waiters: RefCell<HashMap<ViewId, Waiter>>,
     save_waiters: RefCell<HashMap<ViewId, Waiter>>,
     owned_saves: RefCell<HashMap<ViewId, OwnedSave>>,
-    saved: RefCell<HashMap<ViewId, saved::SavedOpen>>,
-    saved_reservations: std::cell::Cell<usize>,
+    saved: saved::TextSaved,
     reads: RefCell<HashMap<ViewId, Reading>>,
     headless_targets: RefCell<HashMap<ViewId, IpcValue>>,
     headless_waiters: RefCell<HashMap<ViewId, (HeadlessSettle, Timer)>>,
@@ -317,6 +316,7 @@ impl TextDocs {
                 now_ms: Box::new(move || clock.upgrade().map_or(0.0, |d| d.now_ms())),
             };
             let recovery = TextRecovery::new(services, host, recovery_hosts);
+            let saved = saved::TextSaved::new(ch.app == "html", Weak::clone(me), services.clone());
             TextDocs {
                 ch,
                 hooks,
@@ -328,8 +328,7 @@ impl TextDocs {
                 close_waiters: RefCell::default(),
                 save_waiters: RefCell::default(),
                 owned_saves: RefCell::default(),
-                saved: RefCell::default(),
-                saved_reservations: std::cell::Cell::new(0),
+                saved,
                 reads: RefCell::default(),
                 headless_targets: RefCell::default(),
                 headless_waiters: RefCell::default(),
@@ -547,7 +546,7 @@ impl TextDocs {
         }
         // before the dirty flag goes: a clean close drops the copy, an unsaved or crashed one keeps it
         self.recovery.forget(view);
-        saved::release_view(self, view);
+        self.saved.release_view(view);
         let gone = self.views.borrow_mut().remove(&view);
         if let Some(state) = &gone {
             state.lease.revoke();
@@ -1027,13 +1026,24 @@ impl TextDocs {
 
     // ---- the channels every text editor answers ----
 
+    pub(crate) fn handle_saved_input_applied(
+        self: &Rc<Self>,
+        cx: &shell_contract::ipc::CallContext,
+        result: &IpcValue,
+    ) -> Result<IpcValue, IpcError> {
+        let text = |key: &str| {
+            kit::as_str(field(result, key))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        self.saved_input_applied(cx, &text("token"), &text("outcome"), &text("error"))?;
+        Ok(IpcValue::Undefined)
+    }
+
     pub(crate) fn entries(self: &Rc<Self>) -> Vec<Entry> {
         let ch = &self.ch;
-        let mut out = Vec::new();
-        let d = Rc::clone(self);
-        out.push(kit::invoke_later(
-            ch.read_file,
-            move |cx, args, responder| {
+        let mut out = shell_ipc_common::ipc_routes!(Rc::clone(self), {
+            later ch.read_file => |d, cx, args, responder| {
                 let view = cx.sender.view;
                 let Some(path) = args.str(0).filter(|p| d.is_granted(view, p)) else {
                     return responder.reply(Err(kit::error(format!(
@@ -1042,7 +1052,7 @@ impl TextDocs {
                     ))));
                 };
                 let path = path.to_owned();
-                let me = Rc::downgrade(&d);
+                let me = Rc::downgrade(d);
                 kit::on_worker(
                     &d.services,
                     move || {
@@ -1065,80 +1075,74 @@ impl TextDocs {
                     },
                 );
             },
-        ));
-        let d = Rc::clone(self);
-        out.push(kit::send(ch.dirty_changed, move |cx, args| {
-            let dirty = args.bool(0) == Some(true);
-            d.with_view(cx.sender.view, |s| s.dirty = dirty);
-            Ok(())
-        }));
-        let d = Rc::clone(self);
-        out.push(kit::send(ch.close_save_result, move |cx, args| {
-            if d.handle_owned_close_result(
-                cx.sender.view,
-                cx.native.as_ref(),
-                args.bool(0) == Some(true),
-            ) {
-                return Ok(());
-            }
-            let waiter = d.close_waiters.borrow_mut().remove(&cx.sender.view);
-            if let Some(waiter) = waiter {
-                waiter(args.bool(0) == Some(true))
-            }
-            Ok(())
-        }));
-        let d = Rc::clone(self);
-        out.push(kit::send(ch.read_text_result, move |cx, args| {
-            let view = cx.sender.view;
-            if !d.reads.borrow().contains_key(&view) {
-                return Ok(());
-            }
-            let result = args.get(0);
-            let has_text = matches!(result, IpcValue::Object(entries) if entries.iter().any(|(k, _)| k == "text"));
-            d.settle_read(
-                view,
-                if has_text {
-                    Ok(js_string(field(result, "text")))
-                } else {
-                    Err(kit::error("the document could not be read"))
-                },
-            );
-            Ok(())
-        }));
-        // safety net for menu saves the renderer declined without invoking
-        // save() (busy, still loading); the save handler resolves the normal path
-        let d = Rc::clone(self);
-        out.push(kit::send(ch.save_request_ack, move |cx, args| {
-            if d.handle_owned_save_ack(cx, args.bool(0) == Some(true)) {
-                return Ok(());
-            }
-            let waiter = d.save_waiters.borrow_mut().remove(&cx.sender.view);
-            if let Some(waiter) = waiter {
-                waiter(args.bool(0) == Some(true))
-            }
-            Ok(())
-        }));
-        let d = Rc::clone(self);
-        out.push(kit::invoke(ch.consume_headless_export, move |cx, _| {
-            let mut target = None;
-            d.admit_headless_message(cx, || {
-                target = d.headless_targets.borrow_mut().remove(&cx.sender.view);
+            send ch.dirty_changed => |d, cx, args| {
+                let dirty = args.bool(0) == Some(true);
+                d.with_view(cx.sender.view, |s| s.dirty = dirty);
                 Ok(())
-            })?;
-            Ok(target.unwrap_or(IpcValue::Null))
-        }));
-        let d = Rc::clone(self);
-        out.push(kit::send(ch.headless_export_done, move |cx, args| {
-            let state = args.get(0);
-            let error = match field(state, "error") {
-                IpcValue::String(s) => Some(s.clone()),
-                _ => None,
-            };
-            let ok = matches!(field(state, "ok"), IpcValue::Bool(true));
-            d.admit_headless_message(cx, || Ok(()))?;
-            d.settle_headless(cx.sender.view, ok, error);
-            Ok(())
-        }));
+            },
+            send ch.close_save_result => |d, cx, args| {
+                if d.handle_owned_close_result(
+                    cx.sender.view,
+                    cx.native.as_ref(),
+                    args.bool(0) == Some(true),
+                ) {
+                    return Ok(());
+                }
+                let waiter = d.close_waiters.borrow_mut().remove(&cx.sender.view);
+                if let Some(waiter) = waiter {
+                    waiter(args.bool(0) == Some(true))
+                }
+                Ok(())
+            },
+            send ch.read_text_result => |d, cx, args| {
+                let view = cx.sender.view;
+                if !d.reads.borrow().contains_key(&view) {
+                    return Ok(());
+                }
+                let result = args.get(0);
+                let has_text = matches!(result, IpcValue::Object(entries) if entries.iter().any(|(k, _)| k == "text"));
+                d.settle_read(
+                    view,
+                    if has_text {
+                        Ok(js_string(field(result, "text")))
+                    } else {
+                        Err(kit::error("the document could not be read"))
+                    },
+                );
+                Ok(())
+            },
+            // safety net for menu saves the renderer declined without invoking
+            // save() (busy, still loading); the save handler resolves the normal path
+            send ch.save_request_ack => |d, cx, args| {
+                if d.handle_owned_save_ack(cx, args.bool(0) == Some(true)) {
+                    return Ok(());
+                }
+                let waiter = d.save_waiters.borrow_mut().remove(&cx.sender.view);
+                if let Some(waiter) = waiter {
+                    waiter(args.bool(0) == Some(true))
+                }
+                Ok(())
+            },
+            invoke ch.consume_headless_export => |d, cx, _| {
+                let mut target = None;
+                d.admit_headless_message(cx, || {
+                    target = d.headless_targets.borrow_mut().remove(&cx.sender.view);
+                    Ok(())
+                })?;
+                Ok(target.unwrap_or(IpcValue::Null))
+            },
+            send ch.headless_export_done => |d, cx, args| {
+                let state = args.get(0);
+                let error = match field(state, "error") {
+                    IpcValue::String(s) => Some(s.clone()),
+                    _ => None,
+                };
+                let ok = matches!(field(state, "ok"), IpcValue::Bool(true));
+                d.admit_headless_message(cx, || Ok(()))?;
+                d.settle_headless(cx.sender.view, ok, error);
+                Ok(())
+            },
+        });
         out.extend(
             self.recovery
                 .entries(ch.recovery_open, ch.recovery_write, ch.recovery_applied),
@@ -1373,6 +1377,78 @@ macro_rules! text_document_editors {
     };
 }
 pub(crate) use text_document_editors;
+
+/// Builds [`DocHooks`] from a text editor shell host (`HtmlShellHost` or `MarkdownShellHost`),
+/// its asset lifecycle functions, and its `presenting` predicate.
+macro_rules! build_text_doc_hooks {
+    ($shell:expr, $discard:expr, $rename:expr, $presenting:expr) => {{
+        let (s1, s2, s4, s5) = (
+            $shell.clone(),
+            $shell.clone(),
+            $shell.clone(),
+            $shell.clone(),
+        );
+        let (assets, owned_assets, native_assets, saved_assets) = (
+            $shell.clone(),
+            $shell.clone(),
+            $shell.clone(),
+            $shell.clone(),
+        );
+        let (recovery_assets, rename_recovery_assets, cleanup_shell) =
+            ($shell.clone(), $shell.clone(), $shell.clone());
+        $crate::html::text_doc::DocHooks {
+            lang: Box::new(move || s1.ui_lang()),
+            is_headless: Box::new(move || s2.is_headless()),
+            now_ms: Box::new(move || s5.now_ms()),
+            open_elsewhere: Box::new(move |p| s4.is_path_open_elsewhere(p)),
+            discard_pending_assets: |path| ($discard)(path).errors,
+            rename_assets: |old, new| ($rename)(old, new).map_err(|e| e.message),
+            asset_paths: Box::new(move |view, tracked, open, save| {
+                assets.asset_paths_changed(view, tracked, open, save)
+            }),
+            asset_paths_owned: Box::new(move |owner, tracked, open, save| {
+                owned_assets.asset_paths_changed_owned(
+                    owner.origin().ok_or("the save has no renderer origin")?,
+                    &owner.captured_participants(),
+                    &owner.cancel(),
+                    &owner.pending(),
+                    &owner.callback_cancels(),
+                    owner.effects(),
+                    tracked,
+                    open,
+                    save,
+                )
+            }),
+            native_save_asset_paths: std::sync::Arc::new(move |binding, tracked, open, save| {
+                native_assets.prepare_native_save_asset_paths(binding, tracked, open, save)
+            }),
+            saved_asset_paths: std::sync::Arc::new(move |binding, open, save| {
+                saved_assets.prepare_saved_document_asset_paths(binding, open, save)
+            }),
+            recovery_asset_paths: Box::new(move |target, tracked, open, save| {
+                recovery_assets.prepare_recovery_asset_paths(target, tracked, open, save)
+            }),
+            rename_recovery_asset_paths: std::sync::Arc::new(move |scope, tracked, open, save| {
+                rename_recovery_assets.prepare_rename_asset_paths_recovery(
+                    &scope.receipt,
+                    &scope.receiver,
+                    &scope.destination,
+                    &scope.participants,
+                    &scope.cancel,
+                    &scope.pending,
+                    tracked,
+                    open,
+                    save,
+                )
+            }),
+            presenting: Box::new($presenting),
+            register_cleanup: Box::new(move |wake| {
+                cleanup_shell.register_generated_actor_cleanup(wake)
+            }),
+        }
+    }};
+}
+pub(crate) use build_text_doc_hooks;
 
 /// Electron's dialog options object, keys in the order the TypeScript's literals write them
 pub(crate) fn dialog_options(

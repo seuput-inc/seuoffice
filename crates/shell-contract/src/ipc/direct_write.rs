@@ -519,6 +519,88 @@ fn publish_staged_inner<E: OwnedEffects + ?Sized>(
     }
 }
 
+impl DirectWriteScope {
+    pub(crate) fn native(
+        selection: &NativeSaveDestination,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+    ) -> Self {
+        Self {
+            origin: DirectWriteOrigin::Native(selection.clone()),
+            path: selection.path().to_owned(),
+            participants: participants.to_vec(),
+            cancel: cancel.clone(),
+            pending: pending.clone(),
+            additional: additional.to_vec(),
+        }
+    }
+
+    pub(crate) fn renderer(
+        origin: &NativeRequestOwner,
+        destination: &NativeRequestOwner,
+        participants: &[NativeRequestOwner],
+        cancel: &CancelToken,
+        pending: &CancelToken,
+        additional: &[CancelToken],
+        path: &Path,
+    ) -> Self {
+        Self {
+            origin: DirectWriteOrigin::Renderer {
+                origin: origin.clone(),
+                destination: destination.clone(),
+            },
+            path: path.to_owned(),
+            participants: participants.to_vec(),
+            cancel: cancel.clone(),
+            pending: pending.clone(),
+            additional: additional.to_vec(),
+        }
+    }
+
+    fn prepare_publication(&self) -> Result<PreparedPublication, String> {
+        match &self.origin {
+            DirectWriteOrigin::Native(selection) => Ok(PreparedPublication::Native {
+                selection: Some(Box::new(selection.clone())),
+                scope: self.native_output_scope(),
+            }),
+            DirectWriteOrigin::Renderer { .. } => Ok(PreparedPublication::Renderer(
+                RendererCommittedOutput::prepare(self.clone())?,
+            )),
+        }
+    }
+}
+
+enum PreparedPublication {
+    Native {
+        selection: Option<Box<NativeSaveDestination>>,
+        scope: Arc<super::native_saved_target::NativeOutputScope>,
+    },
+    Renderer(RendererCommittedOutput),
+}
+
+impl PreparedPublication {
+    fn commit(
+        &mut self,
+        receipt: file_commit::FileCommitReceipt,
+    ) -> Result<SavedPublication, String> {
+        match self {
+            Self::Native { selection, scope } => {
+                let selection = *selection
+                    .take()
+                    .ok_or("The native publication was already consumed.")?;
+                NativeCommittedOutput::from_publication_admitted(selection, receipt, scope.clone())
+                    .map(SavedPublication::Native)
+            }
+            Self::Renderer(prepared) => {
+                prepared.commit_admitted(receipt)?;
+                Ok(SavedPublication::Renderer(prepared.clone()))
+            }
+        }
+    }
+}
+
 fn publish_once<E: OwnedEffects + ?Sized>(
     effects: &E,
     scope: &DirectWriteScope,
@@ -531,24 +613,15 @@ fn publish_once<E: OwnedEffects + ?Sized>(
             stage: Box::new(stage),
         });
     }
-    let prepared_renderer = if matches!(&scope.origin, DirectWriteOrigin::Renderer { .. }) {
-        match RendererCommittedOutput::prepare(scope.clone()) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                return Err(StagedWriteError::Admission {
-                    error,
-                    stage: Box::new(stage),
-                });
-            }
+    let mut prepared = match scope.prepare_publication() {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(StagedWriteError::Admission {
+                error,
+                stage: Box::new(stage),
+            });
         }
-    } else {
-        None
     };
-    let mut native_selection = match &scope.origin {
-        DirectWriteOrigin::Native(value) => Some(value.clone()),
-        _ => None,
-    };
-    let native_scope = scope.native_output_scope();
     let mut stage = Some(stage);
     let mut outcome = None;
     let admission = scope.admit(effects, &mut || {
@@ -560,27 +633,7 @@ fn publish_once<E: OwnedEffects + ?Sized>(
             Err(failed) => outcome = Some(Err(failed)),
             Ok(snapshot) => {
                 clear_rescue_copy(&scope.path);
-                let publication = match &scope.origin {
-                    DirectWriteOrigin::Native(_) => native_selection
-                        .take()
-                        .ok_or_else(|| "The native publication was already consumed.".to_owned())
-                        .and_then(|selection| {
-                            NativeCommittedOutput::from_publication_admitted(
-                                selection,
-                                snapshot.receipt().clone(),
-                                native_scope.clone(),
-                            )
-                        })
-                        .map(SavedPublication::Native),
-                    DirectWriteOrigin::Renderer { .. } => prepared_renderer
-                        .as_ref()
-                        .ok_or_else(|| "The renderer publication was not prepared.".to_owned())
-                        .and_then(|prepared| {
-                            prepared
-                                .commit_admitted(snapshot.receipt().clone())
-                                .map(|()| SavedPublication::Renderer(prepared.clone()))
-                        }),
-                };
+                let publication = prepared.commit(snapshot.receipt().clone());
                 outcome = Some(Ok((publication, snapshot)));
             }
         }
@@ -918,24 +971,11 @@ impl CompletedDirectWrite {
                 }
             }
             file_commit::DirectOwnedWriteOutcome::Committed(snapshot) => {
-                let prepared_renderer =
-                    if matches!(&scope.origin, DirectWriteOrigin::Renderer { .. }) {
-                        match RendererCommittedOutput::prepare(scope.clone()) {
-                            Ok(value) => Some(value),
-                            Err(error) => {
-                                return DirectWriteCompletion::WrittenButNotAdmitted {
-                                    error,
-                                    snapshot,
-                                };
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                let native_scope = scope.native_output_scope();
-                let mut native_selection = match &scope.origin {
-                    DirectWriteOrigin::Native(value) => Some(value.clone()),
-                    _ => None,
+                let mut prepared = match scope.prepare_publication() {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return DirectWriteCompletion::WrittenButNotAdmitted { error, snapshot };
+                    }
                 };
                 let mut publication = None;
                 let admission = scope
@@ -943,24 +983,7 @@ impl CompletedDirectWrite {
                         if publication.is_some() {
                             return Err("The direct write was already finalized.".into());
                         }
-                        publication = Some(match &scope.origin {
-                            DirectWriteOrigin::Native(_) => SavedPublication::Native(
-                                NativeCommittedOutput::from_publication_admitted(
-                                    native_selection
-                                        .take()
-                                        .ok_or("The native publication was already consumed.")?,
-                                    snapshot.receipt().clone(),
-                                    native_scope.clone(),
-                                )?,
-                            ),
-                            DirectWriteOrigin::Renderer { .. } => {
-                                let prepared = prepared_renderer
-                                    .as_ref()
-                                    .ok_or("The renderer publication was not prepared.")?;
-                                prepared.commit_admitted(snapshot.receipt().clone())?;
-                                SavedPublication::Renderer(prepared.clone())
-                            }
-                        });
+                        publication = Some(prepared.commit(snapshot.receipt().clone())?);
                         Ok(())
                     })
                     .and_then(|()| {

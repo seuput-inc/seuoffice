@@ -567,8 +567,7 @@ impl Docs {
             &self.services,
             move || -> Result<(), String> {
                 use main_core::packages::electron_utils::recovery_store::{
-                    RecoveryCopyState, RecoveryDeleteReason, RecoveryStoreOptions,
-                    create_recovery_store,
+                    RecoveryCopyState, RecoveryDeleteReason,
                 };
                 for identity in identities {
                     if abandon {
@@ -586,26 +585,16 @@ impl Docs {
                     } else {
                         let plan = loop {
                             let attempt = worker_scope.effect(|| {
-                                let guard = match shared.try_lock() {
-                                    Ok(guard) => guard,
-                                    Err(std::sync::TryLockError::Poisoned(error)) => {
-                                        error.into_inner()
-                                    }
-                                    Err(std::sync::TryLockError::WouldBlock) => return None,
-                                };
-                                let dir = || directory.clone();
-                                let now = || shell.now_ms();
-                                let uuid = || shell.random_uuid();
-                                let store = create_recovery_store(
-                                    RecoveryStoreOptions {
-                                        user_data_dir: &dir,
-                                        now_ms: &now,
-                                        random_uuid: &uuid,
+                                super::recovery::try_with_store(
+                                    &shared,
+                                    &directory,
+                                    &shell,
+                                    |store| {
+                                        store.prepare_delete(
+                                            &identity,
+                                            RecoveryDeleteReason::DontSave,
+                                        )
                                     },
-                                    &guard,
-                                );
-                                Some(
-                                    store.prepare_delete(&identity, RecoveryDeleteReason::DontSave),
                                 )
                             })?;
                             match attempt {

@@ -262,15 +262,11 @@ fn canceled() -> IpcValue {
 }
 
 pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
-    let mut all = Vec::new();
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:export-pdf",
-        move |cx, args, responder| {
+    shell_ipc_common::ipc_routes!(docs.clone(), {
+        later "docs:export-pdf" => |d, cx, args, responder| {
             let view = cx.sender.view;
             match d.owned_save_scope(cx, args.get(6)) {
-                Ok(Some(scope)) => return owned::pdf(&d, scope, args, responder),
+                Ok(Some(scope)) => return owned::pdf(d, scope, args, responder),
                 Ok(None) => {}
                 Err(error) => return responder.reply(Err(error)),
             }
@@ -281,7 +277,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 };
             let admission = publication
                 .as_ref()
-                .map(|publication| super::owned_write::headless_admission(&d, publication.clone()));
+                .map(|publication| super::owned_write::headless_admission(d, publication.clone()));
             let completion = publication.clone();
             let (w, h, scale) = (
                 kit::to_js_json(args.get(1)),
@@ -291,7 +287,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
             if !valid_print_geometry(w.as_ref(), h.as_ref(), scale.as_ref()) {
                 return responder.reply(Ok(failed("invalid page size or scale")));
             }
-            let path = match named_target(&d, view, args.get(3)) {
+            let path = match named_target(d, view, args.get(3)) {
                 Err(reply) => return responder.reply(Ok(reply)),
                 Ok(Some(p)) => p,
                 Ok(None) => {
@@ -384,15 +380,10 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:export-html",
-        move |cx, args, responder| {
+        later "docs:export-html" => |d, cx, args, responder| {
             let view = cx.sender.view;
             match d.owned_save_scope(cx, args.get(3)) {
-                Ok(Some(scope)) => return owned::html(&d, scope, args, responder),
+                Ok(Some(scope)) => return owned::html(d, scope, args, responder),
                 Ok(None) => {}
                 Err(error) => return responder.reply(Err(error)),
             }
@@ -403,11 +394,11 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 };
             let admission = publication
                 .as_ref()
-                .map(|publication| super::owned_write::headless_admission(&d, publication.clone()));
+                .map(|publication| super::owned_write::headless_admission(d, publication.clone()));
             let Some(html) = args.str(1).filter(|h| !h.is_empty()).map(str::to_owned) else {
                 return responder.reply(Ok(failed("empty document")));
             };
-            let path = match named_target(&d, view, args.get(2)) {
+            let path = match named_target(d, view, args.get(2)) {
                 Err(reply) => return responder.reply(Ok(reply)),
                 Ok(Some(p)) => p,
                 Ok(None) => {
@@ -467,15 +458,10 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:export-markdown",
-        move |cx, args, responder| {
+        later "docs:export-markdown" => |d, cx, args, responder| {
             let view = cx.sender.view;
             match d.owned_save_scope(cx, args.get(4)) {
-                Ok(Some(scope)) => return owned::markdown(&d, scope, args, responder),
+                Ok(Some(scope)) => return owned::markdown(d, scope, args, responder),
                 Ok(None) => {}
                 Err(error) => return responder.reply(Err(error)),
             }
@@ -486,7 +472,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 };
             let admission = publication
                 .as_ref()
-                .map(|publication| super::owned_write::headless_admission(&d, publication.clone()));
+                .map(|publication| super::owned_write::headless_admission(d, publication.clone()));
             let Some(markdown) = args.str(1).filter(|m| !m.is_empty()).map(str::to_owned) else {
                 return responder.reply(Ok(failed("empty document")));
             };
@@ -502,7 +488,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                     )
                 })
                 .collect();
-            let path = match named_target(&d, view, args.get(3)) {
+            let path = match named_target(d, view, args.get(3)) {
                 Err(reply) => return responder.reply(Ok(reply)),
                 Ok(Some(p)) => p,
                 Ok(None) => {
@@ -580,15 +566,10 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:export-hwp",
-        move |cx, mut args, responder| {
+        later "docs:export-hwp" => |d, cx, mut args, responder| {
             let view = cx.sender.view;
             match d.owned_save_scope(cx, args.get(4)) {
-                Ok(Some(scope)) => return owned::hwp(&d, scope, args, responder),
+                Ok(Some(scope)) => return owned::hwp(d, scope, args, responder),
                 Ok(None) => {}
                 Err(error) => return responder.reply(Err(error)),
             }
@@ -694,15 +675,10 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:save-merged-pdf",
-        move |cx, args, responder| {
+        later "docs:save-merged-pdf" => |d, cx, args, responder| {
             let view = cx.sender.view;
             match d.owned_save_scope(cx, args.get(4)) {
-                Ok(Some(scope)) => return owned::merged(&d, scope, args, responder),
+                Ok(Some(scope)) => return owned::merged(d, scope, args, responder),
                 Ok(None) => {}
                 Err(error) => return responder.reply(Err(error)),
             }
@@ -713,8 +689,8 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 };
             let admission = publication
                 .as_ref()
-                .map(|publication| super::owned_write::headless_admission(&d, publication.clone()));
-            let path = match named_target(&d, view, args.get(2)) {
+                .map(|publication| super::owned_write::headless_admission(d, publication.clone()));
+            let path = match named_target(d, view, args.get(2)) {
                 Err(reply) => return responder.reply(Ok(reply)),
                 Ok(Some(p)) => p,
                 Ok(None) => {
@@ -776,15 +752,10 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:pick-export-images-target",
-        move |cx, args, responder| {
+        later "docs:pick-export-images-target" => |d, cx, args, responder| {
             let view = cx.sender.view;
             match d.owned_save_scope(cx, args.get(0)) {
-                Ok(Some(scope)) => return owned::pick_images(&d, scope, responder),
+                Ok(Some(scope)) => return owned::pick_images(d, scope, responder),
                 Ok(None) => {}
                 Err(error) => return responder.reply(Err(error)),
             }
@@ -820,15 +791,10 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
             })();
             responder.reply(legacy);
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:take-export-pdf",
-        move |cx, args, responder| {
+        later "docs:take-export-pdf" => |d, cx, args, responder| {
             let view = cx.sender.view;
             match d.owned_save_scope(cx, args.get(1)) {
-                Ok(Some(scope)) => return owned::take_pdf(&d, scope, args, responder),
+                Ok(Some(scope)) => return owned::take_pdf(d, scope, args, responder),
                 Ok(None) => {}
                 Err(error) => return responder.reply(Err(error)),
             }
@@ -860,15 +826,10 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:write-export-image",
-        move |cx, args, responder| {
+        later "docs:write-export-image" => |d, cx, args, responder| {
             let view = cx.sender.view;
             match d.owned_save_scope(cx, args.get(3)) {
-                Ok(Some(scope)) => return owned::image(&d, scope, args, responder),
+                Ok(Some(scope)) => return owned::image(d, scope, args, responder),
                 Ok(None) => {}
                 Err(error) => return responder.reply(Err(error)),
             }
@@ -906,12 +867,7 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
                 },
             );
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:save-image-as",
-        move |cx, args, responder| {
+        later "docs:save-image-as" => |d, cx, args, responder| {
             let view = cx.sender.view;
             let Some(url) = args
                 .str(0)
@@ -920,23 +876,18 @@ pub(super) fn entries(docs: &Rc<Docs>) -> Vec<Entry> {
             else {
                 return responder.reply(Ok(not_ok()));
             };
-            save_image_as(&d, view, url, cx.cancel.clone(), responder)
+            save_image_as(d, view, url, cx.cancel.clone(), responder)
         },
-    ));
-
-    let d = docs.clone();
-    all.push(kit::invoke_later(
-        "docs:owned-print-pdf-buffer",
-        move |cx, args, responder| match d.owned_save_scope(cx, args.get(3)) {
-            Ok(Some(scope)) => owned::print_buffer(&d, scope, args, responder),
+        later "docs:owned-print-pdf-buffer" => |d, cx, args, responder| match d
+            .owned_save_scope(cx, args.get(3))
+        {
+            Ok(Some(scope)) => owned::print_buffer(d, scope, args, responder),
             Ok(None) => responder.reply(Err(kit::error(
                 "owned PDF printing requires its pending save token",
             ))),
             Err(error) => responder.reply(Err(error)),
         },
-    ));
-
-    all
+    })
 }
 
 fn bad_hwp_request() -> IpcValue {
@@ -1025,7 +976,7 @@ fn save_image_as(
                     let memory: &mut DialogMemory = &mut memory;
                     save_fetched_image(
                         memory,
-                        &mut HostDialog(&d.dialogs),
+                        &mut HostDialog::none_only_cancel(&*d.dialogs),
                         parent.as_ref(),
                         &url,
                         image,

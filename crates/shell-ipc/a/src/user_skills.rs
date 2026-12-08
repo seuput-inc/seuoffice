@@ -80,9 +80,7 @@ use main_core::shell::user_skills::user_skills_service::{
     Aborted, ApplyUpdateOptions, CheckUpdateOptions, Discard, Failure, InstallOptions, PrepareEnv,
     SkillLibrary, Svc, TemplateFile, UserSkillsHost, UserSkillsService,
 };
-use shell_contract::hosts::{
-    ContentsHost, DialogsHost, FileDialog, FileFilter, MainWindowHost, OsShellHost,
-};
+use shell_contract::hosts::{ContentsHost, DialogsHost, MainWindowHost, OsShellHost};
 use shell_contract::ipc::{CallContext, RegisterError, Responder, Sender, Target};
 use shell_contract::provided::Provided;
 use shell_contract::runtime::{AppPaths, PathName, Services, Views};
@@ -449,50 +447,6 @@ struct DialogAdapter {
     dialogs: DialogsHost,
 }
 
-fn strings_of(value: Option<&JsonValue>) -> Vec<String> {
-    match value {
-        Some(JsonValue::Array(items)) => items
-            .iter()
-            .filter_map(|item| match item {
-                JsonValue::String(text) => Some(text.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn file_dialog(options: &JsObject<JsonValue>) -> FileDialog {
-    let filters = match options.get("filters") {
-        Some(JsonValue::Array(items)) => items
-            .iter()
-            .filter_map(|item| {
-                let JsonValue::Object(filter) = item else {
-                    return None;
-                };
-                let name = match filter.get("name") {
-                    Some(JsonValue::String(name)) => name.clone(),
-                    _ => String::new(),
-                };
-                Some(FileFilter {
-                    name,
-                    extensions: strings_of(filter.get("extensions")),
-                })
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    FileDialog {
-        default_path: match options.get("defaultPath") {
-            Some(JsonValue::String(path)) => Some(PathBuf::from(path)),
-            _ => None,
-        },
-        properties: strings_of(options.get("properties")),
-        filters,
-        ..FileDialog::default()
-    }
-}
-
 impl Dialog for DialogAdapter {
     type Window = WindowId;
 
@@ -501,7 +455,10 @@ impl Dialog for DialogAdapter {
         parent: Option<&WindowId>,
         options: &JsObject<JsonValue>,
     ) -> JsonValue {
-        let picked = self.dialogs.open(parent.copied(), &file_dialog(options));
+        let picked = self.dialogs.open(
+            parent.copied(),
+            &shell_ipc_common::adapters::file_dialog(options),
+        );
         let mut result = JsObject::new();
         result.set("canceled", JsonValue::Bool(picked.is_none()));
         let paths = picked
@@ -518,7 +475,10 @@ impl Dialog for DialogAdapter {
         parent: Option<&WindowId>,
         options: &JsObject<JsonValue>,
     ) -> JsonValue {
-        let picked = self.dialogs.save(parent.copied(), &file_dialog(options));
+        let picked = self.dialogs.save(
+            parent.copied(),
+            &shell_ipc_common::adapters::file_dialog(options),
+        );
         let mut result = JsObject::new();
         result.set("canceled", JsonValue::Bool(picked.is_none()));
         result.set(
@@ -877,8 +837,32 @@ impl SkillsCore {
         self.ipc().queue_dropped(&mut host, entry);
     }
 
-    /// the GitHub import's network call on a worker, then its finish on the
-    /// core thread, which answers `reply`
+    /// Runs a network call on a worker and finishes it on the core thread, answering `reply`.
+    fn run_in_background<T: Send + 'static>(
+        &self,
+        sender: Sender,
+        run: Run,
+        reply: Responder,
+        work: impl FnOnce(&SkillImporterHost, &dyn Fn() -> bool) -> Result<T, Thrown> + Send + 'static,
+        finish: impl FnOnce(&mut SkillsIpc, &mut IpcHost, &Run, Result<T, Failure>) -> JsonValue
+        + Send
+        + 'static,
+    ) {
+        let importer = self.importer.clone();
+        let ipc = self.ipc.clone();
+        let shared = self.env.clone();
+        let core = self.env.services.core.clone();
+        self.env.services.workers.spawn(Box::new(move || {
+            let aborted = || run.aborted();
+            let outcome = work(&importer, &aborted).map_err(Failure::Thrown);
+            core.post(Box::new(move || {
+                let mut host = shared.host(Some(sender));
+                let done = finish(&mut lock(&ipc), &mut host, &run, outcome);
+                answer(reply, done);
+            }));
+        }));
+    }
+
     fn import_in_background(
         &self,
         sender: Sender,
@@ -887,24 +871,15 @@ impl SkillsCore {
         env: PrepareEnv,
         reply: Responder,
     ) {
-        let importer = self.importer.clone();
-        let ipc = self.ipc.clone();
-        let shared = self.env.clone();
-        let core = self.env.services.core.clone();
-        self.env.services.workers.spawn(Box::new(move || {
-            let aborted = || run.aborted();
-            let prepared = importer
-                .prepare_skill_import(&source, &env, Some(&aborted))
-                .map_err(Failure::Thrown);
-            core.post(Box::new(move || {
-                let mut host = shared.host(Some(sender));
-                let done = lock(&ipc).import_github_finish(&mut host, &run, prepared);
-                answer(reply, done);
-            }));
-        }));
+        self.run_in_background(
+            sender,
+            run,
+            reply,
+            move |importer, aborted| importer.prepare_skill_import(&source, &env, Some(aborted)),
+            |ipc, host, run, prepared| ipc.import_github_finish(host, run, prepared),
+        );
     }
 
-    /// the update check's network call on a worker, then its finish on the core thread
     fn check_in_background(
         &self,
         sender: Sender,
@@ -913,21 +888,13 @@ impl SkillsCore {
         options: CheckUpdateOptions,
         reply: Responder,
     ) {
-        let importer = self.importer.clone();
-        let ipc = self.ipc.clone();
-        let shared = self.env.clone();
-        let core = self.env.services.core.clone();
-        self.env.services.workers.spawn(Box::new(move || {
-            let aborted = || run.aborted();
-            let checked = importer
-                .check_github_skill_update(&options, Some(&aborted))
-                .map_err(Failure::Thrown);
-            core.post(Box::new(move || {
-                let mut host = shared.host(Some(sender));
-                let done = lock(&ipc).check_update_finish(&mut host, &run, &skill_id, checked);
-                answer(reply, done);
-            }));
-        }));
+        self.run_in_background(
+            sender,
+            run,
+            reply,
+            move |importer, aborted| importer.check_github_skill_update(&options, Some(aborted)),
+            move |ipc, host, run, checked| ipc.check_update_finish(host, run, &skill_id, checked),
+        );
     }
 }
 
@@ -1006,6 +973,16 @@ impl UserSkillsPort {
         });
     }
 
+    fn run_reply(
+        &self,
+        cx: &CallContext,
+        reply: Responder,
+        body: impl FnOnce(&mut SkillsIpc, &mut IpcHost, f64) -> JsonValue,
+    ) {
+        let done = self.run(cx, body);
+        answer(reply, done);
+    }
+
     /// The network call the service recorded in `import_github` or
     /// `check_update` instead of running it; `None` when the service refused
     /// first (not found, not owned, not GitHub) and its answer stands
@@ -1014,7 +991,71 @@ impl UserSkillsPort {
     }
 }
 
+macro_rules! forward_skills {
+    (@plain $($port_fn:ident => $ipc_fn:ident ($($idx:literal),*));* $(;)?) => {
+        $(
+            fn $port_fn(&self, _cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
+                let _ = &args;
+                answer(reply, self.core.ipc().$ipc_fn($(arg(&args, $idx).as_ref()),*));
+            }
+        )*
+    };
+    (@run $($port_fn:ident => $ipc_fn:ident ($($idx:literal),*));* $(;)?) => {
+        $(
+            fn $port_fn(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
+                let _ = &args;
+                self.run_reply(cx, reply, |ipc, host, sender| {
+                    ipc.$ipc_fn(host, sender $(, arg(&args, $idx).as_ref())*)
+                });
+            }
+        )*
+    };
+    (@queued $($port_fn:ident ($channel:literal) => $ipc_fn:ident ($($var:ident : $idx:literal),*));* $(;)?) => {
+        $(
+            fn $port_fn(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
+                $(let $var = arg(&args, $idx);)*
+                self.run_queued(cx, Some($channel), reply, move |ipc, host, sender| {
+                    ipc.$ipc_fn(host, sender $(, $var.as_ref())*)
+                });
+            }
+        )*
+    };
+}
+
 impl crate::ports::UserSkills for UserSkillsPort {
+    forward_skills!(@plain
+        skills_ai_read => ai_read(0);
+        skills_ai_read_file => ai_read_file(0, 1);
+        skills_check_name => check_name(0, 1);
+        skills_list => list();
+        skills_read => read(0);
+        skills_suggest_name => suggest_name(0);
+    );
+
+    forward_skills!(@run
+        skills_cancel_import => cancel_import(0);
+        skills_cancel_update => cancel_update(0);
+        skills_export_bundle => export_bundle(0, 1);
+        skills_export_info => export_info(0);
+        skills_export_zip => export_zip(0);
+        skills_import_folder => import_folder();
+        skills_import_text => import_text(0);
+        skills_import_zip => import_zip();
+        skills_open_folder => open_folder(0);
+        skills_read_import => read_import(0, 1);
+        skills_read_import_file => read_import_file(0, 1, 2);
+        skills_take_dropped => take_dropped();
+    );
+
+    forward_skills!(@queued
+        skills_copy_to_mine("skills:copy-to-mine") => copy_to_mine(a0: 0, a1: 1);
+        skills_hide_builtin("skills:hide-builtin") => hide_builtin(a0: 0);
+        skills_remove("skills:remove") => remove(a0: 0);
+        skills_save("skills:save") => save(a0: 0);
+        skills_set_state("skills:set-state") => set_state(a0: 0, a1: 1);
+        skills_unhide_builtins("skills:unhide-builtins") => unhide_builtins(a0: 0);
+    );
+
     fn skills_agent_notice(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
         let due = self.run(cx, |ipc, host, _| ipc.agent_notice(host));
         answer(reply, JsonValue::Bool(due))
@@ -1032,19 +1073,6 @@ impl crate::ports::UserSkills for UserSkillsPort {
         });
     }
 
-    fn skills_ai_read(&self, _cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let id = arg(&args, 0);
-        answer(reply, self.core.ipc().ai_read(id.as_ref()))
-    }
-
-    fn skills_ai_read_file(&self, _cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let (id, rel) = (arg(&args, 0), arg(&args, 1));
-        answer(
-            reply,
-            self.core.ipc().ai_read_file(id.as_ref(), rel.as_ref()),
-        )
-    }
-
     fn skills_apply_update(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
         let token = arg(&args, 0);
         let begun = self.run(cx, |ipc, host, sender| {
@@ -1058,30 +1086,6 @@ impl crate::ports::UserSkills for UserSkillsPort {
             let result = ipc.service.apply_update(&id, &check);
             SkillsIpc::apply_update_finish(host, result)
         });
-    }
-
-    fn skills_cancel_import(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let token = arg(&args, 0);
-        let done = self.run(cx, |ipc, host, sender| {
-            ipc.cancel_import(host, sender, token.as_ref())
-        });
-        answer(reply, done)
-    }
-
-    fn skills_cancel_update(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let token = arg(&args, 0);
-        let done = self.run(cx, |ipc, host, sender| {
-            ipc.cancel_update(host, sender, token.as_ref())
-        });
-        answer(reply, done)
-    }
-
-    fn skills_check_name(&self, _cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let (name, for_id) = (arg(&args, 0), arg(&args, 1));
-        answer(
-            reply,
-            self.core.ipc().check_name(name.as_ref(), for_id.as_ref()),
-        )
     }
 
     fn skills_check_update(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
@@ -1112,57 +1116,6 @@ impl crate::ports::UserSkills for UserSkillsPort {
         }
     }
 
-    fn skills_copy_to_mine(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let (id, overwrite) = (arg(&args, 0), arg(&args, 1));
-        self.run_queued(
-            cx,
-            Some("skills:copy-to-mine"),
-            reply,
-            move |ipc, host, sender| {
-                ipc.copy_to_mine(host, sender, id.as_ref(), overwrite.as_ref())
-            },
-        );
-    }
-
-    fn skills_export_bundle(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let (ids, suggested) = (arg(&args, 0), arg(&args, 1));
-        let done = self.run(cx, |ipc, host, sender| {
-            ipc.export_bundle(host, sender, ids.as_ref(), suggested.as_ref())
-        });
-        answer(reply, done)
-    }
-
-    fn skills_export_info(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let id = arg(&args, 0);
-        let done = self.run(cx, |ipc, host, sender| {
-            ipc.export_info(host, sender, id.as_ref())
-        });
-        answer(reply, done)
-    }
-
-    fn skills_export_zip(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let id = arg(&args, 0);
-        let done = self.run(cx, |ipc, host, sender| {
-            ipc.export_zip(host, sender, id.as_ref())
-        });
-        answer(reply, done)
-    }
-
-    fn skills_hide_builtin(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let id = arg(&args, 0);
-        self.run_queued(
-            cx,
-            Some("skills:hide-builtin"),
-            reply,
-            move |ipc, host, sender| ipc.hide_builtin(host, sender, id.as_ref()),
-        );
-    }
-
-    fn skills_import_folder(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        let done = self.run(cx, |ipc, host, sender| ipc.import_folder(host, sender));
-        answer(reply, done)
-    }
-
     fn skills_import_github(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
         let address = arg(&args, 0);
         let begun = self.run(cx, |ipc, host, sender| {
@@ -1188,19 +1141,6 @@ impl crate::ports::UserSkills for UserSkillsPort {
                 answer(reply, done)
             }
         }
-    }
-
-    fn skills_import_text(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let raw = arg(&args, 0);
-        let done = self.run(cx, |ipc, host, sender| {
-            ipc.import_text(host, sender, raw.as_ref())
-        });
-        answer(reply, done)
-    }
-
-    fn skills_import_zip(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        let done = self.run(cx, |ipc, host, sender| ipc.import_zip(host, sender));
-        answer(reply, done)
     }
 
     fn skills_install(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
@@ -1247,59 +1187,9 @@ impl crate::ports::UserSkills for UserSkillsPort {
         });
     }
 
-    fn skills_list(&self, _cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        answer(reply, self.core.ipc().list())
-    }
-
-    fn skills_open_folder(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let id = arg(&args, 0);
-        let done = self.run(cx, |ipc, host, sender| {
-            ipc.open_folder(host, sender, id.as_ref())
-        });
-        answer(reply, done)
-    }
-
     fn skills_open_settings(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
         self.run(cx, |ipc, host, _| ipc.open_settings(host));
         undefined(reply)
-    }
-
-    fn skills_read(&self, _cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let id = arg(&args, 0);
-        answer(reply, self.core.ipc().read(id.as_ref()))
-    }
-
-    fn skills_read_import(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let (token, key) = (arg(&args, 0), arg(&args, 1));
-        let done = self.run(cx, |ipc, host, sender| {
-            ipc.read_import(host, sender, token.as_ref(), key.as_ref())
-        });
-        answer(reply, done)
-    }
-
-    fn skills_read_import_file(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let (token, key, rel) = (arg(&args, 0), arg(&args, 1), arg(&args, 2));
-        let done = self.run(cx, |ipc, host, sender| {
-            ipc.read_import_file(host, sender, token.as_ref(), key.as_ref(), rel.as_ref())
-        });
-        answer(reply, done)
-    }
-
-    fn skills_remove(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let id = arg(&args, 0);
-        self.run_queued(
-            cx,
-            Some("skills:remove"),
-            reply,
-            move |ipc, host, sender| ipc.remove(host, sender, id.as_ref()),
-        );
-    }
-
-    fn skills_save(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let raw = arg(&args, 0);
-        self.run_queued(cx, Some("skills:save"), reply, move |ipc, host, sender| {
-            ipc.save(host, sender, raw.as_ref())
-        });
     }
 
     fn skills_save_from_card(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
@@ -1307,36 +1197,6 @@ impl crate::ports::UserSkills for UserSkillsPort {
         self.run_queued(cx, None, reply, move |ipc, host, _| {
             ipc.save_from_card(host, raw.as_ref(), bytes)
         });
-    }
-
-    fn skills_set_state(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let (id, patch) = (arg(&args, 0), arg(&args, 1));
-        self.run_queued(
-            cx,
-            Some("skills:set-state"),
-            reply,
-            move |ipc, host, sender| ipc.set_state(host, sender, id.as_ref(), patch.as_ref()),
-        );
-    }
-
-    fn skills_suggest_name(&self, _cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let title = arg(&args, 0);
-        answer(reply, self.core.ipc().suggest_name(title.as_ref()))
-    }
-
-    fn skills_take_dropped(&self, cx: &CallContext, _args: Vec<IpcValue>, reply: Responder) {
-        let done = self.run(cx, |ipc, host, sender| ipc.take_dropped(host, sender));
-        answer(reply, done)
-    }
-
-    fn skills_unhide_builtins(&self, cx: &CallContext, args: Vec<IpcValue>, reply: Responder) {
-        let names = arg(&args, 0);
-        self.run_queued(
-            cx,
-            Some("skills:unhide-builtins"),
-            reply,
-            move |ipc, host, sender| ipc.unhide_builtins(host, sender, names.as_ref()),
-        );
     }
 }
 
@@ -1595,18 +1455,12 @@ impl TemplateTabsCore {
         );
     }
 
-    /// `templateTabs.openPreview(owner, input)`: spec 5.6 "make a blank
-    /// template". `done` gets `(tabId, previewId)` once the preview tab is open.
-    #[allow(clippy::type_complexity)]
-    pub fn open_preview(
+    fn open_with<T: 'static>(
         self: &Rc<Self>,
-        owner: ViewId,
-        input: &PreviewInput,
-        done: Box<dyn FnOnce(Svc<(String, String)>)>,
+        begun: Svc<PendingCopy>,
+        done: Box<dyn FnOnce(Svc<T>)>,
+        extract: impl FnOnce(String, Option<String>) -> T + 'static,
     ) {
-        self.forget_gone();
-        let mut host = self.host();
-        let begun = lock(&self.tabs).begin_preview(&mut host, id_of(owner), input);
         match begun {
             Err(failure) => done(Err(failure)),
             Ok(pending) => self.open_pending(
@@ -1619,12 +1473,27 @@ impl TemplateTabsCore {
                         pending,
                         opened,
                     );
-                    done(
-                        result.map(|opened| (opened.tab_id, opened.preview_id.unwrap_or_default())),
-                    );
+                    done(result.map(|opened| extract(opened.tab_id, opened.preview_id)));
                 }),
             ),
         }
+    }
+
+    /// `templateTabs.openPreview(owner, input)`: spec 5.6 "make a blank
+    /// template". `done` gets `(tabId, previewId)` once the preview tab is open.
+    #[allow(clippy::type_complexity)]
+    pub fn open_preview(
+        self: &Rc<Self>,
+        owner: ViewId,
+        input: &PreviewInput,
+        done: Box<dyn FnOnce(Svc<(String, String)>)>,
+    ) {
+        self.forget_gone();
+        let mut host = self.host();
+        let begun = lock(&self.tabs).begin_preview(&mut host, id_of(owner), input);
+        self.open_with(begun, done, |tab_id, preview_id| {
+            (tab_id, preview_id.unwrap_or_default())
+        });
     }
 
     /// `templateTabs.openCopy(input)`: any document's byte copy as a new
@@ -1642,22 +1511,7 @@ impl TemplateTabsCore {
         let mut host = self.host();
         let begun =
             lock(&self.tabs).begin_open_copy(&mut host, bytes, file_name, title, request, chips);
-        match begun {
-            Err(failure) => done(Err(failure)),
-            Ok(pending) => self.open_pending(
-                pending,
-                Box::new(move |core, pending, opened| {
-                    let mut host = core.host();
-                    let result = lock(&core.tabs).finish_open(
-                        &mut host,
-                        &mut core.store.borrow_mut(),
-                        pending,
-                        opened,
-                    );
-                    done(result.map(|opened| opened.tab_id));
-                }),
-            ),
-        }
+        self.open_with(begun, done, |tab_id, _| tab_id);
     }
 }
 
@@ -1895,144 +1749,16 @@ mod tests {
         SkillImportCandidate, SkillImportOrigin,
     };
     use serde_json::{Value, json};
-    use shell_contract::hosts::{
-        Contents, Dialogs, MainWindow, MessageBox, MessageBoxAnswer, OsShell,
-    };
-    use shell_contract::ipc::EventSink;
-    use shell_contract::runtime::{CancelToken, Thread, Workers};
+    use shell_contract::hosts::{Dialogs, FileDialog, MessageBox, MessageBoxAnswer, OsShell};
+    use shell_contract::runtime::CancelToken;
     use shell_contract::{BytesKind, Hosts, IpcError};
 
     use super::*;
     use crate::port::Port;
-
-    type Job = Box<dyn FnOnce() + Send>;
-
-    /// the core thread's queue: what was posted runs when the test says
-    #[derive(Default)]
-    struct Queue(Mutex<VecDeque<Job>>, std::sync::Condvar);
-    impl Queue {
-        fn run(&self) {
-            loop {
-                let job = lock(&self.0).pop_front();
-                match job {
-                    Some(job) => job(),
-                    None => break,
-                }
-            }
-        }
-    }
-    impl Thread for Queue {
-        fn post(&self, job: Job) {
-            lock(&self.0).push_back(job);
-            self.1.notify_one();
-        }
-        fn is_current(&self) -> bool {
-            true
-        }
-    }
-
-    /// the workers: a job waits until the test runs it, so a call can be in
-    /// flight while another arrives
-    #[derive(Default)]
-    struct Pool(Mutex<VecDeque<Job>>);
-    impl Pool {
-        fn run(&self) {
-            loop {
-                let job = lock(&self.0).pop_front();
-                match job {
-                    Some(job) => job(),
-                    None => break,
-                }
-            }
-        }
-    }
-    impl Workers for Pool {
-        fn spawn(&self, job: Job) {
-            lock(&self.0).push_back(job);
-        }
-    }
-
-    type Emitted = (Target, &'static str, Vec<IpcValue>);
-    #[derive(Default)]
-    struct Events(Mutex<Vec<Emitted>>);
-    impl EventSink for Events {
-        fn emit(&self, target: Target, channel: &'static str, args: Vec<IpcValue>) {
-            lock(&self.0).push((target, channel, args));
-        }
-    }
-    impl Events {
-        fn of(&self, channel: &str) -> Vec<(Target, Vec<IpcValue>)> {
-            lock(&self.0)
-                .iter()
-                .filter(|(_, name, _)| *name == channel)
-                .map(|(target, _, args)| (*target, args.clone()))
-                .collect()
-        }
-    }
-
-    type Listener = Box<dyn Fn(ViewId) + Send + Sync>;
-    #[derive(Default)]
-    struct ViewTable {
-        live: Mutex<Vec<Sender>>,
-        listeners: Mutex<Vec<Listener>>,
-        generations:
-            Mutex<std::collections::HashMap<ViewId, shell_contract::runtime::RendererGeneration>>,
-        #[allow(clippy::type_complexity)]
-        replacements: Mutex<
-            Vec<Box<dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync>>,
-        >,
-    }
-    impl ViewTable {
-        fn destroy(&self, view: u32) {
-            lock(&self.live).retain(|sender| sender.view != ViewId(view));
-            if let Some(generation) = lock(&self.generations).remove(&ViewId(view)) {
-                generation.revoke();
-            }
-            for listener in lock(&self.listeners).iter() {
-                listener(ViewId(view));
-            }
-        }
-    }
-    impl Views for ViewTable {
-        fn sender_of(&self, view: ViewId) -> Option<Sender> {
-            lock(&self.live).iter().find(|s| s.view == view).copied()
-        }
-        fn all(&self) -> Vec<Sender> {
-            lock(&self.live).clone()
-        }
-        fn on_destroyed(&self, listener: Listener) {
-            lock(&self.listeners).push(listener);
-        }
-        fn renderer_generation(
-            &self,
-            view: ViewId,
-        ) -> Option<shell_contract::runtime::RendererGeneration> {
-            if !lock(&self.live).iter().any(|sender| sender.view == view) {
-                return None;
-            }
-            Some(lock(&self.generations).entry(view).or_default().clone())
-        }
-        fn on_renderer_replaced(
-            &self,
-            listener: Box<
-                dyn Fn(ViewId, shell_contract::runtime::RendererGeneration) + Send + Sync,
-            >,
-        ) {
-            lock(&self.replacements).push(listener);
-        }
-    }
-
-    struct Paths(PathBuf);
-    impl AppPaths for Paths {
-        fn path(&self, name: PathName) -> PathBuf {
-            match name {
-                PathName::Home => self.0.join("home"),
-                PathName::UserData => self.0.join("data"),
-                PathName::Temp => self.0.join("temp"),
-                _ => self.0.join("other"),
-            }
-        }
-    }
+    use crate::testkit::{
+        CondvarQueue, DeferredWorkers, FakeContents, FakeEvents, FakeMainWindow, FakeShellUi,
+        FakeViews, SubPaths, capture_reply, events_on, s, temp_dir,
+    };
 
     /// dialogs, the OS shell and web contents of the shell window
     #[derive(Default)]
@@ -2045,152 +1771,8 @@ mod tests {
         open_error: Mutex<String>,
         trash_fails: Mutex<bool>,
     }
-    fn synthetic_owned_dialog_admit(
-        origin: &shell_contract::ipc::NativeRequestOwner,
-        destination: &shell_contract::ipc::NativeRequestOwner,
-        cancel: &shell_contract::runtime::CancelToken,
-        pending: &shell_contract::runtime::CancelToken,
-    ) -> Result<(), String> {
-        let source = origin
-            .context
-            .renderer()
-            .ok_or("synthetic dialog source is unbound")?;
-        let target = destination
-            .context
-            .renderer()
-            .ok_or("synthetic dialog destination is unbound")?;
-        let source_loss = origin.loss_token();
-        let target_loss = destination.loss_token();
-        source
-            .with_active_pair(target, || {
-                shell_contract::runtime::CancelToken::with_active_all(
-                    [
-                        Some(cancel),
-                        Some(pending),
-                        source_loss.as_ref(),
-                        target_loss.as_ref(),
-                    ],
-                    || (),
-                )
-            })
-            .flatten()
-            .ok_or_else(|| "Renderer document is no longer available.".into())
-    }
-
     impl Dialogs for Pc {
-        shell_contract::synthetic_recovery_dialog_methods!();
-        fn message_prepared(
-            &self,
-            parent: Option<shell_contract::WindowId>,
-            options: shell_contract::hosts::MessageBox,
-            target: shell_contract::ipc::RecoveryOpenTarget,
-            snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-            done: Box<dyn FnOnce(Result<shell_contract::hosts::MessageBoxAnswer, String>) + Send>,
-        ) {
-            done(shell_contract::hosts::synthetic::recovery_dialog(
-                &target,
-                &snapshot,
-                || self.message(parent, &options),
-            ));
-        }
-        fn save_prepared(
-            &self,
-            parent: Option<shell_contract::WindowId>,
-            options: shell_contract::hosts::FileDialog,
-            target: shell_contract::ipc::RecoveryOpenTarget,
-            snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
-            done: Box<
-                dyn FnOnce(Result<Option<shell_contract::ipc::RecoveryPreparedDestination>, String>)
-                    + Send,
-            >,
-        ) {
-            done(shell_contract::hosts::synthetic::recovery_save(
-                &target,
-                &snapshot,
-                || self.save(parent, &options),
-            ));
-        }
-        fn open_owned(
-            &self,
-            parent: Option<WindowId>,
-            options: FileDialog,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            destination: shell_contract::ipc::NativeRequestOwner,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<Option<Vec<std::path::PathBuf>>, String>) + Send>,
-        ) {
-            done(
-                synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                    .map(|()| self.open(parent, &options)),
-            );
-        }
-        fn save_owned(
-            &self,
-            parent: Option<WindowId>,
-            options: FileDialog,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            destination: shell_contract::ipc::NativeRequestOwner,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<Option<std::path::PathBuf>, String>) + Send>,
-        ) {
-            done(
-                synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                    .map(|()| self.save(parent, &options)),
-            );
-        }
-        fn message_owned(
-            &self,
-            parent: Option<WindowId>,
-            options: MessageBox,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            destination: shell_contract::ipc::NativeRequestOwner,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
-        ) {
-            done(
-                synthetic_owned_dialog_admit(&origin, &destination, &cancel, &pending)
-                    .map(|()| self.message(parent, &options)),
-            );
-        }
-        fn save_owned_many(
-            &self,
-            parent: Option<WindowId>,
-            options: FileDialog,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<Option<std::path::PathBuf>, String>) + Send>,
-        ) {
-            done(shell_contract::hosts::synthetic::admit_many(
-                &origin,
-                &participants,
-                &cancel,
-                &pending,
-                || self.save(parent, &options),
-            ));
-        }
-        fn message_owned_many(
-            &self,
-            parent: Option<WindowId>,
-            options: MessageBox,
-            origin: shell_contract::ipc::NativeRequestOwner,
-            participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-            cancel: shell_contract::runtime::CancelToken,
-            pending: shell_contract::runtime::CancelToken,
-            done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
-        ) {
-            done(shell_contract::hosts::synthetic::admit_many(
-                &origin,
-                &participants,
-                &cancel,
-                &pending,
-                || self.message(parent, &options),
-            ));
-        }
+        shell_contract::synthetic_dialog_methods!();
         fn open(&self, parent: Option<WindowId>, options: &FileDialog) -> Option<Vec<PathBuf>> {
             lock(&self.asked).push(format!(
                 "open {:?} {:?} {:?}",
@@ -2244,135 +1826,6 @@ mod tests {
             admit(&mut || self.trash_item(path))
         }
     }
-    impl Contents for Pc {
-        fn window_of(&self, view: ViewId) -> Option<WindowId> {
-            Some(WindowId(view.0))
-        }
-        fn capture_png(&self, _: ViewId) -> Result<Vec<u8>, String> {
-            unreachable!()
-        }
-        fn print_to_pdf_owned(
-            &self,
-            _: &shell_contract::ipc::NativeRequestOwner,
-            destination: &shell_contract::ipc::NativeRequestOwner,
-            cancel: &shell_contract::runtime::CancelToken,
-            pending: &shell_contract::runtime::CancelToken,
-            options: IpcValue,
-        ) -> Result<Vec<u8>, String> {
-            if cancel.is_cancelled() || pending.is_cancelled() {
-                return Err("Print request expired.".into());
-            }
-            self.print_to_pdf(destination.view, options)
-        }
-        fn print_to_pdf_existing_document(
-            &self,
-            binding: &shell_contract::ipc::NativeExistingDocumentBinding,
-            participants: &[shell_contract::ipc::NativeRequestOwner],
-            cancel: &shell_contract::runtime::CancelToken,
-            pending: &shell_contract::runtime::CancelToken,
-            additional: &[shell_contract::runtime::CancelToken],
-            options: IpcValue,
-        ) -> Result<Vec<u8>, String> {
-            let extra = additional.iter().collect::<Vec<_>>();
-            let mut admitted = false;
-            shell_contract::hosts::synthetic::with_existing_document_save_extra(
-                binding,
-                participants,
-                cancel,
-                pending,
-                &extra,
-                &mut || {
-                    admitted = true;
-                    Ok(())
-                },
-            )?;
-            if !admitted {
-                return Err("Print request expired.".into());
-            }
-            self.print_to_pdf(binding.owner().view, options)
-        }
-        fn print_to_pdf_owned_many_extra(
-            &self,
-            origin: &shell_contract::ipc::NativeRequestOwner,
-            destination: &shell_contract::ipc::NativeRequestOwner,
-            participants: &[shell_contract::ipc::NativeRequestOwner],
-            cancel: &shell_contract::runtime::CancelToken,
-            pending: &shell_contract::runtime::CancelToken,
-            additional: &[shell_contract::runtime::CancelToken],
-            options: IpcValue,
-        ) -> Result<Vec<u8>, String> {
-            let mut owners = participants.to_vec();
-            owners.push(destination.clone());
-            let extra = additional.iter().collect::<Vec<_>>();
-            shell_contract::hosts::synthetic::with_owned_effect_many_extra(
-                origin,
-                &owners,
-                cancel,
-                pending,
-                &extra,
-                &mut || Ok(()),
-            )?;
-            self.print_to_pdf(destination.view, options)
-        }
-        fn print_to_pdf_native_invocation(
-            &self,
-            document: &shell_contract::ipc::NativeInvocationDocument,
-            owner: &shell_contract::ipc::NativeRequestOwner,
-            participants: &[shell_contract::ipc::NativeRequestOwner],
-            cancel: &shell_contract::runtime::CancelToken,
-            pending: &shell_contract::runtime::CancelToken,
-            options: IpcValue,
-        ) -> Result<Vec<u8>, String> {
-            let mut options = Some(options);
-            let mut admitted = None;
-            shell_contract::hosts::synthetic::with_native_invocation(
-                document,
-                owner,
-                participants,
-                cancel,
-                pending,
-                &mut || {
-                    admitted = options.take();
-                    Ok(())
-                },
-            )?;
-            self.print_to_pdf(owner.view, admitted.ok_or("Print request expired.")?)
-        }
-        fn print_to_pdf(&self, _: ViewId, _: IpcValue) -> Result<Vec<u8>, String> {
-            unreachable!()
-        }
-        fn print(&self, _: ViewId, _: IpcValue) -> Result<bool, String> {
-            unreachable!()
-        }
-        fn zoom_factor(&self, _: ViewId) -> f64 {
-            1.0
-        }
-        fn set_zoom_factor(&self, _: ViewId, _: f64) {}
-        fn focus(&self, _: ViewId) {}
-        fn close_window(&self, _: WindowId) {}
-    }
-
-    struct Main;
-    impl MainWindow for Main {
-        fn view(&self) -> Option<ViewId> {
-            Some(ViewId(1))
-        }
-        fn window(&self) -> Option<WindowId> {
-            Some(WindowId(1))
-        }
-    }
-
-    #[derive(Default)]
-    struct Ui(Mutex<u32>);
-    impl crate::shell_ai_prefs::ShellUi for Ui {
-        fn document_locale(&self) -> String {
-            "ko".into()
-        }
-        fn show_home_tab(&self) {
-            *lock(&self.0) += 1;
-        }
-    }
-
     struct Shell(String);
     impl SkillsShell for Shell {
         fn builtin_skills_dir(&self) -> String {
@@ -2558,12 +2011,12 @@ mod tests {
 
     struct World {
         dir: PathBuf,
-        queue: Arc<Queue>,
-        pool: Arc<Pool>,
-        events: Arc<Events>,
-        views: Arc<ViewTable>,
+        queue: Arc<CondvarQueue>,
+        pool: Arc<DeferredWorkers>,
+        events: Arc<FakeEvents>,
+        views: Arc<FakeViews>,
         pc: Arc<Pc>,
-        ui: Arc<Ui>,
+        ui: Arc<FakeShellUi>,
         importer: Arc<Importer>,
         copies: Arc<Copies>,
         provided: Rc<Provided>,
@@ -2577,24 +2030,14 @@ mod tests {
     const AGENT: u32 = 7;
     const DOCS: u32 = 5;
 
-    fn sender(view: u32, surface: Surface) -> Sender {
-        Sender {
-            view: ViewId(view),
-            window: WindowId(view),
-            surface,
-        }
-    }
-
     impl World {
         fn new(name: &str) -> World {
-            let dir = std::env::temp_dir()
-                .join(format!("shell-a-user-skills-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = temp_dir("shell-a-user-skills", name);
             std::fs::create_dir_all(dir.join("data")).unwrap();
-            let queue = Arc::new(Queue::default());
-            let pool = Arc::new(Pool::default());
-            let events = Arc::new(Events::default());
-            let views = Arc::new(ViewTable::default());
+            let queue = Arc::new(CondvarQueue::always_current());
+            let pool = Arc::new(DeferredWorkers::default());
+            let events = Arc::new(FakeEvents::untracked());
+            let views = Arc::new(FakeViews::default());
             for (view, surface) in [
                 (MAIN, Surface::Shell),
                 (DOCS, Surface::Docs),
@@ -2602,10 +2045,10 @@ mod tests {
                 (9, Surface::Docs),
                 (20, Surface::Docs),
             ] {
-                lock(&views.live).push(sender(view, surface));
+                views.add(ViewId(view), WindowId(view), surface);
             }
             let pc = Arc::new(Pc::default());
-            let ui = Arc::new(Ui::default());
+            let ui = Arc::new(FakeShellUi::new("ko"));
             let importer = Arc::new(Importer {
                 stage: dir.join("stage"),
                 log: Mutex::default(),
@@ -2627,8 +2070,8 @@ mod tests {
             let mut hosts = Hosts::default();
             hosts.insert::<DialogsHost>(pc.clone());
             hosts.insert::<OsShellHost>(pc.clone());
-            hosts.insert::<ContentsHost>(pc.clone());
-            hosts.insert::<MainWindowHost>(Arc::new(Main));
+            hosts.insert::<ContentsHost>(Arc::new(FakeContents::with_views(views.clone())));
+            hosts.insert::<MainWindowHost>(Arc::new(FakeMainWindow::fixed(ViewId(1), WindowId(1))));
             hosts.insert::<ShellUiHost>(ui.clone());
             hosts.insert::<SkillImporterHost>(importer.clone());
             hosts.insert::<SkillsShellHost>(Arc::new(Shell(
@@ -2642,7 +2085,7 @@ mod tests {
                     workers: pool.clone(),
                     events: events.clone(),
                     views: views.clone(),
-                    paths: Arc::new(Paths(dir.clone())),
+                    paths: Arc::new(SubPaths::skills(dir.clone())),
                     hosts: Arc::new(hosts),
                 });
             let provided = Rc::new(Provided::default());
@@ -2670,20 +2113,14 @@ mod tests {
 
         /// the call is made and left waiting for the workers and the core queue
         fn start(&self, view: u32, channel: &str, args: Vec<IpcValue>) -> Slot {
-            let from = lock(&self.views.live)
-                .iter()
-                .find(|s| s.view == ViewId(view))
-                .copied()
-                .expect("a live view");
+            let from = self.views.sender_of(ViewId(view)).expect("a live view");
             let cx = CallContext {
                 sender: from,
                 request: None,
                 cancel: CancelToken::default(),
                 native: None,
             };
-            let slot: Slot = Arc::new(Mutex::new(None));
-            let out = slot.clone();
-            let reply = Responder::new(move |r| *lock(&out) = Some(r));
+            let (reply, slot) = capture_reply();
             let skill_index = <dyn crate::ports::UserSkills as Port>::CHANNELS
                 .iter()
                 .position(|c| c.name == channel);
@@ -2702,8 +2139,8 @@ mod tests {
 
         /// the workers' jobs run, then what they posted to the core thread
         fn settle(&self) {
-            self.pool.run();
-            self.queue.run();
+            self.pool.run_all();
+            self.queue.run_all();
         }
 
         fn settle_until(&self, slot: &Slot) {
@@ -2713,7 +2150,7 @@ mod tests {
                 if lock(slot).is_some() {
                     break;
                 }
-                if !lock(&self.pool.0).is_empty() {
+                if !self.pool.is_empty() {
                     continue;
                 }
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -2721,9 +2158,9 @@ mod tests {
                     !remaining.is_zero(),
                     "timed out waiting for skills response"
                 );
-                let guard = lock(&self.queue.0);
+                let guard = lock(&self.queue.queue);
                 if guard.is_empty() {
-                    drop(self.queue.1.wait_timeout(guard, remaining).unwrap());
+                    drop(self.queue.wake.wait_timeout(guard, remaining).unwrap());
                 }
             }
         }
@@ -2746,8 +2183,12 @@ mod tests {
             lock(&slot).take().expect("answered")
         }
 
+        fn events_of(&self, channel: &str) -> Vec<(Target, Vec<IpcValue>)> {
+            events_on(&self.events, channel)
+        }
+
         fn changed(&self) -> usize {
-            self.events.of(CHANGED).len()
+            self.events_of(CHANGED).len()
         }
 
         fn save_skill(&self, name: &str) -> String {
@@ -2764,16 +2205,7 @@ mod tests {
     }
 
     fn iv(value: Value) -> IpcValue {
-        match value {
-            Value::Null => IpcValue::Null,
-            Value::Bool(b) => IpcValue::Bool(b),
-            Value::Number(n) => IpcValue::Number(n.as_f64().unwrap()),
-            Value::String(s) => IpcValue::String(s),
-            Value::Array(items) => IpcValue::Array(items.into_iter().map(iv).collect()),
-            Value::Object(map) => {
-                IpcValue::Object(map.into_iter().map(|(k, v)| (k, iv(v))).collect())
-            }
-        }
+        shell_ipc_common::value::from_serde(&value)
     }
 
     fn json_of(value: &IpcValue) -> Value {
@@ -2795,10 +2227,6 @@ mod tests {
         }
     }
 
-    fn s(text: &str) -> IpcValue {
-        IpcValue::String(text.into())
-    }
-
     fn reason(answer: &Value) -> String {
         assert_eq!(answer["ok"], json!(false), "{answer}");
         answer["reason"].as_str().unwrap_or_default().to_owned()
@@ -2812,7 +2240,7 @@ mod tests {
         let id = w.save_skill("my-skill");
         assert!(w.home_skills().join("my-skill/SKILL.md").exists());
         assert_eq!(w.changed(), 1);
-        assert_eq!(w.events.of(CHANGED)[0].0, Target::All);
+        assert_eq!(w.events_of(CHANGED)[0].0, Target::All);
 
         let listed = w.call(DOCS, "skills:list", vec![]);
         assert!(
@@ -2995,10 +2423,10 @@ mod tests {
             next_tx.send(()).unwrap();
         });
         release_tx.send(()).unwrap();
-        let guard = lock(&w.queue.0);
+        let guard = lock(&w.queue.queue);
         let (guard, timeout) = w
             .queue
-            .1
+            .wake
             .wait_timeout_while(guard, Duration::from_secs(5), |jobs| jobs.is_empty())
             .unwrap();
         assert!(!timeout.timed_out() && !guard.is_empty());
@@ -3197,7 +2625,7 @@ mod tests {
         core.queue_dropped(DroppedSkillEntry::SkillFile {
             file: "/drop/SKILL.md".into(),
         });
-        let told = w.events.of(DROPPED);
+        let told = w.events_of(DROPPED);
         assert_eq!(told.len(), 3);
         assert!(
             told.iter()
@@ -3453,7 +2881,7 @@ mod tests {
         // the shell window holds a preview and an import in flight, then goes away
         let token = preview_token(&w.call(MAIN, "skills:import-text", vec![s("x")]));
         let flight = w.start(MAIN, "skills:import-github", vec![s("o/r")]);
-        w.views.destroy(MAIN);
+        w.views.destroy(ViewId(MAIN));
         assert!(
             lock(&w.importer.log).iter().any(|l| l == "dispose 1"),
             "the waiting preview is disposed at once"
@@ -3556,8 +2984,8 @@ mod tests {
             w.call_raw(DOCS, "skills:open-settings", vec![]),
             Ok(IpcValue::Undefined)
         );
-        assert_eq!(*lock(&w.ui.0), 1);
-        let sent = w.events.of(HOME_OPEN_SETTINGS);
+        assert_eq!(*lock(&w.ui.shown), 1);
+        let sent = w.events_of(HOME_OPEN_SETTINGS);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, Target::View(ViewId(MAIN)));
         assert_eq!(json_of(&sent[0].1[0]), json!({"section": "skills"}));
@@ -3605,15 +3033,29 @@ mod tests {
         iv(input)
     }
 
+    fn open_template(w: &World, id: &str, with_current: bool) -> Value {
+        w.call(
+            DOCS,
+            "skills:open-template",
+            vec![open_template_input(id, with_current)],
+        )
+    }
+
+    fn take_handoff(w: &World, view: u32, editor: &str) -> Value {
+        w.call(view, "skills:take-handoff", vec![s(editor)])
+    }
+
+    fn open_preview(w: &World, redacted: bool) -> (Value, String) {
+        let opened = w.call(DOCS, "skills:open-preview", vec![preview_input(redacted)]);
+        let preview_id = opened["previewId"].as_str().unwrap().to_owned();
+        (opened, preview_id)
+    }
+
     #[test]
     fn a_template_opens_as_a_copy_in_a_tab_and_its_request_is_taken_once_by_that_tab() {
         let w = World::new("template");
         let id = skill_with_template(&w);
-        let opened = w.call(
-            DOCS,
-            "skills:open-template",
-            vec![open_template_input(&id, false)],
-        );
+        let opened = open_template(&w, &id, false);
         assert_eq!(
             opened,
             json!({"ok": true, "tabId": "tab-1", "attached": false}),
@@ -3634,45 +3076,25 @@ mod tests {
         assert_eq!(*lock(&w.copies.log), vec![format!("follow 20 {DOCS}")]);
 
         // only that tab takes it, and only for its editor, once
-        assert_eq!(
-            w.call(DOCS, "skills:take-handoff", vec![s("docs")]),
-            Value::Null
-        );
-        assert_eq!(
-            w.call(20, "skills:take-handoff", vec![s("sheets")]),
-            Value::Null
-        );
-        assert_eq!(
-            w.call(20, "skills:take-handoff", vec![s("nonsense")]),
-            Value::Null
-        );
-        let taken = w.call(20, "skills:take-handoff", vec![s("docs")]);
+        assert_eq!(take_handoff(&w, DOCS, "docs"), Value::Null);
+        assert_eq!(take_handoff(&w, 20, "sheets"), Value::Null);
+        assert_eq!(take_handoff(&w, 20, "nonsense"), Value::Null);
+        let taken = take_handoff(&w, 20, "docs");
         assert_eq!(taken["text"], json!("make it"), "{taken}");
         assert_eq!(taken["mode"], json!("skill"));
         assert_eq!(taken["target"], json!("docs"));
         assert_eq!(taken["chips"][0]["title"], json!("Tpl"));
         assert!(taken.get("attach").is_none());
-        assert_eq!(
-            w.call(20, "skills:take-handoff", vec![s("docs")]),
-            Value::Null
-        );
+        assert_eq!(take_handoff(&w, 20, "docs"), Value::Null);
     }
 
     #[test]
     fn a_template_request_names_a_skill_with_a_template_or_is_refused() {
         let w = World::new("template-refused");
-        let missing = w.call(
-            DOCS,
-            "skills:open-template",
-            vec![open_template_input("app:absent", false)],
-        );
+        let missing = open_template(&w, "app:absent", false);
         assert_eq!(missing["ok"], json!(false), "{missing}");
         let plain = w.save_skill("no-template");
-        let none = w.call(
-            DOCS,
-            "skills:open-template",
-            vec![open_template_input(&plain, false)],
-        );
+        let none = open_template(&w, &plain, false);
         assert_eq!(none["ok"], json!(false), "{none}");
         assert_eq!(
             reason(&w.call(
@@ -3687,11 +3109,7 @@ mod tests {
         // the tab could not open: the folder made for the copy is removed
         let id = skill_with_template(&w);
         *lock(&w.copies.opened) = None;
-        let failed = w.call(
-            DOCS,
-            "skills:open-template",
-            vec![open_template_input(&id, false)],
-        );
+        let failed = open_template(&w, &id, false);
         assert_eq!(reason(&failed), "failed");
         let copy = lock(&w.copies.seen)[0].clone();
         assert!(!Path::new(&copy.dir).exists());
@@ -3702,51 +3120,30 @@ mod tests {
         let w = World::new("with-current");
         let id = skill_with_template(&w);
         // never saved
-        let never = w.call(
-            DOCS,
-            "skills:open-template",
-            vec![open_template_input(&id, true)],
-        );
-        assert_eq!(reason(&never), "unsaved");
+        assert_eq!(reason(&open_template(&w, &id, true)), "unsaved");
         // saved, with unsaved changes
         lock(&w.copies.files).insert(DOCS, "/docs/a.docx".into());
         *lock(&w.copies.open_files) = Ok(vec![OpenFileState {
             file_path: Some("/docs/a.docx".into()),
             dirty: true,
         }]);
-        let dirty = w.call(
-            DOCS,
-            "skills:open-template",
-            vec![open_template_input(&id, true)],
-        );
-        assert_eq!(reason(&dirty), "unsaved");
+        assert_eq!(reason(&open_template(&w, &id, true)), "unsaved");
         // the shell cannot say: refused as well
         *lock(&w.copies.open_files) = Err(OpenFilesSourceFailed);
-        assert_eq!(
-            reason(&w.call(
-                DOCS,
-                "skills:open-template",
-                vec![open_template_input(&id, true)]
-            )),
-            "unsaved"
-        );
+        assert_eq!(reason(&open_template(&w, &id, true)), "unsaved");
         assert!(lock(&w.copies.seen).is_empty(), "nothing opened");
         // clean
         *lock(&w.copies.open_files) = Ok(vec![OpenFileState {
             file_path: Some("/docs/a.docx".into()),
             dirty: false,
         }]);
-        let clean = w.call(
-            DOCS,
-            "skills:open-template",
-            vec![open_template_input(&id, true)],
-        );
+        let clean = open_template(&w, &id, true);
         assert_eq!(
             clean,
             json!({"ok": true, "tabId": "tab-1", "attached": true}),
             "{clean}"
         );
-        let taken = w.call(20, "skills:take-handoff", vec![s("docs")]);
+        let taken = take_handoff(&w, 20, "docs");
         assert_eq!(taken["attach"], json!(["/docs/a.docx"]));
     }
 
@@ -3768,10 +3165,9 @@ mod tests {
     #[test]
     fn a_preview_keeps_the_original_for_its_tab_and_tells_the_owner_when_it_ends() {
         let w = World::new("preview");
-        let opened = w.call(DOCS, "skills:open-preview", vec![preview_input(false)]);
+        let (opened, preview_id) = open_preview(&w, false);
         assert_eq!(opened["ok"], json!(true), "{opened}");
         assert_eq!(opened["tabId"], json!("tab-1"));
-        let preview_id = opened["previewId"].as_str().unwrap().to_owned();
         let copy = lock(&w.copies.seen)[0].clone();
         assert_eq!(copy.file_name, "Template preview - Report.docx");
         assert_eq!(std::fs::read(&copy.path).unwrap(), vec![4, 5, 6]);
@@ -3799,7 +3195,7 @@ mod tests {
         );
 
         // the preview's hand-off carries the proposal
-        let taken = w.call(20, "skills:take-handoff", vec![s("docs")]);
+        let taken = take_handoff(&w, 20, "docs");
         assert_eq!(taken["preview"]["previewId"], json!(preview_id));
         assert_eq!(taken["preview"]["proposal"], json!({"name": "report"}));
 
@@ -3811,7 +3207,7 @@ mod tests {
             reason(&w.call(DOCS, "skills:finish-preview", vec![ended.clone()])),
             "not-found"
         );
-        assert!(w.events.of("skills:preview-ended").is_empty());
+        assert!(w.events_of("skills:preview-ended").is_empty());
         assert_eq!(
             w.call(20, "skills:finish-preview", vec![ended.clone()]),
             json!({"ok": true})
@@ -3820,7 +3216,7 @@ mod tests {
             w.call(20, "skills:finish-preview", vec![ended]),
             json!({"ok": true})
         );
-        let heard = w.events.of("skills:preview-ended");
+        let heard = w.events_of("skills:preview-ended");
         assert_eq!(heard.len(), 1);
         assert_eq!(heard[0].0, Target::View(ViewId(DOCS)));
         assert_eq!(
@@ -3832,8 +3228,7 @@ mod tests {
     #[test]
     fn an_original_that_may_withhold_something_is_not_handed_back() {
         let w = World::new("redacted");
-        let opened = w.call(DOCS, "skills:open-preview", vec![preview_input(true)]);
-        let preview_id = opened["previewId"].as_str().unwrap().to_owned();
+        let (_, preview_id) = open_preview(&w, true);
         let refused = w.call(20, "skills:preview-original", vec![s(&preview_id)]);
         assert_eq!(reason(&refused), "redacted");
         assert_eq!(
@@ -3861,13 +3256,12 @@ mod tests {
     #[test]
     fn closing_a_preview_tab_unsaved_ends_it_as_not_saved_and_removes_its_copy() {
         let w = World::new("preview-closed");
-        let opened = w.call(DOCS, "skills:open-preview", vec![preview_input(false)]);
-        let preview_id = opened["previewId"].as_str().unwrap().to_owned();
+        let (_, preview_id) = open_preview(&w, false);
         let copy = lock(&w.copies.seen)[0].clone();
         assert!(Path::new(&copy.dir).exists());
 
-        w.views.destroy(20);
-        let heard = w.events.of("skills:preview-ended");
+        w.views.destroy(ViewId(20));
+        let heard = w.events_of("skills:preview-ended");
         assert_eq!(heard.len(), 1);
         assert_eq!(heard[0].0, Target::View(ViewId(DOCS)));
         assert_eq!(
@@ -3887,7 +3281,7 @@ mod tests {
             1,
             "dropped at the next call that touches the queue"
         );
-        w.call(DOCS, "skills:take-handoff", vec![s("docs")]);
+        take_handoff(&w, DOCS, "docs");
         assert!(
             w.provided.all::<RefCell<HandoffStore>>()[0]
                 .borrow()
@@ -3900,15 +3294,14 @@ mod tests {
     fn a_preview_ended_before_its_tab_closes_is_not_reported_again_and_a_gone_owner_hears_nothing()
     {
         let w = World::new("preview-twice");
-        let opened = w.call(DOCS, "skills:open-preview", vec![preview_input(false)]);
-        let preview_id = opened["previewId"].as_str().unwrap().to_owned();
+        let (_, preview_id) = open_preview(&w, false);
         w.call(
             20,
             "skills:finish-preview",
             vec![iv(json!({"previewId": preview_id, "outcome": "unsaved"}))],
         );
-        w.views.destroy(20);
-        assert_eq!(w.events.of("skills:preview-ended").len(), 1);
+        w.views.destroy(ViewId(20));
+        assert_eq!(w.events_of("skills:preview-ended").len(), 1);
 
         // an owner that is gone hears nothing
         *lock(&w.copies.opened) = Some(OpenedCopy {
@@ -3916,11 +3309,11 @@ mod tests {
             view: ViewId(9),
             owns_copy: true,
         });
-        let second = w.call(DOCS, "skills:open-preview", vec![preview_input(false)]);
+        let (second, _) = open_preview(&w, false);
         assert_eq!(second["tabId"], json!("tab-2"));
-        w.views.destroy(DOCS);
-        w.views.destroy(9);
-        assert_eq!(w.events.of("skills:preview-ended").len(), 1);
+        w.views.destroy(ViewId(DOCS));
+        w.views.destroy(ViewId(9));
+        assert_eq!(w.events_of("skills:preview-ended").len(), 1);
         // an editor that owns its copy removes it itself
         let copy = lock(&w.copies.seen)[1].clone();
         assert!(Path::new(&copy.dir).exists());

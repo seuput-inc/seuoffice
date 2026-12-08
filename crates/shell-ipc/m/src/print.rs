@@ -52,9 +52,17 @@ use main_core::packages::i18n::Lang;
 use main_core::sheets::print_options::print_options_for;
 use main_core::sheets::template_fonts::with_template_font_faces;
 use serde_json::{Map, Value, json};
-use shell_contract::hosts::{ContentsHost, DialogsHost, FileDialog, FileFilter, OsShellHost};
-use shell_contract::ipc::{RegisterError, Registry, Reply, Responder};
-use shell_contract::runtime::{AppPaths, PathName, Workers};
+use shell_contract::editors::{OwnedPdfGrant, OwnedPdfGrantAuthority};
+use shell_contract::hosts::{
+    CommittedGeneratedPath, ContentsHost, DialogsHost, FileDialog, FileFilter,
+    GeneratedPathObserver, GeneratedPathOutcome, GeneratedPathPending, GeneratedPathWake,
+    GeneratedTerminalDelivery, OsShellHost, OwnedEffectsHost, PreparedGeneratedPath,
+};
+use shell_contract::ipc::{
+    AcceptedOwnerLosses, NativeInvocationDocument, NativeRequestOwner, RegisterError, Registry,
+    Reply, Responder,
+};
+use shell_contract::runtime::{AppPaths, CancelToken, PathName, Thread, Workers};
 use shell_contract::{BytesKind, IpcError, IpcValue, ViewId, WindowId};
 
 use crate::Ctx;
@@ -97,11 +105,11 @@ struct Env {
     host: MHostRef,
     state: MStateRef,
     contents: ContentsHost,
-    effects: Option<shell_contract::hosts::OwnedEffectsHost>,
+    effects: Option<OwnedEffectsHost>,
     dialogs: DialogsHost,
     os: OsShellHost,
     workers: Arc<dyn Workers>,
-    core: Arc<dyn shell_contract::runtime::Thread>,
+    core: Arc<dyn Thread>,
     paths: Arc<dyn AppPaths>,
     platform: &'static str,
 }
@@ -134,6 +142,13 @@ impl Env {
             .into_owned()
     }
 
+    fn wrap_win(surface: Box<dyn PrintSurface>) -> Win {
+        Win {
+            surface: Box::new(WholeNumbers(surface)),
+            print_extra: None,
+        }
+    }
+
     fn surface(&self, spec: &PrintWindowSpec) -> Box<dyn PrintSurface> {
         Box::new(WholeNumbers(self.host.print_window(spec)))
     }
@@ -145,31 +160,50 @@ impl Env {
         }
     }
 
+    fn print_html(
+        &self,
+        win: &mut Win,
+        html: &str,
+        file_name: &str,
+        dir_prefix: &str,
+    ) -> Result<PrintDialogOutcome, IpcError> {
+        let tmp = self.tmp();
+        print_html_document(
+            win,
+            &PrintDocumentOptions {
+                html,
+                file_name: Some(file_name),
+                dir_prefix: Some(dir_prefix),
+                platform: self.platform,
+                tmp_dir: &tmp,
+            },
+            &mut log_probe_error,
+        )
+        .map_err(thrown)
+    }
+
     fn window_owned(
         &self,
         spec: PrintWindowSpec,
-        grant: &shell_contract::editors::OwnedPdfGrant,
-        additional: &[shell_contract::runtime::CancelToken],
+        grant: &OwnedPdfGrant,
+        additional: &[CancelToken],
     ) -> Result<Win, JsError> {
         let surface = match &grant.authority {
-            shell_contract::editors::OwnedPdfGrantAuthority::Renderer(origin) => {
-                self.host.print_window_owned(
-                    &spec,
-                    origin,
-                    &grant.destination,
-                    &grant.cancel,
-                    &grant.pending,
-                )
-            }
-            shell_contract::editors::OwnedPdfGrantAuthority::ExistingDocument {
+            OwnedPdfGrantAuthority::Renderer(origin) => self.host.print_window_owned(
+                &spec,
+                origin,
+                &grant.destination,
+                &grant.cancel,
+                &grant.pending,
+            ),
+            OwnedPdfGrantAuthority::ExistingDocument {
                 selection,
                 participants,
             } => {
                 if selection.path() != grant.path {
                     return Err(JsError::plain("hwp: invalid native PDF destination"));
                 }
-                let mut captured = participants.clone();
-                captured.push(grant.destination.clone());
+                let captured = with_destination(participants, &grant.destination);
                 self.host.print_window_existing_document(
                     &spec,
                     selection.binding(),
@@ -181,10 +215,7 @@ impl Env {
             }
         }
         .map_err(JsError::plain)?;
-        Ok(Win {
-            surface: Box::new(WholeNumbers(surface)),
-            print_extra: None,
-        })
+        Ok(Self::wrap_win(surface))
     }
 
     fn window_native_invocation(
@@ -202,10 +233,7 @@ impl Env {
                 &native.pending,
             )
             .map_err(JsError::plain)?;
-        Ok(Win {
-            surface: Box::new(WholeNumbers(surface)),
-            print_extra: None,
-        })
+        Ok(Self::wrap_win(surface))
     }
 
     fn run(&self, file: &str, args: &[String], stdin: Option<&[u8]>) -> CommandOutcome {
@@ -465,6 +493,13 @@ fn failed(message: impl Into<String>) -> Reply {
     answer(json!({ "ok": false, "error": message.into() }))
 }
 
+fn result_reply(result: Result<Value, String>) -> Reply {
+    match result {
+        Ok(value) => answer(value),
+        Err(message) => failed(message),
+    }
+}
+
 /// What a throw of a main-core port is to the invoke
 fn thrown(error: JsError) -> IpcError {
     self::error(error.message)
@@ -566,11 +601,15 @@ fn zero_margins() -> Value {
 }
 
 /// `{ ok, error? }` of `printPdfViaCups`
-fn cups_answer(env: &Env, pdf: &[u8], job: &CupsPrintJob) -> Reply {
+fn cups_value(env: &Env, pdf: &[u8], job: &CupsPrintJob) -> Value {
     let result = print_pdf_via_cups(pdf, job, &mut |file, args, stdin| {
         env.run(file, args, stdin)
     });
-    answer(serde_json::to_value(&result).unwrap_or(Value::Null))
+    serde_json::to_value(&result).unwrap_or(Value::Null)
+}
+
+fn cups_answer(env: &Env, pdf: &[u8], job: &CupsPrintJob) -> Reply {
+    answer(cups_value(env, pdf, job))
 }
 
 /// `webContents.print` of the sender's own contents: (success, failureReason)
@@ -744,47 +783,35 @@ fn docs(registry: &mut dyn Registry, env: &Env) -> Result<(), RegisterError> {
                         &capture.pending,
                         from_serde(&Value::Object(options)),
                     );
-                    let answer = match result {
-                        Ok(data) => {
-                            answer(json!({ "ok": true, "base64": jscompat::base64(&data) }))
-                        }
-                        Err(reason) => failed(format!("Error: {reason}")),
-                    };
-                    let mut pending_reply = Some((reply, answer));
-                    let mut terminal = None;
-                    let admitted = effects.with_native_invocation_effect(
-                        &capture.document,
-                        &capture.owner,
-                        &capture.participants,
-                        &capture.cancel,
-                        &capture.pending,
-                        &mut || {
-                            terminal = pending_reply.take();
-                            Ok(())
-                        },
-                    );
-                    if let Some((reply, answer)) = terminal.or(pending_reply) {
-                        reply.reply(match admitted {
-                            Ok(()) => answer,
-                            Err(error) => failed(error),
-                        });
-                    }
+                    let answer = pdf_buffer_reply(result);
+                    let _ = settle_admitted_reply(reply, answer, None, |commit| {
+                        effects.with_native_invocation_effect(
+                            &capture.document,
+                            &capture.owner,
+                            &capture.participants,
+                            &capture.cancel,
+                            &capture.pending,
+                            commit,
+                        )
+                    });
                 }));
             } else {
                 e.later(reply, move |env| {
-                    match env
-                        .contents
-                        .print_to_pdf(view, from_serde(&Value::Object(options)))
-                    {
-                        Ok(data) => {
-                            answer(json!({ "ok": true, "base64": jscompat::base64(&data) }))
-                        }
-                        Err(reason) => failed(format!("Error: {reason}")),
-                    }
+                    pdf_buffer_reply(
+                        env.contents
+                            .print_to_pdf(view, from_serde(&Value::Object(options))),
+                    )
                 });
             }
         },
     )
+}
+
+fn pdf_buffer_reply(result: Result<Vec<u8>, String>) -> Reply {
+    match result {
+        Ok(data) => answer(json!({ "ok": true, "base64": jscompat::base64(&data) })),
+        Err(reason) => failed(format!("Error: {reason}")),
+    }
 }
 
 // ---- html ----
@@ -856,19 +883,8 @@ fn html(registry: &mut dyn Registry, cx: &Rc<Ctx>, env: &Env) -> Result<(), Regi
                 .map(|p| asset_base_href(&dirname(&p)));
             let document = build_preview_document(&html, base.as_deref());
             let mut win = env.window(plain_spec(PrintProfile::Scripted));
-            let tmp = env.tmp();
-            let outcome = print_html_document(
-                &mut win,
-                &PrintDocumentOptions {
-                    html: &document,
-                    file_name: Some("print.html"),
-                    dir_prefix: Some("seuoffice-html-print-"),
-                    platform: env.platform,
-                    tmp_dir: &tmp,
-                },
-                &mut log_probe_error,
-            )
-            .map_err(thrown)?;
+            let outcome =
+                env.print_html(&mut win, &document, "print.html", "seuoffice-html-print-")?;
             dialog_outcome(&outcome)
         });
     })
@@ -957,11 +973,11 @@ fn hwp_job(job: &Value) -> PrintJob {
 }
 
 struct NativeHwpPrint {
-    document: shell_contract::ipc::NativeInvocationDocument,
-    sender: shell_contract::ipc::NativeRequestOwner,
-    cancel: shell_contract::runtime::CancelToken,
-    pending: shell_contract::runtime::CancelToken,
-    effects: shell_contract::hosts::OwnedEffectsHost,
+    document: NativeInvocationDocument,
+    sender: NativeRequestOwner,
+    cancel: CancelToken,
+    pending: CancelToken,
+    effects: OwnedEffectsHost,
     commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl NativeHwpPrint {
@@ -977,41 +993,88 @@ impl NativeHwpPrint {
     }
 }
 
+fn with_destination(
+    participants: &[NativeRequestOwner],
+    destination: &NativeRequestOwner,
+) -> Vec<NativeRequestOwner> {
+    let mut captured = participants.to_vec();
+    captured.push(destination.clone());
+    captured
+}
+
 fn pdf_grant_effect(
-    authority: &shell_contract::editors::OwnedPdfGrantAuthority,
-    destination: &shell_contract::ipc::NativeRequestOwner,
-    effects: &shell_contract::hosts::OwnedEffectsHost,
-    cancel: &shell_contract::runtime::CancelToken,
-    pending: &shell_contract::runtime::CancelToken,
-    additional: &[shell_contract::runtime::CancelToken],
+    authority: &OwnedPdfGrantAuthority,
+    destination: &NativeRequestOwner,
+    effects: &OwnedEffectsHost,
+    cancel: &CancelToken,
+    pending: &CancelToken,
+    additional: &[CancelToken],
     action: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
+    let extra = additional.iter().collect::<Vec<_>>();
     match authority {
-        shell_contract::editors::OwnedPdfGrantAuthority::Renderer(origin) => effects
-            .with_owned_effect_many_extra(
-                origin,
-                std::slice::from_ref(destination),
-                cancel,
-                pending,
-                &additional.iter().collect::<Vec<_>>(),
-                action,
-            ),
-        shell_contract::editors::OwnedPdfGrantAuthority::ExistingDocument {
+        OwnedPdfGrantAuthority::Renderer(origin) => effects.with_owned_effect_many_extra(
+            origin,
+            std::slice::from_ref(destination),
+            cancel,
+            pending,
+            &extra,
+            action,
+        ),
+        OwnedPdfGrantAuthority::ExistingDocument {
             selection,
             participants,
         } => {
-            let mut captured = participants.clone();
-            captured.push(destination.clone());
+            let captured = with_destination(participants, destination);
             effects.with_existing_document_save_effect_extra(
                 selection.binding(),
                 &captured,
                 cancel,
                 pending,
-                &additional.iter().collect::<Vec<_>>(),
+                &extra,
                 action,
             )
         }
     }
+}
+
+/// Admits a terminal commit, optionally ending a view's busy marker under the
+/// gate (or unconditionally on rejection), then replies once outside the gate.
+fn settle_admitted_reply(
+    reply: Responder,
+    answer: Reply,
+    busy: Option<(&MStateRef, ViewId)>,
+    admit: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pending = Some((reply, answer));
+    let mut terminal = None;
+    let outcome = admit(&mut || {
+        terminal = Some(pending.take().ok_or("hwp: duplicate PDF completion")?);
+        if let Some((state, view)) = busy {
+            state.end_print(true, view);
+        }
+        Ok(())
+    });
+    if terminal.is_none()
+        && let Some((state, view)) = busy
+    {
+        // begin_print keeps this worker's exclusive busy marker even after
+        // revocation. Rejected publication must release it without new authority.
+        state.end_print(true, view);
+    }
+    let delivered = outcome.and_then(|()| {
+        terminal
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(|| "hwp: missing PDF completion".to_owned())
+    });
+    if let Some((reply, answer)) = terminal.or(pending) {
+        reply.reply(match &delivered {
+            Ok(()) => answer,
+            Err(message) => failed(message.clone()),
+        });
+    }
+    delivered
 }
 
 /// The body of `hwp:print-pages` once the view is marked printing
@@ -1120,10 +1183,7 @@ fn hwp_print(
         }
         Ok(json!({ "ok": true, "path": target }))
     })();
-    match result {
-        Ok(value) => answer(value),
-        Err(err) => failed(err.message),
-    }
+    result_reply(result.map_err(|err| err.message))
 }
 
 fn hwp(registry: &mut dyn Registry, cx: &Rc<Ctx>, env: &Env) -> Result<(), RegisterError> {
@@ -1146,13 +1206,10 @@ fn hwp(registry: &mut dyn Registry, cx: &Rc<Ctx>, env: &Env) -> Result<(), Regis
         let mut given_path = None;
         let request_token = as_str(field(options, "requestToken"));
         let mut owned = if let Some(token) = request_token {
-            let actual =
-                call.native
-                    .as_ref()
-                    .map(|context| shell_contract::ipc::NativeRequestOwner {
-                        view,
-                        context: context.clone(),
-                    });
+            let actual = call.native.as_ref().map(|context| NativeRequestOwner {
+                view,
+                context: context.clone(),
+            });
             let grant = call
                 .native
                 .as_ref()
@@ -1172,11 +1229,8 @@ fn hwp(registry: &mut dyn Registry, cx: &Rc<Ctx>, env: &Env) -> Result<(), Regis
                         && as_str(given)
                             .is_some_and(|path| std::path::Path::new(path) == grant.path)
                         && match &grant.authority {
-                            shell_contract::editors::OwnedPdfGrantAuthority::Renderer(_) => true,
-                            shell_contract::editors::OwnedPdfGrantAuthority::ExistingDocument {
-                                selection,
-                                ..
-                            } => {
+                            OwnedPdfGrantAuthority::Renderer(_) => true,
+                            OwnedPdfGrantAuthority::ExistingDocument { selection, .. } => {
                                 selection.path() == grant.path
                                     && selection.binding().owner().view == view
                             }
@@ -1194,45 +1248,39 @@ fn hwp(registry: &mut dyn Registry, cx: &Rc<Ctx>, env: &Env) -> Result<(), Regis
             None
         };
         let native = if owned.is_none() {
-            let grant = match cx
+            match cx
                 .docs
                 .take_native_headless_pdf_grant(view, call.native.as_ref())
             {
-                Ok(grant) => grant,
                 Err(error) => return reply.reply(failed(error)),
-            };
-            if let Some(grant) = grant {
-                if !pdf
-                    || !as_str(given).is_some_and(|path| std::path::Path::new(path) == grant.path)
-                {
-                    return reply.reply(failed(
-                        "hwp: this PDF path was not selected by the native invocation",
-                    ));
+                Ok(None) => None,
+                Ok(Some(grant)) => {
+                    if !pdf
+                        || !as_str(given)
+                            .is_some_and(|path| std::path::Path::new(path) == grant.path)
+                    {
+                        return reply.reply(failed(
+                            "hwp: this PDF path was not selected by the native invocation",
+                        ));
+                    }
+                    let Some(effects) = cx.services.hosts.get::<OwnedEffectsHost>().cloned() else {
+                        return reply.reply(failed(
+                            "hwp: native headless print authority is unavailable",
+                        ));
+                    };
+                    let pending = grant.document.operation().shutdown().clone();
+                    Some((
+                        grant.path,
+                        NativeHwpPrint {
+                            document: grant.document,
+                            sender: grant.sender,
+                            cancel: call.cancel.clone(),
+                            pending,
+                            effects,
+                            commit: Mutex::new(Some(grant.commit)),
+                        },
+                    ))
                 }
-                let Some(effects) = cx
-                    .services
-                    .hosts
-                    .get::<shell_contract::hosts::OwnedEffectsHost>()
-                    .cloned()
-                else {
-                    return reply.reply(failed(
-                        "hwp: native headless print authority is unavailable",
-                    ));
-                };
-                let pending = grant.document.operation().shutdown().clone();
-                Some((
-                    grant.path,
-                    NativeHwpPrint {
-                        document: grant.document,
-                        sender: grant.sender,
-                        cancel: call.cancel.clone(),
-                        pending,
-                        effects,
-                        commit: Mutex::new(Some(grant.commit)),
-                    },
-                ))
-            } else {
-                None
             }
         } else {
             None
@@ -1278,17 +1326,17 @@ fn hwp(registry: &mut dyn Registry, cx: &Rc<Ctx>, env: &Env) -> Result<(), Regis
             started = cx.state.begin_print(true, view);
             Ok(())
         };
-        if let Err(message) = admitted {
+        let fail_grant = |owned: &mut Option<OwnedPdfGrant>, reply: Responder, msg: &str| {
             if let Some(grant) = owned.take() {
-                (grant.complete)(Err(message.clone()));
+                (grant.complete)(Err(msg.into()));
             }
-            return reply.reply(failed(message));
+            reply.reply(failed(msg));
+        };
+        if let Err(message) = admitted {
+            return fail_grant(&mut owned, reply, &message);
         }
         if !started {
-            if let Some(grant) = owned.take() {
-                (grant.complete)(Err("hwp: already printing".into()));
-            }
-            return reply.reply(failed("hwp: already printing"));
+            return fail_grant(&mut owned, reply, "hwp: already printing");
         }
         let lang = cx.state.language(&*cx.host, &cx.settings_path()).lang;
         let job = hwp_job(&job);
@@ -1299,17 +1347,15 @@ fn hwp(registry: &mut dyn Registry, cx: &Rc<Ctx>, env: &Env) -> Result<(), Regis
             let mut staged = None;
             let answer = hwp_print(&worker_env, view, &job, pdf, given_path, current, lang, owned.as_ref(), native.as_ref().map(|(_, native)| native), std::slice::from_ref(&callback_cancel), &mut staged);
             if let Some(grant) = owned {
-                let shell_contract::editors::OwnedPdfGrant {
-                    path: _, request_token: _, authority, destination, cancel, pending,
-                    effects, accepted, accepted_losses, complete,
+                let OwnedPdfGrant {
+                    authority, destination, cancel, pending,
+                    effects, accepted, accepted_losses, complete, ..
                 } = grant;
                 let completion = OwnedHwpCompletion {
                     authority: authority.clone(), destination: destination.clone(), cancel: cancel.clone(), pending: pending.clone(),
                     effects: effects.clone(), accepted_losses, complete, additional: vec![callback_cancel.clone()],
                 };
-                let succeeded = matches!(&answer, Ok(IpcValue::Object(fields))
-                    if fields.iter().any(|(key, value)| key == "ok" && *value == IpcValue::Bool(true))
-                        && fields.iter().any(|(key, value)| key == "path" && matches!(value, IpcValue::String(_))));
+                let succeeded = matches!(&answer, Ok(v) if *field(v, "ok") == IpcValue::Bool(true) && as_str(field(v, "path")).is_some());
                 let publisher = worker_env.clone();
                 // the output is published on the core turn, under the grant's authority
                 worker_env.core.post(Box::new(move || {
@@ -1327,13 +1373,12 @@ fn hwp(registry: &mut dyn Registry, cx: &Rc<Ctx>, env: &Env) -> Result<(), Regis
                     match published {
                         Some((output, input)) if !publisher.host.headless() => {
                             let additional = completion.additional.clone();
-                            let mut participants = match &authority {
-                                shell_contract::editors::OwnedPdfGrantAuthority::Renderer(_) => Vec::new(),
-                                shell_contract::editors::OwnedPdfGrantAuthority::ExistingDocument { participants, .. } => participants.clone(),
+                            let participants = match &authority {
+                                OwnedPdfGrantAuthority::Renderer(_) => Vec::new(),
+                                OwnedPdfGrantAuthority::ExistingDocument { participants, .. } => {
+                                    with_destination(participants, &destination)
+                                }
                             };
-                            if matches!(authority, shell_contract::editors::OwnedPdfGrantAuthority::ExistingDocument { .. }) {
-                                participants.push(destination);
-                            }
                             let (wake, callback) = prepare_hwp_publication(
                                 &publisher.state, view, completion, reply, answer, publisher.core.clone());
                             callback(publisher.host.prepare_generated_output(
@@ -1363,19 +1408,17 @@ fn publish_hwp_pdf(
     let commit = staged.take()?;
     let path = commit.path().to_owned();
     let result = match &completion.authority {
-        shell_contract::editors::OwnedPdfGrantAuthority::Renderer(origin) => {
-            completion.effects.publish_owned_staged_write(
-                origin,
-                &completion.destination,
-                &[],
-                &completion.cancel,
-                &completion.pending,
-                &completion.additional,
-                &path,
-                commit,
-            )
-        }
-        shell_contract::editors::OwnedPdfGrantAuthority::ExistingDocument {
+        OwnedPdfGrantAuthority::Renderer(origin) => completion.effects.publish_owned_staged_write(
+            origin,
+            &completion.destination,
+            &[],
+            &completion.cancel,
+            &completion.pending,
+            &completion.additional,
+            &path,
+            commit,
+        ),
+        OwnedPdfGrantAuthority::ExistingDocument {
             selection,
             participants,
         } => {
@@ -1383,8 +1426,7 @@ fn publish_hwp_pdf(
                 staged.restore(commit);
                 return Err("hwp: the PDF destination does not match its selection".into());
             }
-            let mut captured = participants.clone();
-            captured.push(completion.destination.clone());
+            let captured = with_destination(participants, &completion.destination);
             completion.effects.publish_native_staged_write_validated(
                 selection,
                 &captured,
@@ -1406,49 +1448,34 @@ fn finish_native_hwp_print(
     reply: Responder,
     answer: Reply,
 ) {
-    let mut pending = Some((reply, answer));
-    let mut terminal = None;
-    let admitted = native.effect(&mut || {
-        terminal = Some(pending.take().ok_or("hwp: duplicate PDF completion")?);
-        state.end_print(true, view);
-        Ok(())
+    let _ = settle_admitted_reply(reply, answer, Some((state, view)), |commit| {
+        native.effect(commit)
     });
-    if terminal.is_none() {
-        state.end_print(true, view);
-    }
-    if let Some((reply, answer)) = terminal.or(pending) {
-        reply.reply(match admitted {
-            Ok(()) => answer,
-            Err(error) => failed(error),
-        });
-    }
 }
 
+type HwpTerminalSlot = Arc<Mutex<Option<Result<GeneratedTerminalDelivery, String>>>>;
+
 struct OwnedHwpCompletion {
-    authority: shell_contract::editors::OwnedPdfGrantAuthority,
-    destination: shell_contract::ipc::NativeRequestOwner,
-    cancel: shell_contract::runtime::CancelToken,
-    pending: shell_contract::runtime::CancelToken,
-    additional: Vec<shell_contract::runtime::CancelToken>,
-    effects: shell_contract::hosts::OwnedEffectsHost,
-    accepted_losses: Arc<Mutex<Option<shell_contract::ipc::AcceptedOwnerLosses>>>,
+    authority: OwnedPdfGrantAuthority,
+    destination: NativeRequestOwner,
+    cancel: CancelToken,
+    pending: CancelToken,
+    additional: Vec<CancelToken>,
+    effects: OwnedEffectsHost,
+    accepted_losses: Arc<Mutex<Option<AcceptedOwnerLosses>>>,
     complete: Box<dyn FnOnce(Result<(), String>) + Send>,
 }
 
 pub(crate) struct PendingHwpPublication {
-    pub(crate) receipt: Option<Arc<dyn shell_contract::hosts::GeneratedPathPending>>,
-    pub(crate) observer: Option<(
-        shell_contract::hosts::GeneratedPathObserver,
-        shell_contract::hosts::GeneratedPathWake,
-    )>,
-    pub(crate) terminal:
-        Arc<Mutex<Option<Result<shell_contract::hosts::GeneratedTerminalDelivery, String>>>>,
+    pub(crate) receipt: Option<Arc<dyn GeneratedPathPending>>,
+    pub(crate) observer: Option<(GeneratedPathObserver, GeneratedPathWake)>,
+    pub(crate) terminal: HwpTerminalSlot,
     pub(crate) payload: Option<PendingHwpPayload>,
-    pub(crate) delivery: Option<shell_contract::hosts::GeneratedTerminalDelivery>,
+    pub(crate) delivery: Option<GeneratedTerminalDelivery>,
     pub(crate) settling: bool,
     /// Terminal deliveries whose outcome was a still-pending cleanup. They stay
     /// unacknowledged, newest acknowledged first, until the original reply settled.
-    pub(crate) cleanup: Vec<shell_contract::hosts::GeneratedTerminalDelivery>,
+    pub(crate) cleanup: Vec<GeneratedTerminalDelivery>,
 }
 
 pub(crate) struct PendingHwpPayload {
@@ -1458,14 +1485,14 @@ pub(crate) struct PendingHwpPayload {
 }
 
 enum HwpPublicationTerminal<'a> {
-    Opened(&'a shell_contract::hosts::CommittedGeneratedPath),
+    Opened(&'a CommittedGeneratedPath),
     NotOpened,
     Failed(&'a str),
 }
 
 fn store_hwp_delivery(
-    slot: &Mutex<Option<Result<shell_contract::hosts::GeneratedTerminalDelivery, String>>>,
-    result: Result<shell_contract::hosts::GeneratedTerminalDelivery, String>,
+    slot: &Mutex<Option<Result<GeneratedTerminalDelivery, String>>>,
+    result: Result<GeneratedTerminalDelivery, String>,
 ) {
     let mut result = Some(result);
     {
@@ -1480,9 +1507,9 @@ fn store_hwp_delivery(
 fn hwp_wake(
     state: &MStateRef,
     view: ViewId,
-    terminal: &Arc<Mutex<Option<Result<shell_contract::hosts::GeneratedTerminalDelivery, String>>>>,
-    core: Arc<dyn shell_contract::runtime::Thread>,
-) -> shell_contract::hosts::GeneratedPathWake {
+    terminal: &HwpTerminalSlot,
+    core: Arc<dyn Thread>,
+) -> GeneratedPathWake {
     let weak_state = Arc::downgrade(state);
     let terminal = terminal.clone();
     Arc::new(move || {
@@ -1490,23 +1517,35 @@ fn hwp_wake(
     })
 }
 
-fn hwp_observer(
-    terminal: &Arc<Mutex<Option<Result<shell_contract::hosts::GeneratedTerminalDelivery, String>>>>,
-    wake: &shell_contract::hosts::GeneratedPathWake,
-) -> shell_contract::hosts::GeneratedPathObserver {
-    let terminal = terminal.clone();
-    let wake = wake.clone();
-    Box::new(move |delivery| {
-        store_hwp_delivery(&terminal, Ok(delivery));
-        wake();
-    })
+fn install_hwp_observer(
+    state: &MStateRef,
+    view: ViewId,
+    terminal: &HwpTerminalSlot,
+    receipt: &Arc<dyn GeneratedPathPending>,
+    wake: GeneratedPathWake,
+    label: &str,
+) -> bool {
+    let t = terminal.clone();
+    let w = wake.clone();
+    let observer: GeneratedPathObserver = Box::new(move |delivery| {
+        store_hwp_delivery(&t, Ok(delivery));
+        w();
+    });
+    match receipt.observe(observer, wake) {
+        Ok(()) => false,
+        Err(failure) => {
+            eprintln!("hwp: {label} observer was not installed: {}", failure.error);
+            let _ = state.retain_hwp_observer(view, receipt, (failure.observer, failure.wake));
+            true
+        }
+    }
 }
 
 struct PreparedHwpStart {
-    prepared: Box<dyn shell_contract::hosts::PreparedGeneratedPath>,
+    prepared: Box<dyn PreparedGeneratedPath>,
     state: MStateRef,
     view: ViewId,
-    wake: shell_contract::hosts::GeneratedPathWake,
+    wake: GeneratedPathWake,
     observer_failed: bool,
 }
 thread_local! {
@@ -1514,9 +1553,7 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-fn retry_prepared_hwp(
-    terminal: &Arc<Mutex<Option<Result<shell_contract::hosts::GeneratedTerminalDelivery, String>>>>,
-) {
+fn retry_prepared_hwp(terminal: &HwpTerminalSlot) {
     let key = Arc::as_ptr(terminal) as usize;
     let Some(mut entry) = PREPARED_HWP.with(|entries| entries.borrow_mut().remove(&key)) else {
         return;
@@ -1534,9 +1571,7 @@ fn retry_prepared_hwp(
             .retry_hwp_publication_observer(entry.view, &task)
         {
             eprintln!("hwp: generated output observer retry failed: {error}");
-            PREPARED_HWP.with(|entries| {
-                entries.borrow_mut().insert(key, entry);
-            });
+            PREPARED_HWP.with(|entries| entries.borrow_mut().insert(key, entry));
             return;
         }
         entry.observer_failed = false;
@@ -1544,9 +1579,7 @@ fn retry_prepared_hwp(
     if let Err(failure) = entry.prepared.start() {
         eprintln!("hwp: generated output start failed: {}", failure.error);
         entry.prepared = failure.prepared;
-        PREPARED_HWP.with(|entries| {
-            entries.borrow_mut().insert(key, entry);
-        });
+        PREPARED_HWP.with(|entries| entries.borrow_mut().insert(key, entry));
     }
 }
 
@@ -1566,12 +1599,12 @@ fn prepare_hwp_publication(
     grant: OwnedHwpCompletion,
     reply: Responder,
     answer: Reply,
-    core: Arc<dyn shell_contract::runtime::Thread>,
+    core: Arc<dyn Thread>,
 ) -> (
-    shell_contract::hosts::GeneratedPathWake,
-    Box<dyn FnOnce(Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String>) + Send>,
+    GeneratedPathWake,
+    Box<dyn FnOnce(Result<Box<dyn PreparedGeneratedPath>, String>) + Send>,
 ) {
-    let terminal = Arc::new(Mutex::new(None));
+    let terminal: HwpTerminalSlot = Arc::new(Mutex::new(None));
     state.retain_hwp_publication(
         view,
         PendingHwpPublication {
@@ -1592,53 +1625,43 @@ fn prepare_hwp_publication(
     let notify = wake.clone();
     let state = state.clone();
     let done = Box::new(
-        move |outcome: Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String>| {
-            match outcome {
-                Ok(prepared) => {
-                    let receipt = prepared.task();
-                    if let Err(error) = state.attach_hwp_receipt(view, &terminal, receipt.clone()) {
-                        drop(prepared);
-                        store_hwp_delivery(&terminal, Err(error));
-                        notify();
-                        return;
-                    }
-                    let observer = hwp_observer(&terminal, &notify);
-                    let observer_failed = match receipt.observe(observer, notify.clone()) {
-                        Ok(()) => false,
-                        Err(failure) => {
-                            eprintln!(
-                                "hwp: generated PDF completion observer was not installed: {}",
-                                failure.error
-                            );
-                            let _ = state.retain_hwp_observer(
-                                view,
-                                &receipt,
-                                (failure.observer, failure.wake),
-                            );
-                            true
-                        }
-                    };
-                    let key = Arc::as_ptr(&terminal) as usize;
-                    PREPARED_HWP.with(|entries| {
-                        entries.borrow_mut().insert(
-                            key,
-                            PreparedHwpStart {
-                                prepared,
-                                state,
-                                view,
-                                wake: notify.clone(),
-                                observer_failed,
-                            },
-                        );
-                    });
-                    if !observer_failed {
-                        retry_prepared_hwp(&terminal);
-                    }
-                }
-                Err(error) => {
+        move |outcome: Result<Box<dyn PreparedGeneratedPath>, String>| match outcome {
+            Ok(prepared) => {
+                let receipt = prepared.task();
+                if let Err(error) = state.attach_hwp_receipt(view, &terminal, receipt.clone()) {
+                    drop(prepared);
                     store_hwp_delivery(&terminal, Err(error));
                     notify();
+                    return;
                 }
+                let observer_failed = install_hwp_observer(
+                    &state,
+                    view,
+                    &terminal,
+                    &receipt,
+                    notify.clone(),
+                    "generated PDF completion",
+                );
+                let key = Arc::as_ptr(&terminal) as usize;
+                PREPARED_HWP.with(|entries| {
+                    entries.borrow_mut().insert(
+                        key,
+                        PreparedHwpStart {
+                            prepared,
+                            state,
+                            view,
+                            wake: notify.clone(),
+                            observer_failed,
+                        },
+                    );
+                });
+                if !observer_failed {
+                    retry_prepared_hwp(&terminal);
+                }
+            }
+            Err(error) => {
+                store_hwp_delivery(&terminal, Err(error));
+                notify();
             }
         },
     );
@@ -1648,8 +1671,8 @@ fn prepare_hwp_publication(
 pub(crate) fn wake_hwp_publication(
     weak_state: std::sync::Weak<crate::state::MState>,
     view: ViewId,
-    terminal: Arc<Mutex<Option<Result<shell_contract::hosts::GeneratedTerminalDelivery, String>>>>,
-    core: Arc<dyn shell_contract::runtime::Thread>,
+    terminal: HwpTerminalSlot,
+    core: Arc<dyn Thread>,
 ) {
     let hold_core = core.clone();
     core.post(Box::new(move || {
@@ -1657,7 +1680,11 @@ pub(crate) fn wake_hwp_publication(
             return;
         };
         retry_prepared_hwp(&terminal);
-        retry_hwp_cleanup_observer(&state, view, &terminal);
+        if let Some(pending) = state.unobserved_hwp_cleanup(view, &terminal)
+            && let Err(error) = state.retry_hwp_publication_observer(view, &pending)
+        {
+            eprintln!("hwp: generated PDF cleanup observer retry failed: {error}");
+        }
         state.recover_hwp_delivery(view, &terminal);
         let Some((payload, delivery)) = state.take_ready_hwp_publication(view, &terminal) else {
             return;
@@ -1684,14 +1711,42 @@ pub(crate) fn wake_hwp_publication(
                 return;
             }
         };
-        if let Some(payload) = payload
-            && let Some((payload, pending)) =
-                finish_hwp_publication_on_core(&state, view, payload, delivery.result())
-        {
-            hold_hwp_cleanup_pending(
-                &state, view, &terminal, hold_core, payload, delivery, pending,
+        if let Some(payload) = payload {
+            let terminal_outcome = match delivery.result() {
+                Ok(GeneratedPathOutcome::Opened(receipt)) => {
+                    HwpPublicationTerminal::Opened(receipt)
+                }
+                Ok(GeneratedPathOutcome::NotOpened) => HwpPublicationTerminal::NotOpened,
+                Ok(GeneratedPathOutcome::CleanupPending(pending)) => {
+                    let pending = pending.clone();
+                    state.retain_hwp_cleanup_pending(
+                        view,
+                        &terminal,
+                        payload,
+                        delivery,
+                        pending.clone(),
+                    );
+                    let wake = hwp_wake(&state, view, &terminal, hold_core);
+                    install_hwp_observer(
+                        &state,
+                        view,
+                        &terminal,
+                        &pending,
+                        wake,
+                        "generated PDF cleanup",
+                    );
+                    return;
+                }
+                Err(error) => HwpPublicationTerminal::Failed(error),
+            };
+            finish_owned_hwp_print(
+                &state,
+                view,
+                payload.grant,
+                payload.reply,
+                payload.answer,
+                Some(terminal_outcome),
             );
-            return;
         }
         let retry = loop {
             if let Err(error) = delivery.acknowledge() {
@@ -1707,71 +1762,6 @@ pub(crate) fn wake_hwp_publication(
     }));
 }
 
-/// A cleanup still pending is not a terminal result: the reply, the grant and
-/// the pending operation go back to the caller unsettled.
-fn finish_hwp_publication_on_core(
-    state: &MStateRef,
-    view: ViewId,
-    payload: PendingHwpPayload,
-    outcome: &Result<shell_contract::hosts::GeneratedPathOutcome, String>,
-) -> Option<(
-    PendingHwpPayload,
-    Arc<dyn shell_contract::hosts::GeneratedPathPending>,
-)> {
-    let terminal = match outcome {
-        Ok(shell_contract::hosts::GeneratedPathOutcome::Opened(receipt)) => {
-            HwpPublicationTerminal::Opened(receipt)
-        }
-        Ok(shell_contract::hosts::GeneratedPathOutcome::NotOpened) => {
-            HwpPublicationTerminal::NotOpened
-        }
-        Ok(shell_contract::hosts::GeneratedPathOutcome::CleanupPending(pending)) => {
-            return Some((payload, pending.clone()));
-        }
-        Err(error) => HwpPublicationTerminal::Failed(error),
-    };
-    let PendingHwpPayload {
-        grant,
-        reply,
-        answer,
-    } = payload;
-    finish_owned_hwp_print(state, view, grant, reply, answer, Some(terminal));
-    None
-}
-
-fn hold_hwp_cleanup_pending(
-    state: &MStateRef,
-    view: ViewId,
-    terminal: &Arc<Mutex<Option<Result<shell_contract::hosts::GeneratedTerminalDelivery, String>>>>,
-    core: Arc<dyn shell_contract::runtime::Thread>,
-    payload: PendingHwpPayload,
-    delivery: shell_contract::hosts::GeneratedTerminalDelivery,
-    pending: Arc<dyn shell_contract::hosts::GeneratedPathPending>,
-) {
-    state.retain_hwp_cleanup_pending(view, terminal, payload, delivery, pending.clone());
-    let wake = hwp_wake(state, view, terminal, core);
-    if let Err(failure) = pending.observe(hwp_observer(terminal, &wake), wake) {
-        eprintln!(
-            "hwp: generated PDF cleanup observer was not installed: {}",
-            failure.error
-        );
-        let _ = state.retain_hwp_observer(view, &pending, (failure.observer, failure.wake));
-    }
-}
-
-fn retry_hwp_cleanup_observer(
-    state: &MStateRef,
-    view: ViewId,
-    terminal: &Arc<Mutex<Option<Result<shell_contract::hosts::GeneratedTerminalDelivery, String>>>>,
-) {
-    let Some(pending) = state.unobserved_hwp_cleanup(view, terminal) else {
-        return;
-    };
-    if let Err(error) = state.retry_hwp_publication_observer(view, &pending) {
-        eprintln!("hwp: generated PDF cleanup observer retry failed: {error}");
-    }
-}
-
 fn finish_owned_hwp_print(
     state: &MStateRef,
     view: ViewId,
@@ -1781,76 +1771,45 @@ fn finish_owned_hwp_print(
     opened: Option<HwpPublicationTerminal<'_>>,
 ) {
     let result = match &answer {
-        Ok(IpcValue::Object(fields))
-            if fields
-                .iter()
-                .any(|(key, value)| key == "ok" && *value == IpcValue::Bool(true)) =>
-        {
-            Ok(())
-        }
+        Ok(value) if *field(value, "ok") == IpcValue::Bool(true) => Ok(()),
         Ok(value) => Err(as_str(field(value, "error"))
             .unwrap_or("hwp: PDF export failed")
             .to_owned()),
         Err(error) => Err(error.message.clone()),
     };
-    let mut pending = Some((reply, answer));
-    let mut terminal = None;
-    let mut commit = || {
-        terminal = Some(pending.take().ok_or("hwp: duplicate PDF completion")?);
-        state.end_print(true, view);
-        Ok(())
-    };
-    let delivered = match opened {
-        Some(HwpPublicationTerminal::Opened(receipt)) => receipt.with_terminal_commit(&mut commit),
-        Some(HwpPublicationTerminal::NotOpened) => {
-            Err("hwp: generated PDF was not opened or revealed".into())
-        }
-        Some(HwpPublicationTerminal::Failed(error)) => Err(error.to_owned()),
-        None => {
-            let (cancel, pending) = match &grant.authority {
-                shell_contract::editors::OwnedPdfGrantAuthority::Renderer(_) => {
-                    let losses = grant
+    let delivered =
+        settle_admitted_reply(reply, answer, Some((state, view)), |commit| match opened {
+            Some(HwpPublicationTerminal::Opened(receipt)) => receipt.with_terminal_commit(commit),
+            Some(HwpPublicationTerminal::NotOpened) => {
+                Err("hwp: generated PDF was not opened or revealed".into())
+            }
+            Some(HwpPublicationTerminal::Failed(error)) => Err(error.to_owned()),
+            None => {
+                let (cancel, pending) = match &grant.authority {
+                    OwnedPdfGrantAuthority::Renderer(_) => grant
                         .accepted_losses
                         .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    losses.as_ref().map_or_else(
-                        || (grant.cancel.clone(), grant.pending.clone()),
-                        |losses| (losses.cancel().clone(), losses.pending().clone()),
-                    )
-                }
-                shell_contract::editors::OwnedPdfGrantAuthority::ExistingDocument { .. } => {
-                    (grant.cancel.clone(), grant.pending.clone())
-                }
-            };
-            pdf_grant_effect(
-                &grant.authority,
-                &grant.destination,
-                &grant.effects,
-                &cancel,
-                &pending,
-                &grant.additional,
-                &mut commit,
-            )
-        }
-    };
-    if terminal.is_none() {
-        // begin_print keeps this worker's exclusive busy marker even after
-        // revocation. Rejected publication must release it without new authority.
-        state.end_print(true, view);
-    }
-    let delivered = delivered.and_then(|()| {
-        terminal
-            .as_ref()
-            .map(|_| ())
-            .ok_or_else(|| "hwp: missing PDF completion".to_owned())
-    });
-    if let Some((reply, answer)) = terminal.or(pending) {
-        let answer = match &delivered {
-            Ok(()) => answer,
-            Err(message) => failed(message.clone()),
-        };
-        reply.reply(answer);
-    }
+                        .unwrap_or_else(|error| error.into_inner())
+                        .as_ref()
+                        .map_or_else(
+                            || (grant.cancel.clone(), grant.pending.clone()),
+                            |losses| (losses.cancel().clone(), losses.pending().clone()),
+                        ),
+                    OwnedPdfGrantAuthority::ExistingDocument { .. } => {
+                        (grant.cancel.clone(), grant.pending.clone())
+                    }
+                };
+                pdf_grant_effect(
+                    &grant.authority,
+                    &grant.destination,
+                    &grant.effects,
+                    &cancel,
+                    &pending,
+                    &grant.additional,
+                    commit,
+                )
+            }
+        });
     (grant.complete)(delivered.and(result));
 }
 
@@ -1985,19 +1944,8 @@ fn mindmap(registry: &mut dyn Registry, env: &Env) -> Result<(), RegisterError> 
                 "pageSize": "A4",
                 "margins": { "marginType": "none" },
             }));
-            let tmp = env.tmp();
-            let outcome = print_html_document(
-                &mut win,
-                &PrintDocumentOptions {
-                    html: &html,
-                    file_name: Some("map.html"),
-                    dir_prefix: Some("seuoffice-mindmap-print-"),
-                    platform: env.platform,
-                    tmp_dir: &tmp,
-                },
-                &mut log_probe_error,
-            )
-            .map_err(thrown)?;
+            let outcome =
+                env.print_html(&mut win, &html, "map.html", "seuoffice-mindmap-print-")?;
             dialog_outcome(&outcome)
         });
     })
@@ -2091,9 +2039,8 @@ fn diagram(registry: &mut dyn Registry, env: &Env) -> Result<(), RegisterError> 
             IpcValue::Undefined | IpcValue::Null => String::new(),
             title => jscompat::value_to_string(to_serde(title).as_ref()),
         };
-        e.later(reply, move |env| match diagram_print(env, &pages, &title) {
-            Ok(value) => answer(value),
-            Err(message) => failed(message),
+        e.later(reply, move |env| {
+            result_reply(diagram_print(env, &pages, &title))
         });
     })
 }
@@ -2170,23 +2117,11 @@ fn slides_print(
     landscape_asked: bool,
     ratio: f64,
 ) -> Reply {
-    let tmp = env.tmp();
     if !opts.silent {
         // the system dialog: a cancel is a bare `{ ok: false }` so the
         // renderer keeps its print dialog open
         let mut win = slides_window(env, owner, true);
-        let outcome = print_html_document(
-            &mut win,
-            &PrintDocumentOptions {
-                html,
-                file_name: Some("slides.html"),
-                dir_prefix: Some("seuoffice-slides-print-"),
-                platform: env.platform,
-                tmp_dir: &tmp,
-            },
-            &mut log_probe_error,
-        )
-        .map_err(thrown)?;
+        let outcome = env.print_html(&mut win, html, "slides.html", "seuoffice-slides-print-")?;
         return answer(match outcome {
             PrintDialogOutcome::Ok => json!({ "ok": true }),
             PrintDialogOutcome::Canceled => json!({ "ok": false }),
@@ -2194,6 +2129,7 @@ fn slides_print(
         });
     }
 
+    let tmp = env.tmp();
     let mut win = slides_window(env, owner, false);
     let mut temp_dir: Option<String> = None;
     let result = (|| -> Result<Value, String> {
@@ -2218,8 +2154,7 @@ fn slides_print(
             })
             .to_value();
             let printed = win.surface.print_to_pdf(&options)?;
-            let sent = cups_answer(env, &printed, &cups_job(&opts));
-            return Ok(to_serde(&sent.unwrap_or(IpcValue::Null)).unwrap_or(Value::Null));
+            return Ok(cups_value(env, &printed, &cups_job(&opts)));
         }
         // the options as printJobOptions made them, with every key they had
         let mut print_opts = serde_json::to_value(&opts).unwrap_or(Value::Null);
@@ -2236,10 +2171,7 @@ fn slides_print(
         win.surface.destroy();
     }
     removed?;
-    match result {
-        Ok(value) => answer(value),
-        Err(message) => failed(message),
-    }
+    result_reply(result)
 }
 
 // ---- workbook ----
@@ -2291,8 +2223,7 @@ fn workbook_print(env: &Env, owner: Option<WindowId>, request: &zod::PrintReques
             pdf_opts.insert("pageSize".into(), options["pageSize"].clone());
             pdf_opts.insert("preferCSSPageSize".into(), Value::Bool(true));
             let printed = win.surface.print_to_pdf(&Value::Object(pdf_opts))?;
-            let sent = cups_answer(env, &printed, &cups_job_of_options(&print_opts));
-            return Ok(to_serde(&sent.unwrap_or(IpcValue::Null)).unwrap_or(Value::Null));
+            return Ok(cups_value(env, &printed, &cups_job_of_options(&print_opts)));
         }
         let report = win.surface.print(&print_opts);
         Ok(if report.success {
@@ -2305,10 +2236,7 @@ fn workbook_print(env: &Env, owner: Option<WindowId>, request: &zod::PrintReques
     })();
     win.surface.destroy();
     rm_recursive_force(&work_dir).map_err(|e| thrown(e.into()))?;
-    match result {
-        Ok(value) => answer(value),
-        Err(message) => failed(message),
-    }
+    result_reply(result)
 }
 
 fn workbook(registry: &mut dyn Registry, cx: &Rc<Ctx>, env: &Env) -> Result<(), RegisterError> {
@@ -2357,9 +2285,8 @@ fn workbook(registry: &mut dyn Registry, cx: &Rc<Ctx>, env: &Env) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use shell_contract::Surface;
+    use shell_ipc_common::testkit::TempDir;
 
     use super::*;
     use crate::testkit::{FakeRegistry, Probe, sender};
@@ -2417,6 +2344,78 @@ mod tests {
         (probe, reply)
     }
 
+    fn linux(channel: &str, args: Vec<Value>) -> (Probe, Value) {
+        run("linux", json!({}), channel, args)
+    }
+
+    fn linux_cfg(config: Value, channel: &str, args: Vec<Value>) -> (Probe, Value) {
+        run("linux", config, channel, args)
+    }
+
+    fn darwin_cups(channel: &str, args: Vec<Value>) -> (Probe, Value) {
+        run("darwin", cups(json!({})), channel, args)
+    }
+
+    fn sheets_linux(config: Value, channel: &str, args: Vec<Value>) -> (Probe, Value) {
+        run("linux", sheets(config), channel, args)
+    }
+
+    fn merge_json(mut base: Value, extra: Value) -> Value {
+        for (k, v) in extra.as_object().unwrap() {
+            base[k] = v.clone();
+        }
+        base
+    }
+
+    fn assert_rejected_requests(
+        channel: &str,
+        config: Value,
+        expected: Value,
+        requests: impl IntoIterator<Item = Value>,
+    ) {
+        for request in requests {
+            let (probe, reply) = linux_cfg(config.clone(), channel, vec![request]);
+            assert_eq!(reply, expected);
+            assert!(probe.take_calls().is_empty());
+        }
+    }
+
+    fn assert_print_outcomes(
+        channel: &str,
+        is_sheets: bool,
+        args: Vec<Value>,
+        cases: &[(Value, Value)],
+    ) {
+        for (print, expected) in cases {
+            let cfg = json!({ "print": print });
+            let cfg = if is_sheets { sheets(cfg) } else { cfg };
+            assert_eq!(linux_cfg(cfg, channel, args.clone()).1, *expected);
+        }
+    }
+
+    fn assert_windows_shows(channel: &str, config: Value, args: Vec<Value>) {
+        let (probe, _) = run("win32", config, channel, args);
+        let calls = probe.take_calls();
+        assert!(has(&calls, "win.show") && has(&calls, "win.focus"));
+    }
+
+    fn assert_one_job_per_view(is_hwp: bool, channel: &str, args: Vec<Value>, busy_error: &str) {
+        let probe = probe_on("linux", json!({}));
+        let state = probe.services.hosts.get::<MStateRef>().unwrap().clone();
+        assert!(state.begin_print(is_hwp, ViewId(VIEW)));
+        assert_eq!(
+            answer_of(call(&probe, channel, args.clone())),
+            json!({ "ok": false, "error": busy_error })
+        );
+        state.end_print(is_hwp, ViewId(VIEW));
+        assert_eq!(
+            answer_of(call(&probe, channel, args)),
+            json!({ "ok": true })
+        );
+        // and the job releases the view when it ends
+        assert!(state.begin_print(is_hwp, ViewId(VIEW)));
+    }
+
     /// The JSON a fake window logged after `prefix`, the first such call
     fn logged(calls: &[String], prefix: &str) -> Value {
         let line = calls
@@ -2428,11 +2427,6 @@ mod tests {
 
     fn has(calls: &[String], prefix: &str) -> bool {
         calls.iter().any(|c| c.starts_with(prefix))
-    }
-
-    /// The host calls so far, without forgetting them
-    fn peek(probe: &Probe) -> Vec<String> {
-        probe.peek_calls()
     }
 
     fn temp_is_empty(probe: &Probe) -> bool {
@@ -2453,11 +2447,15 @@ mod tests {
     const CUPS_OK: &str = r#"{ "commands": { "/usr/bin/lp": { "code": 0, "stdout": "request id is q-1", "stderr": "" } } }"#;
 
     fn cups(extra: Value) -> Value {
-        let mut config: Value = serde_json::from_str(CUPS_OK).unwrap();
-        for (k, v) in extra.as_object().unwrap() {
-            config[k] = v.clone();
-        }
-        config
+        merge_json(serde_json::from_str(CUPS_OK).unwrap(), extra)
+    }
+
+    fn out_dir(name: &str) -> TempDir {
+        TempDir::new("shell-ipc-m-print", name)
+    }
+
+    fn out_path(dir: &TempDir, name: &str) -> String {
+        dir.path().join(name).to_string_lossy().into_owned()
     }
 
     #[test]
@@ -2479,15 +2477,17 @@ mod tests {
             { "name": "r", "displayName": "Room R" },
         ] });
         for channel in ["docs:printers", "slides:printers"] {
-            let (_, reply) = run("linux", config.clone(), channel, vec![]);
+            let (_, reply) = linux_cfg(config.clone(), channel, vec![]);
             assert_eq!(
                 reply,
                 json!([{ "name": "q", "displayName": "q" }, { "name": "r", "displayName": "Room R" }]),
                 "{channel}"
             );
         }
-        let (_, none) = run("linux", json!({ "printers": [] }), "docs:printers", vec![]);
-        assert_eq!(none, json!([]));
+        assert_eq!(
+            linux_cfg(json!({ "printers": [] }), "docs:printers", vec![]).1,
+            json!([])
+        );
     }
 
     // ---- docs ----
@@ -2495,12 +2495,7 @@ mod tests {
     #[test]
     fn docs_print_hands_the_options_to_the_senders_own_contents() {
         let paper = json!({ "widthTwips": 11906, "heightTwips": 16838 });
-        let (probe, reply) = run(
-            "linux",
-            json!({}),
-            "docs:print",
-            vec![json!(1.5), Value::Null, paper],
-        );
+        let (probe, reply) = linux("docs:print", vec![json!(1.5), Value::Null, paper]);
         assert_eq!(reply, json!({ "ok": true }));
         let expected = from_serde(&json!({
             "margins": { "marginType": "none" },
@@ -2517,40 +2512,32 @@ mod tests {
     #[test]
     fn docs_print_cancel_keeps_the_dialog_open_only_when_it_is_interactive() {
         let canceled = json!({ "print": refused("Print job canceled") });
-        let (_, interactive) = run("linux", canceled.clone(), "docs:print", vec![]);
-        assert_eq!(interactive, json!({ "ok": false }));
-        let job = json!({ "deviceName": "office" });
-        let (_, silent) = run(
-            "linux",
-            canceled,
-            "docs:print",
-            vec![Value::Null, job.clone()],
-        );
         assert_eq!(
-            silent,
+            linux_cfg(canceled.clone(), "docs:print", vec![]).1,
+            json!({ "ok": false })
+        );
+        let job = json!({ "deviceName": "office" });
+        assert_eq!(
+            linux_cfg(canceled, "docs:print", vec![Value::Null, job.clone()]).1,
             json!({ "ok": false, "error": "Print job canceled" })
         );
-        let (_, no_reason) = run(
-            "linux",
-            json!({ "print": { "success": false, "failureReason": "" } }),
-            "docs:print",
-            vec![Value::Null, job],
+        assert_eq!(
+            linux_cfg(
+                json!({ "print": refused("") }),
+                "docs:print",
+                vec![Value::Null, job]
+            )
+            .1,
+            json!({ "ok": false })
         );
-        assert_eq!(no_reason, json!({ "ok": false }));
     }
 
     #[test]
     fn docs_print_a_named_printer_on_macos_spools_through_cups() {
         let job = json!({ "deviceName": "office", "copies": 2, "duplex": "longEdge" });
         let paper = json!({ "widthTwips": 11906, "heightTwips": 16838 });
-        let (probe, reply) = run(
-            "darwin",
-            cups(json!({})),
-            "docs:print",
-            vec![json!(2), job.clone(), paper],
-        );
+        let (probe, reply) = darwin_cups("docs:print", vec![json!(2), job.clone(), paper]);
         assert_eq!(reply, json!({ "ok": true }));
-        let calls = probe.take_calls();
         let pdf = from_serde(&json!({
             "printBackground": true,
             "margins": { "top": 0, "bottom": 0, "left": 0, "right": 0 },
@@ -2558,7 +2545,7 @@ mod tests {
             "scale": 2,
         }));
         assert_eq!(
-            calls,
+            probe.take_calls(),
             vec![
                 format!("contentsPrintToPDF 1 {pdf:?}"),
                 "execFile /usr/bin/lp -d office -n 2 -o sides=two-sided-long-edge 9".to_owned(),
@@ -2568,19 +2555,19 @@ mod tests {
         let failing = cups(
             json!({ "commands": { "/usr/bin/lp": { "code": 1, "stderr": "lp: no such queue\n" } } }),
         );
-        let (_, refused) = run(
-            "darwin",
-            failing,
-            "docs:print",
-            vec![Value::Null, job.clone()],
-        );
         assert_eq!(
-            refused,
+            run(
+                "darwin",
+                failing,
+                "docs:print",
+                vec![Value::Null, job.clone()]
+            )
+            .1,
             json!({ "ok": false, "error": "lp: no such queue" })
         );
 
         // not silent: the system dialog, not lp
-        let (probe, reply) = run("darwin", cups(json!({})), "docs:print", vec![]);
+        let (probe, reply) = darwin_cups("docs:print", vec![]);
         assert_eq!(reply, json!({ "ok": true }));
         assert!(!has(&probe.take_calls(), "execFile "));
 
@@ -2596,7 +2583,7 @@ mod tests {
     #[test]
     fn docs_print_a_silent_job_off_macos_goes_to_print_with_the_job() {
         let job = json!({ "deviceName": "", "copies": 3, "collate": true, "pageSizeIn": { "width": 8, "height": 11 } });
-        let (probe, reply) = run("linux", json!({}), "docs:print", vec![Value::Null, job]);
+        let (probe, reply) = linux("docs:print", vec![Value::Null, job]);
         assert_eq!(reply, json!({ "ok": true }));
         let expected = from_serde(&json!({
             "margins": { "marginType": "none" },
@@ -2614,9 +2601,7 @@ mod tests {
 
     #[test]
     fn docs_print_pdf_buffer_answers_the_pages_as_base64() {
-        let (probe, reply) = run(
-            "linux",
-            json!({}),
+        let (probe, reply) = linux(
             "docs:print-pdf-buffer",
             vec![json!(11906), json!(16838), json!(0.5)],
         );
@@ -2632,34 +2617,23 @@ mod tests {
             vec![format!("contentsPrintToPDF 1 {options:?}")]
         );
 
-        let (probe, no_scale) = run(
-            "linux",
-            json!({}),
-            "docs:print-pdf-buffer",
-            vec![json!(144), json!(72000)],
-        );
+        let (probe, no_scale) = linux("docs:print-pdf-buffer", vec![json!(144), json!(72000)]);
         assert_eq!(no_scale["ok"], true);
         assert!(!probe.take_calls()[0].contains("scale"));
     }
 
     #[test]
     fn headless_docs_chunk_without_native_actor_never_calls_unowned_print() {
-        let (probe, reply) = run(
-            "linux",
-            json!({ "headless": true }),
+        let cfg = json!({ "headless": true });
+        let (probe, reply) = linux_cfg(
+            cfg.clone(),
             "docs:print-pdf-buffer",
             vec![json!(11906), json!(16838)],
         );
         assert_eq!(reply["ok"], false);
         assert!(probe.take_calls().is_empty());
-        let (_, bad) = run(
-            "linux",
-            json!({ "headless": true }),
-            "docs:print-pdf-buffer",
-            vec![json!(143), json!(1000)],
-        );
         assert_eq!(
-            bad,
+            linux_cfg(cfg, "docs:print-pdf-buffer", vec![json!(143), json!(1000)]).1,
             json!({ "ok": false, "error": "invalid page size or scale" })
         );
     }
@@ -2688,14 +2662,13 @@ mod tests {
             );
             assert!(probe.take_calls().is_empty());
         }
-        let (_, failed) = run(
-            "linux",
-            json!({ "pdfError": "Printing failed" }),
-            "docs:print-pdf-buffer",
-            vec![json!(1000), json!(1000)],
-        );
         assert_eq!(
-            failed,
+            linux_cfg(
+                json!({ "pdfError": "Printing failed" }),
+                "docs:print-pdf-buffer",
+                vec![json!(1000), json!(1000)],
+            )
+            .1,
             json!({ "ok": false, "error": "Error: Printing failed" })
         );
     }
@@ -2704,12 +2677,7 @@ mod tests {
 
     #[test]
     fn html_print_html_prints_in_a_scripted_window_and_cleans_up() {
-        let (probe, reply) = run(
-            "linux",
-            json!({}),
-            "html:print-html",
-            vec![json!({ "html": "<p>hi</p>" })],
-        );
+        let (probe, reply) = linux("html:print-html", vec![json!({ "html": "<p>hi</p>" })]);
         assert_eq!(reply, json!({ "ok": true }));
         let calls = probe.take_calls();
         assert_eq!(calls[0], "new BrowserWindow scripted");
@@ -2729,27 +2697,25 @@ mod tests {
 
     #[test]
     fn html_print_html_tells_a_cancel_from_a_failure_by_the_exact_reason() {
-        let ask = |print: Value| {
-            run(
-                "linux",
-                json!({ "print": print }),
-                "html:print-html",
-                vec![json!({ "html": "x" })],
-            )
-            .1
-        };
-        assert_eq!(
-            ask(refused("Print job canceled")),
-            json!({ "ok": true, "canceled": true })
-        );
-        // only the exact text is a cancel here
-        assert_eq!(
-            ask(refused("user canceled")),
-            json!({ "ok": false, "error": "user canceled" })
-        );
-        assert_eq!(
-            ask(refused("")),
-            json!({ "ok": false, "error": "the print job failed" })
+        assert_print_outcomes(
+            "html:print-html",
+            false,
+            vec![json!({ "html": "x" })],
+            &[
+                (
+                    refused("Print job canceled"),
+                    json!({ "ok": true, "canceled": true }),
+                ),
+                // only the exact text is a cancel here
+                (
+                    refused("user canceled"),
+                    json!({ "ok": false, "error": "user canceled" }),
+                ),
+                (
+                    refused(""),
+                    json!({ "ok": false, "error": "the print job failed" }),
+                ),
+            ],
         );
     }
 
@@ -2775,16 +2741,13 @@ mod tests {
                     .unwrap()
         );
 
-        for request in [json!({ "html": 5 }), json!({}), json!("<p>"), Value::Null] {
-            let (probe, reply) = run("linux", json!({}), "html:print-html", vec![request]);
-            assert_eq!(
-                reply,
-                json!({ "ok": false, "error": "html: bad print request" })
-            );
-            assert!(probe.take_calls().is_empty());
-        }
-        let (probe, failed) = run(
-            "linux",
+        assert_rejected_requests(
+            "html:print-html",
+            json!({}),
+            json!({ "ok": false, "error": "html: bad print request" }),
+            [json!({ "html": 5 }), json!({}), json!("<p>"), Value::Null],
+        );
+        let (probe, failed) = linux_cfg(
             json!({ "loadError": "ERR_FILE_NOT_FOUND" }),
             "html:print-html",
             vec![json!({ "html": "x" })],
@@ -2798,10 +2761,8 @@ mod tests {
 
     #[test]
     fn html_print_preview_answers_the_pdf_or_null() {
-        let config = json!({ "htmlPaths": { "1": "/docs/a.html" } });
-        let (probe, _) = run(
-            "linux",
-            config,
+        let (probe, _) = linux_cfg(
+            json!({ "htmlPaths": { "1": "/docs/a.html" } }),
             "html:print-preview",
             vec![json!({ "html": "<p>x</p>" })],
         );
@@ -2822,15 +2783,16 @@ mod tests {
     #[test]
     fn html_print_preview_is_bytes_on_success_and_null_when_anything_fails() {
         let probe = probe_on("linux", json!({}));
-        let ok = call(&probe, "html:print-preview", vec![json!({ "html": "" })]).unwrap();
         assert_eq!(
-            ok,
+            call(&probe, "html:print-preview", vec![json!({ "html": "" })]).unwrap(),
             IpcValue::Bytes(BytesKind::Uint8Array, b"%PDF-fake".to_vec())
         );
 
         let probe = probe_on("linux", json!({ "pdfError": "no pdf" }));
-        let failed = call(&probe, "html:print-preview", vec![json!({ "html": "x" })]).unwrap();
-        assert_eq!(failed, IpcValue::Null);
+        assert_eq!(
+            call(&probe, "html:print-preview", vec![json!({ "html": "x" })]).unwrap(),
+            IpcValue::Null
+        );
         assert!(has(&probe.take_calls(), "win.destroy"));
         assert!(temp_is_empty(&probe));
 
@@ -2854,36 +2816,12 @@ mod tests {
         })
     }
 
-    /// A folder of the test's own, for the PDFs the handler writes
-    struct Out(PathBuf);
-
-    impl Out {
-        fn new(name: &str) -> Out {
-            let dir = std::env::temp_dir()
-                .join(format!("shell-ipc-m-print-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Out(dir)
-        }
-
-        fn path(&self, name: &str) -> String {
-            self.0.join(name).to_string_lossy().into_owned()
-        }
-    }
-
-    impl Drop for Out {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn hwp_pdf_goes_where_the_save_dialog_points_and_is_shown_in_the_folder() {
-        let out = Out::new("hwp-dialog");
-        let config =
-            json!({ "hwpPaths": { "1": "/docs/Report.hwpx" }, "savePath": out.path("picked") });
-        let (probe, reply) = run("linux", config, "hwp:print-pages", vec![hwp_job("pdf")]);
-        let target = out.path("picked.pdf");
+        let out = out_dir("hwp-dialog");
+        let config = json!({ "hwpPaths": { "1": "/docs/Report.hwpx" }, "savePath": out_path(&out, "picked") });
+        let (probe, reply) = linux_cfg(config, "hwp:print-pages", vec![hwp_job("pdf")]);
+        let target = out_path(&out, "picked.pdf");
         assert_eq!(reply, json!({ "ok": true, "path": target }));
         assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-fake");
         let calls = probe.take_calls();
@@ -2907,21 +2845,21 @@ mod tests {
 
     #[test]
     fn hwp_pdf_offers_the_untitled_name_and_a_cancel_writes_nothing() {
-        let (probe, reply) = run(
-            "linux",
+        let (probe, reply) = linux_cfg(
             json!({ "defaultSaveDir": "/saved" }),
             "hwp:print-pages",
             vec![hwp_job("pdf")],
         );
         assert_eq!(reply, json!({ "ok": true, "canceled": true }));
-        let calls = probe.take_calls();
-        assert_eq!(calls, vec!["saveDialog /saved/Untitled.pdf".to_owned()]);
+        assert_eq!(
+            probe.take_calls(),
+            vec!["saveDialog /saved/Untitled.pdf".to_owned()]
+        );
     }
 
     #[test]
     fn native_hwp_pending_refuses_unauthenticated_print_without_legacy_fallback() {
-        let (probe, reply) = run(
-            "linux",
+        let (probe, reply) = linux_cfg(
             json!({ "headless": true, "hwpNativePending": [1], "hwpGrants": { "1": "/fixture.pdf" } }),
             "hwp:print-pages",
             vec![hwp_job("pdf"), json!({ "path": "/fixture.pdf" })],
@@ -2935,18 +2873,22 @@ mod tests {
 
     #[test]
     fn hwp_pdf_stays_silent_when_headless_and_keeps_an_own_pdf_extension() {
-        let out = Out::new("hwp-headless");
-        let config = json!({ "headless": true, "savePath": out.path("report.PDF") });
-        let (probe, reply) = run("linux", config, "hwp:print-pages", vec![hwp_job("pdf")]);
-        assert_eq!(reply, json!({ "ok": true, "path": out.path("report.PDF") }));
+        let out = out_dir("hwp-headless");
+        let target = out_path(&out, "report.PDF");
+        let (probe, reply) = linux_cfg(
+            json!({ "headless": true, "savePath": target }),
+            "hwp:print-pages",
+            vec![hwp_job("pdf")],
+        );
+        assert_eq!(reply, json!({ "ok": true, "path": target }));
         let calls = probe.take_calls();
         assert!(!has(&calls, "openGeneratedPath") && !has(&calls, "showItemInFolder"));
     }
 
     #[test]
     fn hwp_pdf_to_a_path_save_as_picked_takes_the_grant_once() {
-        let out = Out::new("hwp-grant");
-        let target = out.path("granted.pdf");
+        let out = out_dir("hwp-grant");
+        let target = out_path(&out, "granted.pdf");
         let probe = probe_on(
             "linux",
             json!({ "headless": true, "hwpGrants": { "1": target } }),
@@ -2960,7 +2902,7 @@ mod tests {
         assert_eq!(reply, json!({ "ok": true, "path": target }));
         assert!(std::fs::metadata(&target).is_ok());
         // no dialog was asked for
-        assert!(!has(&peek(&probe), "saveDialog"));
+        assert!(!has(&probe.peek_calls(), "saveDialog"));
         let again = answer_of(call(
             &probe,
             "hwp:print-pages",
@@ -2974,23 +2916,21 @@ mod tests {
 
     #[test]
     fn hwp_refuses_a_path_that_was_not_picked_or_is_not_for_a_pdf() {
-        let out = Out::new("hwp-refuse");
-        let target = out.path("granted.pdf");
+        let out = out_dir("hwp-refuse");
+        let target = out_path(&out, "granted.pdf");
         let config = json!({ "hwpGrants": { "1": target } });
         let not_picked =
             json!({ "ok": false, "error": "hwp: this PDF path was not picked in Save As" });
         for (job, options) in [
-            (hwp_job("pdf"), json!({ "path": out.path("other.pdf") })),
+            (
+                hwp_job("pdf"),
+                json!({ "path": out_path(&out, "other.pdf") }),
+            ),
             (hwp_job("print"), json!({ "path": target })),
             (hwp_job("pdf"), json!({ "path": 5 })),
             (hwp_job("pdf"), json!({ "path": null })),
         ] {
-            let (probe, reply) = run(
-                "linux",
-                config.clone(),
-                "hwp:print-pages",
-                vec![job, options],
-            );
+            let (probe, reply) = linux_cfg(config.clone(), "hwp:print-pages", vec![job, options]);
             assert_eq!(reply, not_picked);
             assert!(!has(&probe.take_calls(), "printWindow"));
         }
@@ -2999,38 +2939,25 @@ mod tests {
 
     #[test]
     fn hwp_print_mode_answers_ok_even_when_the_user_cancels() {
-        let (probe, reply) = run(
-            "linux",
-            json!({}),
-            "hwp:print-pages",
-            vec![hwp_job("print")],
-        );
+        let (probe, reply) = linux("hwp:print-pages", vec![hwp_job("print")]);
         assert_eq!(reply, json!({ "ok": true }));
         assert_eq!(
             logged(&probe.take_calls(), "win.webContents.print "),
             json!({ "silent": false, "printBackground": true, "margins": { "marginType": "none" } })
         );
-        let (_, canceled) = run(
-            "linux",
-            json!({ "print": refused("Print job canceled") }),
+        assert_print_outcomes(
             "hwp:print-pages",
+            false,
             vec![hwp_job("print")],
+            &[
+                (refused("Print job canceled"), json!({ "ok": true })),
+                (
+                    refused("Printer offline"),
+                    json!({ "ok": false, "error": "Printer offline" }),
+                ),
+                (refused(""), json!({ "ok": false, "error": "print failed" })),
+            ],
         );
-        assert_eq!(canceled, json!({ "ok": true }));
-        let (_, offline) = run(
-            "linux",
-            json!({ "print": refused("Printer offline") }),
-            "hwp:print-pages",
-            vec![hwp_job("print")],
-        );
-        assert_eq!(offline, json!({ "ok": false, "error": "Printer offline" }));
-        let (_, silent) = run(
-            "linux",
-            json!({ "print": refused("") }),
-            "hwp:print-pages",
-            vec![hwp_job("print")],
-        );
-        assert_eq!(silent, json!({ "ok": false, "error": "print failed" }));
     }
 
     #[test]
@@ -3052,27 +2979,19 @@ mod tests {
                 "bad page size",
             ),
         ] {
-            let (probe, reply) = run("linux", json!({}), "hwp:print-pages", vec![job]);
+            let (probe, reply) = linux("hwp:print-pages", vec![job]);
             assert_eq!(
                 reply,
                 json!({ "ok": false, "error": format!("hwp: {why}") })
             );
             assert!(probe.take_calls().is_empty());
         }
-
-        let probe = probe_on("linux", json!({}));
-        let state = probe.services.hosts.get::<MStateRef>().unwrap().clone();
-        assert!(state.begin_print(true, ViewId(VIEW)));
-        let busy = answer_of(call(&probe, "hwp:print-pages", vec![hwp_job("print")]));
-        assert_eq!(
-            busy,
-            json!({ "ok": false, "error": "hwp: already printing" })
+        assert_one_job_per_view(
+            true,
+            "hwp:print-pages",
+            vec![hwp_job("print")],
+            "hwp: already printing",
         );
-        state.end_print(true, ViewId(VIEW));
-        let free = answer_of(call(&probe, "hwp:print-pages", vec![hwp_job("print")]));
-        assert_eq!(free, json!({ "ok": true }));
-        // and the job releases the view when it ends
-        assert!(state.begin_print(true, ViewId(VIEW)));
     }
 
     // ---- markdown ----
@@ -3080,7 +2999,7 @@ mod tests {
     #[test]
     fn markdown_print_preview_renders_the_normalized_options() {
         let request = json!({ "html": "<p>x</p>", "options": { "pageSize": "Letter", "landscape": true, "marginIn": 9 } });
-        let (probe, reply) = run("linux", json!({}), "markdown:print-preview", vec![request]);
+        let (probe, reply) = linux("markdown:print-preview", vec![request]);
         assert_eq!(reply["ok"], true);
         let calls = probe.take_calls();
         assert_eq!(calls[0], "new BrowserWindow static");
@@ -3118,25 +3037,26 @@ mod tests {
     #[test]
     fn markdown_print_preview_refuses_what_is_not_a_document_and_reports_failures() {
         let bad = json!({ "ok": false, "error": "markdown: bad print preview request" });
-        for request in [
-            json!({ "html": "" }),
-            json!({ "html": 5 }),
-            json!({}),
-            Value::Null,
-        ] {
-            let (probe, reply) = run("linux", json!({}), "markdown:print-preview", vec![request]);
-            assert_eq!(reply, bad);
-            assert!(probe.take_calls().is_empty());
-        }
-        let (_, too_long) = run(
-            "linux",
-            json!({}),
+        assert_rejected_requests(
             "markdown:print-preview",
-            vec![json!({ "html": "a".repeat(50_000_001) })],
+            json!({}),
+            bad.clone(),
+            [
+                json!({ "html": "" }),
+                json!({ "html": 5 }),
+                json!({}),
+                Value::Null,
+            ],
         );
-        assert_eq!(too_long, bad);
-        let (probe, failed) = run(
-            "linux",
+        assert_eq!(
+            linux(
+                "markdown:print-preview",
+                vec![json!({ "html": "a".repeat(50_000_001) })]
+            )
+            .1,
+            bad
+        );
+        let (probe, failed) = linux_cfg(
             json!({ "pdfError": "no pdf" }),
             "markdown:print-preview",
             vec![json!({ "html": "x" })],
@@ -3147,35 +3067,30 @@ mod tests {
 
     #[test]
     fn markdown_print_document_maps_the_print_callback() {
-        let ask = |print: Value| {
-            run(
-                "linux",
-                json!({ "print": print }),
-                "markdown:print-document",
-                vec![json!({ "html": "x", "pages": null })],
-            )
-            .1
-        };
-        assert_eq!(ask(json!({ "success": true })), json!({ "ok": true }));
-        // any reason with "cancel" in it is the user's cancel
-        assert_eq!(
-            ask(refused("The user Canceled")),
-            json!({ "ok": true, "canceled": true })
-        );
-        assert_eq!(
-            ask(refused("Printer offline")),
-            json!({ "ok": false, "error": "Printer offline" })
-        );
-        assert_eq!(
-            ask(refused("")),
-            json!({ "ok": false, "error": "print failed" })
+        assert_print_outcomes(
+            "markdown:print-document",
+            false,
+            vec![json!({ "html": "x", "pages": null })],
+            &[
+                (json!({ "success": true }), json!({ "ok": true })),
+                // any reason with "cancel" in it is the user's cancel
+                (
+                    refused("The user Canceled"),
+                    json!({ "ok": true, "canceled": true }),
+                ),
+                (
+                    refused("Printer offline"),
+                    json!({ "ok": false, "error": "Printer offline" }),
+                ),
+                (refused(""), json!({ "ok": false, "error": "print failed" })),
+            ],
         );
     }
 
     #[test]
     fn markdown_print_document_prints_one_range_with_custom_margins() {
         let request = json!({ "html": "x", "pages": { "from": 2, "to": 3 }, "options": { "pageSize": "Letter" } });
-        let (probe, reply) = run("linux", json!({}), "markdown:print-document", vec![request]);
+        let (probe, reply) = linux("markdown:print-document", vec![request]);
         assert_eq!(reply, json!({ "ok": true }));
         assert_eq!(
             logged(&probe.take_calls(), "win.webContents.print "),
@@ -3190,9 +3105,7 @@ mod tests {
                 "pageRanges": [{ "from": 2, "to": 3 }],
             })
         );
-        let (probe, all) = run(
-            "linux",
-            json!({}),
+        let (probe, all) = linux(
             "markdown:print-document",
             vec![json!({ "html": "x", "pages": null })],
         );
@@ -3216,9 +3129,7 @@ mod tests {
             json!(5),
             json!([]),
         ] {
-            let (probe, reply) = run(
-                "linux",
-                json!({}),
+            let (probe, reply) = linux(
                 "markdown:print-document",
                 vec![json!({ "html": "x", "pages": pages })],
             );
@@ -3226,63 +3137,34 @@ mod tests {
             assert!(probe.take_calls().is_empty());
         }
         // a missing range is not null either
-        let (_, missing) = run(
-            "linux",
-            json!({}),
-            "markdown:print-document",
-            vec![json!({ "html": "x" })],
-        );
-        assert_eq!(missing, bad_range);
-        let (_, no_html) = run(
-            "linux",
-            json!({}),
-            "markdown:print-document",
-            vec![json!({ "html": "", "pages": null })],
+        assert_eq!(
+            linux("markdown:print-document", vec![json!({ "html": "x" })]).1,
+            bad_range
         );
         assert_eq!(
-            no_html,
+            linux(
+                "markdown:print-document",
+                vec![json!({ "html": "", "pages": null })]
+            )
+            .1,
             json!({ "ok": false, "error": "markdown: bad print request" })
         );
-
-        let probe = probe_on("linux", json!({}));
-        let state = probe.services.hosts.get::<MStateRef>().unwrap().clone();
-        assert!(state.begin_print(false, ViewId(VIEW)));
-        let busy = answer_of(call(
-            &probe,
+        assert_one_job_per_view(
+            false,
             "markdown:print-document",
             vec![json!({ "html": "x", "pages": null })],
-        ));
-        assert_eq!(
-            busy,
-            json!({ "ok": false, "error": "markdown: already printing" })
+            "markdown: already printing",
         );
-        state.end_print(false, ViewId(VIEW));
-        assert_eq!(
-            answer_of(call(
-                &probe,
-                "markdown:print-document",
-                vec![json!({ "html": "x", "pages": null })]
-            )),
-            json!({ "ok": true })
-        );
-        assert!(state.begin_print(false, ViewId(VIEW)));
     }
 
     #[test]
     fn markdown_print_document_shows_the_window_on_windows_and_reports_a_load_failure() {
-        let (probe, _) = run(
-            "win32",
-            json!({}),
-            "markdown:print-document",
-            vec![json!({ "html": "x", "pages": null })],
-        );
-        let calls = probe.take_calls();
-        assert!(has(&calls, "win.show") && has(&calls, "win.focus"));
-        let (probe, failed) = run(
-            "linux",
+        let args = vec![json!({ "html": "x", "pages": null })];
+        assert_windows_shows("markdown:print-document", json!({}), args.clone());
+        let (probe, failed) = linux_cfg(
             json!({ "loadError": "ERR_FAILED" }),
             "markdown:print-document",
-            vec![json!({ "html": "x", "pages": null })],
+            args,
         );
         assert_eq!(failed, json!({ "ok": false, "error": "ERR_FAILED" }));
         assert!(has(&probe.take_calls(), "win.destroy") && temp_is_empty(&probe));
@@ -3292,12 +3174,7 @@ mod tests {
 
     #[test]
     fn mindmap_print_adds_landscape_a4_to_every_print_call() {
-        let (probe, reply) = run(
-            "linux",
-            json!({}),
-            "mindmap:print",
-            vec![json!({ "html": "<svg/>" })],
-        );
+        let (probe, reply) = linux("mindmap:print", vec![json!({ "html": "<svg/>" })]);
         assert_eq!(reply, json!({ "ok": true }));
         let calls = probe.take_calls();
         assert_eq!(calls[0], "new BrowserWindow mindmap-export");
@@ -3320,25 +3197,27 @@ mod tests {
 
     #[test]
     fn mindmap_print_forwards_a_cancel_and_refuses_bad_requests() {
-        let (_, canceled) = run(
-            "linux",
-            json!({ "print": refused("Print job canceled") }),
-            "mindmap:print",
-            vec![json!({ "html": "x" })],
+        assert_eq!(
+            linux_cfg(
+                json!({ "print": refused("Print job canceled") }),
+                "mindmap:print",
+                vec![json!({ "html": "x" })],
+            )
+            .1,
+            json!({ "ok": true, "canceled": true })
         );
-        assert_eq!(canceled, json!({ "ok": true, "canceled": true }));
-        let bad = json!({ "ok": false, "error": "mindmap: bad print request" });
-        for request in [
-            json!({ "html": "" }),
-            json!({ "html": 1 }),
-            json!([]),
-            Value::Null,
-            json!("html"),
-        ] {
-            let (probe, reply) = run("linux", json!({}), "mindmap:print", vec![request]);
-            assert_eq!(reply, bad);
-            assert!(probe.take_calls().is_empty());
-        }
+        assert_rejected_requests(
+            "mindmap:print",
+            json!({}),
+            json!({ "ok": false, "error": "mindmap: bad print request" }),
+            [
+                json!({ "html": "" }),
+                json!({ "html": 1 }),
+                json!([]),
+                Value::Null,
+                json!("html"),
+            ],
+        );
     }
 
     // ---- diagram ----
@@ -3349,9 +3228,7 @@ mod tests {
 
     #[test]
     fn diagram_print_loads_the_held_document_by_token_and_drops_it() {
-        let (probe, reply) = run(
-            "linux",
-            json!({}),
+        let (probe, reply) = linux(
             "diagram:print",
             vec![json!({ "pages": [page()], "title": "Plan" })],
         );
@@ -3384,54 +3261,51 @@ mod tests {
 
     #[test]
     fn diagram_print_cancel_is_any_reason_with_cancel_in_it() {
-        let ask = |print: Value| {
-            run(
-                "linux",
-                json!({ "print": print }),
-                "diagram:print",
-                vec![json!({ "pages": [page()] })],
-            )
-            .1
-        };
-        assert_eq!(
-            ask(refused("Print job canceled")),
-            json!({ "ok": true, "canceled": true })
-        );
-        assert_eq!(
-            ask(refused("User CANCELLED it")),
-            json!({ "ok": true, "canceled": true })
-        );
-        assert_eq!(
-            ask(refused("Printer offline")),
-            json!({ "ok": false, "error": "Printer offline" })
-        );
-        assert_eq!(
-            ask(refused("")),
-            json!({ "ok": false, "error": "the print job failed" })
+        assert_print_outcomes(
+            "diagram:print",
+            false,
+            vec![json!({ "pages": [page()] })],
+            &[
+                (
+                    refused("Print job canceled"),
+                    json!({ "ok": true, "canceled": true }),
+                ),
+                (
+                    refused("User CANCELLED it"),
+                    json!({ "ok": true, "canceled": true }),
+                ),
+                (
+                    refused("Printer offline"),
+                    json!({ "ok": false, "error": "Printer offline" }),
+                ),
+                (
+                    refused(""),
+                    json!({ "ok": false, "error": "the print job failed" }),
+                ),
+            ],
         );
     }
 
     #[test]
     fn diagram_print_refuses_bad_pages_and_reports_a_load_failure() {
-        let bad = json!({ "ok": false, "error": "bad print pages" });
         let mut no_svg = page();
         no_svg["svg"] = json!("<div></div>");
         let mut text_width = page();
         text_width["width"] = json!("400");
-        for request in [
-            Value::Null,
+        assert_rejected_requests(
+            "diagram:print",
             json!({}),
-            json!({ "pages": [] }),
-            json!({ "pages": "x" }),
-            json!({ "pages": [page(), no_svg] }),
-            json!({ "pages": [text_width] }),
-        ] {
-            let (probe, reply) = run("linux", json!({}), "diagram:print", vec![request]);
-            assert_eq!(reply, bad);
-            assert!(probe.take_calls().is_empty());
-        }
-        let (probe, failed) = run(
-            "linux",
+            json!({ "ok": false, "error": "bad print pages" }),
+            [
+                Value::Null,
+                json!({}),
+                json!({ "pages": [] }),
+                json!({ "pages": "x" }),
+                json!({ "pages": [page(), no_svg] }),
+                json!({ "pages": [text_width] }),
+            ],
+        );
+        let (probe, failed) = linux_cfg(
             json!({ "loadError": "ERR_ABORTED" }),
             "diagram:print",
             vec![json!({ "pages": [page()] })],
@@ -3443,14 +3317,11 @@ mod tests {
 
     #[test]
     fn diagram_print_shows_the_window_on_windows() {
-        let (probe, _) = run(
-            "win32",
-            json!({}),
+        assert_windows_shows(
             "diagram:print",
+            json!({}),
             vec![json!({ "pages": [page()] })],
         );
-        let calls = probe.take_calls();
-        assert!(has(&calls, "win.show") && has(&calls, "win.focus"));
     }
 
     // ---- slides ----
@@ -3461,12 +3332,7 @@ mod tests {
     fn slides_printer_options_keeps_the_groups_the_dialog_presents() {
         let config =
             json!({ "commands": { "/usr/bin/lpoptions": { "code": 0, "stdout": LPOPTIONS } } });
-        let (probe, reply) = run(
-            "linux",
-            config,
-            "slides:printer-options",
-            vec![json!("office_1")],
-        );
+        let (probe, reply) = linux_cfg(config, "slides:printer-options", vec![json!("office_1")]);
         assert_eq!(
             reply,
             json!([
@@ -3484,44 +3350,30 @@ mod tests {
     fn slides_printer_options_answers_nothing_for_a_bad_queue_or_a_failing_tool() {
         let config =
             json!({ "commands": { "/usr/bin/lpoptions": { "code": 0, "stdout": LPOPTIONS } } });
-        for queue in [
-            json!("a b"),
-            json!(""),
-            json!("x".repeat(129)),
-            json!(5),
-            Value::Null,
-        ] {
-            let (probe, reply) = run(
-                "linux",
-                config.clone(),
-                "slides:printer-options",
-                vec![queue],
-            );
-            assert_eq!(reply, json!([]));
-            assert!(probe.take_calls().is_empty());
-        }
-        let (_, missing) = run(
-            "linux",
-            json!({}),
+        assert_rejected_requests(
             "slides:printer-options",
-            vec![json!("office")],
+            config.clone(),
+            json!([]),
+            [
+                json!("a b"),
+                json!(""),
+                json!("x".repeat(129)),
+                json!(5),
+                Value::Null,
+            ],
         );
-        assert_eq!(missing, json!([]));
+        assert_eq!(
+            linux("slides:printer-options", vec![json!("office")]).1,
+            json!([])
+        );
         let failing =
             json!({ "commands": { "/usr/bin/lpoptions": { "code": 1, "stdout": LPOPTIONS } } });
         assert_eq!(
-            run(
-                "linux",
-                failing,
-                "slides:printer-options",
-                vec![json!("office")]
-            )
-            .1,
+            linux_cfg(failing, "slides:printer-options", vec![json!("office")]).1,
             json!([])
         );
-        let (_, long_ok) = run(
-            "linux",
-            json!({ "commands": { "/usr/bin/lpoptions": { "code": 0, "stdout": LPOPTIONS } } }),
+        let (_, long_ok) = linux_cfg(
+            config,
             "slides:printer-options",
             vec![json!("x".repeat(128))],
         );
@@ -3529,16 +3381,15 @@ mod tests {
     }
 
     fn op(extra: Value) -> Value {
-        let mut op = json!({ "pngsBase64": ["QUJD"], "widthPx": 1600, "heightPx": 900 });
-        for (k, v) in extra.as_object().unwrap() {
-            op[k] = v.clone();
-        }
-        op
+        merge_json(
+            json!({ "pngsBase64": ["QUJD"], "widthPx": 1600, "heightPx": 900 }),
+            extra,
+        )
     }
 
     #[test]
     fn slides_print_dialog_cancel_is_a_bare_not_ok() {
-        let (probe, reply) = run("linux", json!({}), "slides:print", vec![op(json!({}))]);
+        let (probe, reply) = linux("slides:print", vec![op(json!({}))]);
         assert_eq!(reply, json!({ "ok": true }));
         let calls = probe.take_calls();
         assert_eq!(calls[0], "new BrowserWindow scripted");
@@ -3548,35 +3399,28 @@ mod tests {
         );
         assert!(temp_is_empty(&probe));
 
-        let ask = |print: Value| {
-            run(
-                "linux",
-                json!({ "print": print }),
-                "slides:print",
-                vec![op(json!({}))],
-            )
-            .1
-        };
-        assert_eq!(ask(refused("Print job canceled")), json!({ "ok": false }));
-        assert_eq!(
-            ask(refused("Printer offline")),
-            json!({ "ok": false, "error": "Printer offline" })
-        );
-        assert_eq!(
-            ask(refused("")),
-            json!({ "ok": false, "error": "the print job failed" })
+        assert_print_outcomes(
+            "slides:print",
+            false,
+            vec![op(json!({}))],
+            &[
+                (refused("Print job canceled"), json!({ "ok": false })),
+                (
+                    refused("Printer offline"),
+                    json!({ "ok": false, "error": "Printer offline" }),
+                ),
+                (
+                    refused(""),
+                    json!({ "ok": false, "error": "the print job failed" }),
+                ),
+            ],
         );
     }
 
     #[test]
     fn slides_print_a_named_printer_off_macos_prints_with_the_job_options() {
         let job = json!({ "deviceName": "office", "copies": 2, "duplex": "shortEdge", "driverOptions": [{ "name": "ColorModel", "value": "Gray" }] });
-        let (probe, reply) = run(
-            "linux",
-            json!({}),
-            "slides:print",
-            vec![op(json!({ "job": job.clone() }))],
-        );
+        let (probe, reply) = linux("slides:print", vec![op(json!({ "job": job.clone() }))]);
         assert_eq!(reply, json!({ "ok": true }));
         assert_eq!(
             logged(&probe.take_calls(), "win.webContents.print "),
@@ -3590,14 +3434,13 @@ mod tests {
             })
         );
         // a silent job keeps the cancel as an error: no dialog is left to keep open
-        let (_, canceled) = run(
-            "linux",
-            json!({ "print": refused("Print job canceled") }),
-            "slides:print",
-            vec![op(json!({ "job": job }))],
-        );
         assert_eq!(
-            canceled,
+            linux_cfg(
+                json!({ "print": refused("Print job canceled") }),
+                "slides:print",
+                vec![op(json!({ "job": job }))],
+            )
+            .1,
             json!({ "ok": false, "error": "Print job canceled" })
         );
     }
@@ -3605,12 +3448,7 @@ mod tests {
     #[test]
     fn slides_print_a_named_printer_on_macos_bakes_the_sheets_and_spools_them() {
         let job = json!({ "deviceName": "office", "copies": 2 });
-        let (probe, reply) = run(
-            "darwin",
-            cups(json!({})),
-            "slides:print",
-            vec![op(json!({ "job": job.clone() }))],
-        );
+        let (probe, reply) = darwin_cups("slides:print", vec![op(json!({ "job": job.clone() }))]);
         assert_eq!(reply, json!({ "ok": true }));
         let calls = probe.take_calls();
         assert_eq!(
@@ -3630,7 +3468,7 @@ mod tests {
         let handout = op(
             json!({ "job": job.clone(), "layout": "handout4", "orientation": "landscape", "notes": [] }),
         );
-        let (probe, _) = run("darwin", cups(json!({})), "slides:print", vec![handout]);
+        let (probe, _) = darwin_cups("slides:print", vec![handout]);
         assert_eq!(
             logged(&probe.take_calls(), "win.webContents.printToPDF ")["pageSize"],
             json!({ "width": 11.69, "height": 8.27 })
@@ -3639,14 +3477,14 @@ mod tests {
         let failing = cups(
             json!({ "commands": { "/usr/bin/lp": { "code": 1, "stdout": "", "stderr": "" } } }),
         );
-        let (_, lp_failed) = run(
-            "darwin",
-            failing,
-            "slides:print",
-            vec![op(json!({ "job": job.clone() }))],
-        );
         assert_eq!(
-            lp_failed,
+            run(
+                "darwin",
+                failing,
+                "slides:print",
+                vec![op(json!({ "job": job.clone() }))]
+            )
+            .1,
             json!({ "ok": false, "error": "lp exited with code 1" })
         );
 
@@ -3681,22 +3519,20 @@ mod tests {
     // ---- workbook ----
 
     fn request(extra: Value) -> Value {
-        let mut request = json!({
-            "fileName": "Book.xlsx",
-            "html": "<html><head></head><body>x</body></html>",
-            "landscape": false,
-            "pageSize": "A4",
-            "margins": { "top": 0.5, "bottom": 0.5, "left": 0.25, "right": 0.25 },
-            "scale": 1.5,
-        });
-        for (k, v) in extra.as_object().unwrap() {
-            request[k] = v.clone();
-        }
-        request
+        merge_json(
+            json!({
+                "fileName": "Book.xlsx",
+                "html": "<html><head></head><body>x</body></html>",
+                "landscape": false,
+                "pageSize": "A4",
+                "margins": { "top": 0.5, "bottom": 0.5, "left": 0.25, "right": 0.25 },
+                "scale": 1.5,
+            }),
+            extra,
+        )
     }
 
-    fn sheets(config: Value) -> Value {
-        let mut config = config;
+    fn sheets(mut config: Value) -> Value {
         config["sheetsViews"] = json!([VIEW]);
         config
     }
@@ -3733,9 +3569,8 @@ mod tests {
 
     #[test]
     fn workbook_print_opens_the_system_dialog_with_the_sheets_page_setup() {
-        let (probe, reply) = run(
-            "linux",
-            sheets(json!({})),
+        let (probe, reply) = sheets_linux(
+            json!({}),
             "workbook:print",
             vec![request(json!({ "landscape": true }))],
         );
@@ -3764,30 +3599,29 @@ mod tests {
 
     #[test]
     fn workbook_print_cancel_is_only_the_exact_chromium_reason() {
-        let ask = |print: Value| {
-            run(
-                "linux",
-                sheets(json!({ "print": print })),
-                "workbook:print",
-                vec![request(json!({}))],
-            )
-            .1
-        };
-        assert_eq!(ask(refused("Print job canceled")), json!({ "ok": false }));
-        assert_eq!(
-            ask(refused("The job was canceled")),
-            json!({ "ok": false, "error": "The job was canceled" })
-        );
-        assert_eq!(ask(refused("")), json!({ "ok": false, "error": "" }));
-        // a silent job reports the exact cancel the same way
-        let silent = request(json!({ "deviceName": "office" }));
-        let (_, canceled) = run(
-            "linux",
-            sheets(json!({ "print": refused("Print job canceled") })),
+        assert_print_outcomes(
             "workbook:print",
-            vec![silent],
+            true,
+            vec![request(json!({}))],
+            &[
+                (refused("Print job canceled"), json!({ "ok": false })),
+                (
+                    refused("The job was canceled"),
+                    json!({ "ok": false, "error": "The job was canceled" }),
+                ),
+                (refused(""), json!({ "ok": false, "error": "" })),
+            ],
         );
-        assert_eq!(canceled, json!({ "ok": false }));
+        // a silent job reports the exact cancel the same way
+        assert_eq!(
+            sheets_linux(
+                json!({ "print": refused("Print job canceled") }),
+                "workbook:print",
+                vec![request(json!({ "deviceName": "office" }))],
+            )
+            .1,
+            json!({ "ok": false })
+        );
     }
 
     #[test]
@@ -3795,7 +3629,7 @@ mod tests {
         let named = request(
             json!({ "deviceName": "office", "copies": 3, "collate": true, "pageSize": { "width": 8.5, "height": 11 } }),
         );
-        let (probe, reply) = run("linux", sheets(json!({})), "workbook:print", vec![named]);
+        let (probe, reply) = sheets_linux(json!({}), "workbook:print", vec![named]);
         assert_eq!(reply, json!({ "ok": true }));
         let calls = probe.take_calls();
         let options = logged(&calls, "win.webContents.print ");
@@ -3851,13 +3685,16 @@ mod tests {
         let failing = sheets(cups(
             json!({ "commands": { "/usr/bin/lp": { "code": 1, "stderr": "lp: bad queue" } } }),
         ));
-        let (_, refused) = run(
-            "darwin",
-            failing,
-            "workbook:print",
-            vec![request(json!({ "deviceName": "nope" }))],
+        assert_eq!(
+            run(
+                "darwin",
+                failing,
+                "workbook:print",
+                vec![request(json!({ "deviceName": "nope" }))]
+            )
+            .1,
+            json!({ "ok": false, "error": "lp: bad queue" })
         );
-        assert_eq!(refused, json!({ "ok": false, "error": "lp: bad queue" }));
 
         // an interactive print on macOS still goes to the dialog
         let (probe, _) = run(
@@ -3871,14 +3708,11 @@ mod tests {
 
     #[test]
     fn workbook_print_shows_the_window_on_windows_only_for_the_dialog() {
-        let (probe, _) = run(
-            "win32",
-            sheets(json!({})),
+        assert_windows_shows(
             "workbook:print",
+            sheets(json!({})),
             vec![request(json!({}))],
         );
-        let calls = probe.take_calls();
-        assert!(has(&calls, "win.show") && has(&calls, "win.focus"));
         let (probe, _) = run(
             "win32",
             sheets(json!({})),
@@ -3890,9 +3724,8 @@ mod tests {
 
     #[test]
     fn workbook_print_reports_a_load_failure_and_removes_its_folder() {
-        let (probe, reply) = run(
-            "linux",
-            sheets(json!({ "loadError": "ERR_FAILED" })),
+        let (probe, reply) = sheets_linux(
+            json!({ "loadError": "ERR_FAILED" }),
             "workbook:print",
             vec![request(json!({}))],
         );
@@ -3903,12 +3736,9 @@ mod tests {
 
     #[test]
     fn workbook_list_printers_checks_each_entry_against_the_schema() {
-        let config = sheets(
-            json!({ "printers": [{ "name": "q", "displayName": "" }, { "name": "r", "displayName": "R" }] }),
-        );
-        let (_, reply) = run("linux", config, "workbook:list-printers", vec![]);
+        let config = json!({ "printers": [{ "name": "q", "displayName": "" }, { "name": "r", "displayName": "R" }] });
         assert_eq!(
-            reply,
+            sheets_linux(config, "workbook:list-printers", vec![]).1,
             json!([{ "name": "q", "displayName": "q" }, { "name": "r", "displayName": "R" }])
         );
 
@@ -3920,30 +3750,34 @@ mod tests {
             err.message
                 .contains("Too big: expected string to have <=255 characters")
         );
-        let edge = sheets(json!({ "printers": [{ "name": "x".repeat(255), "displayName": "" }] }));
-        let (_, ok) = run("linux", edge, "workbook:list-printers", vec![]);
-        assert_eq!(ok[0]["displayName"].as_str().unwrap().len(), 255);
+        let edge = json!({ "printers": [{ "name": "x".repeat(255), "displayName": "" }] });
+        assert_eq!(
+            sheets_linux(edge, "workbook:list-printers", vec![]).1[0]["displayName"]
+                .as_str()
+                .unwrap()
+                .len(),
+            255
+        );
     }
 
     #[test]
     fn the_template_fonts_folder_is_in_the_resources_once_packaged() {
-        let probe = probe_on(
-            "linux",
-            json!({ "isPackaged": true, "resourcesPath": "/opt/seu/resources" }),
-        );
-        let env = Env::of(
-            &Ctx::new(&probe.services, probe.registry.provided.clone()).unwrap(),
-            "linux",
-        );
-        assert_eq!(
-            template_fonts_dir(&env),
-            "/opt/seu/resources/template-fonts"
-        );
-        let probe = probe_on("linux", json!({ "appPath": "/repo/apps/shell" }));
-        let env = Env::of(
-            &Ctx::new(&probe.services, probe.registry.provided.clone()).unwrap(),
-            "linux",
-        );
-        assert_eq!(template_fonts_dir(&env), "/repo/packages/ui/template-fonts");
+        for (cfg, expected) in [
+            (
+                json!({ "isPackaged": true, "resourcesPath": "/opt/seu/resources" }),
+                "/opt/seu/resources/template-fonts",
+            ),
+            (
+                json!({ "appPath": "/repo/apps/shell" }),
+                "/repo/packages/ui/template-fonts",
+            ),
+        ] {
+            let probe = probe_on("linux", cfg);
+            let env = Env::of(
+                &Ctx::new(&probe.services, probe.registry.provided.clone()).unwrap(),
+                "linux",
+            );
+            assert_eq!(template_fonts_dir(&env), expected);
+        }
     }
 }
