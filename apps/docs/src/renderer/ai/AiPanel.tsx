@@ -1,13 +1,15 @@
 import { showToast } from '../components/toast-bus'
 import {
-  aiPanelWidthAtPointer,
   AiBlockedNotice,
   AiConnectPrompt,
+  AiEmptyState,
   AiFirstConnectionNotice,
   AiInputTruncatedNotice,
   AiMark,
   AiPanelSideButton,
   AiModelPicker,
+  AiReplyToolbar,
+  AiToolStepList,
   AiToolsUnsupportedNotice,
   type AiModelPickerBridge,
   AiQueueStrip,
@@ -17,6 +19,9 @@ import {
   addTokenUsage,
   type AiTokenUsageView,
   aiSubscriptionText,
+  ComposerAttachments,
+  IconClose,
+  useAiPanelResize,
   useAiSendGate,
   useChatRunQueue,
   DriveAttachButton,
@@ -44,6 +49,7 @@ import {
   useProjectPanel,
   type ProjectPanel,
   type ProjectMemoryLine,
+  SentAttachments,
 } from '@seuoffice/ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Editor } from '@tiptap/core'
@@ -71,17 +77,6 @@ import type {
 } from '../../shared/ipc'
 import { redactTextBetween, type RedactableNode } from './redact-view'
 import { ATTACHMENT_IMAGE_EXTS } from '../../shared/ipc'
-import {
-  AI_PANEL_WIDTH_DEFAULT,
-  AttachmentCardIcon,
-  clampAiPanelWidth,
-  fileImageIcon,
-  formatAttachmentSize,
-  loadAiPanelWidth,
-  saveAiPanelWidth,
-  SentAttachments,
-  truncateCardName,
-} from '@seuoffice/ui'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { captureRollbackSnapshot, restoreRollbackSnapshot } from './rollback-snapshot'
 import { countWords, findNumId, isBlankDocument, type NumIds } from './protocol'
@@ -572,7 +567,6 @@ export function AiPanel({
   const writerEpochRef = useRef(0)
   /** Past conversation restored from JSONL (read-only transcript, not fed to the model) */
   const [historicChat, setHistoricChat] = useState<ChatEntry[]>([])
-  const [copiedIdx, setCopiedIdx] = useState<number | null>(null)
   const [revisionListOpen, setRevisionListOpen] = useState(false)
   const revisionParas = useMemo(
     () =>
@@ -635,21 +629,14 @@ export function AiPanel({
         })
     }
   }, [attachments, chat, historicChat])
-  /** paints the strip's scrollbar thumb while the user scrolls it (cleared 800ms after the last event) */
-  const attachScrollFadeRef = useRef(0)
-  const onAttachmentsScroll = (e: React.UIEvent<HTMLDivElement>): void => {
-    const el = e.currentTarget
-    el.classList.add('is-scrolling')
-    window.clearTimeout(attachScrollFadeRef.current)
-    attachScrollFadeRef.current = window.setTimeout(() => el.classList.remove('is-scrolling'), 800)
-  }
   const [dragOver, setDragOver] = useState(false)
-  // preferred = the user's chosen width (the only value persisted); panelWidth =
-  // what fits the current window. Deriving the display width from the preference
-  // means a transiently small window never permanently shrinks the panel.
-  const preferredWidthRef = useRef(loadAiPanelWidth(PANEL_WIDTH_KEY) ?? AI_PANEL_WIDTH_DEFAULT)
-  const [panelWidth, setPanelWidth] = useState(() => clampAiPanelWidth(preferredWidthRef.current))
-  const [resizing, setResizing] = useState(false)
+  const {
+    width: panelWidth,
+    resizing,
+    startResize,
+  } = useAiPanelResize({
+    storageKey: PANEL_WIDTH_KEY,
+  })
   const asideRef = useRef<HTMLElement>(null)
 
   // The .ai-dock wrapper owns the animated width (Excel-parity 180ms slide);
@@ -659,14 +646,6 @@ export function AiPanel({
     const dock = asideRef.current?.closest('.ai-dock') as HTMLElement | null
     dock?.style.setProperty('--ai-panel-width', `${panelWidth}px`)
   }, [panelWidth, open])
-
-  // Re-derive the display width on window resize (max is 60% of the window);
-  // growing the window back restores the preferred width
-  useEffect(() => {
-    const onResize = () => setPanelWidth(clampAiPanelWidth(preferredWidthRef.current))
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
   // a pending keep/discard must not outlive the panel: settle it as discard
   useEffect(
     () => () => {
@@ -1615,12 +1594,6 @@ export function AiPanel({
     showStoredChat(opened.entries)
   }
 
-  const copyMessage = (text: string, idx: number) => {
-    void navigator.clipboard.writeText(text)
-    setCopiedIdx(idx)
-    window.setTimeout(() => setCopiedIdx((cur) => (cur === idx ? null : cur)), 1200)
-  }
-
   const mergeAttachments = (result: AttachmentAddResult | null) => {
     if (!result) return
     if (result.accepted.length > 0) {
@@ -1692,44 +1665,6 @@ export function AiPanel({
     setChat((prev) =>
       prev.map((e, i) => (i >= entryIdx && e.snapshot ? { ...e, snapshot: undefined } : e)),
     )
-  }
-
-  const resizeCleanupRef = useRef<(() => void) | null>(null)
-  useEffect(() => () => resizeCleanupRef.current?.(), [])
-
-  /** Drag the inner panel edge to resize from the selected window side. */
-  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    const resizer = e.currentTarget
-    setResizing(true)
-    document.body.style.cursor = 'col-resize'
-    document.body.style.userSelect = 'none'
-    const onMove = (ev: PointerEvent) => {
-      const w = clampAiPanelWidth(aiPanelWidthAtPointer(ev.clientX))
-      preferredWidthRef.current = w
-      setPanelWidth(w)
-    }
-    let done = false
-    const cleanup = () => {
-      if (done) return
-      done = true
-      resizeCleanupRef.current = null
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', cleanup)
-      window.removeEventListener('pointercancel', cleanup)
-      resizer.removeEventListener('lostpointercapture', cleanup)
-      document.body.style.cursor = ''
-      document.body.style.userSelect = ''
-      setResizing(false)
-      saveAiPanelWidth(PANEL_WIDTH_KEY, preferredWidthRef.current)
-    }
-    resizeCleanupRef.current = cleanup
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', cleanup)
-    window.addEventListener('pointercancel', cleanup)
-    // lostpointercapture also fires if the resizer is unmounted mid-drag (panel collapse)
-    resizer.addEventListener('lostpointercapture', cleanup)
-    resizer.setPointerCapture(e.pointerId)
   }
 
   // collapsed: rail only — after all hooks, so the instance and its state survive
@@ -1824,7 +1759,9 @@ export function AiPanel({
                 {entry.role === 'user' && entry.attachments && entry.attachments.length > 0 && (
                   <SentAttachments atts={entry.attachments} previews={attachmentPreviews} />
                 )}
-                {entry.tools && entry.tools.length > 0 && <ToolChipList tools={entry.tools} />}
+                {entry.tools && entry.tools.length > 0 && (
+                  <AiToolStepList tools={entry.tools} lang={lang} />
+                )}
                 <SkillUsedNotes tools={entry.tools} />
                 {project.messageParts(entry)}
                 {entry.skillProposals?.map((key) => skillCards.render(key))}
@@ -1839,32 +1776,20 @@ export function AiPanel({
           </>
         )}
         {chat.length === 0 && historicChat.length === 0 && (
-          <div className="ai-chat-empty">
-            <div className="ai-chat-empty-title">
-              {t(docEmpty ? 'aiEmptyDraftTitle' : 'aiEmptyTitle')}
-            </div>
-            <div className="ai-chat-empty-body">
-              {t(docEmpty ? 'aiEmptyDraftBody1' : 'aiEmptyBody1')}
-              <br />
-              {t(docEmpty ? 'aiEmptyDraftBody2' : 'aiEmptyBody2')}
-            </div>
-            {/* the other editors honour "hide from AI"; this one sends the text as written (docs/security.md) */}
-            <div className="ai-chat-empty-note">{t('aiNoHidingNote')}</div>
-            <div className="ai-starter-list">
-              {(docEmpty ? DRAFT_STARTER_PROMPTS : EDIT_STARTER_PROMPTS).map((p) => (
-                <button
-                  key={p}
-                  className="ai-starter"
-                  onClick={() => {
-                    setInput(t(p))
-                    inputRef.current?.focus()
-                  }}
-                >
-                  {t(p)}
-                </button>
-              ))}
-            </div>
-          </div>
+          <AiEmptyState
+            title={t(docEmpty ? 'aiEmptyDraftTitle' : 'aiEmptyTitle')}
+            body={`${t(docEmpty ? 'aiEmptyDraftBody1' : 'aiEmptyBody1')}\n${t(docEmpty ? 'aiEmptyDraftBody2' : 'aiEmptyBody2')}`}
+            note={t('aiNoHidingNote')}
+            starters={(docEmpty ? DRAFT_STARTER_PROMPTS : EDIT_STARTER_PROMPTS).map((p) => ({
+              id: p,
+              label: t(p),
+              prompt: t(p),
+            }))}
+            onSelectStarter={(prompt) => {
+              setInput(prompt)
+              inputRef.current?.focus()
+            }}
+          />
         )}
         {chat.map((entry, i) => {
           if (
@@ -1915,7 +1840,9 @@ export function AiPanel({
                   <AiUsageChip usage={entry.usage} lang={lang} />
                 </div>
               )}
-              {entry.tools && entry.tools.length > 0 && <ToolChipList tools={entry.tools} />}
+              {entry.tools && entry.tools.length > 0 && (
+                <AiToolStepList tools={entry.tools} lang={lang} />
+              )}
               {entry.mindmap && (
                 <MindMapCard
                   tree={entry.mindmap}
@@ -1954,75 +1881,16 @@ export function AiPanel({
               )}
               <AiReplyProgress reply={entry} thinking={t('aiThinking')} working={t('aiWorking')} />
               {showToolbar && (
-                <div className="ai-msg-toolbar">
-                  {entry.text && (
-                    <button
-                      className="ai-msg-tool-btn"
-                      onClick={() => copyMessage(entry.text, i)}
-                      aria-label={t('aiCopyReplyTitle')}
-                      data-tip={t('aiCopyReplyTitle')}
-                    >
-                      {copiedIdx === i ? (
-                        <svg
-                          width="14"
-                          height="14"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.8"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        >
-                          <polyline points="20 6 9 17 4 12" />
-                        </svg>
-                      ) : (
-                        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-                          <path
-                            d="M14.6113 5.34253C16.0608 5.3428 17.2363 6.518 17.2363 7.96753V15.5066C17.2361 16.956 16.0607 18.1313 14.6113 18.1316H7.07227C5.62267 18.1316 4.44751 16.9561 4.44727 15.5066V7.96753C4.44732 6.51783 5.62255 5.34253 7.07227 5.34253H14.6113ZM7.07227 6.59253C6.31291 6.59253 5.69732 7.20819 5.69727 7.96753V15.5066C5.69751 16.2658 6.31302 16.8816 7.07227 16.8816H14.6113C15.3703 16.8813 15.9861 16.2656 15.9863 15.5066V7.96753C15.9863 7.20835 15.3705 6.5928 14.6113 6.59253H7.07227ZM10.0176 2.8689C10.3626 2.86905 10.6426 3.14882 10.6426 3.4939C10.6425 3.83888 10.3626 4.11874 10.0176 4.1189H4.59961C3.84022 4.1189 3.22461 4.73451 3.22461 5.4939V11.324C3.22433 11.6689 2.94461 11.949 2.59961 11.949C2.25461 11.949 1.97489 11.6689 1.97461 11.324V5.4939C1.97461 4.04415 3.14987 2.8689 4.59961 2.8689H10.0176Z"
-                            fill="currentColor"
-                          />
-                        </svg>
-                      )}
-                    </button>
-                  )}
-                  {isLast && !busy && lastInstructionRef.current && (
-                    <button
-                      className="ai-msg-tool-btn"
-                      onClick={retry}
-                      aria-label={t('aiRegenerateTitle')}
-                      data-tip={t('aiRegenerateTitle')}
-                    >
-                      {/* 24-canvas glyph at 18px (near-full-bleed paths, sized for optical
-                          parity with the copy icon): stroke 1.5 paints 1.125px (1:16) */}
-                      <svg
-                        style={{ width: 18, height: 18 }}
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.5"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden
-                      >
-                        <path d="M3.68881 9.85339C4.1791 8.0054 5.28205 6.30704 6.9459 5.09101C10.8046 2.27085 16.2188 3.11279 19.0389 6.97147C19.7242 7.90904 20.1932 8.93842 20.4553 10.0001" />
-                        <path d="M2.00452 8.46411L2.87229 10.7059C2.96814 10.9535 3.24658 11.0765 3.4942 10.9807L5.73594 10.1129" />
-                        <path d="M20.3308 14.4908C19.8405 16.3388 18.7376 18.0372 17.0738 19.2532C13.215 22.0734 7.80083 21.2314 4.98071 17.3728C4.22167 16.3342 3.72792 15.183 3.48686 13.9999" />
-                        <path d="M22.0151 15.8801L21.1474 13.6384C21.0515 13.3908 20.7731 13.2677 20.5255 13.3636L18.2837 14.2314" />
-                      </svg>
-                    </button>
-                  )}
-                  {entry.snapshot && (
-                    <>
-                      {/* hairline between reply actions (icons) and the document action (icon+label);
-                          CSS shows it only when an icon button actually precedes it */}
-                      <span className="ai-rollback-sep" aria-hidden />
-                      <RollbackButton
-                        disabled={busy}
-                        onClick={() => rollback(i, entry.snapshot!)}
-                      />
-                    </>
-                  )}
-                </div>
+                <AiReplyToolbar
+                  copyLabel={t('aiCopyReplyTitle')}
+                  onCopy={() => void navigator.clipboard.writeText(entry.text)}
+                  regenerateLabel={t('aiRegenerateTitle')}
+                  onRegenerate={isLast && !busy && lastInstructionRef.current ? retry : undefined}
+                  rollbackLabel={t('aiRollback')}
+                  onRollback={
+                    entry.snapshot && !busy ? () => rollback(i, entry.snapshot!) : undefined
+                  }
+                />
               )}
               {entry.turnLimit && isLast && !busy && (
                 <button className="ai-continue-btn" onClick={continueRun}>
@@ -2228,12 +2096,7 @@ export function AiPanel({
                         data-tip={t('aiScopeClearTitle')}
                         aria-label={t('aiScopeClearTitle')}
                       >
-                        <svg width="12" height="12" viewBox="0 0 32 32" aria-hidden>
-                          <path
-                            d="M24 9.4L22.6 8L16 14.6L9.4 8L8 9.4l6.6 6.6L8 22.6L9.4 24l6.6-6.6l6.6 6.6l1.4-1.4l-6.6-6.6L24 9.4z"
-                            fill="currentColor"
-                          />
-                        </svg>
+                        <IconClose size={12} />
                       </button>
                     </span>
                     {scopePreviewOpen && (
@@ -2245,67 +2108,12 @@ export function AiPanel({
                     )}
                   </div>
                 )}
-                {attachments.length > 0 && (
-                  <div className="ai-attachments" onScroll={onAttachmentsScroll}>
-                    {attachments.map((a) =>
-                      ATTACHMENT_IMAGE_EXTS.has(a.ext) ? (
-                        <span key={a.path} className="ai-attachment-thumb" data-tip={a.path}>
-                          {attachmentPreviews[a.path] ? (
-                            <img src={attachmentPreviews[a.path]} alt={a.name} />
-                          ) : (
-                            <span className="ai-attachment-thumb-pending" aria-hidden>
-                              <img src={fileImageIcon} alt="" />
-                            </span>
-                          )}
-                          <button
-                            className="ai-attachment-thumb-remove"
-                            onClick={() => removeAttachment(a.path)}
-                            data-tip={t('aiRemoveAttachmentTitle')}
-                            aria-label={t('aiRemoveAttachmentTitle')}
-                          >
-                            <svg width="16" height="16" viewBox="0 0 32 32" aria-hidden>
-                              <path
-                                d="M24 9.4L22.6 8L16 14.6L9.4 8L8 9.4l6.6 6.6L8 22.6L9.4 24l6.6-6.6l6.6 6.6l1.4-1.4l-6.6-6.6L24 9.4z"
-                                fill="currentColor"
-                                stroke="currentColor"
-                                strokeWidth="0.25"
-                              />
-                            </svg>
-                          </button>
-                        </span>
-                      ) : (
-                        <span key={a.path} className="ai-attachment-card" data-tip={a.path}>
-                          <span className="ai-attachment-card-icon">
-                            <AttachmentCardIcon ext={a.ext} />
-                          </span>
-                          <span className="ai-attachment-card-meta">
-                            <span className="ai-attachment-card-name">
-                              {truncateCardName(a.name)}
-                            </span>
-                            <span className="ai-attachment-card-size">
-                              {formatAttachmentSize(a.sizeBytes)}
-                            </span>
-                          </span>
-                          <button
-                            className="ai-attachment-thumb-remove"
-                            onClick={() => removeAttachment(a.path)}
-                            data-tip={t('aiRemoveAttachmentTitle')}
-                            aria-label={t('aiRemoveAttachmentTitle')}
-                          >
-                            <svg width="16" height="16" viewBox="0 0 32 32" aria-hidden>
-                              <path
-                                d="M24 9.4L22.6 8L16 14.6L9.4 8L8 9.4l6.6 6.6L8 22.6L9.4 24l6.6-6.6l6.6 6.6l1.4-1.4l-6.6-6.6L24 9.4z"
-                                fill="currentColor"
-                                stroke="currentColor"
-                                strokeWidth="0.25"
-                              />
-                            </svg>
-                          </button>
-                        </span>
-                      ),
-                    )}
-                  </div>
-                )}
+                <ComposerAttachments
+                  atts={attachments}
+                  previews={attachmentPreviews}
+                  removeLabel={t('aiRemoveAttachmentTitle')}
+                  onRemove={removeAttachment}
+                />
               </>
             )
           }
@@ -2354,165 +2162,5 @@ export function AiPanel({
         />
       </div>
     </aside>
-  )
-}
-
-/** Tool row list (unified with slides/sheets): dot + summary; expandable details when there's output; arrow shows on hover */
-/** Step-row status icons (timeline glyphs: 14px in a 20px slot, 1.6 stroke) */
-function StepIcon({ status }: { status: 'running' | 'done' | 'error' }) {
-  if (status === 'running') {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <path d="M6.5 3.5h11M6.5 20.5h11M8 3.5v3.2c0 2.6 4 4.2 4 5.3 0 1.1 4 2.7 4 5.3v3.2M16 3.5v3.2c0 2.6-4 4.2-4 5.3 0 1.1-4 2.7-4 5.3v3.2" />
-      </svg>
-    )
-  }
-  if (status === 'error') {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <circle cx="12" cy="12" r="9" />
-        <path d="m9.2 9.2 5.6 5.6M14.8 9.2l-5.6 5.6" />
-      </svg>
-    )
-  }
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="14"
-      height="14"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      <circle cx="12" cy="12" r="9" />
-      <path d="m8.5 12.4 2.4 2.4 4.6-5" />
-    </svg>
-  )
-}
-
-/** Quiet roll-back action in the message toolbar: restores the document to before the run's edits */
-function RollbackButton({ disabled, onClick }: { disabled: boolean; onClick: () => void }) {
-  const { t: tr } = useI18n()
-  return (
-    <button type="button" className="ai-rollback-btn" disabled={disabled} onClick={onClick}>
-      {/* 24-canvas glyph at 18px (optical parity with the toolbar icons): stroke 1.5 paints 1.125px (1:16) */}
-      <svg
-        width="18"
-        height="18"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <path d="M5.91026 4L2.5 7.14791L5.91026 10.8205" />
-        <path d="M3.96154 7.41028H15.1636C18.5169 7.41028 21.3646 10.1484 21.4953 13.5C21.6334 17.0416 18.707 20.0769 15.1636 20.0769H6.88384" />
-      </svg>
-      {tr('aiRollback')}
-    </button>
-  )
-}
-
-/** Tool activity group: a single quiet summary row
- *  that auto-opens while tools run, auto-collapses into "Worked · N steps" when they finish,
- *  and a manual toggle that always wins. Rows inside are step rows with 1px connectors. */
-function ToolChipList({ tools }: { tools: ToolActivity[] }) {
-  const { t: tr } = useI18n()
-  const [expanded, setExpanded] = useState<Set<number>>(new Set())
-  const [userOpen, setUserOpen] = useState<boolean | null>(null)
-
-  const toggle = (j: number) => {
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (next.has(j)) next.delete(j)
-      else next.add(j)
-      return next
-    })
-  }
-
-  const anyRunning = tools.some((tool) => tool.running)
-  const open = userOpen ?? anyRunning
-  const label = anyRunning ? tr('aiGroupWorking') : tr('aiWorkedSteps', { n: tools.length })
-
-  return (
-    <div className="ai-work-group">
-      <button
-        type="button"
-        className={`ai-work-group-summary${anyRunning ? ' running' : ''}`}
-        aria-expanded={open}
-        onClick={() => setUserOpen(!open)}
-      >
-        {anyRunning && !open && <span className="ai-tool-chip-spinner" aria-hidden />}
-        <span className="ai-work-group-label">{label}</span>
-        <span className={`ai-tool-chip-caret${open ? ' open' : ''}`} aria-hidden>
-          ›
-        </span>
-      </button>
-      <div className={`ai-work-group-body${open ? ' open' : ''}`}>
-        <div className="ai-work-group-body-inner">
-          {tools.map((tool, j) => {
-            const hasOutput = !tool.running && !!tool.output
-            const isOpen = expanded.has(j)
-            const stepStatus = tool.running ? 'running' : tool.isError ? 'error' : 'done'
-            return (
-              <div key={j} className="ai-step-row">
-                <span className={`ai-step-icon ${stepStatus}`} aria-hidden>
-                  <StepIcon status={stepStatus} />
-                </span>
-                <div className="ai-step-content">
-                  {hasOutput ? (
-                    <button
-                      type="button"
-                      className="ai-step-title clickable"
-                      data-tip={tool.name}
-                      aria-expanded={isOpen}
-                      onClick={() => toggle(j)}
-                    >
-                      {tool.summary}
-                    </button>
-                  ) : (
-                    <span className="ai-step-title" data-tip={tool.name}>
-                      {tool.summary}
-                    </span>
-                  )}
-                  {hasOutput && isOpen && (
-                    <div className="ai-step-detail">
-                      <div className="ai-tool-output">
-                        <div className="ai-tool-output-pre">{tool.output}</div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      </div>
-    </div>
   )
 }

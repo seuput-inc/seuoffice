@@ -1,13 +1,17 @@
 import type { Editor } from '@tiptap/core'
 import type { Mark, Node as ProseMirrorNode } from '@tiptap/pm/model'
 import type { ChartDisplay, CommentInfo, NewChart, NoteInfo } from '@seuoffice/docx-engine'
-import type { ToolDisplay } from '@seuoffice/agent-core'
-import type {
-  AgentToolCall,
-  AgentToolDef,
-  CreateDocumentType,
-  ReadUrlResult,
-} from '../../shared/ipc'
+import {
+  defineTool,
+  formatImageSearchResult,
+  formatReadUrlResult,
+  formatWebSearchResult,
+  hostOfUrl,
+  param,
+  type ParamSchema,
+  type ToolDisplay,
+} from '@seuoffice/agent-core'
+import type { AgentToolCall, AgentToolDef, CreateDocumentType } from '../../shared/ipc'
 import { t } from '../i18n/locale'
 import { MIND_MAP_LIMITS, MIND_MAP_TOOL, parseMindMapTree } from '@seuoffice/agent-core/mind-map'
 import { undoDoubledEscapes } from '@seuoffice/agent-core/doubled-escapes'
@@ -100,558 +104,388 @@ import {
 
 const READ_MAX_CHARS = 24_000
 
+const toolDef = <const T extends Record<string, ParamSchema>>(
+  name: string,
+  description: string,
+  params?: T,
+): AgentToolDef =>
+  defineTool({ name, description, params, execute: () => ({ output: '', summary: '' }) }).def
+
+const REVISION_SELECTOR_PARAMS = {
+  all: param.boolean({ optional: true, description: 'true = every pending change' }),
+  ids: param.array(param.string(), {
+    optional: true,
+    description:
+      'revision ids from read_revisions (r1, r2, …); positional, so re-read after any edit',
+  }),
+  author: param.string({
+    optional: true,
+    description: 'only changes by this author (case-insensitive)',
+  }),
+  type: param.enum(['insertion', 'deletion', 'formatting', 'move'], {
+    optional: true,
+    description: 'only changes of this type',
+  }),
+  blockIndex: param.integer({ optional: true, description: 'only changes inside this block' }),
+  blockRange: param.array(param.integer(), {
+    optional: true,
+    minItems: 2,
+    maxItems: 2,
+    description: '[from, to] block indexes, inclusive',
+  }),
+  before: param.string({
+    optional: true,
+    description: 'ISO date; only changes recorded before it',
+  }),
+}
+
+const NOTE_INSERT_PARAMS = {
+  blockIndex: param.integer({ description: 'block that gets the reference mark' }),
+  afterText: param.string({
+    optional: true,
+    description: 'exact text in that block the mark follows; omitted = end of the block',
+  }),
+  text: param.string({ description: 'the note text (\\n separates paragraphs)' }),
+}
+
+const AFTER_BLOCK_DESC =
+  'insert after this block index; -1 = start of document; omitted = after the block containing the cursor'
+
 export const AGENT_TOOLS: AgentToolDef[] = [
-  {
-    name: 'get_document_context',
-    description:
-      'Get the latest state of the current document: block list (index|type|content preview), full-text stats (word/character counts) and the current selection. Block indexes change after modifications; call this when you need up-to-date indexes.',
-    inputSchema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'read_blocks',
-    description:
-      'Read the full content of a block range (restricted HTML). Previews in the block list are truncated; you must read the full original text with this tool before rewriting. ' +
+  toolDef(
+    'get_document_context',
+    'Get the latest state of the current document: block list (index|type|content preview), full-text stats (word/character counts) and the current selection. Block indexes change after modifications; call this when you need up-to-date indexes.',
+  ),
+  toolDef(
+    'read_blocks',
+    'Read the full content of a block range (restricted HTML). Previews in the block list are truncated; you must read the full original text with this tool before rewriting. ' +
       'Long ranges are paged: a truncated result says which offset to continue from; concatenate the slices in order to get the full HTML.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        startBlockIndex: { type: 'integer', description: 'start block index (0-based, inclusive)' },
-        endBlockIndex: { type: 'integer', description: 'end block index (inclusive)' },
-        offset: {
-          type: 'integer',
-          description:
-            'character offset to continue a truncated read (default 0); use the offset given in the previous truncation notice',
-        },
-      },
-      required: ['startBlockIndex', 'endBlockIndex'],
+    {
+      startBlockIndex: param.integer({ description: 'start block index (0-based, inclusive)' }),
+      endBlockIndex: param.integer({ description: 'end block index (inclusive)' }),
+      offset: param.integer({
+        optional: true,
+        description:
+          'character offset to continue a truncated read (default 0); use the offset given in the previous truncation notice',
+      }),
     },
-  },
-  {
-    name: 'insert_content',
-    description:
-      'Insert new content at a given position (restricted HTML, may contain multiple blocks). For writing/continuing/generating new content; to rewrite existing content use replace_blocks.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        html: {
-          type: 'string',
-          description:
-            'restricted HTML fragment to insert; <span data-tab></span> is a tab character (literal tabs collapse to spaces)',
-        },
-        afterBlockIndex: {
-          type: 'integer',
-          description:
-            'insert after this block index; -1 = start of document; omitted = after the block containing the cursor',
-        },
-      },
-      required: ['html'],
+  ),
+  toolDef(
+    'insert_content',
+    'Insert new content at a given position (restricted HTML, may contain multiple blocks). For writing/continuing/generating new content; to rewrite existing content use replace_blocks.',
+    {
+      html: param.string({
+        description:
+          'restricted HTML fragment to insert; <span data-tab></span> is a tab character (literal tabs collapse to spaces)',
+      }),
+      afterBlockIndex: param.integer({ optional: true, description: AFTER_BLOCK_DESC }),
     },
-  },
-  {
-    name: 'write_document',
-    description:
-      '[For long new content: a whole document, a chapter, a full report, article or translation] Hands the writing to the system writer, which streams restricted HTML straight into the document while the user watches; you never write the text yourself. Give a concrete plan (title, section outline with the key points of each, tone, target length) and put every fact, figure, name and quote the text must use into context — the writer sees only the plan and context, not the conversation. Omit afterBlockIndex on a blank document; on a document with content, pass afterBlockIndex to insert after that block, or replaceDocument=true when the user asked to rewrite everything. Short additions (a paragraph or two) use insert_content instead.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        plan: {
-          type: 'string',
-          description: 'title, section outline with key points per section, tone, target length',
-        },
-        title: { type: 'string', description: 'document/chapter title, when there is one' },
-        context: {
-          type: 'string',
-          description:
-            'reference material: facts, figures, quotes, sources gathered from the conversation, attachments and web_search',
-        },
-        afterBlockIndex: {
-          type: 'integer',
-          description:
-            'insert after this block index (-1 = document start); omitted = whole document',
-        },
-        replaceDocument: {
-          type: 'boolean',
-          description:
-            'true replaces all existing content (only when the user asked for a rewrite)',
-        },
-      },
-      required: ['plan'],
+  ),
+  toolDef(
+    'write_document',
+    '[For long new content: a whole document, a chapter, a full report, article or translation] Hands the writing to the system writer, which streams restricted HTML straight into the document while the user watches; you never write the text yourself. Give a concrete plan (title, section outline with the key points of each, tone, target length) and put every fact, figure, name and quote the text must use into context — the writer sees only the plan and context, not the conversation. Omit afterBlockIndex on a blank document; on a document with content, pass afterBlockIndex to insert after that block, or replaceDocument=true when the user asked to rewrite everything. Short additions (a paragraph or two) use insert_content instead.',
+    {
+      plan: param.string({
+        description: 'title, section outline with key points per section, tone, target length',
+      }),
+      title: param.string({
+        optional: true,
+        description: 'document/chapter title, when there is one',
+      }),
+      context: param.string({
+        optional: true,
+        description:
+          'reference material: facts, figures, quotes, sources gathered from the conversation, attachments and web_search',
+      }),
+      afterBlockIndex: param.integer({
+        optional: true,
+        description:
+          'insert after this block index (-1 = document start); omitted = whole document',
+      }),
+      replaceDocument: param.boolean({
+        optional: true,
+        description: 'true replaces all existing content (only when the user asked for a rewrite)',
+      }),
     },
-  },
-  {
-    name: 'replace_blocks',
-    description:
-      "Replace a block range with new content (restricted HTML). For rewriting/translating/condensing/expanding existing content; the new block count may differ from the old. New blocks inherit the replaced blocks' paragraph and text formatting (font, size, color, indent, spacing, alignment) automatically, and a rewritten <table> keeps the old table's column widths, borders, shading and cell formatting (unchanged cells keep their content); never try to restore formatting afterwards.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        startBlockIndex: { type: 'integer', description: 'start block index (0-based, inclusive)' },
-        endBlockIndex: { type: 'integer', description: 'end block index (inclusive)' },
-        html: {
-          type: 'string',
-          description:
-            'replacement restricted HTML fragment; <span data-tab></span> is a tab character',
-        },
-      },
-      required: ['startBlockIndex', 'endBlockIndex', 'html'],
+  ),
+  toolDef(
+    'replace_blocks',
+    "Replace a block range with new content (restricted HTML). For rewriting/translating/condensing/expanding existing content; the new block count may differ from the old. New blocks inherit the replaced blocks' paragraph and text formatting (font, size, color, indent, spacing, alignment) automatically, and a rewritten <table> keeps the old table's column widths, borders, shading and cell formatting (unchanged cells keep their content); never try to restore formatting afterwards.",
+    {
+      startBlockIndex: param.integer({ description: 'start block index (0-based, inclusive)' }),
+      endBlockIndex: param.integer({ description: 'end block index (inclusive)' }),
+      html: param.string({
+        description:
+          'replacement restricted HTML fragment; <span data-tab></span> is a tab character',
+      }),
     },
-  },
-  {
-    name: 'replace_selection',
-    description:
-      "Replace exactly the user's selected text (the <sel>…</sel> span in the context) with new inline content, leaving the rest of the block untouched. For rewording/translating/correcting a selected phrase or sentence inside a paragraph. The new text inherits the selection's formatting unless the fragment styles it. Requires a range selection inside one paragraph/heading/list item; for whole blocks or several blocks use replace_blocks.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        html: {
-          type: 'string',
-          description:
-            'replacement inline content: plain text or restricted inline HTML (strong em u s a br formula)',
-        },
-      },
-      required: ['html'],
+  ),
+  toolDef(
+    'replace_selection',
+    "Replace exactly the user's selected text (the <sel>…</sel> span in the context) with new inline content, leaving the rest of the block untouched. For rewording/translating/correcting a selected phrase or sentence inside a paragraph. The new text inherits the selection's formatting unless the fragment styles it. Requires a range selection inside one paragraph/heading/list item; for whole blocks or several blocks use replace_blocks.",
+    {
+      html: param.string({
+        description:
+          'replacement inline content: plain text or restricted inline HTML (strong em u s a br formula)',
+      }),
     },
-  },
-  {
-    name: 'apply_ops',
-    description:
-      `Run a list of formatting/structure ops as one atomic transaction (see the apply_ops guide in the system prompt): ${opNames().join(', ')}. ` +
+  ),
+  toolDef(
+    'apply_ops',
+    `Run a list of formatting/structure ops as one atomic transaction (see the apply_ops guide in the system prompt): ${opNames().join(', ')}. ` +
       'Each op is a flat { op, target?, ...fields } object; fields are patches (present = set, null = clear, absent = untouched). Any invalid op rejects the whole batch with its usage line.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        ops: {
-          type: 'array',
-          description:
-            'ops executed in order, e.g. [{"op":"setFont","target":{"nodeType":"docHeading"},"color":"#FF0000"}]',
-          items: { type: 'object' },
-        },
-        dryRun: {
-          type: 'boolean',
-          description: 'validate and return the plan without changing the document',
-        },
-      },
-      required: ['ops'],
+    {
+      ops: param.array(param.raw({ type: 'object' }), {
+        description:
+          'ops executed in order, e.g. [{"op":"setFont","target":{"nodeType":"docHeading"},"color":"#FF0000"}]',
+      }),
+      dryRun: param.boolean({
+        optional: true,
+        description: 'validate and return the plan without changing the document',
+      }),
     },
-  },
-  {
-    name: 'read_revisions',
-    description:
-      'List every pending tracked revision (insertions, deletions, formatting/move/table changes) with its id, type, author, date, block index, the affected text and, for formatting changes, what changed. Ids are positional (r1 = first in document order) and renumber after every edit, so read again before accept_changes / reject_changes.',
-    inputSchema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'accept_changes',
-    description:
-      'Accept pending tracked changes: insertions become plain text, deleted text disappears, new formatting stays. Select with all: true, ids from read_revisions, or any combination of author / type / blockIndex / blockRange / before. Only when the user asks to accept changes.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        all: { type: 'boolean', description: 'true = every pending change' },
-        ids: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            'revision ids from read_revisions (r1, r2, …); positional, so re-read after any edit',
-        },
-        author: { type: 'string', description: 'only changes by this author (case-insensitive)' },
-        type: {
-          type: 'string',
-          enum: ['insertion', 'deletion', 'formatting', 'move'],
-          description: 'only changes of this type',
-        },
-        blockIndex: { type: 'integer', description: 'only changes inside this block' },
-        blockRange: {
-          type: 'array',
-          items: { type: 'integer' },
-          minItems: 2,
-          maxItems: 2,
-          description: '[from, to] block indexes, inclusive',
-        },
-        before: { type: 'string', description: 'ISO date; only changes recorded before it' },
-      },
-      required: [],
+  ),
+  toolDef(
+    'read_revisions',
+    'List every pending tracked revision (insertions, deletions, formatting/move/table changes) with its id, type, author, date, block index, the affected text and, for formatting changes, what changed. Ids are positional (r1 = first in document order) and renumber after every edit, so read again before accept_changes / reject_changes.',
+  ),
+  toolDef(
+    'accept_changes',
+    'Accept pending tracked changes: insertions become plain text, deleted text disappears, new formatting stays. Select with all: true, ids from read_revisions, or any combination of author / type / blockIndex / blockRange / before. Only when the user asks to accept changes.',
+    REVISION_SELECTOR_PARAMS,
+  ),
+  toolDef(
+    'reject_changes',
+    'Reject pending tracked changes: inserted text disappears, deleted text is restored, formatting goes back to what it was. Same selector as accept_changes. Only when the user asks to reject changes.',
+    REVISION_SELECTOR_PARAMS,
+  ),
+  toolDef(
+    'read_comments',
+    'List all comment threads (including resolved ones) with ids, authors, anchored block indexes and anchor text. Unresolved threads already ride along in the message context; use this for the full picture.',
+  ),
+  toolDef(
+    'reply_comment',
+    'Add a reply to a comment thread: after completing a requested change (summarize what changed), or to answer/ask back when the comment is a question or is ambiguous.',
+    {
+      parentId: param.string({ description: 'id of the comment thread to reply to' }),
+      text: param.string({ description: 'reply text' }),
     },
-  },
-  {
-    name: 'reject_changes',
-    description:
-      'Reject pending tracked changes: inserted text disappears, deleted text is restored, formatting goes back to what it was. Same selector as accept_changes. Only when the user asks to reject changes.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        all: { type: 'boolean', description: 'true = every pending change' },
-        ids: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            'revision ids from read_revisions (r1, r2, …); positional, so re-read after any edit',
-        },
-        author: { type: 'string', description: 'only changes by this author (case-insensitive)' },
-        type: {
-          type: 'string',
-          enum: ['insertion', 'deletion', 'formatting', 'move'],
-          description: 'only changes of this type',
-        },
-        blockIndex: { type: 'integer', description: 'only changes inside this block' },
-        blockRange: {
-          type: 'array',
-          items: { type: 'integer' },
-          minItems: 2,
-          maxItems: 2,
-          description: '[from, to] block indexes, inclusive',
-        },
-        before: { type: 'string', description: 'ISO date; only changes recorded before it' },
-      },
-      required: [],
+  ),
+  toolDef(
+    'resolve_comment',
+    'Mark a comment thread as resolved. Only after the requested change was applied (reply first), or when the user explicitly asked to resolve.',
+    { id: param.string({ description: 'id of the comment thread to resolve' }) },
+  ),
+  toolDef(
+    'insert_footnote',
+    'Add a footnote: a superscript reference mark goes into the block (right after afterText, else at its end) and the note text prints at the bottom of that page. Use for sources, asides and clarifications the user asks to footnote.',
+    NOTE_INSERT_PARAMS,
+  ),
+  toolDef(
+    'insert_endnote',
+    'Add an endnote (same as insert_footnote, but the text collects at the end of the document). Use when the document already uses endnotes or the user asks for them.',
+    NOTE_INSERT_PARAMS,
+  ),
+  toolDef(
+    'delete_note',
+    'Remove a footnote or endnote together with its reference mark; ids from read_notes.',
+    {
+      kind: param.enum(['footnote', 'endnote']),
+      id: param.string({ description: 'note id from read_notes' }),
     },
-  },
-  {
-    name: 'read_comments',
-    description:
-      'List all comment threads (including resolved ones) with ids, authors, anchored block indexes and anchor text. Unresolved threads already ride along in the message context; use this for the full picture.',
-    inputSchema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'reply_comment',
-    description:
-      'Add a reply to a comment thread: after completing a requested change (summarize what changed), or to answer/ask back when the comment is a question or is ambiguous.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        parentId: { type: 'string', description: 'id of the comment thread to reply to' },
-        text: { type: 'string', description: 'reply text' },
-      },
-      required: ['parentId', 'text'],
+  ),
+  toolDef(
+    'edit_note',
+    'Change the text of an existing footnote or endnote in place (findReplace inside the note): the note keeps its id, reference mark and formatting. Use for a typo or a citation fix instead of delete_note + insert_footnote.',
+    {
+      kind: param.enum(['footnote', 'endnote'], {
+        optional: true,
+        description: 'omit when the id is unambiguous across footnotes and endnotes',
+      }),
+      id: param.string({ description: 'note id from read_notes' }),
+      find: param.string({ description: 'exact text inside the note to replace' }),
+      replace: param.string({ description: 'replacement text ("" deletes the match)' }),
+      matchCase: param.boolean({ optional: true, description: 'defaults to true' }),
     },
-  },
-  {
-    name: 'resolve_comment',
-    description:
-      'Mark a comment thread as resolved. Only after the requested change was applied (reply first), or when the user explicitly asked to resolve.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: 'id of the comment thread to resolve' },
-      },
-      required: ['id'],
+  ),
+  toolDef(
+    'read_notes',
+    'List every footnote and endnote with its id, number, the block holding its reference mark and its text.',
+  ),
+  toolDef(
+    'add_comment',
+    'Start a new comment thread on a block or on an exact text span inside it, without changing the document: review notes, questions, suggestions the user should decide on.',
+    {
+      blockIndex: param.integer({ description: 'block to annotate' }),
+      text: param.string({
+        optional: true,
+        description:
+          'exact text inside the block to anchor the comment to; omitted = the whole block',
+      }),
+      occurrence: param.integer({
+        optional: true,
+        description: 'which match to anchor when text occurs more than once (1 = first)',
+      }),
+      comment: param.string({ description: 'comment body; \\n starts a new paragraph' }),
+      author: param.string({ optional: true, description: 'author name; default: the AI author' }),
+      initials: param.string({
+        optional: true,
+        description: 'author initials shown in the margin',
+      }),
     },
-  },
-  {
-    name: 'insert_footnote',
-    description:
-      'Add a footnote: a superscript reference mark goes into the block (right after afterText, else at its end) and the note text prints at the bottom of that page. Use for sources, asides and clarifications the user asks to footnote.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        blockIndex: { type: 'integer', description: 'block that gets the reference mark' },
-        afterText: {
-          type: 'string',
-          description: 'exact text in that block the mark follows; omitted = end of the block',
-        },
-        text: { type: 'string', description: 'the note text (\\n separates paragraphs)' },
-      },
-      required: ['blockIndex', 'text'],
+  ),
+  toolDef(
+    'delete_comment',
+    'Delete a comment. A thread root with replies is refused unless withReplies is true; a reply id deletes just that reply.',
+    {
+      id: param.string({ description: 'id of the comment to delete' }),
+      withReplies: param.boolean({
+        optional: true,
+        description: 'also delete the replies of a thread root (default false)',
+      }),
     },
-  },
-  {
-    name: 'insert_endnote',
-    description:
-      'Add an endnote (same as insert_footnote, but the text collects at the end of the document). Use when the document already uses endnotes or the user asks for them.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        blockIndex: { type: 'integer', description: 'block that gets the reference mark' },
-        afterText: {
-          type: 'string',
-          description: 'exact text in that block the mark follows; omitted = end of the block',
-        },
-        text: { type: 'string', description: 'the note text (\\n separates paragraphs)' },
-      },
-      required: ['blockIndex', 'text'],
+  ),
+  toolDef(
+    'web_search',
+    'Search the web for textual information (references/data/facts). Use when you need up-to-date information or are unsure about a fact. Returns titles/links/snippets.',
+    {
+      query: param.string({ description: 'search keywords' }),
+      maxResults: param.integer({
+        optional: true,
+        description: 'maximum number of results, default 6',
+      }),
     },
-  },
-  {
-    name: 'delete_note',
-    description:
-      'Remove a footnote or endnote together with its reference mark; ids from read_notes.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        kind: { type: 'string', enum: ['footnote', 'endnote'] },
-        id: { type: 'string', description: 'note id from read_notes' },
-      },
-      required: ['kind', 'id'],
+  ),
+  toolDef(
+    'read_url',
+    "Read the text of a web page (http/https) — an article, a document, or a skill's instructions (SKILL.md on GitHub). HTML is converted to readable text and links are kept. Long pages are cut at 50,000 characters; continue with offset. Downloads (PDF, images, Office files) are not supported: ask the user to attach those. GitHub blob links are converted to the raw (or API) address automatically; private repositories work when the user adds a read-only GitHub token in settings, and a directory list is readable at api.github.com/repos/…/contents/. Relative links inside a skill document resolve against that document's address.",
+    {
+      url: param.string({ description: 'http(s) address of the page to read' }),
+      offset: param.integer({
+        optional: true,
+        description:
+          'character offset to continue a truncated read (default 0); use the offset given in the previous truncation notice',
+      }),
     },
-  },
-  {
-    name: 'edit_note',
-    description:
-      'Change the text of an existing footnote or endnote in place (findReplace inside the note): the note keeps its id, reference mark and formatting. Use for a typo or a citation fix instead of delete_note + insert_footnote.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        kind: {
-          type: 'string',
-          enum: ['footnote', 'endnote'],
-          description: 'omit when the id is unambiguous across footnotes and endnotes',
-        },
-        id: { type: 'string', description: 'note id from read_notes' },
-        find: { type: 'string', description: 'exact text inside the note to replace' },
-        replace: { type: 'string', description: 'replacement text ("" deletes the match)' },
-        matchCase: { type: 'boolean', description: 'defaults to true' },
-      },
-      required: ['id', 'find', 'replace'],
+  ),
+  toolDef(
+    'image_search',
+    'Search for images. Returns a list of image imageUrl entries; after picking one, insert it into the document with insert_image.',
+    {
+      query: param.string({ description: 'image search keywords (English works better)' }),
+      maxResults: param.integer({
+        optional: true,
+        description: 'maximum number of results, default 8',
+      }),
     },
-  },
-  {
-    name: 'read_notes',
-    description:
-      'List every footnote and endnote with its id, number, the block holding its reference mark and its text.',
-    inputSchema: { type: 'object', properties: {}, required: [] },
-  },
-  {
-    name: 'add_comment',
-    description:
-      'Start a new comment thread on a block or on an exact text span inside it, without changing the document: review notes, questions, suggestions the user should decide on.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        blockIndex: { type: 'integer', description: 'block to annotate' },
-        text: {
-          type: 'string',
-          description:
-            'exact text inside the block to anchor the comment to; omitted = the whole block',
-        },
-        occurrence: {
-          type: 'integer',
-          description: 'which match to anchor when text occurs more than once (1 = first)',
-        },
-        comment: { type: 'string', description: 'comment body; \\n starts a new paragraph' },
-        author: { type: 'string', description: 'author name; default: the AI author' },
-        initials: { type: 'string', description: 'author initials shown in the margin' },
-      },
-      required: ['blockIndex', 'comment'],
+  ),
+  toolDef(
+    'analyze_media',
+    'Look at a picture that is in the document and answer questions about it, or analyze image/audio/video given by URL or local file path; returns the analysis as text. An image block in the document carries no text of its own — read_blocks cannot tell you what a picture shows, so this is the only way to see it. Pass blockIndex for an image block listed by get_document_context, and/or mediaUrls.',
+    {
+      blockIndex: param.integer({
+        optional: true,
+        description:
+          'block index of an image block of the document, as listed by get_document_context',
+      }),
+      mediaUrls: param.array(param.string(), {
+        optional: true,
+        description:
+          'media URLs or local file paths (image/audio/video); optional when blockIndex is given',
+      }),
+      requirements: param.string({
+        description:
+          'analysis requirements (English): what to extract, or the question to answer about the media',
+      }),
     },
-  },
-  {
-    name: 'delete_comment',
-    description:
-      'Delete a comment. A thread root with replies is refused unless withReplies is true; a reply id deletes just that reply.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: 'id of the comment to delete' },
-        withReplies: {
-          type: 'boolean',
-          description: 'also delete the replies of a thread root (default false)',
-        },
-      },
-      required: ['id'],
+  ),
+  toolDef(
+    'insert_image',
+    'Insert a picture into the document (at the cursor / end of document). Give either url (a direct image link, usually an imageUrl from image_search) or attachment (the exact name of an image file attached to this chat, e.g. one the user made with another tool).',
+    {
+      url: param.string({ optional: true, description: 'direct image link' }),
+      attachment: param.string({
+        optional: true,
+        description: 'exact name of an image file attached to this chat',
+      }),
+      maxWidthPx: param.integer({ optional: true, description: 'maximum width (px), default 480' }),
     },
-  },
-  {
-    name: 'web_search',
-    description:
-      'Search the web for textual information (references/data/facts). Use when you need up-to-date information or are unsure about a fact. Returns titles/links/snippets.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'search keywords' },
-        maxResults: { type: 'integer', description: 'maximum number of results, default 6' },
-      },
-      required: ['query'],
+  ),
+  toolDef(
+    'generate_image',
+    'Generate an illustration with AI from a text prompt and insert it into the document (at the cursor / end of document). For illustration/diagram-style art that image_search cannot find, or when the user asks to generate/draw a picture.',
+    {
+      prompt: param.string({
+        description: 'detailed English description of the image to generate',
+      }),
+      aspectRatio: param.string({
+        optional: true,
+        description: 'e.g. "1:1", "16:9", "4:3"; omit for the default',
+      }),
+      maxWidthPx: param.integer({ optional: true, description: 'maximum width (px), default 480' }),
     },
-  },
-  {
-    name: 'read_url',
-    description:
-      "Read the text of a web page (http/https) — an article, a document, or a skill's instructions (SKILL.md on GitHub). HTML is converted to readable text and links are kept. Long pages are cut at 50,000 characters; continue with offset. Downloads (PDF, images, Office files) are not supported: ask the user to attach those. GitHub blob links are converted to the raw (or API) address automatically; private repositories work when the user adds a read-only GitHub token in settings, and a directory list is readable at api.github.com/repos/…/contents/. Relative links inside a skill document resolve against that document's address.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        url: { type: 'string', description: 'http(s) address of the page to read' },
-        offset: {
-          type: 'integer',
-          description:
-            'character offset to continue a truncated read (default 0); use the offset given in the previous truncation notice',
-        },
-      },
-      required: ['url'],
-    },
-  },
-  {
-    name: 'image_search',
-    description:
-      'Search for images. Returns a list of image imageUrl entries; after picking one, insert it into the document with insert_image.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'image search keywords (English works better)' },
-        maxResults: { type: 'integer', description: 'maximum number of results, default 8' },
-      },
-      required: ['query'],
-    },
-  },
-  {
-    name: 'analyze_media',
-    description:
-      'Look at a picture that is in the document and answer questions about it, or analyze image/audio/video given by URL or local file path; returns the analysis as text. An image block in the document carries no text of its own — read_blocks cannot tell you what a picture shows, so this is the only way to see it. Pass blockIndex for an image block listed by get_document_context, and/or mediaUrls.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        blockIndex: {
-          type: 'integer',
-          description:
-            'block index of an image block of the document, as listed by get_document_context',
-        },
-        mediaUrls: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            'media URLs or local file paths (image/audio/video); optional when blockIndex is given',
-        },
-        requirements: {
-          type: 'string',
-          description:
-            'analysis requirements (English): what to extract, or the question to answer about the media',
-        },
-      },
-      required: ['requirements'],
-    },
-  },
-  {
-    name: 'insert_image',
-    description:
-      'Insert a picture into the document (at the cursor / end of document). Give either url (a direct image link, usually an imageUrl from image_search) or attachment (the exact name of an image file attached to this chat, e.g. one the user made with another tool).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        url: { type: 'string', description: 'direct image link' },
-        attachment: {
-          type: 'string',
-          description: 'exact name of an image file attached to this chat',
-        },
-        maxWidthPx: { type: 'integer', description: 'maximum width (px), default 480' },
-      },
-    },
-  },
-  {
-    name: 'generate_image',
-    description:
-      'Generate an illustration with AI from a text prompt and insert it into the document (at the cursor / end of document). For illustration/diagram-style art that image_search cannot find, or when the user asks to generate/draw a picture.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        prompt: {
-          type: 'string',
-          description: 'detailed English description of the image to generate',
-        },
-        aspectRatio: {
-          type: 'string',
-          description: 'e.g. "1:1", "16:9", "4:3"; omit for the default',
-        },
-        maxWidthPx: { type: 'integer', description: 'maximum width (px), default 480' },
-      },
-      required: ['prompt'],
-    },
-  },
-  {
-    name: 'insert_chart',
-    description:
-      'Insert a chart (saved as a native Word chart). Data must be real: from the document content or web_search results — do not make up numbers.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        kind: { type: 'string', enum: ['bar', 'line', 'pie'], description: 'chart type' },
-        title: { type: 'string', description: 'chart title' },
-        categories: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'category (x axis / sector) labels',
-        },
-        series: {
-          type: 'array',
+  ),
+  toolDef(
+    'insert_chart',
+    'Insert a chart (saved as a native Word chart). Data must be real: from the document content or web_search results — do not make up numbers.',
+    {
+      kind: param.enum(['bar', 'line', 'pie'], { description: 'chart type' }),
+      title: param.string({ optional: true, description: 'chart title' }),
+      categories: param.array(param.string(), { description: 'category (x axis / sector) labels' }),
+      series: param.array(
+        param.object({
+          name: param.string({ optional: true }),
+          values: param.array(param.raw({ type: ['number', 'null'] })),
+        }),
+        {
           description:
             'data series; values has the same length as categories, use null for missing data. Pie charts use only the first series',
-          items: {
-            type: 'object',
-            properties: {
-              name: { type: 'string' },
-              values: { type: 'array', items: { type: ['number', 'null'] } },
-            },
-            required: ['values'],
-          },
         },
-        afterBlockIndex: {
-          type: 'integer',
-          description:
-            'insert after this block index; -1 = start of document; omitted = after the block containing the cursor',
-        },
-      },
-      required: ['kind', 'categories', 'series'],
+      ),
+      afterBlockIndex: param.integer({ optional: true, description: AFTER_BLOCK_DESC }),
     },
-  },
-  {
-    name: 'edit_chart',
-    description:
-      'Edit the data of an existing chart in the document (title/category labels/series names/values). Chart blocks in the block list can be edited; ' +
+  ),
+  toolDef(
+    'edit_chart',
+    'Edit the data of an existing chart in the document (title/category labels/series names/values). Chart blocks in the block list can be edited; ' +
       'the category count and the number of values per series must match the original chart (data points cannot be added or removed).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        blockIndex: { type: 'integer', description: 'block index of the chart' },
-        title: { type: 'string', description: 'new title (omit to keep)' },
-        categories: {
-          type: 'array',
-          items: { type: ['string', 'null'] },
-          description:
-            'new category labels, same length as the original; pass null for positions to keep',
-        },
-        series: {
-          type: 'array',
-          description: 'series to change',
-          items: {
-            type: 'object',
-            properties: {
-              index: { type: 'integer', description: 'series index (0-based)' },
-              name: { type: 'string', description: 'new series name (omit to keep)' },
-              values: {
-                type: 'array',
-                items: { type: ['number', 'null'] },
-                description:
-                  'new values, same length as the original series; pass null for positions to keep',
-              },
-            },
-            required: ['index'],
-          },
-        },
-      },
-      required: ['blockIndex'],
+    {
+      blockIndex: param.integer({ description: 'block index of the chart' }),
+      title: param.string({ optional: true, description: 'new title (omit to keep)' }),
+      categories: param.array(param.raw({ type: ['string', 'null'] }), {
+        optional: true,
+        description:
+          'new category labels, same length as the original; pass null for positions to keep',
+      }),
+      series: param.array(
+        param.object({
+          index: param.integer({ description: 'series index (0-based)' }),
+          name: param.string({ optional: true, description: 'new series name (omit to keep)' }),
+          values: param.array(param.raw({ type: ['number', 'null'] }), {
+            optional: true,
+            description:
+              'new values, same length as the original series; pass null for positions to keep',
+          }),
+        }),
+        { optional: true, description: 'series to change' },
+      ),
     },
-  },
-  {
-    name: 'set_header_footer',
-    description:
-      'Set the page header or footer text (the current contents are listed in the message context). Plain text; \\n separates lines; the tokens {PAGE} and {NUMPAGES} become live page-number fields; an empty string clears the text. ' +
+  ),
+  toolDef(
+    'set_header_footer',
+    'Set the page header or footer text (the current contents are listed in the message context). Plain text; \\n separates lines; the tokens {PAGE} and {NUMPAGES} become live page-number fields; an empty string clears the text. ' +
       'Per-line alignment/styling of the existing header/footer is preserved; images in it are untouched. view "first"/"even" writes the different-first-page / even-page variant (enabling that setting if needed).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        kind: { type: 'string', enum: ['header', 'footer'] },
-        text: {
-          type: 'string',
-          description: 'new text; \\n between lines; may contain {PAGE} / {NUMPAGES}; "" clears',
-        },
-        view: {
-          type: 'string',
-          enum: ['default', 'first', 'even'],
-          description: 'which variant to write (default when omitted)',
-        },
-      },
-      required: ['kind', 'text'],
+    {
+      kind: param.enum(['header', 'footer']),
+      text: param.string({
+        description: 'new text; \\n between lines; may contain {PAGE} / {NUMPAGES}; "" clears',
+      }),
+      view: param.enum(['default', 'first', 'even'], {
+        optional: true,
+        description: 'which variant to write (default when omitted)',
+      }),
     },
-  },
+  ),
   PAGE_SETUP_TOOL,
   SECTION_BREAK_TOOL,
   DEFINE_STYLE_TOOL,
@@ -659,29 +493,22 @@ export const AGENT_TOOLS: AgentToolDef[] = [
   SET_WATERMARK_TOOL,
   INSERT_TEXT_BOX_TOOL,
   INSERT_PICTURE_TOOL,
-  {
-    name: 'create_document',
-    description:
-      'Create a NEW standalone file in the default save folder and open it in a new tab; the current document is not modified. Use when the user asks to put content into a new/separate document instead of this one. ' +
+  toolDef(
+    'create_document',
+    'Create a NEW standalone file in the default save folder and open it in a new tab; the current document is not modified. Use when the user asks to put content into a new/separate document instead of this one. ' +
       "type 'docx' (default) and 'pdf' take the same restricted HTML as insert_content in content; type 'md' takes Markdown source; type 'html' takes a complete standalone HTML page (opens in the HTML editor). Images and charts are not supported in the new file's initial content.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        type: {
-          type: 'string',
-          enum: ['docx', 'pdf', 'md', 'html'],
-          description: "target file type (default 'docx')",
-        },
-        title: { type: 'string', description: 'document title, used as the file name' },
-        content: {
-          type: 'string',
-          description:
-            'full document content: restricted HTML for docx/pdf, Markdown for md, a complete HTML page for html',
-        },
-      },
-      required: ['title', 'content'],
+    {
+      type: param.enum(['docx', 'pdf', 'md', 'html'], {
+        optional: true,
+        description: "target file type (default 'docx')",
+      }),
+      title: param.string({ description: 'document title, used as the file name' }),
+      content: param.string({
+        description:
+          'full document content: restricted HTML for docx/pdf, Markdown for md, a complete HTML page for html',
+      }),
     },
-  },
+  ),
   MIND_MAP_TOOL,
 ]
 
@@ -777,31 +604,6 @@ const hiddenNoteRefusal = (kind: NoteKind, id: string): string =>
 
 const clipText = (text: string, max: number): string =>
   text.length > max ? `${text.slice(0, max)}…` : text
-
-/** Host shown in a read_url summary, from the final address after redirects. */
-function hostOfUrl(url: string): string {
-  try {
-    return new URL(url).host
-  } catch {
-    return url
-  }
-}
-
-/**
- * Model-facing text of one read_url result. The exact shape of the ai-search
- * package's readUrlModelText, rebuilt here: that package is main-process code
- * (Node imports) and cannot be imported into the renderer.
- */
-function readUrlModelText(result: Extract<ReadUrlResult, { ok: true }>): string {
-  const end = result.offset + result.text.length
-  const name =
-    result.title !== undefined && result.title !== '' ? result.title : hostOfUrl(result.url)
-  return (
-    `${name} — characters ${result.offset}..${end} of ${result.totalChars}` +
-    (result.truncated ? ' (continue with offset)' : ' (end)') +
-    `\n${result.url}\n\n${result.text}`
-  )
-}
 
 /**
  * A model that saw gateway-flattened tool results can regurgitate them as the
@@ -968,20 +770,14 @@ async function executeAsyncTool(
       const query = String(call.input.query ?? '').trim()
       if (!query) return fail(t('aiSumWebSearch'), 'query must not be empty')
       const r = await window.desktop.webSearch(query, Number(call.input.maxResults) || 6)
-      // a backend failure must not read as "no results" — the model would fabricate conclusions
       if (r.method === 'error') {
         return fail(
           t('aiSumWebSearch'),
           `web search failed (service error, not an empty result — you may retry): ${r.error ?? 'unknown error'}`,
         )
       }
-      const lines: string[] = []
-      if (r.answer) lines.push(`Direct answer: ${r.answer}\n`)
-      r.results.forEach((it, i) =>
-        lines.push(`${i + 1}. ${it.title}\n   ${it.url}\n   ${it.snippet}`),
-      )
       return {
-        output: lines.join('\n') || '(no results)',
+        output: formatWebSearchResult(r),
         mutated: false,
         summary: t('aiSumWebSearchDone', { query, count: r.results.length }),
       }
@@ -993,7 +789,10 @@ async function executeAsyncTool(
       )
       if (!r.ok) return fail(t('aiSumReadUrl'), r.error || 'reading the page failed')
       return {
-        output: readUrlModelText(r),
+        output: formatReadUrlResult(r).replace(
+          /\(continue with offset=\d+\)/,
+          '(continue with offset)',
+        ),
         mutated: false,
         summary: t('aiSumReadUrlDone', { host: hostOfUrl(r.url), count: r.text.length }),
       }
@@ -1002,19 +801,14 @@ async function executeAsyncTool(
       const query = String(call.input.query ?? '').trim()
       if (!query) return fail(t('aiSumImageSearch'), 'query must not be empty')
       const r = await window.desktop.imageSearch(query, Number(call.input.maxResults) || 8)
-      // a backend failure must not read as an empty gallery — the model would fabricate image choices
       if (r.method === 'error') {
         return fail(
           t('aiSumImageSearch'),
           `image search failed (service error, not an empty result — you may retry): ${r.error ?? 'unknown error'}`,
         )
       }
-      const lines = r.images.map(
-        (im, i) =>
-          `${i + 1}. ${im.title || '(untitled)'} [${im.width ?? '?'}x${im.height ?? '?'}]\n   ${im.imageUrl}`,
-      )
       return {
-        output: lines.join('\n') || '(no images)',
+        output: formatImageSearchResult(r),
         mutated: false,
         summary: t('aiSumImageSearchDone', { query, count: r.images.length }),
       }
