@@ -2,62 +2,25 @@
 use super::super::translation::{self, WritebackUnit};
 use super::analyze::{CellText, Owner};
 use super::layout::Rect;
+pub(super) use crate::host::d2::pdf::job_source::ipc_field_or as field;
+use crate::host::d2::pdf::job_source::{
+    ipc_array as children, ipc_as_array, ipc_as_num, ipc_flag, ipc_num, ipc_str,
+    ipc_str_or as string,
+};
 use shell_contract::IpcValue as V;
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn field<'a>(value: &'a V, key: &str) -> &'a V {
-    if let V::Object(fields) = value {
-        fields
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value)
-            .unwrap_or(&V::Undefined)
-    } else {
-        &V::Undefined
-    }
-}
-fn text(value: &V) -> &str {
-    if let V::String(value) = value {
-        value
-    } else {
-        ""
-    }
-}
-fn string<'a>(value: &'a V, key: &str) -> &'a str {
-    text(field(value, key))
-}
-fn array(value: &V) -> &[V] {
-    if let V::Array(value) = value {
-        value
-    } else {
-        &[]
-    }
-}
-fn children<'a>(value: &'a V, key: &str) -> &'a [V] {
-    array(field(value, key))
-}
-fn number(value: &V) -> Option<f64> {
-    if let V::Number(value) = value {
-        Some(*value)
-    } else {
-        None
-    }
-}
 fn index(value: &V) -> Option<usize> {
-    let n = number(value)?;
-    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= usize::MAX as f64 {
-        Some(n as usize)
-    } else {
-        None
-    }
+    let n = ipc_as_num(Some(value))?;
+    (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= usize::MAX as f64).then_some(n as usize)
 }
 fn rect(value: &V) -> Option<Rect> {
-    Some(Rect {
-        x0: number(field(value, "x0"))?,
-        y0: number(field(value, "y0"))?,
-        x1: number(field(value, "x1"))?,
-        y1: number(field(value, "y1"))?,
-    })
+    Some(Rect::new(
+        ipc_num(value, "x0")?,
+        ipc_num(value, "y0")?,
+        ipc_num(value, "x1")?,
+        ipc_num(value, "y1")?,
+    ))
 }
 #[derive(Clone, Copy)]
 pub(super) struct Region {
@@ -77,7 +40,7 @@ fn regions(value: &V) -> Vec<Region> {
 }
 fn plain(runs: &V) -> String {
     let mut output = String::new();
-    for run in array(runs) {
+    for run in ipc_as_array(Some(runs)) {
         match string(run, "kind") {
             "text" => output.push_str(string(run, "text")),
             "footnoteRef" => output.push_str(string(run, "marker")),
@@ -107,51 +70,38 @@ fn plain(runs: &V) -> String {
     compact.trim_matches(jscompat::is_js_space).to_owned()
 }
 fn has_letters(runs: &V) -> bool {
-    array(runs).iter().any(|run| {
+    ipc_as_array(Some(runs)).iter().any(|run| {
         string(run, "kind") == "text"
             && jscompat::js_regex!(r"\p{L}", "u").test(string(run, "text"))
     })
 }
 fn all_bold(runs: &V) -> bool {
-    let texts: Vec<_> = array(runs)
+    let texts: Vec<_> = ipc_as_array(Some(runs))
         .iter()
         .filter(|r| {
             string(r, "kind") == "text"
                 && string(r, "text").chars().any(|c| !jscompat::is_js_space(c))
         })
         .collect();
-    !texts.is_empty()
-        && texts
-            .iter()
-            .all(|r| matches!(field(r, "bold"), V::Bool(true)))
+    !texts.is_empty() && texts.iter().all(|r| ipc_flag(r, "bold"))
 }
-#[derive(Clone)]
-pub(super) struct UnitRec {
-    pub key: String,
-    pub block_id: String,
-    pub page: usize,
-    pub owner_id: String,
-    pub is_cell: bool,
-    pub regions: Vec<Region>,
-    pub title_like: bool,
-    pub role: String,
-    pub marker: Option<String>,
-    pub original: String,
-    pub translation: Option<String>,
-    pub bold: bool,
-    pub figure: Option<Region>,
+macro_rules! model_structs {
+    ($($(#[$m:meta])* $name:ident { $($f:ident : $t:ty),* $(,)? })*) => {
+        $($(#[$m])* pub(super) struct $name { $(pub $f: $t,)* })*
+    };
 }
-pub(super) struct PageInfo {
-    pub page: usize,
-    pub status: String,
-    pub reason: Option<String>,
-    pub width: f64,
-}
-pub(super) struct Model {
-    pub units: Vec<UnitRec>,
-    pub owners: Vec<(String, Vec<Region>)>,
-    pub cells: HashMap<String, Vec<CellText>>,
-    pub pages: Vec<PageInfo>,
+model_structs! {
+    #[derive(Clone, Default)]
+    UnitRec {
+        key: String, block_id: String, page: usize, owner_id: String, is_cell: bool,
+        regions: Vec<Region>, title_like: bool, role: String, marker: Option<String>,
+        original: String, translation: Option<String>, bold: bool, figure: Option<Region>,
+    }
+    PageInfo { page: usize, status: String, reason: Option<String>, width: f64 }
+    Model {
+        units: Vec<UnitRec>, owners: Vec<(String, Vec<Region>)>,
+        cells: HashMap<String, Vec<CellText>>, pages: Vec<PageInfo>,
+    }
 }
 impl Model {
     pub(super) fn owners_on(&self, page: usize) -> Vec<Owner> {
@@ -178,11 +128,8 @@ pub(super) fn build(tree: &V, translated: &V, lang: &str) -> Result<Model, Strin
             Ok(PageInfo {
                 page: index(field(p, "page")).ok_or("invalid PDF page")?,
                 status: string(p, "status").into(),
-                reason: match field(p, "reason") {
-                    V::String(s) => Some(s.clone()),
-                    _ => None,
-                },
-                width: number(field(p, "widthPt")).unwrap_or(612.0),
+                reason: ipc_str(p, "reason").map(str::to_owned),
+                width: ipc_num(p, "widthPt").unwrap_or(612.0),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -255,28 +202,22 @@ pub(super) fn build(tree: &V, translated: &V, lang: &str) -> Result<Model, Strin
                 let boxes = children(cell, "paragraphBoxes");
                 let cell_region = rect(field(field(cell, "region"), "box"));
                 for (k, runs) in paragraphs.iter().enumerate() {
-                    let area = if boxes.len() == paragraphs.len() {
-                        if let Some(cell_area) = cell_region {
-                            let cut = |i: usize| -> Option<f64> {
-                                Some((rect(&boxes[i - 1])?.y0 + rect(&boxes[i])?.y1) / 2.0)
-                            };
-                            Some(Rect {
-                                x0: cell_area.x0,
-                                x1: cell_area.x1,
-                                y1: if k == 0 {
-                                    cell_area.y1
-                                } else {
-                                    cut(k).ok_or("invalid paragraph boxes")?
-                                },
-                                y0: if k + 1 == boxes.len() {
-                                    cell_area.y0
-                                } else {
-                                    cut(k + 1).ok_or("invalid paragraph boxes")?
-                                },
-                            })
+                    let area = if let Some(cell_area) =
+                        cell_region.filter(|_| boxes.len() == paragraphs.len())
+                    {
+                        let cut = |i: usize| -> Result<f64, String> {
+                            let (a, b) = (rect(&boxes[i - 1]), rect(&boxes[i]));
+                            Ok((a.ok_or("invalid paragraph boxes")?.y0
+                                + b.ok_or("invalid paragraph boxes")?.y1)
+                                / 2.0)
+                        };
+                        let y1 = if k == 0 { cell_area.y1 } else { cut(k)? };
+                        let y0 = if k + 1 == boxes.len() {
+                            cell_area.y0
                         } else {
-                            None
-                        }
+                            cut(k + 1)?
+                        };
+                        Some(Rect::new(cell_area.x0, y0, cell_area.x1, y1))
                     } else {
                         None
                     };

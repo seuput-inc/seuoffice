@@ -9,24 +9,18 @@ pub(crate) mod session;
 mod stamps;
 mod widgets;
 
+use crate::host::d2::pdf::job_source::{
+    ipc_as_array as list, ipc_as_bool as boolean, ipc_as_num as number, ipc_as_rect,
+    ipc_as_str as text, ipc_field as field,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use shell_contract::{IpcValue, runtime::CancelToken};
 
-fn field<'a>(value: &'a IpcValue, key: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(entries) => entries
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
-fn list(value: Option<&IpcValue>) -> &[IpcValue] {
-    match value {
-        Some(IpcValue::Array(values)) => values,
-        _ => &[],
-    }
+pub(super) fn page_idx(value: Option<&IpcValue>, count: usize) -> Option<usize> {
+    number(value)
+        .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n < count as f64)
+        .map(|n| n as usize)
 }
 
 /// Apply the document-level phase in one PDF object graph. The caller owns

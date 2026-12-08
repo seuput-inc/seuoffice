@@ -1,4 +1,5 @@
 use super::{Context, Object};
+use std::fmt::Write as _;
 
 fn string_bytes(object: &Object) -> Option<Vec<u8>> {
     match object {
@@ -18,11 +19,12 @@ pub(super) fn trailer_fields(original: &Context, previous_offset: usize) -> Resu
         jscompat::number_to_string(*generation)
     );
     if let Some(Object::Reference(info, generation)) = &original.info {
-        fields.push_str(&format!(
+        let _ = write!(
+            fields,
             " /Info {} {} R",
             jscompat::number_to_string(*info),
             jscompat::number_to_string(*generation)
-        ));
+        );
     }
     if let Some(Object::Array(ids)) = &original.id {
         let converted: Option<Vec<Vec<u8>>> = ids.iter().map(string_bytes).collect();
@@ -34,13 +36,13 @@ pub(super) fn trailer_fields(original: &Context, previous_offset: usize) -> Resu
                 }
                 fields.push('<');
                 for byte in id {
-                    fields.push_str(&format!("{byte:02X}"));
+                    let _ = write!(fields, "{byte:02X}");
                 }
                 fields.push('>');
             }
             fields.push_str(" ]");
         }
     }
-    fields.push_str(&format!(" /Prev {previous_offset}"));
+    let _ = write!(fields, " /Prev {previous_offset}");
     Ok(fields)
 }

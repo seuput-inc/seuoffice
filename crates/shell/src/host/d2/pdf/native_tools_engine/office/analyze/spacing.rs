@@ -1,13 +1,6 @@
 //! Reconstruct inter-block flow gaps without charging floats or micro text.
 use super::super::ir::{PageBlock, PageSection};
 
-fn bounds(block: &PageBlock) -> super::super::geometry::Rect {
-    match block {
-        PageBlock::Text(b) => b.bounds,
-        PageBlock::Table(b) => b.bounds,
-        PageBlock::Image(b) => b.bounds,
-    }
-}
 pub(super) fn is_micro_text(block: &PageBlock) -> bool {
     matches!(block, PageBlock::Text(t) if !t.lines.is_empty() && t.lines.iter().all(|l| l.spans.iter().all(|s| s.font_size < 2.5)))
 }
@@ -35,7 +28,7 @@ pub(super) fn apply(sections: &mut [PageSection]) -> Vec<String> {
                 if is_float(block) || is_micro_text(block) {
                     continue;
                 }
-                let rect = bounds(block);
+                let rect = block.bounds();
                 if let Some(bottom) = previous {
                     let mut gap = bottom - rect.y1;
                     if gap.is_finite() {
@@ -61,35 +54,21 @@ pub(super) fn apply(sections: &mut [PageSection]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::super::super::geometry::Rect;
-    use super::super::super::ir::{Direction, FloatPlacement, ImageBlock, PageColumn};
+    use super::super::super::ir::{FloatPlacement, ImageBlock, PageColumn};
     use super::*;
     fn image(y0: f64, y1: f64, float: bool) -> PageBlock {
         PageBlock::Image(ImageBlock {
-            bounds: Rect {
-                x0: 0.0,
-                y0,
-                x1: 20.0,
-                y1,
-            },
-            data: vec![],
+            bounds: Rect::new(0.0, y0, 20.0, y1),
             mime: "image/png".into(),
             float: float.then(|| FloatPlacement {
                 wrap: "behind".into(),
             }),
-            spacing_before_pt: None,
-            z: None,
-            synthetic: false,
-            card_id: None,
+            ..Default::default()
         })
     }
     #[test]
     fn floats_do_not_interrupt_spacing_and_overlaps_warn() {
-        let bounds = Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 100.0,
-            y1: 100.0,
-        };
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
         let mut sections = vec![PageSection {
             bounds,
             columns: vec![PageColumn {
@@ -101,9 +80,7 @@ mod tests {
                     image(50.0, 62.0, false),
                 ],
             }],
-            gutter_widths_pt: vec![],
-            direction: Direction::Ltr,
-            column_separator: false,
+            ..Default::default()
         }];
         let warnings = apply(&mut sections);
         let PageBlock::Image(second) = &sections[0].columns[0].blocks[2] else {

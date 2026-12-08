@@ -247,7 +247,7 @@ pub(super) fn new_field_name(context: &Context) -> Result<(usize, String), Strin
         if !seen.insert(object as *const Object) {
             return Ok(());
         }
-        let partial = text(field(dict, b"T").and_then(|value| context.lookup(value)));
+        let partial = text(context.lookup_field(dict, b"T"));
         let mut name = parent.to_vec();
         if !partial.is_empty() {
             if !name.is_empty() {
@@ -255,11 +255,11 @@ pub(super) fn new_field_name(context: &Context) -> Result<(usize, String), Strin
             }
             name.extend_from_slice(&partial);
         }
-        let is_signature = match field(dict, b"FT").and_then(|value| context.lookup(value)) {
+        let is_signature = match context.lookup_field(dict, b"FT") {
             Some(Object::Name(value)) => value == b"Sig",
             _ => inherited,
         };
-        let value = match field(dict, b"V").and_then(|value| context.lookup(value)) {
+        let value = match context.lookup_field(dict, b"V") {
             None | Some(Object::Null) => None,
             Some(Object::Dictionary(value)) => Some(value),
             _ => return Err("invalid signature field value".into()),
@@ -267,7 +267,7 @@ pub(super) fn new_field_name(context: &Context) -> Result<(usize, String), Strin
         if is_signature && value.is_some_and(|value| field(value, b"ByteRange").is_some()) {
             names.push(name.clone());
         }
-        match field(dict, b"Kids").and_then(|value| context.lookup(value)) {
+        match context.lookup_field(dict, b"Kids") {
             None | Some(Object::Null) => {}
             Some(Object::Array(kids)) => {
                 for kid in kids {
@@ -287,20 +287,18 @@ pub(super) fn new_field_name(context: &Context) -> Result<(usize, String), Strin
         return Err("invalid catalog".into());
     };
     let mut names = Vec::new();
-    match field(catalog, b"AcroForm").and_then(|value| context.lookup(value)) {
+    match context.lookup_field(catalog, b"AcroForm") {
         None | Some(Object::Null) => {}
-        Some(Object::Dictionary(form)) => {
-            match field(form, b"Fields").and_then(|value| context.lookup(value)) {
-                None | Some(Object::Null) => {}
-                Some(Object::Array(fields)) => {
-                    let mut seen = HashSet::new();
-                    for field in fields {
-                        visit(context, field, &[], false, &mut seen, &mut names)?;
-                    }
+        Some(Object::Dictionary(form)) => match context.lookup_field(form, b"Fields") {
+            None | Some(Object::Null) => {}
+            Some(Object::Array(fields)) => {
+                let mut seen = HashSet::new();
+                for field in fields {
+                    visit(context, field, &[], false, &mut seen, &mut names)?;
                 }
-                _ => return Err("invalid signature fields".into()),
             }
-        }
+            _ => return Err("invalid signature fields".into()),
+        },
         _ => return Err("invalid PDF AcroForm".into()),
     }
     let mut counter = names.len() + 1;

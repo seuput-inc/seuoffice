@@ -85,23 +85,76 @@ pub(crate) fn checked_owned_parent<'a>(
         None => Ok(None),
     }
 }
+
 fn has(properties: &[String], name: &str) -> bool {
     properties.iter().any(|property| property == name)
 }
 
-impl Dialogs for ShellDialogs {
-    fn open(&self, parent: Option<WindowId>, options: &FileDialog) -> Option<Vec<PathBuf>> {
+fn save_effect(
+    app: AppHandle,
+    options: FileDialog,
+    window: Option<OwnedDialogParent>,
+) -> impl FnOnce(Arc<owned::Session>) -> Result<Option<PathBuf>, String> + Send + 'static {
+    move |session| {
+        owned::files(
+            &app,
+            &options,
+            checked_owned_parent(&window, &session)?,
+            true,
+            &session,
+        )
+        .map(|paths| paths.and_then(|mut paths| paths.pop()))
+    }
+}
+
+fn message_effect(
+    options: MessageBox,
+    window: Option<OwnedDialogParent>,
+) -> impl FnOnce(Arc<owned::Session>) -> Result<MessageBoxAnswer, String> + Send + 'static {
+    move |session| owned::message(&options, checked_owned_parent(&window, &session)?, &session)
+}
+
+impl ShellDialogs {
+    fn run_standalone<T: Send + 'static>(
+        &self,
+        parent: Option<WindowId>,
+        label: &str,
+        fallback: T,
+        op: impl FnOnce(Option<OwnedDialogParent>, Arc<owned::Session>) -> Result<T, String>
+        + Send
+        + 'static,
+    ) -> T {
         let window = match capture_owned_parent(&self.views, parent) {
             Ok(window) => window,
             Err(error) => {
-                eprintln!("shell: open dialog: {error}");
-                return None;
+                eprintln!("shell: {label} dialog: {error}");
+                return fallback;
             }
         };
-        let options = options.clone();
-        let app = self.app.clone();
-        on_ui(&self.ui, move || -> Result<_, String> {
+        on_ui(&self.ui, move || -> Result<T, String> {
             let session = owned::Session::standalone()?;
+            op(window, session)
+        })
+        .unwrap_or_else(|error| {
+            eprintln!("shell: {label} dialog: {error}");
+            fallback
+        })
+    }
+}
+
+macro_rules! capture_or_done {
+    ($self:expr, $parent:expr, $done:expr) => {
+        match capture_owned_parent(&$self.views, $parent) {
+            Ok(window) => window,
+            Err(error) => return ($done)(Err(error)),
+        }
+    };
+}
+
+impl Dialogs for ShellDialogs {
+    fn open(&self, parent: Option<WindowId>, options: &FileDialog) -> Option<Vec<PathBuf>> {
+        let (app, options) = (self.app.clone(), options.clone());
+        self.run_standalone(parent, "open", None, move |window, session| {
             owned::files(
                 &app,
                 &options,
@@ -110,36 +163,12 @@ impl Dialogs for ShellDialogs {
                 &session,
             )
         })
-        .unwrap_or_else(|error| {
-            eprintln!("shell: open dialog: {error}");
-            None
-        })
     }
 
     fn save(&self, parent: Option<WindowId>, options: &FileDialog) -> Option<PathBuf> {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => {
-                eprintln!("shell: save dialog: {error}");
-                return None;
-            }
-        };
-        let options = options.clone();
-        let app = self.app.clone();
-        on_ui(&self.ui, move || -> Result<_, String> {
-            let session = owned::Session::standalone()?;
-            owned::files(
-                &app,
-                &options,
-                checked_owned_parent(&window, &session)?,
-                true,
-                &session,
-            )
-            .map(|paths| paths.and_then(|mut paths| paths.pop()))
-        })
-        .unwrap_or_else(|error| {
-            eprintln!("shell: save dialog: {error}");
-            None
+        let (app, options) = (self.app.clone(), options.clone());
+        self.run_standalone(parent, "save", None, move |window, session| {
+            save_effect(app, options, window)(session)
         })
     }
 
@@ -151,17 +180,12 @@ impl Dialogs for ShellDialogs {
         snapshot: shell_contract::ipc::RecoveryAuthoritySnapshot,
         done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
+        let window = capture_or_done!(self, parent, done);
         owned::run_prepared(
             self.ui.clone(),
             target,
             snapshot,
-            move |session| {
-                owned::message(&options, checked_owned_parent(&window, &session)?, &session)
-            },
+            message_effect(options, window),
             |answer, _, _| Ok(answer),
             done,
         );
@@ -178,25 +202,12 @@ impl Dialogs for ShellDialogs {
                 + Send,
         >,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
-        let app = self.app.clone();
+        let window = capture_or_done!(self, parent, done);
         owned::run_prepared(
             self.ui.clone(),
             target,
             snapshot,
-            move |session| {
-                owned::files(
-                    &app,
-                    &options,
-                    checked_owned_parent(&window, &session)?,
-                    true,
-                    &session,
-                )
-                .map(|paths| paths.and_then(|mut paths| paths.pop()))
-            },
+            save_effect(self.app.clone(), options, window),
             |path, target, snapshot| {
                 path.map(|path| {
                     shell_contract::ipc::RecoveryPreparedDestination::from_native_save_dialog(
@@ -222,10 +233,7 @@ impl Dialogs for ShellDialogs {
         pending: CancelToken,
         done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
+        let window = capture_or_done!(self, parent, done);
         owned::run_committed(
             self.ui.clone(),
             self.effects.clone(),
@@ -234,9 +242,7 @@ impl Dialogs for ShellDialogs {
             receiver,
             cancel,
             pending,
-            move |session| {
-                owned::message(&options, checked_owned_parent(&window, &session)?, &session)
-            },
+            message_effect(options, window),
             |answer, _, _| Ok(answer),
             done,
         );
@@ -256,11 +262,7 @@ impl Dialogs for ShellDialogs {
                 + Send,
         >,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
-        let app = self.app.clone();
+        let window = capture_or_done!(self, parent, done);
         owned::run_committed(
             self.ui.clone(),
             self.effects.clone(),
@@ -269,16 +271,7 @@ impl Dialogs for ShellDialogs {
             receiver,
             cancel,
             pending,
-            move |session| {
-                owned::files(
-                    &app,
-                    &options,
-                    checked_owned_parent(&window, &session)?,
-                    true,
-                    &session,
-                )
-                .map(|paths| paths.and_then(|mut paths| paths.pop()))
-            },
+            save_effect(self.app.clone(), options, window),
             |path, receipt, snapshot| {
                 path.map(|path| {
                     shell_contract::ipc::RecoveryCommittedDestination::from_native_save_dialog(
@@ -306,11 +299,7 @@ impl Dialogs for ShellDialogs {
             dyn FnOnce(Result<Option<shell_contract::ipc::NativeSaveDestination>, String>) + Send,
         >,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
-        let app = self.app.clone();
+        let window = capture_or_done!(self, parent, done);
         owned::run_existing_document(
             self.ui.clone(),
             self.effects.clone(),
@@ -319,16 +308,7 @@ impl Dialogs for ShellDialogs {
             cancel,
             pending,
             additional,
-            move |session| {
-                owned::files(
-                    &app,
-                    &options,
-                    checked_owned_parent(&window, &session)?,
-                    true,
-                    &session,
-                )
-                .map(|paths| paths.and_then(|mut paths| paths.pop()))
-            },
+            save_effect(self.app.clone(), options, window),
             |path, binding| {
                 path.map(|path| {
                     shell_contract::ipc::NativeSaveDestination::from_native_save_dialog(
@@ -353,10 +333,7 @@ impl Dialogs for ShellDialogs {
         additional: Vec<CancelToken>,
         done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
+        let window = capture_or_done!(self, parent, done);
         owned::run_existing_document(
             self.ui.clone(),
             self.effects.clone(),
@@ -365,9 +342,7 @@ impl Dialogs for ShellDialogs {
             cancel,
             pending,
             additional,
-            move |session| {
-                owned::message(&options, checked_owned_parent(&window, &session)?, &session)
-            },
+            message_effect(options, window),
             |answer, _| Ok(answer),
             done,
         );
@@ -386,11 +361,7 @@ impl Dialogs for ShellDialogs {
             dyn FnOnce(Result<Option<shell_contract::ipc::NativeSaveDestination>, String>) + Send,
         >,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
-        let app = self.app.clone();
+        let window = capture_or_done!(self, parent, done);
         owned::run_save_revision(
             self.ui.clone(),
             snapshot,
@@ -398,16 +369,7 @@ impl Dialogs for ShellDialogs {
             cancel,
             pending,
             additional,
-            move |session| {
-                owned::files(
-                    &app,
-                    &options,
-                    checked_owned_parent(&window, &session)?,
-                    true,
-                    &session,
-                )
-                .map(|paths| paths.and_then(|mut paths| paths.pop()))
-            },
+            save_effect(self.app.clone(), options, window),
             |path, snapshot| {
                 path.map(|path| {
                     shell_contract::ipc::NativeSaveDestination::from_native_save_dialog(
@@ -432,10 +394,7 @@ impl Dialogs for ShellDialogs {
         additional: Vec<CancelToken>,
         done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
+        let window = capture_or_done!(self, parent, done);
         owned::run_save_revision(
             self.ui.clone(),
             snapshot,
@@ -443,9 +402,7 @@ impl Dialogs for ShellDialogs {
             cancel,
             pending,
             additional,
-            move |session| {
-                owned::message(&options, checked_owned_parent(&window, &session)?, &session)
-            },
+            message_effect(options, window),
             |answer, _| Ok(answer),
             done,
         );
@@ -461,10 +418,7 @@ impl Dialogs for ShellDialogs {
         pending: CancelToken,
         done: Box<dyn FnOnce(Result<Option<Vec<PathBuf>>, String>) + Send>,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
+        let window = capture_or_done!(self, parent, done);
         let app = self.app.clone();
         owned::run(
             self.ui.clone(),
@@ -516,27 +470,14 @@ impl Dialogs for ShellDialogs {
         pending: CancelToken,
         done: Box<dyn FnOnce(Result<Option<PathBuf>, String>) + Send>,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
-        let app = self.app.clone();
+        let window = capture_or_done!(self, parent, done);
         owned::run_many(
             self.ui.clone(),
             origin,
             participants,
             cancel,
             pending,
-            move |session| {
-                owned::files(
-                    &app,
-                    &options,
-                    checked_owned_parent(&window, &session)?,
-                    true,
-                    &session,
-                )
-                .map(|paths| paths.and_then(|mut paths| paths.pop()))
-            },
+            save_effect(self.app.clone(), options, window),
             done,
         );
     }
@@ -572,19 +513,14 @@ impl Dialogs for ShellDialogs {
         pending: CancelToken,
         done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
+        let window = capture_or_done!(self, parent, done);
         owned::run_many(
             self.ui.clone(),
             origin,
             participants,
             cancel,
             pending,
-            move |session| {
-                owned::message(&options, checked_owned_parent(&window, &session)?, &session)
-            },
+            message_effect(options, window),
             done,
         );
     }
@@ -600,11 +536,7 @@ impl Dialogs for ShellDialogs {
         additional: Vec<CancelToken>,
         done: Box<dyn FnOnce(Result<Option<PathBuf>, String>) + Send>,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
-        let app = self.app.clone();
+        let window = capture_or_done!(self, parent, done);
         owned::run_many_extra(
             self.ui.clone(),
             origin,
@@ -612,16 +544,7 @@ impl Dialogs for ShellDialogs {
             cancel,
             pending,
             additional,
-            move |session| {
-                owned::files(
-                    &app,
-                    &options,
-                    checked_owned_parent(&window, &session)?,
-                    true,
-                    &session,
-                )
-                .map(|paths| paths.and_then(|mut paths| paths.pop()))
-            },
+            save_effect(self.app.clone(), options, window),
             done,
         );
     }
@@ -637,10 +560,7 @@ impl Dialogs for ShellDialogs {
         additional: Vec<CancelToken>,
         done: Box<dyn FnOnce(Result<MessageBoxAnswer, String>) + Send>,
     ) {
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => return done(Err(error)),
-        };
+        let window = capture_or_done!(self, parent, done);
         owned::run_many_extra(
             self.ui.clone(),
             origin,
@@ -648,9 +568,7 @@ impl Dialogs for ShellDialogs {
             cancel,
             pending,
             additional,
-            move |session| {
-                owned::message(&options, checked_owned_parent(&window, &session)?, &session)
-            },
+            message_effect(options, window),
             done,
         );
     }
@@ -660,21 +578,9 @@ impl Dialogs for ShellDialogs {
             response: message_box::Spec::of(options).cancel_id,
             checkbox_checked: false,
         };
-        let window = match capture_owned_parent(&self.views, parent) {
-            Ok(window) => window,
-            Err(error) => {
-                eprintln!("shell: message dialog: {error}");
-                return fallback;
-            }
-        };
         let options = options.clone();
-        on_ui(&self.ui, move || -> Result<_, String> {
-            let session = owned::Session::standalone()?;
-            owned::message(&options, checked_owned_parent(&window, &session)?, &session)
-        })
-        .unwrap_or_else(|error| {
-            eprintln!("shell: message dialog: {error}");
-            fallback
+        self.run_standalone(parent, "message", fallback, move |window, session| {
+            message_effect(options, window)(session)
         })
     }
 

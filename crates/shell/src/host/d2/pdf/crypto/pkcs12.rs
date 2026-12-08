@@ -103,20 +103,7 @@ pub(super) struct Identity {
 
 impl Identity {
     pub(super) fn sign_digest(&self, digest: &[u8; 32]) -> Result<Vec<u8>, String> {
-        let mut context =
-            openssl::pkey_ctx::PkeyCtx::new(&self.key).map_err(|error| error.to_string())?;
-        context.sign_init().map_err(|error| error.to_string())?;
-        context
-            .set_rsa_padding(openssl::rsa::Padding::PKCS1)
-            .map_err(|error| error.to_string())?;
-        context
-            .set_signature_md(openssl::md::Md::sha256())
-            .map_err(|error| error.to_string())?;
-        let mut signature = Vec::new();
-        context
-            .sign_to_vec(digest, &mut signature)
-            .map_err(|error| error.to_string())?;
-        Ok(signature)
+        super::sign_rsa_sha256(&self.key, digest)
     }
 }
 
@@ -253,12 +240,8 @@ pub(super) fn open(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_identity;
     use super::*;
-    use openssl::asn1::Asn1Time;
-    use openssl::bn::BigNum;
-    use openssl::hash::MessageDigest;
-    use openssl::rsa::Rsa;
-    use openssl::x509::X509NameBuilder;
     use std::ptr;
 
     unsafe extern "C" {
@@ -284,30 +267,10 @@ mod tests {
         fn PKCS12_add_safes(safes: *mut ffi::OPENSSL_STACK, nid: c_int) -> *mut ffi::PKCS12;
     }
 
-    fn identity(label: &str, serial: u32) -> (PKey<Private>, X509) {
-        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", label).unwrap();
-        let name = name.build();
-        let mut cert = X509::builder().unwrap();
-        cert.set_version(2).unwrap();
-        cert.set_serial_number(&BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap())
-            .unwrap();
-        cert.set_subject_name(&name).unwrap();
-        cert.set_issuer_name(&name).unwrap();
-        cert.set_pubkey(&key).unwrap();
-        cert.set_not_before(&Asn1Time::from_unix(0).unwrap())
-            .unwrap();
-        cert.set_not_after(&Asn1Time::from_unix(2_000_000_000).unwrap())
-            .unwrap();
-        cert.sign(&key, MessageDigest::sha256()).unwrap();
-        (key, cert.build())
-    }
-
     #[test]
     fn selects_matching_identity_in_certificate_order_and_rejects_wrong_password() {
-        let (first_key, first_cert) = identity("first", 1);
-        let (second_key, second_cert) = identity("second", 2);
+        let (first_key, first_cert) = test_identity("first", 1);
+        let (second_key, second_cert) = test_identity("second", 2);
         let pass = c"synthetic";
         let mut bags = ptr::null_mut();
         let mut safes = ptr::null_mut();

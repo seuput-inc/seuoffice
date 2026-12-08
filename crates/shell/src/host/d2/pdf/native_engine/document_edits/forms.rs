@@ -50,20 +50,9 @@ pub(super) fn apply_values(
     session: &mut super::session::Session,
     values: &[shell_contract::IpcValue],
 ) -> Result<(), String> {
+    use super::{field, text};
     use serde_json::json;
     use shell_contract::IpcValue;
-    fn field<'a>(v: &'a IpcValue, key: &str) -> Option<&'a IpcValue> {
-        match v {
-            IpcValue::Object(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-    fn text(v: Option<&IpcValue>) -> Option<&str> {
-        match v {
-            Some(IpcValue::String(s)) => Some(s),
-            _ => None,
-        }
-    }
     for value in values {
         let name = text(field(value, "name")).unwrap_or("");
         let kind = text(field(value, "kind")).unwrap_or("");

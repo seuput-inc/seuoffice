@@ -39,7 +39,7 @@ mod xlsx_package;
 mod xlsx_rowsplit;
 mod xlsx_sheet;
 mod xlsx_styles;
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
+use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, fpdf, ptr};
 use shell_contract::app_actions::PdfExport;
 use shell_ipc_d2::pdf::tools::{ConvertError, OfficeConversion};
 fn other(e: impl std::fmt::Display) -> ConvertError {
@@ -62,8 +62,7 @@ pub(super) fn convert(
     let bytes = std::fs::read(pdf_path).map_err(other)?;
     let mut session = PdfiumSession::open(&bytes, password).map_err(load_error)?;
     let doc = session.document();
-    let total = paths::number(&mut session, "FPDF_GetPageCount", &[paths::ptr(doc, 0)])
-        .map_err(other)? as usize;
+    let total = fpdf!(i64 &mut session, "FPDF_GetPageCount", ptr(doc)).map_err(other)? as usize;
     if total == 0 {
         return Err(ConvertError::Load("corrupt".into()));
     }

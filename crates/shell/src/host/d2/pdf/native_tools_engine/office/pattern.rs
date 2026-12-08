@@ -2,13 +2,13 @@
 use super::bitmap::{self, Rgba};
 use super::geometry::Rect;
 use super::ir::ImageBlock;
-use super::paths::{number, object, ptr};
-use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession};
-use serde_json::json;
+use super::paths::rect_in;
+use super::render;
+use crate::host::d2::pdf::pdfium_session::{
+    PdfiumError, PdfiumSession, fpdf, ptr, ptr_at, u32_le_at as u32at,
+};
 use std::collections::HashSet;
-fn u32at(b: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(b[i..i + 4].try_into().expect("PDFium scratch"))
-}
+
 fn alone(
     s: &mut PdfiumSession,
     doc: u64,
@@ -17,60 +17,14 @@ fn alone(
     r: Rect,
     scale: f64,
 ) -> Result<Option<Rgba>, PdfiumError> {
-    let Some(page) = object(s, "FPDF_LoadPage", &[ptr(doc, 0), json!(page_index)])? else {
-        return Ok(None);
-    };
-    let result = (|| {
-        let count = number(s, "FPDFPage_CountObjects", &[ptr(page, 0)])? as usize;
-        for i in (0..count).rev() {
-            if i == index {
-                continue;
-            }
-            if let Some(obj) = object(s, "FPDFPage_GetObject", &[ptr(page, 0), json!(i)])?
-                && number(s, "FPDFPage_RemoveObject", &[ptr(page, 0), ptr(obj, 0)])? != 0.0
-            {
-                s.call("FPDFPageObj_Destroy", &[ptr(obj, 0)])?;
-            }
-        }
-        let pw = number(s, "FPDF_GetPageWidthF", &[ptr(page, 0)])?;
-        let ph = number(s, "FPDF_GetPageHeightF", &[ptr(page, 0)])?;
-        let w = jscompat::math_round(r.width() * scale).max(1.0);
-        let h = jscompat::math_round(r.height() * scale).max(1.0);
-        let Some(b) = object(s, "FPDFBitmap_Create", &[json!(w), json!(h), json!(1)])? else {
-            return Ok(None);
-        };
-        let rendered = (|| {
-            number(
-                s,
-                "FPDFBitmap_FillRect",
-                &[ptr(b, 0), json!(0), json!(0), json!(w), json!(h), json!(0)],
-            )?;
-            s.call(
-                "FPDF_RenderPageBitmap",
-                &[
-                    ptr(b, 0),
-                    ptr(page, 0),
-                    json!(jscompat::math_round(-r.x0 * scale)),
-                    json!(jscompat::math_round(-(ph - r.y1) * scale)),
-                    json!(jscompat::math_round(pw * scale)),
-                    json!(jscompat::math_round(ph * scale)),
-                    json!(0),
-                    json!(0),
-                ],
-            )?;
-            bitmap::bitmap_to_rgba(s, b)
-        })();
-        let destroy = s.call("FPDFBitmap_Destroy", &[ptr(b, 0)]);
-        match (rendered, destroy) {
-            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-            (Ok(v), Ok(_)) => Ok(v),
-        }
-    })();
-    let close = s.call("FPDF_ClosePage", &[ptr(page, 0)]);
-    match (result, close) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(_)) => Ok(v),
-    }
+    Ok(s.with_page(doc, page_index, |s, page| {
+        let count = fpdf!(f64 s, "FPDFPage_CountObjects", ptr(page))? as usize;
+        render::strip_page_objects(s, page, 0..count, |i| i == index)?;
+        let pw = fpdf!(f64 s, "FPDF_GetPageWidthF", ptr(page))?;
+        let ph = fpdf!(f64 s, "FPDF_GetPageHeightF", ptr(page))?;
+        render::render_rgba(s, page, r, pw, ph, scale, 0, 1)
+    })?
+    .flatten())
 }
 #[derive(Debug, PartialEq)]
 enum Verdict {
@@ -83,7 +37,7 @@ fn probe_verdict(pixels: &[u8], channel: u32) -> Verdict {
     let mut sampled = 0;
     let mut covered = 0;
     let mut off = false;
-    for p in pixels.chunks_exact(4) {
+    for p in pixels.as_chunks::<4>().0 {
         sampled += 1;
         if p[3] < 8 {
             continue;
@@ -109,71 +63,34 @@ pub(super) fn read(
     height: f64,
     skip: usize,
 ) -> Result<(Vec<ImageBlock>, HashSet<usize>), PdfiumError> {
-    let scratch = s.alloc(16)?;
-    let result = (|| {
-        let total = number(s, "FPDFPage_CountObjects", &[ptr(page, 0)])? as usize;
+    s.with_buffer(16, |s, scratch| {
+        let total = fpdf!(f64 s, "FPDFPage_CountObjects", ptr(page))? as usize;
         let mut candidates = Vec::new();
         for i in skip..total {
-            let Some(obj) = object(s, "FPDFPage_GetObject", &[ptr(page, 0), json!(i)])? else {
+            let Some(obj) = fpdf!(handle s, "FPDFPage_GetObject", ptr(page), i)? else {
                 continue;
             };
-            if number(s, "FPDFPageObj_GetType", &[ptr(obj, 0)])? != 2.0
-                || number(
-                    s,
-                    "FPDFPath_GetDrawMode",
-                    &[ptr(obj, 0), ptr(scratch, 0), ptr(scratch, 4)],
-                )? == 0.0
+            if fpdf!(f64 s, "FPDFPageObj_GetType", ptr(obj))? != 2.0
+                || !fpdf!(bool s, "FPDFPath_GetDrawMode", ptr(obj), ptr_at(scratch, 0), ptr_at(scratch, 4))?
                 || u32at(&s.read(scratch, 0, 4)?, 0) == 0
             {
                 continue;
             }
-            if number(
-                s,
-                "FPDFPageObj_GetFillColor",
-                &[
-                    ptr(obj, 0),
-                    ptr(scratch, 0),
-                    ptr(scratch, 4),
-                    ptr(scratch, 8),
-                    ptr(scratch, 12),
-                ],
-            )? == 0.0
-            {
+            let Some(c) = s.obj_rgba_in("FPDFPageObj_GetFillColor", obj, scratch)? else {
                 continue;
-            }
-            let c = s.read(scratch, 0, 16)?;
-            let channel = u32at(&c, 0);
-            if channel != u32at(&c, 4)
-                || channel != u32at(&c, 8)
+            };
+            let channel = c[0];
+            if channel != c[1]
+                || channel != c[2]
                 || !matches!(channel, 0xff | 0xbf)
-                || u32at(&c, 12) <= 20
+                || c[3] <= 20
             {
                 continue;
             }
-            if number(
-                s,
-                "FPDFPageObj_GetBounds",
-                &[
-                    ptr(obj, 0),
-                    ptr(scratch, 0),
-                    ptr(scratch, 4),
-                    ptr(scratch, 8),
-                    ptr(scratch, 12),
-                ],
-            )? == 0.0
-            {
+            let Some(b) = rect_in(s, obj, scratch)? else {
                 continue;
-            }
-            let b = s.read(scratch, 0, 16)?;
-            let f = |i: usize| {
-                f32::from_le_bytes(b[i..i + 4].try_into().expect("pattern bounds")) as f64
             };
-            let r = Rect {
-                x0: f(0).max(0.0),
-                y0: f(4).max(0.0),
-                x1: f(8).min(width),
-                y1: f(12).min(height),
-            };
+            let r = Rect::new(b.x0.max(0.0), b.y0.max(0.0), b.x1.min(width), b.y1.min(height));
             if r.width() < 12.0 || r.height() < 12.0 || r.area() < 400.0 {
                 continue;
             }
@@ -204,20 +121,13 @@ pub(super) fn read(
                 bounds: r,
                 data,
                 mime: "image/png".into(),
-                float: None,
-                spacing_before_pt: None,
                 z: Some(i as i64),
                 synthetic: true,
-                card_id: None,
+                ..Default::default()
             });
         }
         Ok((images, consumed))
-    })();
-    let free = s.free(scratch);
-    match (result, free) {
-        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-        (Ok(v), Ok(())) => Ok(v),
-    }
+    })
 }
 
 #[cfg(test)]

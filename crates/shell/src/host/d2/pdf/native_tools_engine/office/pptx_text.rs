@@ -10,32 +10,20 @@ fn from_span(span: &Span, scale: f64) -> Option<TextRun> {
     }
     let mut r = TextRun::default();
     r.text.set(span.text.clone());
-    if span.bold {
-        r.bold.set(true);
-    }
-    if span.italic {
-        r.italic.set(true);
-    }
-    if span.underline {
-        r.underline.set(true);
-    }
-    if span.strike {
-        r.strike.set(true);
-    }
+    macro_rules! flag { ($($f:ident),*) => { $(if span.$f { r.$f.set(true); })* }; }
+    flag!(bold, italic, underline, strike);
     if span.font_size > 0.0 {
         r.font_size.set(JsNum(span.font_size * scale));
     }
     if !span.font_family.is_empty() {
         r.font_family.set(span.font_family.clone());
     }
-    r.color.set(format!(
-        "#{}",
-        if span.color.is_empty() {
-            "000000"
-        } else {
-            &span.color
-        }
-    ));
+    let color = if span.color.is_empty() {
+        "000000"
+    } else {
+        &span.color
+    };
+    r.color.set(format!("#{color}"));
     if let Some(color) = span.highlight.as_ref().filter(|s| !s.is_empty()) {
         r.highlight.set(format!("#{color}"));
     }
@@ -45,15 +33,18 @@ fn from_span(span: &Span, scale: f64) -> Option<TextRun> {
     Some(r)
 }
 fn same_style(a: &TextRun, b: &TextRun) -> bool {
-    *a.bold == *b.bold
-        && *a.italic == *b.italic
-        && *a.underline == *b.underline
-        && *a.strike == *b.strike
-        && *a.font_size == *b.font_size
-        && *a.font_family == *b.font_family
-        && *a.color == *b.color
-        && *a.highlight == *b.highlight
-        && *a.letter_spacing == *b.letter_spacing
+    macro_rules! eq_all { ($($f:ident),*) => { $(*a.$f == *b.$f)&&* }; }
+    eq_all!(
+        bold,
+        italic,
+        underline,
+        strike,
+        font_size,
+        font_family,
+        color,
+        highlight,
+        letter_spacing
+    )
 }
 fn append_text(run: &mut TextRun, text: &str) {
     if let Some(value) = run.text.as_mut() {
@@ -152,49 +143,23 @@ mod tests {
     fn span(text: &str, script: Script) -> Span {
         Span {
             text: text.into(),
-            bounds: Rect::default(),
             font_size: 12.0,
             font_family: "Arial".into(),
-            bold: false,
-            italic: false,
             color: "000000".into(),
-            direction: Direction::Ltr,
             script,
-            highlight: None,
-            underline: false,
-            strike: false,
-            char_scale: None,
-            char_spacing_pt: None,
-            note_ref: None,
-            invisible: false,
-            href: None,
+            ..Default::default()
         }
     }
     fn block(a: Span, b: Span, hyphen: bool) -> TextBlock {
         let line = |span, ends| Line {
             spans: vec![span],
-            bounds: Rect::default(),
-            baseline: 0.0,
             ends_with_hyphen: ends,
-            hard_break_before: false,
+            ..Default::default()
         };
         TextBlock {
             lines: vec![line(a, hyphen), line(b, false)],
-            bounds: Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 40.0,
-                y1: 20.0,
-            },
-            align: Alignment::Left,
-            first_line_indent_pt: 0.0,
-            direction: Direction::Ltr,
-            list: None,
-            stitched_from_line: None,
-            toc_entry: None,
-            spacing_before_pt: None,
-            border: None,
-            card_id: None,
+            bounds: Rect::new(0.0, 0.0, 40.0, 20.0),
+            ..Default::default()
         }
     }
     #[test]

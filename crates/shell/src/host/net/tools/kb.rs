@@ -21,25 +21,32 @@ use shell_contract::runtime::{AppPaths, PathName};
 use shell_contract::{Hosts, ViewId};
 use shell_ipc_a::knowledge_base::{KbServices, KbServicesHost, Placement, VisibleTest};
 use shell_ipc_w::SharedSaveDirState;
-use shell_ipc_w::editor_files::{FileParseHost, OpenFilesHost, ParsedKind};
+use shell_ipc_w::editor_files::{FileParseHost, OpenFilesHost};
 use shell_ipc_w::home_files::{FileSearchHost, HomeFilesHost};
 use shell_ipc_w::projects::{ProjectFilesHost, Projects};
 
-use super::now_ms;
+use super::parsed_kind_str;
 use crate::host::HostContext;
 use crate::host::cli::BundledCli;
-use crate::host::w::on_core;
+use crate::host::net::{lock_mutex, now_ms, on_core_provided};
 use crate::paths::{ShellPaths, resources_path};
 
+fn with_projects<T: Send + 'static, E: Send + 'static>(
+    missing: impl FnOnce(String) -> E,
+    f: impl FnOnce(&Projects) -> Result<T, E> + Send + 'static,
+) -> Result<T, E> {
+    on_core_provided::<Projects, _>(f)
+        .unwrap_or_else(|| Err(missing("project services unavailable".to_owned())))
+}
+
 pub(super) fn install(hosts: &mut Hosts, cx: &HostContext) {
-    let save_dir = hosts
-        .get::<SharedSaveDirState>()
-        .cloned()
-        .unwrap_or_default();
     let services: KbServicesHost = Arc::new(ShellKb {
         paths: ShellPaths::new(),
         resources: resources_path(&cx.app),
-        save_dir,
+        save_dir: hosts
+            .get::<SharedSaveDirState>()
+            .cloned()
+            .unwrap_or_default(),
         parser: hosts
             .get::<FileParseHost>()
             .cloned()
@@ -101,13 +108,9 @@ impl KbServices for ShellKb {
         &self,
         q: &str,
         limit: f64,
-        within: KbWithin<'_>,
+        mut within: KbWithin<'_>,
     ) -> Result<Vec<IndexedHit>, Thrown> {
-        let mut within = within;
-        let mut filter = |path: &str| match within.as_mut() {
-            Some(test) => test(path),
-            None => Ok(true),
-        };
+        let mut filter = |path: &str| within.as_mut().map_or(Ok(true), |test| test(path));
         let mut options = IndexSearchOptions {
             offset: 0.0,
             limit,
@@ -140,29 +143,16 @@ impl KbServices for ShellKb {
         Ok(ParsedFile {
             ok: parsed.ok,
             error: parsed.error,
-            kind: Some(
-                match parsed.kind {
-                    ParsedKind::Text => "text",
-                    ParsedKind::Image => "image",
-                    ParsedKind::Unsupported => "unsupported",
-                }
-                .into(),
-            ),
+            kind: Some(parsed_kind_str(parsed.kind).into()),
             text: parsed.text,
         })
     }
 
     fn project_available(&self, project_id: &str) -> Result<bool, Thrown> {
         let project_id = project_id.to_owned();
-        on_core(move |provided| {
-            let projects = provided
-                .all::<Projects>()
-                .into_iter()
-                .next()
-                .ok_or_else(|| Thrown("project services unavailable".into()))?;
+        with_projects(Thrown, move |projects| {
             projects.project_available(&project_id)
         })
-        .unwrap_or_else(|| Err(Thrown("project services unavailable".into())))
     }
 
     fn project_visible_test(&self, project_id: &str) -> Result<Option<VisibleTest>, Thrown> {
@@ -171,17 +161,10 @@ impl KbServices for ShellKb {
         }
         let project_id = project_id.to_owned();
         Ok(Some(Arc::new(move |path| {
-            let project_id = project_id.clone();
-            let path = path.to_owned();
-            on_core(move |provided| {
-                let projects = provided
-                    .all::<Projects>()
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| Thrown("project services unavailable".into()))?;
+            let (project_id, path) = (project_id.clone(), path.to_owned());
+            with_projects(Thrown, move |projects| {
                 projects.project_visible(&project_id, &path)
             })
-            .unwrap_or_else(|| Err(Thrown("project services unavailable".into())))
         })))
     }
 
@@ -192,15 +175,9 @@ impl KbServices for ShellKb {
         path: &str,
         offset: f64,
     ) -> Result<ProjectReadResult, Thrown> {
-        let project_id = project_id.to_owned();
-        let path = path.to_owned();
+        let (project_id, path) = (project_id.to_owned(), path.to_owned());
         let open_files = self.open_files.open_files();
-        let step = on_core(move |provided| {
-            let projects = provided
-                .all::<Projects>()
-                .into_iter()
-                .next()
-                .ok_or_else(|| Thrown("project services unavailable".into()))?;
+        let step = with_projects(Thrown, move |projects| {
             projects.prepare_project_read_with_open_files(
                 owner,
                 &project_id,
@@ -208,8 +185,7 @@ impl KbServices for ShellKb {
                 offset,
                 open_files,
             )
-        })
-        .unwrap_or_else(|| Err(Thrown("project services unavailable".into())))?;
+        })?;
         use main_core::shell::projects::project_tools::{ProjectReadStep, finish_project_read};
         Ok(match step {
             ProjectReadStep::Done(result) => result,
@@ -220,24 +196,18 @@ impl KbServices for ShellKb {
     }
 
     fn new_document_placement(&self, owner: ViewId) -> Result<Option<Placement>, String> {
-        on_core(move |provided| {
-            let projects = provided
-                .all::<Projects>()
-                .into_iter()
-                .next()
-                .ok_or_else(|| "project services unavailable".to_string())?;
-            let placer = projects.new_documents();
-            let result = placer
+        with_projects(std::convert::identity, move |projects| {
+            let result = projects
+                .new_documents()
                 .borrow_mut()
                 .placement_for(i64::from(owner.0))
-                .map_err(|error| error.message)?;
-            Ok(result.map(|placement| Placement {
-                project_id: placement.project_id,
-                root: placement.root,
-                dir: placement.dir,
+                .map_err(|e| e.message)?;
+            Ok(result.map(|p| Placement {
+                project_id: p.project_id,
+                root: p.root,
+                dir: p.dir,
             }))
         })
-        .unwrap_or_else(|| Err("project services unavailable".into()))
     }
 
     fn write_project_document(
@@ -252,27 +222,18 @@ impl KbServices for ShellKb {
             dir: placement.dir.clone(),
         };
         let file_name = file_name.to_owned();
-        on_core(move |provided| {
-            let projects = provided
-                .all::<Projects>()
-                .into_iter()
-                .next()
-                .ok_or_else(|| "project services unavailable".to_string())?;
-            let placer = projects.new_documents();
-            placer
+        with_projects(std::convert::identity, move |projects| {
+            projects
+                .new_documents()
                 .borrow_mut()
                 .write(&placement, &file_name, &bytes)
-                .map_err(|error| error.message())
+                .map_err(|e| e.message())
         })
-        .unwrap_or_else(|| Err("project services unavailable".into()))
     }
 
     /// `defaultSaveDir()` of docs-main
     fn default_save_dir(&self) -> Result<String, String> {
-        let mut state = self
-            .save_dir
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = lock_mutex(&self.save_dir);
         configured_default_save_dir(&Paths(&self.paths), &mut state, now_ms()).map_err(|e| e.0)
     }
 

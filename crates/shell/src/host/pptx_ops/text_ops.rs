@@ -2,141 +2,69 @@ mod format;
 #[cfg(test)]
 mod tests;
 
-use super::edit_text::{
-    apply_edit_paragraphs, collect_paragraph_format_patches, font_size_drift, levels_changed,
-    text_moved,
-};
-use super::registry::{
-    OpContext, SlideTarget, field, op_name, record, resolve_element, resolve_group,
-    resolve_group_child_id, resolve_slide, string,
-};
+use std::collections::HashMap;
+
 use pptx_engine::deck::{self, BulletBlip, ParagraphFormatPatch};
 use pptx_engine::generate::is_connector_xml;
 use pptx_engine::hyperlink::ensure_run_link_rels;
 use pptx_engine::insert::add_image_media_and_rel_for_part;
 use pptx_engine::resource_cleanup::cleanup_superseded_part_resources;
 use pptx_engine::types::{
-    ElementType, PPrDirty, SlideElement, TextAnchor, TextBody, TextElement, TextInsets,
+    ElementType, PPrDirty, Slide, SlideElement, TextAnchor, TextBody, TextElement, TextInsets,
 };
 use shell_contract::IpcValue;
 use shell_ipc_d1::slides::engine::TxnRecord;
-use std::collections::HashMap;
 
-fn target_id(op: &IpcValue) -> &str {
-    field(op, "target")
-        .and_then(|t| field(t, "el"))
-        .and_then(string)
-        .unwrap_or("")
-}
-fn is_group(op: &IpcValue) -> bool {
-    match field(op, "group") {
-        None | Some(IpcValue::Undefined | IpcValue::Null | IpcValue::Bool(false)) => false,
-        Some(IpcValue::String(s)) => !s.is_empty(),
-        Some(IpcValue::Number(n)) => *n != 0.0 && !n.is_nan(),
-        _ => true,
-    }
-}
+use super::edit_text::{
+    apply_edit_paragraphs, collect_paragraph_format_patches, font_size_drift, levels_changed,
+    text_moved,
+};
+use super::registry::{
+    OpContext, SlideTarget, array_field, ensure_op, ensure_text_element, field, has_group, ipc_obj,
+    locate, nonnull_field, op_name, opt_field, parse_link_value, record, resolve_element,
+    resolve_group, resolve_slide, str_field, text,
+};
+
 fn edit_paragraphs(op: &IpcValue) -> &[IpcValue] {
-    match field(op, "paragraphs") {
-        Some(IpcValue::Array(p)) => p,
-        _ => &[],
-    }
+    array_field(op, "paragraphs").unwrap_or(&[])
 }
+
 fn validate_links(op: &IpcValue) -> Result<(), String> {
-    const ACTIONS: &[&str] = &[
-        "nextslide",
-        "previousslide",
-        "firstslide",
-        "lastslide",
-        "lastslideviewed",
-        "endshow",
-    ];
     for p in edit_paragraphs(op) {
-        if let Some(IpcValue::Array(runs)) = field(p, "runs") {
-            for r in runs {
-                let Some(link) = field(r, "link") else {
-                    continue;
-                };
-                if matches!(link, IpcValue::Undefined | IpcValue::Null) {
-                    continue;
-                }
-                let usage = "op \"setText\" \"runs[].link\" must be {kind:\"url\",url}, {kind:\"slide\",slideIndex}, {kind:\"action\",action} or null.";
-                match field(link, "kind").and_then(string) {
-                    Some("url")
-                        if field(link, "url")
-                            .and_then(string)
-                            .is_some_and(|s| !s.is_empty()) => {}
-                    Some("slide") if matches!(field(link,"slideIndex"),Some(IpcValue::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0) =>
-                        {}
-                    Some("action") => {
-                        let action = field(link, "action").and_then(string);
-                        if !action.is_some_and(|s| ACTIONS.contains(&s)) {
-                            let got = action
-                                .map(|s| serde_json::to_string(s).unwrap_or_default())
-                                .unwrap_or_else(|| "undefined".into());
-                            return Err(format!(
-                                "op \"setText\" \"runs[].link.action\" must be one of {} (got {got}).",
-                                ACTIONS.join(", ")
-                            ));
-                        }
-                    }
-                    _ => return Err(usage.into()),
-                }
+        for r in array_field(p, "runs").unwrap_or(&[]) {
+            if let Some(link) = nonnull_field(r, "link") {
+                parse_link_value(link, "setText", "runs[].link")?;
             }
         }
     }
     Ok(())
 }
+
 fn resolve_target(
     ctx: &mut OpContext<'_>,
     op: &IpcValue,
     allow_part: bool,
     only_text: bool,
 ) -> Result<(), String> {
-    if is_group(op) {
+    if has_group(op) {
         let target = resolve_slide(ctx, op, false)?;
         resolve_group(op, &target, ctx.slide(&target))?;
     } else {
         let (target, index) = resolve_element(ctx, op, allow_part)?;
         if only_text {
-            let element = &ctx
-                .slide(&target)
-                .elements
-                .as_ref()
-                .ok_or("missing elements")?[index];
-            if !matches!(element, SlideElement::Text(_)) {
-                return Err(format!(
-                    "op \"{}\" targets a {} element — it only works on text/shape elements.",
-                    op_name(op),
-                    element_type(element)
-                ));
-            }
+            ensure_text_element(op, ctx.element(&target, index))?;
         }
     }
     Ok(())
 }
-fn element_type(el: &SlideElement) -> &'static str {
-    match el {
-        SlideElement::Text(t) => {
-            if t.r#type.as_ref() == Some(&ElementType::Shape) {
-                "shape"
-            } else {
-                "text"
-            }
-        }
-        SlideElement::Picture(_) => "picture",
-        SlideElement::Group(_) => "group",
-        SlideElement::Table(_) => "table",
-        SlideElement::Chart(_) => "chart",
-        SlideElement::Passthrough(_) => "passthrough",
-    }
-}
+
 pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<(), String>> {
     Some(match op_name(op) {
         "setText" => (|| {
-            if !matches!(field(op, "paragraphs"), Some(IpcValue::Array(_))) {
-                return Err("op \"setText\" needs \"paragraphs\": an EditParagraph array.".into());
-            }
+            ensure_op!(
+                array_field(op, "paragraphs").is_some(),
+                "op \"setText\" needs \"paragraphs\": an EditParagraph array."
+            );
             validate_links(op)?;
             resolve_target(ctx, op, true, true)
         })(),
@@ -151,29 +79,35 @@ pub(super) fn validate(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<
         _ => return None,
     })
 }
-fn locate(
-    ctx: &mut OpContext<'_>,
-    op: &IpcValue,
-    allow_part: bool,
-) -> Result<(SlideTarget, Option<String>, String), String> {
-    if is_group(op) {
-        let target = resolve_slide(ctx, op, false)?;
-        let slide = ctx.slide(&target);
-        let group = resolve_group(op, &target, slide)?;
-        let id = resolve_group_child_id(slide, &group, target_id(op))?;
-        Ok((target, Some(group), id))
+
+fn text_element_mut<'a>(
+    slide: &'a mut Slide,
+    group: Option<&str>,
+    id: &str,
+) -> Result<&'a mut TextElement, String> {
+    let el = if let Some(group_id) = group {
+        let (gi, ci) = deck::find_group_child(slide, group_id, id).ok_or("missing group child")?;
+        let SlideElement::Group(g) = &mut slide.elements.as_mut().ok_or("missing elements")?[gi]
+        else {
+            return Err("missing group".into());
+        };
+        g.children
+            .as_mut()
+            .and_then(|c| c.get_mut(ci))
+            .ok_or("missing group child")?
     } else {
-        let (target, index) = resolve_element(ctx, op, allow_part)?;
-        let id = ctx
-            .slide(&target)
+        slide
             .elements
-            .as_ref()
-            .ok_or("missing elements")?[index]
-            .id()
-            .to_owned();
-        Ok((target, None, id))
-    }
+            .as_mut()
+            .and_then(|e| e.iter_mut().find(|e| e.id() == id))
+            .ok_or("missing element")?
+    };
+    let SlideElement::Text(el) = el else {
+        return Err("not a text element".into());
+    };
+    Ok(el)
 }
+
 fn land(
     ctx: &mut OpContext<'_>,
     target: &SlideTarget,
@@ -205,40 +139,54 @@ fn land(
     blip.media_ref.set(path.clone());
     blip.blip_embed_id.set(rid.clone());
     patch.bullet_blip = Some(blip);
-    Ok(Some(IpcValue::Object(vec![
-        ("mediaRef".into(), IpcValue::String(path)),
-        ("blipEmbedId".into(), IpcValue::String(rid)),
-    ])))
+    Ok(Some(
+        ipc_obj! { "mediaRef" => text(path), "blipEmbedId" => text(rid) },
+    ))
 }
+
 fn apply_font(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, String> {
     let (target, group, id) = locate(ctx, op, false)?;
     let font = field(op, "font").ok_or("missing font")?;
     let patch = format::font_patch(font);
-    let step = field(font, "fontSizeStep").filter(|v| !matches!(v, IpcValue::Undefined));
+    let step = opt_field(font, "fontSizeStep");
     let mapper = |size| format::font_step(step.expect("validated step"), size);
     let size_map = step.map(|_| &mapper as &dyn Fn(Option<f64>) -> f64);
-    let ok = if let Some(group) = group {
-        deck::set_group_child_font(ctx.slide_mut(&target), &group, &id, &patch, size_map)?
-    } else {
-        deck::set_element_font(ctx.slide_mut(&target), &id, &patch, size_map)?
+    let ok = match group {
+        Some(group) => {
+            deck::set_group_child_font(ctx.slide_mut(&target), &group, &id, &patch, size_map)?
+        }
+        None => deck::set_element_font(ctx.slide_mut(&target), &id, &patch, size_map)?,
     };
-    if !ok {
-        return Err(format!(
-            "op \"setFont\": element \"{id}\" has no editable text to format."
-        ));
-    }
+    ensure_op!(
+        ok,
+        "op \"setFont\": element \"{id}\" has no editable text to format."
+    );
     let mut result = record(op);
     result.after = font.clone();
     Ok(result)
 }
+
+fn set_para_format(
+    slide: &mut Slide,
+    group: Option<&str>,
+    id: &str,
+    patch: &ParagraphFormatPatch,
+    indices: Option<&[f64]>,
+) -> Result<bool, String> {
+    match group {
+        Some(g) => deck::set_group_child_paragraph_format(slide, g, id, patch, indices),
+        None => deck::set_element_paragraph_format(slide, id, patch, indices),
+    }
+}
+
 fn apply_format(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, String> {
     let (target, group, id) = locate(ctx, op, false)?;
     let fmt = field(op, "format").ok_or("missing format")?;
     let mut patch = format::paragraph_patch(fmt);
     let image = field(fmt, "bulletImage").and_then(|i| {
         Some((
-            field(i, "base64").and_then(string)?.to_owned(),
-            field(i, "ext").and_then(string)?.to_owned(),
+            str_field(i, "base64")?.to_owned(),
+            str_field(i, "ext")?.to_owned(),
         ))
     });
     let landed = land(
@@ -249,16 +197,11 @@ fn apply_format(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Str
         image,
         &mut HashMap::new(),
     )?;
-    let ok = if let Some(group) = group {
-        deck::set_group_child_paragraph_format(ctx.slide_mut(&target), &group, &id, &patch, None)?
-    } else {
-        deck::set_element_paragraph_format(ctx.slide_mut(&target), &id, &patch, None)?
-    };
-    if !ok {
-        return Err(format!(
-            "op \"setParagraphFormat\": element \"{id}\" has no paragraphs to format."
-        ));
-    }
+    let ok = set_para_format(ctx.slide_mut(&target), group.as_deref(), &id, &patch, None)?;
+    ensure_op!(
+        ok,
+        "op \"setParagraphFormat\": element \"{id}\" has no paragraphs to format."
+    );
     let mut after = match fmt {
         IpcValue::Object(fields) => fields
             .iter()
@@ -274,6 +217,7 @@ fn apply_format(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Str
     result.after = IpcValue::Object(after);
     Ok(result)
 }
+
 fn fresh_body(auto: bool) -> TextBody {
     let mut body = TextBody::default();
     body.paragraphs.set(Vec::new());
@@ -288,6 +232,7 @@ fn fresh_body(auto: bool) -> TextBody {
     }
     body
 }
+
 fn body_edit(
     element: &mut TextElement,
     edit: &[IpcValue],
@@ -300,11 +245,10 @@ fn body_edit(
         && element.placeholder.is_none()
         && element.tx_box.as_ref() != Some(&true);
     if fresh {
-        if is_connector_xml(xml) {
-            return Err(format!(
-                "op \"setText\": {what} is a connector, which cannot hold text."
-            ));
-        }
+        ensure_op!(
+            !is_connector_xml(xml),
+            "op \"setText\": {what} is a connector, which cannot hold text."
+        );
         element.text.set(fresh_body(auto));
     }
     let body = element.text.as_mut().ok_or("missing text body")?;
@@ -323,11 +267,9 @@ fn body_edit(
         .join("\n");
     let dirty = levels_changed(&old, edit);
     let mut paragraphs = apply_edit_paragraphs(&old, edit);
-    let note = if fresh {
-        None
-    } else {
-        font_size_drift(&old, edit, &paragraphs)
-    };
+    let note = (!fresh)
+        .then(|| font_size_drift(&old, edit, &paragraphs))
+        .flatten();
     if auto {
         for p in &mut paragraphs {
             if p.align.is_none() {
@@ -341,6 +283,7 @@ fn body_edit(
     }
     Ok((before, dirty, note))
 }
+
 fn apply_text(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, String> {
     let (target, group, id) = locate(ctx, op, true)?;
     let previous = deck::patch_slide_xml(ctx.slide_mut(&target));
@@ -351,8 +294,8 @@ fn apply_text(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Strin
                 format!("op \"setText\": no text child \"{id}\" in group \"{group_id}\".")
             })?;
         let slide = ctx.slide_mut(&target);
-        let elements = slide.elements.as_mut().ok_or("missing elements")?;
-        let SlideElement::Group(grp) = &mut elements[gi] else {
+        let SlideElement::Group(grp) = &mut slide.elements.as_mut().ok_or("missing elements")?[gi]
+        else {
             return Err("missing group".into());
         };
         let child_xml = grp
@@ -361,12 +304,8 @@ fn apply_text(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Strin
             .map(|a| a.original_xml.as_ref())
             .unwrap_or("");
         let slices = deck::group_child_slices(child_xml)?;
-        let child = grp
-            .children
-            .as_mut()
-            .and_then(|c| c.get_mut(ci))
-            .ok_or("missing group child")?;
-        let SlideElement::Text(child) = child else {
+        let Some(SlideElement::Text(child)) = grp.children.as_mut().and_then(|c| c.get_mut(ci))
+        else {
             return Err(format!(
                 "op \"setText\": no text child \"{id}\" in group \"{group_id}\"."
             ));
@@ -379,15 +318,7 @@ fn apply_text(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Strin
         let (before, _, note) = body_edit(child, edit, xml, &format!("group child \"{id}\""))?;
         (before, false, note)
     } else {
-        let slide = ctx.slide_mut(&target);
-        let el = slide
-            .elements
-            .as_mut()
-            .and_then(|e| e.iter_mut().find(|e| e.id() == id))
-            .ok_or("missing element")?;
-        let SlideElement::Text(el) = el else {
-            return Err("not a text element".into());
-        };
+        let el = text_element_mut(ctx.slide_mut(&target), None, &id)?;
         let xml = el
             .anchor
             .as_ref()
@@ -395,63 +326,18 @@ fn apply_text(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Strin
             .unwrap_or_default();
         body_edit(el, edit, &xml, &format!("element \"{id}\""))?
     };
-    let mut paras = {
-        let slide = ctx.slide_mut(&target);
-        let el = if let Some(group_id) = &group {
-            let (gi, ci) =
-                deck::find_group_child(slide, group_id, &id).ok_or("missing group child")?;
-            let SlideElement::Group(g) =
-                &mut slide.elements.as_mut().ok_or("missing elements")?[gi]
-            else {
-                return Err("missing group".into());
-            };
-            g.children
-                .as_mut()
-                .and_then(|c| c.get_mut(ci))
-                .ok_or("missing group child")?
-        } else {
-            slide
-                .elements
-                .as_mut()
-                .and_then(|e| e.iter_mut().find(|e| e.id() == id))
-                .ok_or("missing element")?
-        };
-        let SlideElement::Text(el) = el else {
-            return Err("not a text element".into());
-        };
-        el.text
-            .as_mut()
-            .and_then(|b| b.paragraphs.as_mut())
-            .map(std::mem::take)
-            .ok_or("missing paragraphs")?
-    };
+    let mut paras = text_element_mut(ctx.slide_mut(&target), group.as_deref(), &id)?
+        .text
+        .as_mut()
+        .and_then(|b| b.paragraphs.as_mut())
+        .map(std::mem::take)
+        .ok_or("missing paragraphs")?;
     if let SlideTarget::Slide(index) = target {
         ensure_run_link_rels(ctx.opened, index, &mut paras);
     }
     {
         let slide = ctx.slide_mut(&target);
-        let el = if let Some(group_id) = &group {
-            let (gi, ci) =
-                deck::find_group_child(slide, group_id, &id).ok_or("missing group child")?;
-            let SlideElement::Group(g) =
-                &mut slide.elements.as_mut().ok_or("missing elements")?[gi]
-            else {
-                return Err("missing group".into());
-            };
-            g.children
-                .as_mut()
-                .and_then(|c| c.get_mut(ci))
-                .ok_or("missing group child")?
-        } else {
-            slide
-                .elements
-                .as_mut()
-                .and_then(|e| e.iter_mut().find(|e| e.id() == id))
-                .ok_or("missing element")?
-        };
-        let SlideElement::Text(el) = el else {
-            return Err("not a text element".into());
-        };
+        let el = text_element_mut(slide, group.as_deref(), &id)?;
         el.text
             .as_mut()
             .ok_or("missing text body")?
@@ -460,13 +346,12 @@ fn apply_text(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Strin
         if group.is_none() {
             el.dirty.set(true);
         }
-        let child = (**el).clone();
-        if let Some(group_id) = &group
-            && !deck::patch_group_child_text(slide, group_id, &child)?
-        {
-            return Err(format!(
+        let child = el.clone();
+        if let Some(group_id) = &group {
+            ensure_op!(
+                deck::patch_group_child_text(slide, group_id, &child)?,
                 "op \"setText\": the child slice for \"{id}\" could not be located inside group \"{group_id}\"."
-            ));
+            );
         }
     }
     let mut landed = HashMap::new();
@@ -480,33 +365,19 @@ fn apply_text(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Strin
             &mut landed,
         )?;
         let indices = [index as f64];
-        if let Some(group_id) = &group {
-            deck::set_group_child_paragraph_format(
-                ctx.slide_mut(&target),
-                group_id,
-                &id,
-                &fmt.patch,
-                Some(&indices),
-            )?;
-        } else {
-            deck::set_element_paragraph_format(
-                ctx.slide_mut(&target),
-                &id,
-                &fmt.patch,
-                Some(&indices),
-            )?;
-        }
+        set_para_format(
+            ctx.slide_mut(&target),
+            group.as_deref(),
+            &id,
+            &fmt.patch,
+            Some(&indices),
+        )?;
     }
     let current = deck::patch_slide_xml(ctx.slide_mut(&target));
     let path = ctx.slide(&target).path.as_deref().unwrap_or("").to_owned();
     cleanup_superseded_part_resources(ctx.opened, &path, &previous, &current)?;
     if level_dirty && let SlideTarget::Slide(index) = target {
-        let slide = ctx.slide_mut(&SlideTarget::Slide(index));
-        if let Some(SlideElement::Text(el)) = slide
-            .elements
-            .as_mut()
-            .and_then(|e| e.iter_mut().find(|e| e.id() == id))
-        {
+        if let Ok(el) = text_element_mut(ctx.slide_mut(&SlideTarget::Slide(index)), None, &id) {
             let mut dirty = el
                 .dirty_p_pr
                 .as_ref()
@@ -518,16 +389,15 @@ fn apply_text(op: &IpcValue, ctx: &mut OpContext<'_>) -> Result<TxnRecord, Strin
         }
         deck::materialize_slide(ctx.opened, index)?;
     }
-    let mut after = vec![("levelDirty".into(), IpcValue::Bool(level_dirty))];
-    after.push((
-        "note".into(),
-        note.map(IpcValue::String).unwrap_or(IpcValue::Undefined),
-    ));
     let mut result = record(op);
-    result.before = IpcValue::String(before);
-    result.after = IpcValue::Object(after);
+    result.before = text(before);
+    result.after = ipc_obj! {
+        "levelDirty" => IpcValue::Bool(level_dirty),
+        "note" => note.map(IpcValue::String).unwrap_or(IpcValue::Undefined),
+    };
     Ok(result)
 }
+
 pub(super) fn apply(op: &IpcValue, ctx: &mut OpContext<'_>) -> Option<Result<TxnRecord, String>> {
     Some(match op_name(op) {
         "setText" => apply_text(op, ctx),

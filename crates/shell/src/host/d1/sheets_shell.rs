@@ -77,47 +77,6 @@ impl PasswordPrompt for Prompt {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_publication(
-    output: shell_contract::ipc::SavedPublication,
-    written: Option<shell_contract::ipc::NativeSavedInput>,
-    kind: &'static str,
-    participants: Vec<NativeRequestOwner>,
-    cancel: CancelToken,
-    pending: CancelToken,
-    additional: Vec<CancelToken>,
-    effects: OwnedEffectsHost,
-    accepted: shell_contract::hosts::PdfReloadAccepted,
-    wake: shell_contract::hosts::GeneratedPathWake,
-) -> Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String> {
-    let mut result = None;
-    let available = on_core_services_local(|provided, _| {
-        result = Some(match provided.all::<TabsState>().into_iter().next() {
-            Some(tabs) => tabs
-                .prepare_generated_output(
-                    output,
-                    written,
-                    kind,
-                    participants,
-                    cancel,
-                    pending,
-                    additional,
-                    effects,
-                    accepted,
-                    wake,
-                )
-                .map(|prepared| {
-                    Box::new(prepared) as Box<dyn shell_contract::hosts::PreparedGeneratedPath>
-                }),
-            None => Err("The tab manager is unavailable".into()),
-        });
-    });
-    if !available {
-        return Err("The Sheets core services are unavailable".into());
-    }
-    result.ok_or_else(|| "The generated output was not prepared".to_owned())?
-}
-
 impl SheetsShell for Shell {
     fn workbook_opened(&self, view: ViewId, path: &str) {
         if crate::headless::is_headless() {
@@ -159,15 +118,7 @@ impl SheetsShell for Shell {
             self.effects.clone(),
             PathBuf::from(path),
             false,
-            Box::new(move |result| {
-                then(result.and_then(|saved| {
-                    let shell_contract::hosts::SavedFile { path, session } = saved;
-                    path.into_os_string()
-                        .into_string()
-                        .map(|path| shell_contract::hosts::SavedFile { path, session })
-                        .map_err(|_| "The saved workbook path is not Unicode".to_owned())
-                }));
-            }),
+            shells::map_saved_utf8("The saved workbook path is not Unicode", then),
         );
     }
 
@@ -237,9 +188,17 @@ impl SheetsShell for Shell {
             )
             .map(|prompt| Some(Box::new(Prompt(prompt)) as Box<dyn PasswordPrompt>))
     }
-    fn is_headless(&self) -> bool {
-        crate::headless::is_headless()
-    }
+    shells::delegate_fn!(
+        fn is_headless(&self) -> bool => crate::headless::is_headless();
+        fn open_generated_path(&self, path: &str) -> bool => crate::host::d2::docs_tabs::open_generated(path).unwrap_or(false);
+        fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) => super::save_guard::check(path, then);
+        fn is_path_open_elsewhere(&self, path: &str) -> bool => shells::open_elsewhere(path);
+        fn delimited_import_limit(&self) -> f64 => shells::delimited_import_limit();
+        fn now_ms(&self) -> f64 => main_core::packages::pdf_structure::files::system_now_ms();
+        fn random_uuid(&self) -> String => jscompat::random_uuid();
+        fn app_version(&self) -> String => self.cx.app.package_info().version.to_string();
+        fn template_fonts_dir(&self) -> String => self.fonts.clone();
+    );
     fn new_document_dir(&self, view: ViewId) -> Option<String> {
         assert!(
             !self.cx.ui.is_current() && !crate::host::w::on_core_local(|_| {}),
@@ -265,38 +224,7 @@ impl SheetsShell for Shell {
         }
     }
 
-    fn write_new_document_owned(
-        &self,
-        origin: &NativeRequestOwner,
-        destination: &NativeRequestOwner,
-        participants: &[NativeRequestOwner],
-        cancel: &CancelToken,
-        pending: &CancelToken,
-        additional: &[CancelToken],
-        effects: &OwnedEffectsHost,
-        admission: main_core::packages::electron_utils::atomic_write::owned::Admission,
-        name: &str,
-        bytes: &[u8],
-    ) -> Result<
-        Option<(
-            shell_contract::ipc::SavedPublication,
-            shell_contract::ipc::NativeSavedInput,
-        )>,
-        String,
-    > {
-        crate::host::w_projects::write_new_document_publication_owned(
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-            admission,
-            name,
-            bytes,
-        )
-    }
+    shells::delegate_shell_methods!(write_new_document_publication_owned);
 
     fn create_document_owned(
         &self,
@@ -351,68 +279,18 @@ impl SheetsShell for Shell {
         );
     }
 
-    fn open_generated_path(&self, path: &str) -> bool {
-        crate::host::d2::docs_tabs::open_generated(path).unwrap_or(false)
-    }
-
-    fn open_generated_path_owned(
-        &self,
-        output: shell_contract::ipc::SavedPublication,
-        written: Option<shell_contract::ipc::NativeSavedInput>,
-        participants: Vec<NativeRequestOwner>,
-        cancel: CancelToken,
-        pending: CancelToken,
-        additional: Vec<CancelToken>,
-        effects: OwnedEffectsHost,
-        accepted: shell_contract::hosts::PdfReloadAccepted,
-        wake: shell_contract::hosts::GeneratedPathWake,
-    ) -> Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String> {
-        prepare_publication(
-            output,
-            written,
-            "generated",
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-            accepted,
-            wake,
-        )
-    }
-
-    fn export_pdf_written_owned(
-        &self,
-        output: shell_contract::ipc::SavedPublication,
-        written: Option<shell_contract::ipc::NativeSavedInput>,
-        participants: Vec<NativeRequestOwner>,
-        cancel: CancelToken,
-        pending: CancelToken,
-        additional: Vec<CancelToken>,
-        effects: OwnedEffectsHost,
-        accepted: shell_contract::hosts::PdfReloadAccepted,
-        wake: shell_contract::hosts::GeneratedPathWake,
-    ) -> Result<Box<dyn shell_contract::hosts::PreparedGeneratedPath>, String> {
-        prepare_publication(
-            output,
-            written,
-            "pdf",
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-            accepted,
-            wake,
-        )
-    }
-
-    fn assert_file_saved(&self, path: String, then: Box<dyn FnOnce(Result<(), String>) + Send>) {
-        super::save_guard::check(path, then);
-    }
-    fn is_path_open_elsewhere(&self, path: &str) -> bool {
-        shells::open_elsewhere(path)
-    }
+    shells::delegate_shell_methods!(
+        prepare_generated open_generated_path_owned,
+        "generated",
+        "The Sheets core services are unavailable",
+        "The generated output was not prepared"
+    );
+    shells::delegate_shell_methods!(
+        prepare_generated export_pdf_written_owned,
+        "pdf",
+        "The Sheets core services are unavailable",
+        "The generated output was not prepared"
+    );
 
     fn short_date_pattern(&self) -> Result<String, String> {
         let locale = crate::host::system_info::system_locale()?;
@@ -456,25 +334,10 @@ impl SheetsShell for Shell {
             .requested
     }
 
-    fn delimited_import_limit(&self) -> f64 {
-        shells::delimited_import_limit()
-    }
-    fn now_ms(&self) -> f64 {
-        main_core::packages::pdf_structure::files::system_now_ms()
-    }
-    fn random_uuid(&self) -> String {
-        jscompat::random_uuid()
-    }
-    fn app_version(&self) -> String {
-        self.cx.app.package_info().version.to_string()
-    }
     fn after(&self, ms: u64, job: Box<dyn FnOnce() + Send>) {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(ms));
             post_core(move |_, _| job());
         });
-    }
-    fn template_fonts_dir(&self) -> String {
-        self.fonts.clone()
     }
 }

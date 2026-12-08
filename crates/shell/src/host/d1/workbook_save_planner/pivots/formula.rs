@@ -1,4 +1,4 @@
-use jscompat::TryJsRegex;
+use super::super::xml::regex;
 
 #[derive(Clone)]
 enum Token {
@@ -24,9 +24,8 @@ impl Token {
 }
 
 fn tokenize(input: &str) -> Result<Vec<Token>, String> {
-    let numeric = TryJsRegex::new(r"^\d*\.?\d+(?:[eE][+-]?\d+)?", "").map_err(|e| e.to_string())?;
-    let mut result = Vec::new();
-    let mut at = 0;
+    let numeric = regex(r"^\d*\.?\d+(?:[eE][+-]?\d+)?")?;
+    let (mut result, mut at) = (Vec::new(), 0);
     while at < input.len() {
         let ch = input[at..]
             .chars()
@@ -34,30 +33,20 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             .ok_or("The formula ended unexpectedly.")?;
         if ch.is_whitespace() {
             at += ch.len_utf8();
-            continue;
-        }
-        if "+-*/".contains(ch) {
+        } else if "+-*/".contains(ch) {
             result.push(Token::Op(ch));
             at += 1;
-            continue;
-        }
-        if ch == '(' {
-            result.push(Token::Left);
+        } else if ch == '(' || ch == ')' {
+            result.push(if ch == '(' { Token::Left } else { Token::Right });
             at += 1;
-            continue;
-        }
-        if ch == ')' {
-            result.push(Token::Right);
-            at += 1;
-            continue;
-        }
-        if ch == '\'' {
+        } else if ch == '\'' {
             at += 1;
             let mut name = String::new();
             loop {
-                let Some(next) = input[at..].chars().next() else {
-                    return Err("Unclosed quote in the formula.".into());
-                };
+                let next = input[at..]
+                    .chars()
+                    .next()
+                    .ok_or("Unclosed quote in the formula.")?;
                 at += next.len_utf8();
                 if next == '\'' {
                     if input[at..].starts_with('\'') {
@@ -73,9 +62,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 return Err("The formula references an empty field name.".into());
             }
             result.push(Token::Field(name.trim().to_owned()));
-            continue;
-        }
-        if ch.is_ascii_digit() || ch == '.' {
+        } else if ch.is_ascii_digit() || ch == '.' {
             let found = numeric
                 .try_find_iter(&input[at..])
                 .next()
@@ -93,22 +80,19 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             return Err(format!(
                 "Cannot parse a number in the formula: \"{fragment}\""
             ));
-        }
-        let start = at;
-        while at < input.len() {
-            let next = input[at..]
-                .chars()
-                .next()
-                .ok_or("The formula ended unexpectedly.")?;
-            if next.is_whitespace() || "+-*/()'".contains(next) {
-                break;
+        } else {
+            let start = at;
+            while let Some(next) = input[at..].chars().next() {
+                if next.is_whitespace() || "+-*/()'".contains(next) {
+                    break;
+                }
+                at += next.len_utf8();
             }
-            at += next.len_utf8();
+            if at == start {
+                return Err(format!("Unrecognized character in the formula: \"{ch}\""));
+            }
+            result.push(Token::Field(input[start..at].to_owned()));
         }
-        if at == start {
-            return Err(format!("Unrecognized character in the formula: \"{ch}\""));
-        }
-        result.push(Token::Field(input[start..at].to_owned()));
     }
     Ok(result)
 }
@@ -128,31 +112,26 @@ impl Parser<'_> {
         self.at += 1;
         Ok(token)
     }
-    fn expression(&mut self) -> Result<String, String> {
-        let mut left = self.term()?;
-        while matches!(
-            self.tokens.get(self.at),
-            Some(Token::Op('+') | Token::Op('-'))
-        ) {
-            let Token::Op(op) = self.next()? else {
-                unreachable!()
-            };
-            left = format!("({left}{op}{})", self.term()?);
+    fn binary(
+        &mut self,
+        ops: &[char],
+        sub: fn(&mut Self) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let mut left = sub(self)?;
+        while let Some(Token::Op(op)) = self.tokens.get(self.at)
+            && ops.contains(op)
+        {
+            let op = *op;
+            self.at += 1;
+            left = format!("({left}{op}{})", sub(self)?);
         }
         Ok(left)
     }
+    fn expression(&mut self) -> Result<String, String> {
+        self.binary(&['+', '-'], Self::term)
+    }
     fn term(&mut self) -> Result<String, String> {
-        let mut left = self.unary()?;
-        while matches!(
-            self.tokens.get(self.at),
-            Some(Token::Op('*') | Token::Op('/'))
-        ) {
-            let Token::Op(op) = self.next()? else {
-                unreachable!()
-            };
-            left = format!("({left}{op}{})", self.unary()?);
-        }
-        Ok(left)
+        self.binary(&['*', '/'], Self::unary)
     }
     fn unary(&mut self) -> Result<String, String> {
         match self.tokens.get(self.at) {

@@ -589,153 +589,14 @@ fn admit_activation_session(
     effects: &shell_contract::hosts::OwnedEffectsHost,
     commit: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
-    use shell_ipc_w::tabs::TabActivationAuthority as A;
-    match authority {
-        A::Interactive(origin) => {
-            effects.with_owned_effect_many(origin, participants, cancel, pending, commit)
-        }
-        A::NativeInvocation { document, owner } => {
-            crate::ipc::native_owner::with_native_invocation_many_effect(
-                document.target(),
-                owner,
-                participants,
-                cancel,
-                pending,
-                commit,
-            )
-            .unwrap_or_else(|| Err("the native activation session authority expired".into()))
-        }
-        A::NativeOperation { operation, owner } => effects.with_native_operation_effect(
-            operation,
-            owner,
-            participants,
-            cancel,
-            pending,
-            commit,
-        ),
-        A::StartupRecovery {
-            startup,
-            shell,
-            child,
-            owner,
-        } => effects.with_startup_recovery_effect(
-            startup,
-            shell,
-            child,
-            owner,
-            participants,
-            cancel,
-            pending,
-            commit,
-        ),
-        A::NativeCommand {
-            operation,
-            expected,
-            owner,
-        } => {
-            let mut captured = Vec::with_capacity(participants.len() + 1);
-            captured.push(owner.clone());
-            captured.extend_from_slice(participants);
-            effects.with_native_command_preparation_effect(
-                operation, expected, &captured, cancel, pending, commit,
-            )
-        }
-        A::NativeCommandTarget {
-            document,
-            expected,
-            owner,
-        } => effects.with_native_command_target_effect(
-            document.operation(),
-            expected,
-            document,
-            owner,
-            participants,
-            cancel,
-            pending,
-            commit,
-        ),
-        A::StartupCommand {
-            startup,
-            shell,
-            child,
-            expected,
-            owner,
-        } => {
-            let mut captured = Vec::with_capacity(participants.len() + 1);
-            captured.push(owner.clone());
-            captured.extend_from_slice(participants);
-            effects.with_startup_command_preparation_effect(
-                startup, shell, child, expected, &captured, cancel, pending, commit,
-            )
-        }
-        A::StartupCommandTarget {
-            startup,
-            shell,
-            document,
-            expected,
-            owner,
-        } => effects.with_startup_command_target_effect(
-            startup,
-            shell,
-            document.operation(),
-            expected,
-            document,
-            owner,
-            participants,
-            cancel,
-            pending,
-            commit,
-        ),
-        A::CommandRecovery {
-            command,
-            child,
-            owner,
-        } => effects.with_command_recovery_target_effect(
-            command,
-            child,
-            owner,
-            participants,
-            cancel,
-            pending,
-            commit,
-        ),
-        A::ExistingDocumentSave {
-            path,
-            owner,
-            additional,
-        } => {
-            let mut captured = Vec::with_capacity(participants.len() + 1);
-            captured.push(owner.clone());
-            captured.extend_from_slice(participants);
-            let extra: &[shell_contract::runtime::CancelToken] = additional;
-            path.with_effect(effects, &captured, cancel, pending, extra, commit)
-        }
-        A::SavedDocument {
-            document,
-            owner,
-            additional,
-        } => {
-            let extra: Vec<_> = additional.iter().collect();
-            effects.with_native_saved_document_same_origin(
-                document,
-                owner,
-                cancel,
-                participants,
-                cancel,
-                pending,
-                &extra,
-                &mut |_| commit(),
-            )
-        }
-        A::NativeSaveReload { receipt, owner } => effects.with_native_save_reload_many_effect(
-            receipt,
-            owner,
-            participants,
-            cancel,
-            pending,
-            commit,
-        ),
-    }
+    crate::host::w_tabs::activation_publication::admit(
+        effects,
+        authority,
+        participants,
+        cancel,
+        pending,
+        commit,
+    )
 }
 
 fn activation_session_admission(
@@ -1014,165 +875,18 @@ pub(crate) fn note_live_session_snapshot_owned(
     effects: shell_contract::hosts::OwnedEffectsHost,
     done: Box<dyn FnOnce(Result<(), String>)>,
 ) {
-    let live = LIVE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|runtime| Rc::ptr_eq(runtime, &captured.runtime))
+    let gate: SavedSessionGate = std::sync::Arc::new(move |effect| {
+        let extra: Vec<_> = additional.iter().collect();
+        effects.with_owned_effect_many_extra(
+            &origin,
+            &participants,
+            &cancel,
+            &pending,
+            &extra,
+            effect,
+        )
     });
-    if !live || captured.runtime.borrow().generation != captured.generation {
-        return done(Err("the captured session runtime was replaced".into()));
-    }
-    let (revision, applied) = match reserve_session_revision(&captured.runtime) {
-        Ok(revision) => revision,
-        Err(error) => return done(Err(error)),
-    };
-    let runtime = captured.runtime.clone();
-    let latest = runtime.borrow().session_latest.clone();
-    let io_origin = origin.clone();
-    let io_participants = participants.clone();
-    let io_cancel = cancel.clone();
-    let io_pending = pending.clone();
-    let io_additional = additional.clone();
-    let io_effects = effects.clone();
-    let admission: SessionAdmission = std::sync::Arc::new(move |effect| {
-        let extra: Vec<_> = io_additional.iter().collect();
-        let mut effect = Some(effect);
-        let mut result = None;
-        io_effects
-            .with_owned_effect_many_extra(
-                &io_origin,
-                &io_participants,
-                &io_cancel,
-                &io_pending,
-                &extra,
-                &mut || {
-                    result = Some(effect
-                        .take()
-                        .ok_or("saved session write admission was repeated")?(
-                    ));
-                    Ok(())
-                },
-            )
-            .map_err(|message| main_core::node_fs::NodeError {
-                code: None,
-                message,
-            })?;
-        result.ok_or_else(|| main_core::node_fs::NodeError {
-            code: None,
-            message: "saved session write was not admitted".into(),
-        })
-    });
-    let after_runtime = runtime.clone();
-    let session_writer = runtime.borrow().session_writer.clone();
-    let prior = Rc::new(RefCell::new(None));
-    let prior_result = prior.clone();
-    flush_scheduled_session(
-        runtime.clone(),
-        Box::new(move |result| *prior_result.borrow_mut() = Some(result)),
-    );
-    let result = Rc::new(RefCell::new(None));
-    let output = result.clone();
-    Runtime::enqueue_after(
-        &runtime,
-        move |_, _, session, _| {
-            if let Err(error) = prior
-                .borrow_mut()
-                .take()
-                .unwrap_or_else(|| Err("prior session write was not acknowledged".into()))
-            {
-                *output.borrow_mut() = Some(Err(error));
-                return;
-            }
-            if session_writer
-                .as_ref()
-                .is_some_and(|writer| writer.is_quiescing())
-            {
-                *output.borrow_mut() = Some(Err("the session writer is quiescing".into()));
-                return;
-            }
-            let mut baseline = Some(captured.baseline);
-            let mut update = None;
-            let extra: Vec<_> = additional.iter().collect();
-            let status=effects.with_owned_effect_many_extra(&origin,&participants,&cancel,&pending,&extra,&mut || {
-            if revision < applied.get() { return Ok(()); }
-            let current=latest.borrow().as_ref().filter(|(revision,_)| *revision>=captured.revision)
-                .map(|(_,payload)|payload.clone());
-            let mut payload=current.or_else(||baseline.take()).ok_or("the saved session was already consumed")?;
-            payload.apply(&updates);
-            let strip=(!payload.strip.is_null()).then(||jscompat::json_value_from_serde(&payload.strip));
-            let detached:Vec<_>=payload.detached.iter().map(jscompat::json_value_from_serde).collect();
-            let mut copy_for=|tab:&jscompat::JsonValue| {
-                let tab=jscompat::json_value_to_serde(tab);
-                payload.copies.get(tab.get("id")?.as_str()?).cloned().flatten()
-            };
-            let prepared=session.prepare_session_changed(strip.as_ref(),&detached,Some(&mut copy_for));
-            update=Some(match prepared {
-                main_core::shell::session_record::PreparedSessionUpdate::Scheduled(_) =>
-                    session.session_recorder().and_then(|recorder|recorder.prepare_fire_write_timer())
-                        .map_or(main_core::shell::session_record::PreparedSessionUpdate::Unchanged,main_core::shell::session_record::PreparedSessionUpdate::Immediate),
-                other=>other,
-            });
-            *latest.borrow_mut()=Some((revision,payload)); applied.set(revision);
-            Ok(())
-        });
-            *output.borrow_mut() = Some(status.map(|()| update));
-        },
-        move || {
-            use main_core::shell::session_record::PreparedSessionUpdate;
-            match result
-                .borrow_mut()
-                .take()
-                .unwrap_or_else(|| Err("saved session was not admitted".into()))
-            {
-                Err(error) => done(Err(error)),
-                Ok(None | Some(PreparedSessionUpdate::Unchanged)) => done(Ok(())),
-                Ok(Some(PreparedSessionUpdate::Scheduled(plan))) => {
-                    after_runtime.borrow_mut().session_scheduled = Some((plan, admission, false));
-                    done(Ok(()));
-                }
-                Ok(Some(PreparedSessionUpdate::Immediate(plan))) => {
-                    write_session_plan(after_runtime, plan, admission, false, done)
-                }
-            }
-        },
-    );
-    schedule_timers(&runtime);
-}
-
-fn recovery_session_admission(
-    receipt: shell_contract::ipc::RecoverySeedReceipt,
-    receiver: shell_contract::ipc::NativeRequestOwner,
-    cancel: shell_contract::runtime::CancelToken,
-    pending: shell_contract::runtime::CancelToken,
-    effects: shell_contract::hosts::OwnedEffectsHost,
-) -> SessionAdmission {
-    std::sync::Arc::new(move |effect| {
-        let mut effect = Some(effect);
-        let mut result = None;
-        effects
-            .with_recovery_open_effect_many(
-                &receipt,
-                &receiver,
-                &[],
-                &cancel,
-                &pending,
-                &mut || {
-                    result = Some(effect
-                        .take()
-                        .ok_or("recovery session write admission was repeated")?(
-                    ));
-                    Ok(())
-                },
-            )
-            .map_err(|message| main_core::node_fs::NodeError {
-                code: None,
-                message,
-            })?;
-        result.ok_or_else(|| main_core::node_fs::NodeError {
-            code: None,
-            message: "recovery session write was not admitted".into(),
-        })
-    })
+    note_live_session_snapshot_guarded(captured, updates, gate, done);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1186,102 +900,10 @@ pub(crate) fn note_live_session_snapshot_recovery(
     effects: shell_contract::hosts::OwnedEffectsHost,
     done: Box<dyn FnOnce(Result<(), String>)>,
 ) {
-    let live = LIVE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|runtime| Rc::ptr_eq(runtime, &captured.runtime))
+    let gate: SavedSessionGate = std::sync::Arc::new(move |effect| {
+        effects.with_recovery_open_effect_pending(&receipt, &receiver, &cancel, &pending, effect)
     });
-    if !live || captured.runtime.borrow().generation != captured.generation {
-        return done(Err("the captured session runtime was replaced".into()));
-    }
-    let (revision, applied) = match reserve_session_revision(&captured.runtime) {
-        Ok(value) => value,
-        Err(error) => return done(Err(error)),
-    };
-    let runtime = captured.runtime.clone();
-    let latest = runtime.borrow().session_latest.clone();
-    let admission = recovery_session_admission(
-        receipt.clone(),
-        receiver.clone(),
-        cancel.clone(),
-        pending.clone(),
-        effects.clone(),
-    );
-    let after_runtime = runtime.clone();
-    let session_writer = runtime.borrow().session_writer.clone();
-    let prior = Rc::new(RefCell::new(None));
-    let prior_result = prior.clone();
-    flush_scheduled_session(
-        runtime.clone(),
-        Box::new(move |result| *prior_result.borrow_mut() = Some(result)),
-    );
-    let result = Rc::new(RefCell::new(None));
-    let output = result.clone();
-    Runtime::enqueue_after(
-        &runtime,
-        move |_, _, session, _| {
-            if let Err(error) = prior
-                .borrow_mut()
-                .take()
-                .unwrap_or_else(|| Err("prior session write was not acknowledged".into()))
-            {
-                *output.borrow_mut() = Some(Err(error));
-                return;
-            }
-            if session_writer
-                .as_ref()
-                .is_some_and(|writer| writer.is_quiescing())
-            {
-                *output.borrow_mut() = Some(Err("the session writer is quiescing".into()));
-                return;
-            }
-            let mut baseline = Some(captured.baseline);
-            let mut update = None;
-            let status = effects.with_recovery_open_effect_pending(&receipt, &receiver, &cancel, &pending, &mut || {
-            if revision < applied.get() { return Ok(()); }
-            let current = latest.borrow().as_ref().filter(|(revision, _)| *revision >= captured.revision)
-                .map(|(_, payload)| payload.clone());
-            let mut payload = current.or_else(|| baseline.take()).ok_or("the recovery session was already consumed")?;
-            payload.apply(&updates);
-            let strip = (!payload.strip.is_null()).then(|| jscompat::json_value_from_serde(&payload.strip));
-            let detached: Vec<_> = payload.detached.iter().map(jscompat::json_value_from_serde).collect();
-            let mut copy_for = |tab: &jscompat::JsonValue| {
-                let tab = jscompat::json_value_to_serde(tab);
-                payload.copies.get(tab.get("id")?.as_str()?).cloned().flatten()
-            };
-            let prepared=session.prepare_session_changed(strip.as_ref(),&detached,Some(&mut copy_for));
-            update=Some(match prepared {
-                main_core::shell::session_record::PreparedSessionUpdate::Scheduled(_) =>
-                    session.session_recorder().and_then(|recorder|recorder.prepare_fire_write_timer())
-                        .map_or(main_core::shell::session_record::PreparedSessionUpdate::Unchanged,main_core::shell::session_record::PreparedSessionUpdate::Immediate),
-                other=>other,
-            });
-            *latest.borrow_mut() = Some((revision, payload));
-            applied.set(revision);
-            Ok(())
-        });
-            *output.borrow_mut() = Some(status.map(|()| update));
-        },
-        move || {
-            use main_core::shell::session_record::PreparedSessionUpdate;
-            match result
-                .borrow_mut()
-                .take()
-                .unwrap_or_else(|| Err("the recovery session was not admitted".into()))
-            {
-                Err(error) => done(Err(error)),
-                Ok(None | Some(PreparedSessionUpdate::Unchanged)) => done(Ok(())),
-                Ok(Some(PreparedSessionUpdate::Scheduled(plan))) => {
-                    after_runtime.borrow_mut().session_scheduled = Some((plan, admission, false));
-                    done(Ok(()));
-                }
-                Ok(Some(PreparedSessionUpdate::Immediate(plan))) => {
-                    write_session_plan(after_runtime, plan, admission, false, done)
-                }
-            }
-        },
-    );
-    schedule_timers(&runtime);
+    note_live_session_snapshot_guarded(captured, updates, gate, done);
 }
 
 #[allow(clippy::too_many_arguments)]

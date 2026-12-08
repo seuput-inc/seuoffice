@@ -1,6 +1,6 @@
 mod accepted;
 mod activation;
-mod activation_publication;
+pub(crate) mod activation_publication;
 mod disposal;
 mod generated_retry;
 mod hooks;
@@ -225,7 +225,7 @@ impl Hooks {
         let (surface, url) = match spec {
             EditorViewSpec::Docs { .. } => (
                 Surface::Docs,
-                "genoffice-app://docs/index.html?mode=tab".to_owned(),
+                "genoffice-app://docs/index.html?mode=tab".into(),
             ),
             EditorViewSpec::Sheets { opening_workbook } => (
                 Surface::Sheets,
@@ -240,18 +240,8 @@ impl Hooks {
             ),
             EditorViewSpec::Slides { .. } => (
                 Surface::Slides,
-                "genoffice-app://slides/index.html?mode=tab".to_owned(),
+                "genoffice-app://slides/index.html?mode=tab".into(),
             ),
-            EditorViewSpec::Pdf { .. } => {
-                (Surface::Pdf, "genoffice-app://pdf/index.html".to_owned())
-            }
-            EditorViewSpec::Markdown { .. } => (
-                Surface::Markdown,
-                "genoffice-app://markdown/index.html".to_owned(),
-            ),
-            EditorViewSpec::Html { .. } => {
-                (Surface::Html, "genoffice-app://html/index.html".to_owned())
-            }
             EditorViewSpec::HtmlPresent { owner, title } => (
                 Surface::Html,
                 format!(
@@ -262,19 +252,18 @@ impl Hooks {
                     )
                 ),
             ),
-            EditorViewSpec::Mindmap { .. } => (
-                Surface::Mindmap,
-                "genoffice-app://mindmap/index.html".to_owned(),
-            ),
-            EditorViewSpec::Epub { .. } => {
-                (Surface::Epub, "genoffice-app://epub/index.html".to_owned())
-            }
-            EditorViewSpec::Diagram { .. } => (
-                Surface::Diagram,
-                "genoffice-app://diagram/index.html".to_owned(),
-            ),
-            EditorViewSpec::Hwp { .. } => {
-                (Surface::Hwp, "genoffice-app://hwp/index.html".to_owned())
+            _ => {
+                let (surface, slug) = match spec {
+                    EditorViewSpec::Pdf { .. } => (Surface::Pdf, "pdf"),
+                    EditorViewSpec::Markdown { .. } => (Surface::Markdown, "markdown"),
+                    EditorViewSpec::Html { .. } => (Surface::Html, "html"),
+                    EditorViewSpec::Mindmap { .. } => (Surface::Mindmap, "mindmap"),
+                    EditorViewSpec::Epub { .. } => (Surface::Epub, "epub"),
+                    EditorViewSpec::Diagram { .. } => (Surface::Diagram, "diagram"),
+                    EditorViewSpec::Hwp { .. } => (Surface::Hwp, "hwp"),
+                    _ => unreachable!(),
+                };
+                (surface, format!("genoffice-app://{slug}/index.html"))
             }
         };
         let (window, window_lifecycle) = match captured_window {
@@ -983,18 +972,7 @@ pub(super) fn install(hosts: &mut Hosts, cx: &HostContext) {
                 .unwrap()
                 .retain(|(id, _, generation, _)| *id != view || generation.is_active());
             host.deferred_views.lock().unwrap().remove(&view);
-            let mut finished = host.finished_loads.lock().unwrap();
-            finished.remove(&view);
-            let tokens = host.page_waiters.lock().unwrap().remove(&view);
-            drop(finished);
-            if let Some(tokens) = tokens {
-                for token in tokens {
-                    host.send(HostEvent::PageLoad {
-                        token,
-                        loaded: false,
-                    });
-                }
-            }
+            host.settle_page_waiters(view, None);
             host.cleanup_parking();
         }
     }));
@@ -1069,20 +1047,27 @@ impl NativeWindows {
         }
     }
 
-    fn fail_page_waiters(&self, view: ViewId) {
-        accepted::generated_load_failed(view);
+    fn settle_page_waiters(&self, view: ViewId, loaded: Option<bool>) {
         let mut finished = self.finished_loads.lock().unwrap();
-        finished.insert(view, false);
-        let tokens = self.page_waiters.lock().unwrap().remove(&view);
-        drop(finished);
-        if let Some(tokens) = tokens {
-            for token in tokens {
-                self.send(HostEvent::PageLoad {
-                    token,
-                    loaded: false,
-                });
+        match loaded {
+            Some(loaded) => {
+                finished.insert(view, loaded);
+            }
+            None => {
+                finished.remove(&view);
             }
         }
+        let tokens = self.page_waiters.lock().unwrap().remove(&view);
+        drop(finished);
+        let loaded = loaded.unwrap_or(false);
+        for token in tokens.into_iter().flatten() {
+            self.send(HostEvent::PageLoad { token, loaded });
+        }
+    }
+
+    fn fail_page_waiters(&self, view: ViewId) {
+        accepted::generated_load_failed(view);
+        self.settle_page_waiters(view, Some(false));
     }
 
     fn frame_event(&self, view: ViewId, event: &NativeEvent) {
@@ -1114,19 +1099,10 @@ impl NativeWindows {
                 if self.deferred_views.lock().unwrap().contains(&view) {
                     return;
                 }
-                let loaded = *ok;
-                if !loaded {
+                if !*ok {
                     accepted::generated_load_failed(view);
                 }
-                let mut finished = self.finished_loads.lock().unwrap();
-                finished.insert(view, loaded);
-                let tokens = self.page_waiters.lock().unwrap().remove(&view);
-                drop(finished);
-                if let Some(tokens) = tokens {
-                    for token in tokens {
-                        self.send(HostEvent::PageLoad { token, loaded });
-                    }
-                }
+                self.settle_page_waiters(view, Some(*ok));
             }
             NativeEventKind::WebviewProcessFailed { .. } => {
                 self.fail_page_waiters(view);
@@ -1216,31 +1192,23 @@ trait WindowQueries {
     fn title(&self) -> tauri::Result<String>;
 }
 
-impl WindowQueries for tauri::Window {
-    fn scale_factor(&self) -> tauri::Result<f64> {
-        tauri::Window::scale_factor(self)
-    }
-    fn inner_position(&self) -> tauri::Result<tauri::PhysicalPosition<i32>> {
-        tauri::Window::inner_position(self)
-    }
-    fn inner_size(&self) -> tauri::Result<tauri::PhysicalSize<u32>> {
-        tauri::Window::inner_size(self)
-    }
-    fn outer_position(&self) -> tauri::Result<tauri::PhysicalPosition<i32>> {
-        tauri::Window::outer_position(self)
-    }
-    fn is_minimized(&self) -> tauri::Result<bool> {
-        tauri::Window::is_minimized(self)
-    }
-    fn is_focused(&self) -> tauri::Result<bool> {
-        tauri::Window::is_focused(self)
-    }
-    fn is_visible(&self) -> tauri::Result<bool> {
-        tauri::Window::is_visible(self)
-    }
-    fn title(&self) -> tauri::Result<String> {
-        tauri::Window::title(self)
-    }
+macro_rules! delegate_window_queries {
+    ($($method:ident -> $ret:ty;)*) => {
+        impl WindowQueries for tauri::Window {
+            $(fn $method(&self) -> tauri::Result<$ret> { tauri::Window::$method(self) })*
+        }
+    };
+}
+
+delegate_window_queries! {
+    scale_factor -> f64;
+    inner_position -> tauri::PhysicalPosition<i32>;
+    inner_size -> tauri::PhysicalSize<u32>;
+    outer_position -> tauri::PhysicalPosition<i32>;
+    is_minimized -> bool;
+    is_focused -> bool;
+    is_visible -> bool;
+    title -> String;
 }
 
 /// `isDestroyed()` true: a window that is not there any more
@@ -1306,6 +1274,101 @@ fn monitor_rect(monitor: &tauri::window::Monitor) -> Rect {
         y: area.position.y as f64 / scale,
         width: area.size.width as f64 / scale,
         height: area.size.height as f64 / scale,
+    }
+}
+
+fn nearest_monitor(
+    monitors: &[tauri::window::Monitor],
+    point: (f64, f64),
+    area_of: impl Fn(&tauri::window::Monitor) -> Rect,
+) -> &tauri::window::Monitor {
+    monitors
+        .iter()
+        .min_by(|a, b| {
+            let dist = |m: &tauri::window::Monitor| {
+                let r = area_of(m);
+                let x = point.0.clamp(r.x, r.x + r.width);
+                let y = point.1.clamp(r.y, r.y + r.height);
+                (point.0 - x).powi(2) + (point.1 - y).powi(2)
+            };
+            dist(a).total_cmp(&dist(b))
+        })
+        .expect("no displays")
+}
+
+fn help_creation_failure(
+    message: impl Into<String>,
+) -> shell_ipc_w::tabs::host::ViewCreationFailure {
+    shell_ipc_w::tabs::host::ViewCreationFailure {
+        error: TabError(message.into()),
+        cleanup: main_core::shell::tab_manager::ViewCreationCleanupState::Complete,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn add_help_reserved_view(
+    cx: &HostContext,
+    view: ViewId,
+    generation: &shell_contract::runtime::RendererGeneration,
+    window: WindowId,
+    lifecycle: &Arc<crate::views::NativeWindowLifecycle>,
+    url: String,
+    on_frame: Arc<dyn Fn(ViewId, &NativeEvent) + Send + Sync>,
+) -> Result<super::window::CreatedChild, accepted::InstallError> {
+    cx.windows
+        .add_reserved_view(
+            view,
+            generation,
+            window,
+            lifecycle,
+            ViewSpec {
+                url,
+                bridge: Bridge::Surface(Surface::Shell),
+            },
+            Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            WindowOptions::default(),
+            None,
+            None,
+            Some(on_frame),
+        )
+        .map_err(|error| accepted::InstallError {
+            error: TabError(error.message),
+            close: error.close,
+            proof: error.proof,
+        })
+}
+
+impl NativeWindows {
+    #[allow(clippy::type_complexity)]
+    fn help_host_targets(
+        &self,
+    ) -> Result<
+        (
+            WindowId,
+            Arc<crate::views::NativeWindowLifecycle>,
+            Arc<dyn shell_contract::runtime::Thread>,
+        ),
+        shell_ipc_w::tabs::host::ViewCreationFailure,
+    > {
+        let shell = self
+            .shell_window()
+            .ok_or_else(|| help_creation_failure("no shell window for help view"))?;
+        let lifecycle = self
+            .cx
+            .views
+            .window_lifecycle(shell.window)
+            .ok_or_else(|| help_creation_failure("the shell window is unavailable"))?;
+        let core = self
+            .core
+            .get()
+            .cloned()
+            .ok_or_else(|| help_creation_failure("the core thread is unavailable"))?;
+        Ok((shell.window, lifecycle, core))
     }
 }
 
@@ -1615,48 +1678,19 @@ impl WindowsHost for NativeWindows {
         &self,
         done: Box<dyn FnOnce(shell_ipc_w::tabs::host::ViewCreationResult<ViewId>)>,
     ) {
-        use main_core::shell::tab_manager::{ViewCreationCleanupState, ViewCreationFailure};
-        let Some(shell) = self.shell_window() else {
-            return done(Err(ViewCreationFailure {
-                error: TabError("no shell window for help view".into()),
-                cleanup: ViewCreationCleanupState::Complete,
-            }));
+        let (window, window_lifecycle, core) = match self.help_host_targets() {
+            Ok(targets) => targets,
+            Err(failure) => return done(Err(failure)),
         };
-        let Some(window_lifecycle) = self.cx.views.window_lifecycle(shell.window) else {
-            return done(Err(ViewCreationFailure {
-                error: TabError("the shell window is unavailable".into()),
-                cleanup: ViewCreationCleanupState::Complete,
-            }));
+        let (view, generation) = match self
+            .cx
+            .views
+            .allocate_view()
+            .and_then(|reg| self.cx.views.register_view(reg, window, Surface::Shell))
+        {
+            Ok(registered) => registered,
+            Err(error) => return done(Err(help_creation_failure(error))),
         };
-        let Some(core) = self.core.get().cloned() else {
-            return done(Err(ViewCreationFailure {
-                error: TabError("the core thread is unavailable".into()),
-                cleanup: ViewCreationCleanupState::Complete,
-            }));
-        };
-        let registration = match self.cx.views.allocate_view() {
-            Ok(registration) => registration,
-            Err(error) => {
-                return done(Err(ViewCreationFailure {
-                    error: TabError(error),
-                    cleanup: ViewCreationCleanupState::Complete,
-                }));
-            }
-        };
-        let (view, generation) =
-            match self
-                .cx
-                .views
-                .register_view(registration, shell.window, Surface::Shell)
-            {
-                Ok(registered) => registered,
-                Err(error) => {
-                    return done(Err(ViewCreationFailure {
-                        error: TabError(error),
-                        cleanup: ViewCreationCleanupState::Complete,
-                    }));
-                }
-            };
         let child_generation = generation.clone();
         let cx = self.cx.clone();
         let create_cx = cx.clone();
@@ -1667,33 +1701,15 @@ impl WindowsHost for NativeWindows {
             generation,
             None,
             Box::new(move || {
-                create_cx
-                    .windows
-                    .add_reserved_view(
-                        view,
-                        &child_generation,
-                        shell.window,
-                        &window_lifecycle,
-                        ViewSpec {
-                            url: "genoffice-app://help/index.html?mode=help".into(),
-                            bridge: Bridge::Surface(Surface::Shell),
-                        },
-                        Bounds {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 1.0,
-                            height: 1.0,
-                        },
-                        WindowOptions::default(),
-                        None,
-                        None,
-                        Some(Arc::new(frame_event)),
-                    )
-                    .map_err(|error| accepted::InstallError {
-                        error: TabError(error.message),
-                        close: error.close,
-                        proof: error.proof,
-                    })
+                add_help_reserved_view(
+                    &create_cx,
+                    view,
+                    &child_generation,
+                    window,
+                    &window_lifecycle,
+                    "genoffice-app://help/index.html?mode=help".into(),
+                    Arc::new(frame_event),
+                )
             }),
             done,
         );
@@ -1713,66 +1729,58 @@ impl WindowsHost for NativeWindows {
             ),
         >,
     ) {
-        use main_core::shell::tab_manager::{ViewCreationCleanupState, ViewCreationFailure};
         use shell_contract::ipc::NativeEditorCommand;
-        let fail = |message: String| ViewCreationFailure {
-            error: TabError(message),
-            cleanup: ViewCreationCleanupState::Complete,
-        };
         let command = match operation.selection() {
             shell_contract::ipc::NativeInvocationSelection::NativeCommand(
                 command @ NativeEditorCommand::OpenHelp { .. },
             ) => command.clone(),
-            _ => return done(Err(fail("The native command is not a help request".into()))),
+            _ => {
+                return done(Err(help_creation_failure(
+                    "The native command is not a help request",
+                )));
+            }
         };
-        let topic = match &command {
-            NativeEditorCommand::OpenHelp { topic } => topic.as_deref(),
-            _ => unreachable!(),
+        let NativeEditorCommand::OpenHelp { topic } = &command else {
+            unreachable!()
         };
         let dev_url = std::env::var("ELECTRON_RENDERER_URL").ok();
-        let url = match main_core::shell::tab_manager::help_view_url(dev_url.as_deref(), topic) {
+        let url = match main_core::shell::tab_manager::help_view_url(
+            dev_url.as_deref(),
+            topic.as_deref(),
+        ) {
             Ok(url) => url,
-            Err(error) => return done(Err(fail(error.0))),
+            Err(error) => return done(Err(help_creation_failure(error.0))),
         };
-        let Some(shell) = self.shell_window() else {
-            return done(Err(fail("no shell window for help view".into())));
+        let (window, window_lifecycle, core) = match self.help_host_targets() {
+            Ok(targets) => targets,
+            Err(failure) => return done(Err(failure)),
         };
-        let Some(window_lifecycle) = self.cx.views.window_lifecycle(shell.window) else {
-            return done(Err(fail("the shell window is unavailable".into())));
-        };
-        let Some(core) = self.core.get().cloned() else {
-            return done(Err(fail("the core thread is unavailable".into())));
-        };
-        let Some(prepare) = crate::ipc::native_owner::with_native_command_preparation_effect(
+        let Some(prepared) = crate::ipc::native_owner::with_native_command_preparation_effect(
             &operation,
             &command,
             &participants,
             &cancel,
             &pending,
             || {
-                || {
-                    let registration = self.cx.views.allocate_view()?;
-                    let (view, created) =
-                        self.cx
-                            .views
-                            .register_view(registration, shell.window, Surface::Shell)?;
-                    Ok::<_, String>((view, created))
-                }
+                self.cx
+                    .views
+                    .allocate_view()
+                    .and_then(|reg| self.cx.views.register_view(reg, window, Surface::Shell))
             },
         ) else {
-            return done(Err(fail(
-                "The native help command expired before preparation".into(),
+            return done(Err(help_creation_failure(
+                "The native help command expired before preparation",
             )));
         };
-        let (view, created) = match prepare() {
+        let (view, created) = match prepared {
             Ok(value) => value,
-            Err(error) => return done(Err(fail(error))),
+            Err(error) => return done(Err(help_creation_failure(error))),
         };
         let target = match operation.reserve_target(view, created.clone()) {
             Ok(target) => target,
             Err(error) => {
                 self.cx.views.remove_view_if_generation(view, &created);
-                return done(Err(fail(error)));
+                return done(Err(help_creation_failure(error)));
             }
         };
         let child_generation = created.clone();
@@ -1788,36 +1796,18 @@ impl WindowsHost for NativeWindows {
             pending,
             None,
             Box::new(move |frame: native_command::FrameCallback| {
-                create_cx
-                    .windows
-                    .add_reserved_view(
-                        view,
-                        &child_generation,
-                        shell.window,
-                        &window_lifecycle,
-                        ViewSpec {
-                            url,
-                            bridge: Bridge::Surface(Surface::Shell),
-                        },
-                        Bounds {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 1.0,
-                            height: 1.0,
-                        },
-                        WindowOptions::default(),
-                        None,
-                        None,
-                        Some(Arc::new(move |view, event| {
-                            frame_event(view, event);
-                            frame(view, event);
-                        })),
-                    )
-                    .map_err(|error| accepted::InstallError {
-                        error: TabError(error.message),
-                        close: error.close,
-                        proof: error.proof,
-                    })
+                add_help_reserved_view(
+                    &create_cx,
+                    view,
+                    &child_generation,
+                    window,
+                    &window_lifecycle,
+                    url,
+                    Arc::new(move |view, event| {
+                        frame_event(view, event);
+                        frame(view, event);
+                    }),
+                )
             }),
             done,
         );
@@ -1828,24 +1818,15 @@ impl WindowsHost for NativeWindows {
         on_ui(&self.cx.ui, move || {
             let point = cx.app.cursor_position().expect("cursor position");
             let monitors = cx.app.available_monitors().expect("display list");
-            let monitor = monitors
-                .iter()
-                .min_by(|a, b| {
-                    let distance = |monitor: &tauri::window::Monitor| {
-                        let area = monitor.work_area();
-                        let x = point.x.clamp(
-                            area.position.x as f64,
-                            (area.position.x as f64) + area.size.width as f64,
-                        );
-                        let y = point.y.clamp(
-                            area.position.y as f64,
-                            (area.position.y as f64) + area.size.height as f64,
-                        );
-                        (point.x - x).powi(2) + (point.y - y).powi(2)
-                    };
-                    distance(a).total_cmp(&distance(b))
-                })
-                .expect("no displays");
+            let monitor = nearest_monitor(&monitors, (point.x, point.y), |m| {
+                let area = m.work_area();
+                Rect {
+                    x: area.position.x as f64,
+                    y: area.position.y as f64,
+                    width: area.size.width as f64,
+                    height: area.size.height as f64,
+                }
+            });
             (
                 point.x / monitor.scale_factor(),
                 point.y / monitor.scale_factor(),
@@ -1856,19 +1837,7 @@ impl WindowsHost for NativeWindows {
         let cx = self.cx.clone();
         on_ui(&self.cx.ui, move || {
             let monitors = cx.app.available_monitors().expect("display list");
-            let monitor = monitors
-                .iter()
-                .min_by(|a, b| {
-                    let distance = |monitor: &tauri::window::Monitor| {
-                        let area = monitor_rect(monitor);
-                        let x = at.0.clamp(area.x, area.x + area.width);
-                        let y = at.1.clamp(area.y, area.y + area.height);
-                        (at.0 - x).powi(2) + (at.1 - y).powi(2)
-                    };
-                    distance(a).total_cmp(&distance(b))
-                })
-                .expect("no displays");
-            monitor_rect(monitor)
+            monitor_rect(nearest_monitor(&monitors, at, monitor_rect))
         })
     }
     fn set_timer(&self, key: TimerKey, delay_ms: f64) {

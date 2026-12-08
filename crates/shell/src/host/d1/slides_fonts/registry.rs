@@ -59,8 +59,10 @@ pub(super) fn font_file_families(bytes: &[u8]) -> Vec<String> {
                 }
                 String::from_utf16_lossy(
                     &data
-                        .chunks_exact(2)
-                        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&pair| u16::from_be_bytes(pair))
                         .collect::<Vec<_>>(),
                 )
             } else if platform == 1 && encoding == 0 {
@@ -286,8 +288,10 @@ impl Registry {
                                 }
                                 let units: Vec<u16> = record
                                     .name
-                                    .chunks_exact(2)
-                                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|&pair| u16::from_be_bytes(pair))
                                     .collect();
                                 String::from_utf16_lossy(&units)
                             }

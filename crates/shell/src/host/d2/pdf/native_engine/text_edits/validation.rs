@@ -1,11 +1,12 @@
 //! Dry-run matching and ink inspection for pending text edits.
+use super::super::super::job_source::ipc_as_rect;
+use super::super::super::pdfium_session::{finish_with, fpdf, ptr};
 use super::super::form_draw_tree::FormDrawTree;
 use super::{
-    ID, PdfiumSession, TextObject, buffer, call, field, handle, integer, norm, offset, ordered,
-    page_index, reference, text, walk,
+    PdfiumSession, TextObject, field, forms_exclusive, norm, ordered, page_index, push_group, text,
+    walk_page,
 };
 use super::{font, matching, rebuild};
-use serde_json::json;
 use shell_contract::{IpcValue as V, runtime::CancelToken};
 
 fn object(fields: Vec<(&str, V)>) -> V {
@@ -35,16 +36,6 @@ fn matched_bounds(objects: &[TextObject]) -> [f64; 4] {
     }
     bounds
 }
-fn rect(edit: &V) -> Option<[f64; 4]> {
-    let V::Array(values) = field(edit, "rect")? else {
-        return None;
-    };
-    let n = |i: usize| match values.get(i) {
-        Some(V::Number(n)) => Some(*n),
-        _ => None,
-    };
-    Some([n(0)?, n(1)?, n(2)?, n(3)?])
-}
 fn base_color(
     session: &mut PdfiumSession,
     objects: &[TextObject],
@@ -52,24 +43,9 @@ fn base_color(
     let Some(first) = ordered(objects).first().copied() else {
         return Ok(None);
     };
-    buffer(session, 16, |session, b| {
-        if integer(call(
-            session,
-            "FPDFPageObj_GetFillColor",
-            &[
-                reference(first.handle),
-                reference(b),
-                offset(b, 4),
-                offset(b, 8),
-                offset(b, 12),
-            ],
-        )?)? == 0
-        {
-            return Ok(None);
-        }
-        let raw = session.read(b, 0, 16).map_err(|e| e.to_string())?;
-        Ok(Some([raw[0], raw[4], raw[8]]))
-    })
+    Ok(session
+        .obj_rgba("FPDFPageObj_GetFillColor", first.handle)?
+        .map(|c| [c[0] as u8, c[1] as u8, c[2] as u8]))
 }
 fn details(session: &mut PdfiumSession, edit: &V, objects: &[TextObject]) -> Result<V, String> {
     let mut bounds = matched_bounds(objects);
@@ -77,7 +53,7 @@ fn details(session: &mut PdfiumSession, edit: &V, objects: &[TextObject]) -> Res
     let joined = objects.iter().map(|o| o.text.as_str()).collect::<String>();
     let whole = norm(&joined) == norm(old);
     if !whole {
-        let r = rect(edit).ok_or("invalid edited text rectangle")?;
+        let r = ipc_as_rect(field(edit, "rect")).ok_or("invalid edited text rectangle")?;
         bounds[0] = r[0];
         bounds[2] = r[2]
     }
@@ -123,10 +99,9 @@ pub(super) fn validate(bytes: &[u8], edits: &[V], cancel: &CancelToken) -> Resul
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    let mut session =
-        PdfiumSession::open_with_cancel(bytes, None, cancel.clone()).map_err(|e| e.to_string())?;
+    let mut session = PdfiumSession::open_with_cancel(bytes, None, cancel.clone())?;
     let doc = session.document();
-    let count = integer(call(&mut session, "FPDF_GetPageCount", &[reference(doc)])?)?;
+    let count = fpdf!(i64 session, "FPDF_GetPageCount", ptr(doc))?;
     let mut results = vec![object(vec![("reason", V::Null)]); edits.len()];
     let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
     for (i, edit) in edits.iter().enumerate() {
@@ -136,92 +111,55 @@ pub(super) fn validate(bytes: &[u8], edits: &[V], cancel: &CancelToken) -> Resul
             results[i] = reason("page does not exist");
             continue;
         };
-        if let Some((_, indices)) = groups.iter_mut().find(|(p, _)| *p == page) {
-            indices.push(i)
-        } else {
-            groups.push((page, vec![i]))
-        }
+        push_group(&mut groups, page, i);
     }
     let mut tree: Option<FormDrawTree> = None;
     for (index, indices) in groups {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        let Some(page) = handle(call(
-            &mut session,
-            "FPDF_LoadPage",
-            &[reference(doc), json!(index)],
-        )?)?
-        else {
+        let Some(page) = fpdf!(handle session, "FPDF_LoadPage", ptr(doc), index)? else {
             for i in indices {
                 results[i] = reason(&format!("could not load page {}", index + 1))
             }
             continue;
         };
-        let result = (|| {
-            let text_page = handle(call(&mut session, "FPDFText_LoadPage", &[reference(page)])?)?
-                .ok_or("could not load PDF text page")?;
-            let result: Result<(), String> = (|| {
-                let mut objects = Vec::new();
-                walk(
-                    &mut session,
-                    page,
-                    text_page,
-                    false,
-                    ID,
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    0,
-                    &mut objects,
-                )?;
-                for i in indices {
-                    if cancel.is_cancelled() {
-                        return Err("cancelled".into());
-                    }
-                    let edit = &edits[i];
-                    let found = match matching::locate(&objects, edit) {
-                        Ok(found) => found,
-                        Err(error) => {
-                            results[i] = reason(&error);
-                            continue;
-                        }
-                    };
-                    if matches!(field(edit, "translate"), Some(V::Array(_))) && !found.whole {
-                        results[i] = reason("the text block cannot be moved as one unit");
+        let result = session.with_text_page(page, |session, text_page| {
+            let objects = walk_page(session, page, text_page)?;
+            for i in indices {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                let edit = &edits[i];
+                let found = match matching::locate(&objects, edit) {
+                    Ok(found) => found,
+                    Err(error) => {
+                        results[i] = reason(&error);
                         continue;
                     }
-                    let matches = found
-                        .indices
-                        .iter()
-                        .map(|i| objects[*i].clone())
-                        .collect::<Vec<_>>();
-                    if matches.iter().any(|o| !o.chain.is_empty()) {
-                        if tree.is_none() {
-                            tree = Some(FormDrawTree::load(bytes)?)
-                        }
-                        if matches.iter().any(|o| {
-                            !o.chain.is_empty()
-                                && !tree
-                                    .as_ref()
-                                    .is_some_and(|t| t.exclusive(index, &o.ordinals))
-                        }) {
-                            results[i] =
-                                reason("the text lives in a template that is drawn more than once");
-                            continue;
-                        }
-                    }
-                    results[i] = details(&mut session, edit, &matches)?;
+                };
+                if matches!(field(edit, "translate"), Some(V::Array(_))) && !found.whole {
+                    results[i] = reason("the text block cannot be moved as one unit");
+                    continue;
                 }
-                Ok(())
-            })();
-            let closed = call(&mut session, "FPDFText_ClosePage", &[reference(text_page)]);
-            result?;
-            closed?;
-            Ok::<(), String>(())
-        })();
-        let closed = call(&mut session, "FPDF_ClosePage", &[reference(page)]);
-        result?;
-        closed?;
+                if !forms_exclusive(&mut tree, bytes, index, &objects, &found.indices)? {
+                    results[i] =
+                        reason("the text lives in a template that is drawn more than once");
+                    continue;
+                }
+                let matches = found
+                    .indices
+                    .iter()
+                    .map(|i| objects[*i].clone())
+                    .collect::<Vec<_>>();
+                results[i] = details(session, edit, &matches)?;
+            }
+            Ok(())
+        });
+        finish_with(result, || {
+            fpdf!(session, "FPDF_ClosePage", ptr(page))?;
+            Ok(())
+        })?;
     }
     Ok(V::Array(results))
 }

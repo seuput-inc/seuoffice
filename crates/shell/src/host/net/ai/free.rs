@@ -23,7 +23,7 @@ use tauri::AppHandle;
 
 use super::settings::SettingsFile;
 use super::{UiLang, window_of};
-use crate::host::net::http;
+use crate::host::net::{header_str, http};
 use crate::paths::ShellPaths;
 use crate::views::ViewTable;
 
@@ -50,11 +50,7 @@ impl FreeAi {
 
 impl FreeAiHost for FreeAi {
     fn read_settings(&self) -> JsonValue {
-        self.settings.stored().unwrap_or_else(|error| {
-            // `storedAiSettings()` threw: the free connection cannot be changed either
-            eprintln!("shell: reading the AI settings: {error}");
-            JsonValue::Object(jscompat::JsObject::new())
-        })
+        self.settings.stored_or_empty()
     }
 
     fn write_settings(&self, settings: &JsonValue) -> bool {
@@ -144,11 +140,7 @@ impl FreeConnectNet for Net {
             let work = async {
                 let response = builder.send().await.map_err(|e| e.to_string())?;
                 let status = response.status().as_u16();
-                let location = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
+                let location = header_str(response.headers(), "location");
                 let json = response
                     .text()
                     .await

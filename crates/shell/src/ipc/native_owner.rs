@@ -5,7 +5,8 @@ mod saved_target;
 pub(crate) use effects::register_startup_command_target;
 pub(crate) use effects::with_command_preparation_service_effect;
 pub(crate) use effects::with_command_recovery_preparation_effect;
-pub(crate) use effects::with_command_recovery_target_effect;
+#[cfg(test)]
+use effects::with_command_recovery_target_effect;
 pub(crate) use effects::with_existing_document_print_effect;
 pub(crate) use effects::with_existing_document_save_many_effect;
 pub(crate) use effects::with_existing_document_service_effect;
@@ -74,98 +75,34 @@ pub(crate) struct NativeOwnerAuthority {
     _slides_loss: Option<CancelSubscription>,
 }
 
-pub(crate) fn run_native_invocation_ui<R>(
-    ui: &dyn Thread,
-    operation: &shell_contract::ipc::NativeInvocationOperation,
-    action: impl FnOnce() -> R,
-) -> Result<R, String> {
-    if !ui.is_current() {
-        return Err("Native UI admission requires the UI thread.".into());
-    }
-    execute_accepted(operation.with_active(|| action))
+macro_rules! ui_admit_fns {
+    ($(
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident ($($arg:ident : $ty:ty),* ; $action:ident) => $admit:expr;
+    )*) => {
+        $(
+            $(#[$meta])*
+            $vis fn $name<R>(ui: &dyn Thread, $($arg: $ty,)* $action: impl FnOnce() -> R) -> Result<R, String> {
+                if !ui.is_current() {
+                    return Err("Native UI admission requires the UI thread.".into());
+                }
+                execute_accepted($admit)
+            }
+        )*
+    };
 }
 
-/// Native-startup constructor admission, without inventing a renderer owner.
-pub(crate) fn run_native_invocation_created_ui<R>(
-    ui: &dyn Thread,
-    target: &shell_contract::ipc::NativeInvocationTarget,
-    action: impl FnOnce() -> R,
-) -> Result<R, String> {
-    if !ui.is_current() {
-        return Err("Native UI admission requires the UI thread.".into());
-    }
-    execute_accepted(target.with_active(|| action))
-}
-
-pub(crate) fn run_accepted_native_invocation_ui_many<R>(
-    ui: &dyn Thread,
-    document: &shell_contract::ipc::NativeInvocationDocument,
-    owner: &NativeRequestOwner,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    action: impl FnOnce() -> R,
-) -> Result<R, String> {
-    if !ui.is_current() {
-        return Err("Native UI admission requires the UI thread.".into());
-    }
-    execute_accepted(with_native_invocation_many_effect(
-        document.target(),
-        owner,
-        participants,
-        cancel,
-        pending,
-        || action,
-    ))
-}
-
-pub(crate) fn run_accepted_native_operation_ui_many<R>(
-    ui: &dyn Thread,
-    operation: &shell_contract::ipc::NativeInvocationOperation,
-    owner: &NativeRequestOwner,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    action: impl FnOnce() -> R,
-) -> Result<R, String> {
-    if !ui.is_current() {
-        return Err("Native UI admission requires the UI thread.".into());
-    }
-    execute_accepted(effects::with_startup_operation_effect(
-        operation,
-        owner,
-        participants,
-        cancel,
-        pending,
-        || action,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_accepted_startup_recovery_ui_many<R>(
-    ui: &dyn Thread,
-    startup: &shell_contract::ipc::NativeInvocationOperation,
-    shell: &NativeRequestOwner,
-    child: &shell_contract::ipc::NativeInvocationDocument,
-    owner: &NativeRequestOwner,
-    participants: &[NativeRequestOwner],
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    action: impl FnOnce() -> R,
-) -> Result<R, String> {
-    if !ui.is_current() {
-        return Err("Native UI admission requires the UI thread.".into());
-    }
-    execute_accepted(effects::with_startup_recovery_effect(
-        startup,
-        shell,
-        child,
-        owner,
-        participants,
-        cancel,
-        pending,
-        || action,
-    ))
+ui_admit_fns! {
+    pub(crate) fn run_native_invocation_ui(operation: &shell_contract::ipc::NativeInvocationOperation; action)
+        => operation.with_active(|| action);
+    pub(crate) fn run_native_invocation_created_ui(target: &shell_contract::ipc::NativeInvocationTarget; action)
+        => target.with_active(|| action);
+    pub(crate) fn run_accepted_native_operation_ui_many(operation: &shell_contract::ipc::NativeInvocationOperation, owner: &NativeRequestOwner, participants: &[NativeRequestOwner], cancel: &CancelToken, pending: &CancelToken; action)
+        => effects::with_startup_operation_effect(operation, owner, participants, cancel, pending, || action);
+    pub(crate) fn run_recovery_seeded_ui(receipt: &shell_contract::ipc::RecoverySeedReceipt; action)
+        => effects::with_recovery_seeded_effect(receipt, || action);
+    pub(crate) fn run_accepted_created_ui(source: &NativeRequestOwner, created: &RendererGeneration, cancel: &CancelToken, pending: &CancelToken; action)
+        => with_created_effect(source, created, cancel, pending, || action);
 }
 
 pub(crate) fn run_recovery_snapshot_ui<R>(
@@ -204,17 +141,6 @@ pub(crate) fn run_recovery_prepare_action_snapshot<R>(
     action: impl FnOnce() -> R,
 ) -> Result<R, String> {
     execute_accepted(with_recovery_seed_snapshot(target, snapshot, || action))
-}
-
-pub(crate) fn run_recovery_seeded_ui<R>(
-    ui: &dyn Thread,
-    receipt: &shell_contract::ipc::RecoverySeedReceipt,
-    action: impl FnOnce() -> R,
-) -> Result<R, String> {
-    if !ui.is_current() {
-        return Err("Native UI admission requires the UI thread.".into());
-    }
-    execute_accepted(effects::with_recovery_seeded_effect(receipt, || action))
 }
 
 /// Actual first-Registered producer only. The owner must have this shell's
@@ -530,9 +456,6 @@ pub(crate) fn owner_with_browser<T: std::any::Any + Send + Sync>(
     Some(NativeRequestOwner { view, context })
 }
 
-/// Called at the beginning of the actual UI task with an immutable captured action.
-/// Once accepted, construction completes normally even if the old owner is revoked.
-/// Unlike a final file commit, the constructor runs after every authority gate drops.
 pub(crate) fn run_accepted_ui<R, F: FnOnce() -> R>(
     ui: &dyn Thread,
     owner: &NativeRequestOwner,
@@ -551,7 +474,16 @@ pub(crate) fn with_owner_effect<R>(
     cancel: &CancelToken,
     action: impl FnOnce() -> R,
 ) -> Option<R> {
-    with_source_effect(owner, None, cancel, cancel, action)
+    effects::with_many_owner_generations_transition(
+        owner,
+        &[],
+        None,
+        &[],
+        &[],
+        cancel,
+        cancel,
+        |_| action(),
+    )
 }
 
 pub(crate) fn with_created_effect<R>(
@@ -561,86 +493,15 @@ pub(crate) fn with_created_effect<R>(
     pending: &CancelToken,
     action: impl FnOnce() -> R,
 ) -> Option<R> {
-    with_source_effect(source, Some(created), cancel, pending, action)
-}
-
-pub(crate) fn run_accepted_created_ui<R>(
-    ui: &dyn Thread,
-    source: &NativeRequestOwner,
-    created: &RendererGeneration,
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    action: impl FnOnce() -> R,
-) -> Result<R, String> {
-    if !ui.is_current() {
-        return Err("Native UI admission requires the UI thread.".into());
-    }
-    execute_accepted(with_created_effect(
+    effects::with_many_owner_generations_transition(
         source,
-        created,
+        &[],
+        None,
+        &[created],
+        &[],
         cancel,
         pending,
-        || action,
-    ))
-}
-
-fn with_source_effect<R>(
-    owner: &NativeRequestOwner,
-    created: Option<&RendererGeneration>,
-    cancel: &CancelToken,
-    pending: &CancelToken,
-    action: impl FnOnce() -> R,
-) -> Option<R> {
-    let authority = owner
-        .context
-        .authority_ref::<NativeOwnerAuthority>()
-        .filter(|authority| authority.view == owner.view)?;
-    let renderer = owner.context.renderer()?;
-    let loss = owner.loss_token()?;
-    if authority.docs_bound && authority.docs_permit.is_none() {
-        return None;
-    }
-    let effect = || {
-        RendererGeneration::with_active_all(
-            [Some(renderer), owner.context.document_lease(), created],
-            || {
-                SlidesViewLease::with_lease_active_pair(
-                    [owner.context.downcast_ref::<SlidesViewLease>(), None],
-                    || {
-                        MediaPermit::with_active_all([authority.docs_permit.as_ref()], || {
-                            with_pdf_lifetimes(owner, || {
-                                CancelToken::with_active_all(
-                                    [Some(cancel), Some(pending), Some(&loss)],
-                                    action,
-                                )
-                            })
-                            .flatten()
-                        })
-                        .flatten()
-                    },
-                )
-                .flatten()
-            },
-        )
-        .flatten()
-    };
-    let asset = owner.context.downcast_ref::<NativeAssetAuthorization>();
-    if asset.is_some_and(|asset| {
-        asset.view != owner.view || !asset.matches_native_context(&authority.origin)
-    }) {
-        return None;
-    }
-    let apply = || match asset {
-        Some(asset) => asset.with_lease_live_fenced(effect),
-        None => Some(effect()),
-    };
-    authority.origin.with_live(apply).flatten().flatten()
-}
-
-fn with_pdf_lifetimes<T>(owner: &NativeRequestOwner, action: impl FnOnce() -> T) -> Option<T> {
-    shell_contract::ipc::PdfDocumentLease::with_live_all(
-        [owner.pdf_document(), owner.pdf_revision()],
-        action,
+        |_| action(),
     )
 }
 

@@ -1,12 +1,6 @@
 //! Markup validation and subject rules, before constructing PDF annotations.
+use super::field;
 use shell_contract::IpcValue;
-
-fn field<'a>(v: &'a IpcValue, name: &str) -> Option<&'a IpcValue> {
-    match v {
-        IpcValue::Object(entries) => entries.iter().find(|(k, _)| k == name).map(|(_, v)| v),
-        _ => None,
-    }
-}
 fn finite(v: &IpcValue) -> bool {
     matches!(v,IpcValue::Number(n) if n.is_finite())
 }
@@ -166,17 +160,13 @@ pub(super) fn apply(
     page_count: usize,
 ) -> Result<(), String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use serde_json::{Value, json};
+    use serde_json::json;
     if !valid_markup(markup) {
         return Ok(());
     }
-    let Some(IpcValue::Number(page)) = field(markup, "pageIndex") else {
+    let Some(page) = super::page_idx(field(markup, "pageIndex"), page_count) else {
         return Ok(());
     };
-    if !page.is_finite() || *page < 0.0 || page.fract() != 0.0 || *page >= page_count as f64 {
-        return Ok(());
-    }
-    let page = *page as usize;
     let Some(IpcValue::String(kind)) = field(markup, "type") else {
         return Err("invalid markup type".into());
     };
@@ -187,78 +177,42 @@ pub(super) fn apply(
         "squiggly" => "Squiggly",
         _ => return Err("invalid markup type".into()),
     };
+    let num = |v: &IpcValue| match v {
+        IpcValue::Number(n) => *n,
+        _ => unreachable!(),
+    };
     let Some(IpcValue::Array(color)) = field(markup, "color") else {
         unreachable!()
     };
-    let values: Vec<f64> = color
-        .iter()
-        .map(|v| {
-            if let IpcValue::Number(n) = v {
-                *n
-            } else {
-                unreachable!()
-            }
-        })
-        .collect();
-    let color = [values[0], values[1], values[2]];
+    let color = [num(&color[0]), num(&color[1]), num(&color[2])];
     let Some(IpcValue::Array(raw_quads)) = field(markup, "quads") else {
         unreachable!()
     };
     let quads: Vec<[f64; 8]> = raw_quads
         .iter()
-        .map(|v| {
-            let IpcValue::Array(v) = v else {
-                unreachable!()
-            };
-            let mut q = [0.0; 8];
-            for (i, v) in v.iter().enumerate() {
-                let IpcValue::Number(n) = v else {
-                    unreachable!()
-                };
-                q[i] = *n;
-            }
-            q
+        .map(|v| match v {
+            IpcValue::Array(v) => std::array::from_fn(|i| num(&v[i])),
+            _ => unreachable!(),
         })
         .collect();
-    let command = |s: &mut super::session::Session, v: Value| -> Result<u64, String> {
-        s.exchange(v)?
-            .as_u64()
-            .ok_or_else(|| "invalid PDF object handle".into())
-    };
-    let rotation = session
-        .exchange(json!({"op":"rotation","index":page}))?
-        .as_f64()
-        .ok_or("invalid PDF page rotation")?;
+    let rotation = session.rotation(page)?;
     let (rect, stream) = appearance(kind, color, &quads, rotation);
     let resources = if kind == "highlight" {
         json!({"dict":{"ExtGState":{"dict":{"GsM":{"dict":{"Type":{"name":"ExtGState"},"BM":{"name":"Multiply"},"ca":1}}}}}})
     } else {
         json!({"dict":{}})
     };
-    let ap = command(
-        session,
-        json!({"op":"stream","register":true,"bytesBase64":STANDARD.encode(stream),"dict":{"Type":{"name":"XObject"},"Subtype":{"name":"Form"},"BBox":{"array":rect},"Resources":resources}}),
+    let ap = session.make_stream(
+        &STANDARD.encode(stream),
+        json!({"Type":{"name":"XObject"},"Subtype":{"name":"Form"},"BBox":{"array":rect},"Resources":resources}),
     )?;
-    let page_ref = command(session, json!({"op":"pageRef","index":page}))?;
+    let page_ref = session.page_ref(page)?;
     let flattened: Vec<f64> = quads.iter().flat_map(|q| q.iter().copied()).collect();
     let mut dict = json!({"Type":{"name":"Annot"},"Subtype":{"name":subtype},"Rect":{"array":rect},"QuadPoints":{"array":flattened},"C":{"array":color},"F":4,"T":{"text":author},"P":{"ref":page_ref},"AP":{"dict":{"N":{"ref":ap}}}});
     if let Some(value) = subject(markup) {
         dict["Subj"] = json!({"text":value});
     }
-    let annot = command(
-        session,
-        json!({"op":"make","register":true,"value":{"dict":dict}}),
-    )?;
-    let node = command(session, json!({"op":"page","index":page}))?;
-    let annots =
-        session.exchange(json!({"op":"readMaybe","target":node,"key":"Annots","type":"array"}))?;
-    if let Some(array) = annots.as_u64() {
-        session.exchange(json!({"op":"push","target":array,"value":{"ref":annot}}))?;
-    } else {
-        session.exchange(
-            json!({"op":"set","target":node,"key":"Annots","value":{"array":[{"ref":annot}]}}),
-        )?;
-    }
+    session.append_annot_dict(page, dict)?;
     Ok(())
 }
 #[cfg(test)]

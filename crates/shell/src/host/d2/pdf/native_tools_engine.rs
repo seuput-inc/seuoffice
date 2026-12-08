@@ -25,8 +25,10 @@ impl NativePdfToolsEngine {
     pub(crate) fn new(user_data: PathBuf) -> Self {
         Self { user_data }
     }
+}
 
-    fn run_structure_job(
+impl PdfToolsEngine for NativePdfToolsEngine {
+    fn run_job(
         &self,
         job: IpcValue,
         progress: &(dyn Fn(f64, f64) + Sync),
@@ -39,7 +41,7 @@ impl NativePdfToolsEngine {
         exports::run(&job, &source, &self.user_data, progress, cancel)
     }
 
-    fn store_result(
+    fn store(
         &self,
         user_data: PathBuf,
         method: StoreMethod,
@@ -48,7 +50,7 @@ impl NativePdfToolsEngine {
         store::store(user_data, method, args)
     }
 
-    fn inspect(&self, bytes: &[u8]) -> Inspect {
+    fn inspect_pdf(&self, bytes: &[u8]) -> Inspect {
         let result = page_ops::call("pdf.inspectPdf", bytes, Map::new())?;
         if result.get("ok").and_then(|value| value.as_bool()) == Some(true) {
             result
@@ -64,50 +66,14 @@ impl NativePdfToolsEngine {
         }
     }
 
-    fn encrypted_count(&self, bytes: &[u8]) -> Result<f64, String> {
+    fn encrypted_page_count(&self, bytes: &[u8]) -> Result<f64, String> {
         page_ops::call("pdf.encryptedPageCount", bytes, Map::new())?
             .as_f64()
             .ok_or_else(|| "invalid encrypted PDF page count".to_owned())
     }
 
-    fn image(&self, bytes: &[u8]) -> bool {
-        image_info::is_image(bytes)
-    }
-
-    fn thumbnail(&self, width: u32, height: u32, bytes: &[u8]) -> Result<String, String> {
-        thumbnail::png_data_url(width, height, bytes)
-    }
-}
-
-impl PdfToolsEngine for NativePdfToolsEngine {
-    fn run_job(
-        &self,
-        job: IpcValue,
-        progress: &(dyn Fn(f64, f64) + Sync),
-        cancel: &CancelToken,
-    ) -> JobOutcome {
-        self.run_structure_job(job, progress, cancel)
-    }
-
-    fn store(
-        &self,
-        user_data: PathBuf,
-        method: StoreMethod,
-        args: Vec<IpcValue>,
-    ) -> Result<IpcValue, StoreError> {
-        self.store_result(user_data, method, args)
-    }
-
-    fn inspect_pdf(&self, bytes: &[u8]) -> Inspect {
-        self.inspect(bytes)
-    }
-
-    fn encrypted_page_count(&self, bytes: &[u8]) -> Result<f64, String> {
-        self.encrypted_count(bytes)
-    }
-
     fn is_image(&self, bytes: &[u8]) -> bool {
-        self.image(bytes)
+        image_info::is_image(bytes)
     }
 
     fn run_tool(
@@ -125,16 +91,7 @@ impl PdfToolsEngine for NativePdfToolsEngine {
             let first = inputs
                 .first()
                 .ok_or_else(|| ToolError::Failed("no input".into()))?;
-            let level = match &options {
-                IpcValue::Object(fields) => fields
-                    .iter()
-                    .find_map(|(name, value)| match (name.as_str(), value) {
-                        ("compressLevel", IpcValue::String(value)) => Some(value.as_str()),
-                        _ => None,
-                    })
-                    .unwrap_or("medium"),
-                _ => "medium",
-            };
+            let level = super::job_source::ipc_str(&options, "compressLevel").unwrap_or("medium");
             let compressed =
                 super::compress::run(first, level, progress, cancel).map_err(ToolError::Failed)?;
             if compressed.len() >= first.len() {
@@ -163,7 +120,7 @@ impl PdfToolsEngine for NativePdfToolsEngine {
         {
             return Err("invalid thumbnail dimensions".into());
         }
-        self.thumbnail(width as u32, height as u32, bgra)
+        thumbnail::png_data_url(width as u32, height as u32, bgra)
     }
 
     fn convert_to_office(

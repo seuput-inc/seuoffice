@@ -1,5 +1,5 @@
 //! Checkbox-led form rows with merged continuation descriptions.
-use super::super::geometry::{Rect, median};
+use super::super::geometry::{Rect, max_f64, median_or, min_f64};
 use super::super::ir::{PageShapes, PdfChar, Stroke, TableBlock, TableCell, TextBlock};
 use super::super::lines::space;
 use super::super::script::script_of;
@@ -61,24 +61,13 @@ fn checkbox_char(square: Rect, unit: &LineUnit) -> PdfChar {
         loose_box: square,
         origin_x: square.x0,
         origin_y: unit.baseline,
-        angle: 0.0,
         font_size: anchor.font_size,
         font_weight: anchor.font_weight,
         font_family: anchor.font_family.clone(),
-        italic: false,
         color: anchor.color.clone(),
-        hscale: None,
-        invisible: false,
         is_generated: true,
-        pdf_char_index: None,
-        text_object_id: None,
-        is_hyphen: false,
         script: script_of(0x2610),
-        highlight: None,
-        underline: false,
-        strike: false,
-        note_ref: None,
-        href: None,
+        ..Default::default()
     }
 }
 struct FormRow {
@@ -106,11 +95,8 @@ fn cell(bounds: Rect, grid_span: usize, blocks: Vec<TextBlock>) -> TableCell {
     TableCell {
         bounds,
         grid_span,
-        v_merge: None,
-        fill: None,
-        v_align: None,
-        soft_edges: None,
         blocks,
+        ..Default::default()
     }
 }
 fn build_table(
@@ -122,12 +108,8 @@ fn build_table(
     let spans: Vec<_> = (0..cols)
         .map(|col| {
             (
-                form.iter()
-                    .map(|row| row.squares[col].x0)
-                    .fold(f64::INFINITY, f64::min),
-                form.iter()
-                    .map(|row| row.row.units[col].bounds.x1)
-                    .fold(f64::NEG_INFINITY, f64::max),
+                min_f64(form.iter().map(|row| row.squares[col].x0)),
+                max_f64(form.iter().map(|row| row.row.units[col].bounds.x1)),
             )
         })
         .collect();
@@ -146,12 +128,7 @@ fn build_table(
     for row in form {
         let mut cells = Vec::new();
         for (col, unit) in row.row.units.iter().enumerate() {
-            let box_ = Rect {
-                x0: xs[col],
-                x1: xs[col + 1],
-                y0: row.bounds.y0,
-                y1: row.bounds.y1,
-            };
+            let box_ = Rect::new(xs[col], row.bounds.y0, xs[col + 1], row.bounds.y1);
             let mut chars = Vec::with_capacity(unit.chars.len() + 1);
             chars.push(checkbox_char(row.squares[col], unit));
             chars.extend(unit.chars.iter().cloned());
@@ -165,12 +142,12 @@ fn build_table(
             .map(|row| row.bounds)
             .reduce(Rect::union)
             .expect("nonempty");
-        let bounds = Rect {
-            x0: bounds.x0,
-            x1: bounds.x1,
-            y0: continuation_bounds.y0,
-            y1: continuation_bounds.y1,
-        };
+        let bounds = Rect::new(
+            bounds.x0,
+            continuation_bounds.y0,
+            bounds.x1,
+            continuation_bounds.y1,
+        );
         let chars: Vec<_> = continuation
             .iter()
             .flat_map(|row| row.units.iter())
@@ -183,10 +160,8 @@ fn build_table(
         col_widths_pt: xs.windows(2).map(|x| x[1] - x[0]).collect(),
         rows,
         confidence: Some(0.9),
-        border_color: None,
         form: true,
-        separator_rule: None,
-        spacing_before_pt: None,
+        ..Default::default()
     })
 }
 
@@ -231,17 +206,8 @@ pub(super) fn detect_form_tables(
             form.push(next);
             j += 1;
         }
-        let height = median(
-            &form
-                .iter()
-                .map(|row| row.row.bounds.height())
-                .collect::<Vec<_>>(),
-        );
-        let height = if height == 0.0 { 12.0 } else { height };
-        let left = form
-            .iter()
-            .map(|row| row.bounds.x0)
-            .fold(f64::INFINITY, f64::min);
+        let height = median_or(form.iter().map(|row| row.row.bounds.height()), 12.0);
+        let left = min_f64(form.iter().map(|row| row.bounds.x0));
         let mut continuation: Vec<UnitRow> = Vec::new();
         while j < rows.len() && continuation.len() < 4 {
             let row = &rows[j];
@@ -289,68 +255,17 @@ mod tests {
     use super::*;
     #[test]
     fn drawn_checkbox_square_is_detected_but_not_a_long_rule() {
-        let stroke = |bounds, orientation: &str| Stroke {
-            bounds,
-            orientation: orientation.into(),
-            width_pt: 0.5,
-            color: "000000".into(),
-            from_form: false,
-        };
+        let stroke = |b, o| Stroke::test(b, o, 0.5);
         let strokes = vec![
-            stroke(
-                Rect {
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: 10.0,
-                    y1: 0.0,
-                },
-                "h",
-            ),
-            stroke(
-                Rect {
-                    x0: 0.0,
-                    y0: 10.0,
-                    x1: 10.0,
-                    y1: 10.0,
-                },
-                "h",
-            ),
-            stroke(
-                Rect {
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: 0.0,
-                    y1: 10.0,
-                },
-                "v",
-            ),
-            stroke(
-                Rect {
-                    x0: 10.0,
-                    y0: 0.0,
-                    x1: 10.0,
-                    y1: 10.0,
-                },
-                "v",
-            ),
-            stroke(
-                Rect {
-                    x0: 100.0,
-                    y0: 0.0,
-                    x1: 200.0,
-                    y1: 0.0,
-                },
-                "h",
-            ),
+            stroke(Rect::new(0.0, 0.0, 10.0, 0.0), "h"),
+            stroke(Rect::new(0.0, 10.0, 10.0, 10.0), "h"),
+            stroke(Rect::new(0.0, 0.0, 0.0, 10.0), "v"),
+            stroke(Rect::new(10.0, 0.0, 10.0, 10.0), "v"),
+            stroke(Rect::new(100.0, 0.0, 200.0, 0.0), "h"),
         ];
         assert_eq!(
             detect_checkbox_squares(&strokes),
-            vec![Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 10.0,
-                y1: 10.0
-            }]
+            vec![Rect::new(0.0, 0.0, 10.0, 10.0)]
         );
     }
 }

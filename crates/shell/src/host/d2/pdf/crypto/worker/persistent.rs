@@ -95,14 +95,14 @@ impl Persistent {
                 }
             }
         });
-        let stop = events.clone();
-        let subscription = entry_cancel.on_cancel(move || {
-            let _ = stop.send(Event::Stop);
-        });
-        let open_stop = events.clone();
-        let opening_subscription = opening_cancel.on_cancel(move || {
-            let _ = open_stop.send(Event::Stop);
-        });
+        let on_stop = |tok: &CancelToken| {
+            let stop = events.clone();
+            tok.on_cancel(move || {
+                let _ = stop.send(Event::Stop);
+            })
+        };
+        let subscription = on_stop(entry_cancel);
+        let opening_subscription = on_stop(opening_cancel);
         let active = alive.clone();
         let revoke = entry_cancel.clone();
         let interaction_events = events.clone();
@@ -115,13 +115,25 @@ impl Persistent {
             let mut confirming = false;
             let mut sign_admit: Option<Admit> = None;
             let _ = writes.send(Write::Frames(frames));
+            let check_guard = || guard().map_err(|_| "signing request revoked".to_owned());
+            let send_write = |msg| {
+                writes
+                    .send(msg)
+                    .map_err(|_| "signing worker input closed".to_owned())
+            };
+            macro_rules! or_break {
+                ($e:expr) => {
+                    match $e {
+                        Ok(v) => v,
+                        Err(e) => break e,
+                    }
+                };
+            }
             let failure = loop {
                 if revoke.is_cancelled() {
                     break "signing request cancelled".to_owned();
                 }
-                if guard().is_err() {
-                    break "signing request revoked".to_owned();
-                }
+                or_break!(check_guard());
                 let event = match receive.recv_timeout(Duration::from_millis(25)) {
                     Ok(event) => event,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -136,21 +148,15 @@ impl Persistent {
                         confirming = false;
                         let accepted = matches!(result, Ok(true));
                         if accepted {
-                            if guard().is_err() {
-                                break "signing request revoked".to_owned();
-                            }
-                            if let Err(error) = opening_admit(None) {
-                                break error;
-                            }
+                            or_break!(check_guard());
+                            or_break!(opening_admit(None));
                         }
                         let reply = if accepted {
                             Kind::ConfirmAccept
                         } else {
                             Kind::ConfirmDeny
                         };
-                        if writes.send(Write::Reply(reply)).is_err() {
-                            break "signing worker input closed".to_owned();
-                        }
+                        or_break!(send_write(Write::Reply(reply)));
                     }
                     Event::Confirmed(_) => break "invalid signing worker protocol".to_owned(),
                     Event::Sign {
@@ -161,9 +167,7 @@ impl Persistent {
                         admitted = 0;
                         sign_admit = Some(admit);
                         pending = Some(answer);
-                        if writes.send(Write::Frames(frames)).is_err() {
-                            break "signing worker input closed".to_owned();
-                        }
+                        or_break!(send_write(Write::Frames(frames)));
                     }
                     Event::Sign { answer, .. } => {
                         let _ = answer.send(Err("signing session already used".into()));
@@ -199,9 +203,7 @@ impl Persistent {
                                 let Ok(name) = std::str::from_utf8(body) else {
                                     break "invalid signing worker protocol".to_owned();
                                 };
-                                if guard().is_err() {
-                                    break "signing request revoked".to_owned();
-                                }
+                                or_break!(check_guard());
                                 confirming = true;
                                 let name = name.to_owned();
                                 let confirm = confirm.clone();
@@ -218,13 +220,9 @@ impl Persistent {
                                 } else {
                                     Err("unexpected signing admission".into())
                                 };
-                                if let Err(error) = check {
-                                    break error;
-                                }
+                                or_break!(check);
                                 admitted = 1;
-                                if writes.send(Write::Reply(Kind::Permit)).is_err() {
-                                    break "signing worker input closed".to_owned();
-                                }
+                                or_break!(send_write(Write::Reply(Kind::Permit)));
                             }
                             Kind::AdmitRetry
                                 if !body.is_empty() && opening.is_none() && admitted == 1 =>
@@ -232,30 +230,22 @@ impl Persistent {
                                 let Some(admit) = sign_admit.as_mut() else {
                                     break "unexpected signing admission".to_owned();
                                 };
-                                if let Err(error) = admit(Some(body)) {
-                                    break error;
-                                }
+                                or_break!(admit(Some(body)));
                                 admitted = 2;
-                                if writes.send(Write::Reply(Kind::Permit)).is_err() {
-                                    break "signing worker input closed".to_owned();
-                                }
+                                or_break!(send_write(Write::Reply(Kind::Permit)));
                             }
                             Kind::Opened
                                 if opening.is_some()
                                     && !confirming
                                     && admitted == u8::from(requires_acquire) =>
                             {
-                                if guard().is_err() {
-                                    break "signing request revoked".to_owned();
-                                }
+                                or_break!(check_guard());
                                 if let Some(answer) = opening.take() {
                                     let _ = answer.send(Ok(body.to_vec()));
                                 }
                             }
                             Kind::Signed if pending.is_some() && admitted > 0 => {
-                                if guard().is_err() {
-                                    break "signing request revoked".to_owned();
-                                }
+                                or_break!(check_guard());
                                 signed = Some(body.to_vec());
                                 break "signing session complete".to_owned();
                             }

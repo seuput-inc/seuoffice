@@ -2,44 +2,25 @@
 use super::{
     state::PlannerState,
     styles::{self, StylesheetEditor},
-    validation::{area, area_ref, column, escape_text, find, js_string},
-    xml,
+    validation::{area, area_ref, js_string},
+    xml::{
+        self, JsonExt, column_letters, escape_quot, escape_text, find_all_spans,
+        insert_before_or_end, regex, remove_blocks, remove_empty_ext, splice,
+    },
 };
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 const CF_BLOCK: &str = r"<conditionalFormatting\b[^>]*?/>|<conditionalFormatting\b[^>]*>[\s\S]*?</conditionalFormatting>";
 const CF_RULE: &str =
     r"<(?:\w+:)?cfRule\b[^>]*?/>|<(?:\w+:)?cfRule\b[^>]*>[\s\S]*?</(?:\w+:)?cfRule>";
 const URI: &str = "{78C0D931-6437-407d-A8EE-F0AAD7539E65}";
-const ICONS: &[&str] = &[
-    "3Arrows",
-    "3ArrowsGray",
-    "3Flags",
-    "3TrafficLights1",
-    "3TrafficLights2",
-    "3Signs",
-    "3Symbols",
-    "3Symbols2",
-    "4Arrows",
-    "4ArrowsGray",
-    "4RedToBlack",
-    "4Rating",
-    "4TrafficLights",
-    "5Arrows",
-    "5ArrowsGray",
-    "5Quarters",
-    "5Rating",
-];
-fn esc(s: &str) -> String {
-    escape_text(s).replace('"', "&quot;")
-}
+const ICONS: &str = "3Arrows 3ArrowsGray 3Flags 3TrafficLights1 3TrafficLights2 3Signs 3Symbols 3Symbols2 4Arrows 4ArrowsGray 4RedToBlack 4Rating 4TrafficLights 5Arrows 5ArrowsGray 5Quarters 5Rating";
 fn shown(v: Option<&Value>) -> String {
     v.map(js_string).unwrap_or_else(|| "undefined".into())
 }
 fn normalized(s: &str) -> String {
-    let mut refs = s
+    let mut refs: Vec<_> = s
         .split_whitespace()
         .map(|p| {
             let p = p.replace('$', "");
@@ -48,18 +29,15 @@ fn normalized(s: &str) -> String {
                 _ => p,
             }
         })
-        .collect::<Vec<_>>();
+        .collect();
     refs.sort();
     refs.join(" ")
 }
 fn refs(rule: &Value) -> Result<Vec<String>, String> {
     let ranges = rule
-        .get("ranges")
-        .and_then(Value::as_array)
+        .arr_f("ranges")
+        .filter(|r| !r.is_empty())
         .ok_or("A conditional-formatting rule has no ranges.")?;
-    if ranges.is_empty() {
-        return Err("A conditional-formatting rule has no ranges.".into());
-    }
     ranges
         .iter()
         .map(|v| area_ref(v, "conditional-formatting"))
@@ -75,13 +53,7 @@ fn attrs(kind: &str, priority: usize, stop: bool, dxf: Option<usize>) -> String 
 fn numeric(v: Option<&Value>) -> Option<f64> {
     let n = match v {
         None | Some(Value::Null) => 0.0,
-        Some(Value::Bool(v)) => {
-            if *v {
-                1.0
-            } else {
-                0.0
-            }
-        }
+        Some(Value::Bool(v)) => f64::from(u8::from(*v)),
         Some(Value::Number(n)) => n.as_f64()?,
         Some(value) => jscompat::to_number(&js_string(value)),
     };
@@ -96,21 +68,23 @@ fn color(input: &str) -> Option<String> {
     if (h.len() == 6 || h.len() == 8) && h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Some(format!("#{}", h[..6].to_ascii_uppercase()));
     }
-    let regex =
-        jscompat::TryJsRegex::new(r"^rgba?\(\s*(\d+)\s*[, ]\s*(\d+)\s*[, ]\s*(\d+)", "").ok()?;
-    let capture = regex.try_exec(s).ok()??;
+    let capture = regex(r"^rgba?\(\s*(\d+)\s*[, ]\s*(\d+)\s*[, ]\s*(\d+)")
+        .ok()?
+        .try_exec(s)
+        .ok()??;
     let mut out = String::from("#");
     for i in 1..=3 {
-        let v = capture.get(i)?.parse::<u64>().ok()?.min(255);
-        out.push_str(&format!("{v:02X}"));
+        out.push_str(&format!(
+            "{:02X}",
+            capture.get(i)?.parse::<u64>().ok()?.min(255)
+        ));
     }
     Some(out)
 }
 fn required_color(v: Option<&Value>, default: &str, kind: &str) -> Result<String, String> {
     let v = v.filter(|v| !v.is_null());
-    let text = v.and_then(Value::as_str).unwrap_or(default);
     let color = if v.is_none() || v.and_then(Value::as_str).is_some() {
-        color(text)
+        color(v.and_then(Value::as_str).unwrap_or(default))
     } else {
         None
     };
@@ -119,32 +93,23 @@ fn required_color(v: Option<&Value>, default: &str, kind: &str) -> Result<String
         .ok_or_else(|| format!("The {kind} color \"{}\" cannot be saved.", shown(v)))
 }
 fn dxf(style: Option<&Value>) -> String {
-    let null = Value::Null;
-    let s = style.unwrap_or(&null);
+    let s = style.unwrap_or(&Value::Null);
     let mut font = String::new();
     for (key, tag) in [("bl", "b"), ("it", "i")] {
-        if s.get(key).and_then(Value::as_i64) == Some(1) {
+        if s.i64_f(key) == Some(1) {
             font.push_str(&format!("<{tag}/>"));
         }
     }
     for (key, tag) in [("st", "strike"), ("ul", "u")] {
-        if s.get(key).and_then(|v| v.get("s")).and_then(Value::as_i64) == Some(1) {
+        if s.get(key).and_then(|v| v.i64_f("s")) == Some(1) {
             font.push_str(&format!("<{tag}/>"));
         }
     }
-    if let Some(c) = s
-        .get("cl")
-        .and_then(|v| v.get("rgb"))
-        .and_then(Value::as_str)
-        .and_then(color)
-    {
+    let rgb = |k| s.get(k).and_then(|v| v.str_f("rgb")).and_then(color);
+    if let Some(c) = rgb("cl") {
         font.push_str(&format!("<color rgb=\"FF{}\"/>", &c[1..]));
     }
-    let fill = s
-        .get("bg")
-        .and_then(|v| v.get("rgb"))
-        .and_then(Value::as_str)
-        .and_then(color)
+    let fill = rgb("bg")
         .map(|c| {
             format!(
                 "<fill><patternFill><bgColor rgb=\"FF{}\"/></patternFill></fill>",
@@ -160,8 +125,7 @@ fn dxf(style: Option<&Value>) -> String {
 }
 fn cfvo(v: Option<&Value>, extra: &str) -> Result<String, String> {
     let kind = v
-        .and_then(|v| v.get("type"))
-        .filter(|v| !v.is_null())
+        .and_then(|v| v.non_null("type"))
         .map(js_string)
         .unwrap_or_default();
     if kind == "min" || kind == "max" {
@@ -180,20 +144,18 @@ fn cfvo(v: Option<&Value>, extra: &str) -> Result<String, String> {
     };
     Ok(format!(
         "<cfvo type=\"{kind}\" val=\"{}\"{extra}/>",
-        esc(&value)
+        escape_quot(&value)
     ))
 }
 fn element(attrs: &str, formulas: &[String]) -> String {
     if formulas.is_empty() {
         format!("<cfRule {attrs}/>")
     } else {
-        format!(
-            "<cfRule {attrs}>{}</cfRule>",
-            formulas
-                .iter()
-                .map(|f| format!("<formula>{}</formula>", escape_text(f)))
-                .collect::<String>()
-        )
+        let body: String = formulas
+            .iter()
+            .map(|f| format!("<formula>{}</formula>", escape_text(f)))
+            .collect();
+        format!("<cfRule {attrs}>{body}</cfRule>")
     }
 }
 fn highlight(
@@ -204,27 +166,29 @@ fn highlight(
     styles: &mut StylesheetEditor,
 ) -> Result<String, String> {
     let dxf = styles.intern_dxf(&dxf(rule.get("style")))?;
-    let sub = rule.get("subType").and_then(Value::as_str);
-    let op = rule.get("operator").and_then(Value::as_str);
-    let v = rule.get("value");
+    let (sub, op, v) = (
+        rule.str_f("subType"),
+        rule.str_f("operator"),
+        rule.get("value"),
+    );
     let attr = |kind| attrs(kind, priority, stop, Some(dxf));
     match sub {
         Some("number") => {
             let op = op.ok_or("A number rule needs an operator.")?;
-            let null = Value::Null;
-            let values = match v {
-                Some(Value::Array(a)) => a.iter().collect::<Vec<_>>(),
+            let values: Vec<_> = match v {
+                Some(Value::Array(a)) => a.iter().collect(),
                 Some(v) => vec![v],
-                None => vec![&null],
+                None => vec![&Value::Null],
             };
-            let mut fs = Vec::new();
-            for val in values {
-                let number = val
-                    .as_f64()
-                    .filter(|n| n.is_finite())
-                    .ok_or("A number rule needs finite values.")?;
-                fs.push(num(number));
-            }
+            let fs = values
+                .into_iter()
+                .map(|val| {
+                    val.as_f64()
+                        .filter(|n| n.is_finite())
+                        .map(num)
+                        .ok_or_else(|| "A number rule needs finite values.".to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(element(
                 &format!("{} operator=\"{op}\"", attr("cellIs")),
                 &fs,
@@ -233,25 +197,27 @@ fn highlight(
         Some("text") => {
             let text = v.and_then(Value::as_str).unwrap_or("");
             let quoted = format!("\"{}\"", text.replace('"', "\"\""));
+            let txt_attr =
+                |op_name| format!(" operator=\"{op_name}\" text=\"{}\"", escape_quot(text));
             let (kind, extra, formula) = match op {
                 Some("containsText") => (
                     "containsText",
-                    format!(" operator=\"containsText\" text=\"{}\"", esc(text)),
+                    txt_attr("containsText"),
                     format!("NOT(ISERROR(SEARCH({quoted},{anchor})))"),
                 ),
                 Some("notContainsText") => (
                     "notContainsText",
-                    format!(" operator=\"notContains\" text=\"{}\"", esc(text)),
+                    txt_attr("notContains"),
                     format!("ISERROR(SEARCH({quoted},{anchor}))"),
                 ),
                 Some("beginsWith") => (
                     "beginsWith",
-                    format!(" operator=\"beginsWith\" text=\"{}\"", esc(text)),
+                    txt_attr("beginsWith"),
                     format!("LEFT({anchor},LEN({quoted}))={quoted}"),
                 ),
                 Some("endsWith") => (
                     "endsWith",
-                    format!(" operator=\"endsWith\" text=\"{}\"", esc(text)),
+                    txt_attr("endsWith"),
                     format!("RIGHT({anchor},LEN({quoted}))={quoted}"),
                 ),
                 Some("equal") => ("cellIs", " operator=\"equal\"".into(), quoted),
@@ -285,8 +251,7 @@ fn highlight(
             };
             Ok(element(&format!("{}{extra}", attr(kind)), &[formula]))
         }
-        Some("duplicateValues") => Ok(element(&attr("duplicateValues"), &[])),
-        Some("uniqueValues") => Ok(element(&attr("uniqueValues"), &[])),
+        Some(k @ ("duplicateValues" | "uniqueValues")) => Ok(element(&attr(k), &[])),
         Some("rank") => {
             let rank = v
                 .and_then(Value::as_f64)
@@ -296,12 +261,12 @@ fn highlight(
                 &format!(
                     "{}{}{} rank=\"{}\"",
                     attr("top10"),
-                    if rule.get("isPercent") == Some(&Value::Bool(true)) {
+                    if rule.is_true("isPercent") {
                         " percent=\"1\""
                     } else {
                         ""
                     },
-                    if rule.get("isBottom") == Some(&Value::Bool(true)) {
+                    if rule.is_true("isBottom") {
                         " bottom=\"1\""
                     } else {
                         ""
@@ -349,34 +314,33 @@ fn serialize_rule(
     styles: &mut StylesheetEditor,
 ) -> Result<String, String> {
     let refs = refs(wire)?;
-    let ranges = wire
-        .get("ranges")
-        .and_then(Value::as_array)
-        .ok_or("A conditional-formatting rule has no ranges.")?;
+    let ranges = wire.req_arr("ranges", "A conditional-formatting rule has no ranges.")?;
     let (r, _, c, _) = area(&ranges[0], "conditional-formatting")?;
-    let anchor = format!("{}{}", column(c), r + 1);
+    let anchor = format!("{}{}", column_letters(c), r + 1);
     let rule = wire
         .get("rule")
         .ok_or("Invalid conditional-formatting rule.")?;
-    let stop = wire.get("stopIfTrue") == Some(&Value::Bool(true));
-    let kind = rule.get("type").and_then(Value::as_str);
-    let content = match kind {
+    let stop = wire.is_true("stopIfTrue");
+    let show = if rule.is_false("isShowValue") {
+        " showValue=\"0\""
+    } else {
+        ""
+    };
+    let content = match rule.str_f("type") {
         Some("highlightCell") => highlight(rule, priority, stop, &anchor, styles)?,
         Some("colorScale") => {
-            let mut stops = rule
-                .get("config")
-                .and_then(Value::as_array)
+            let mut stops: Vec<_> = rule
+                .arr_f("config")
                 .filter(|s| s.len() >= 2)
                 .ok_or("A color scale needs at least two stops.")?
                 .iter()
-                .collect::<Vec<_>>();
+                .collect();
             stops.sort_by(|a, b| {
                 numeric(a.get("index"))
                     .unwrap_or(0.0)
                     .total_cmp(&numeric(b.get("index")).unwrap_or(0.0))
             });
-            let mut threshold = String::new();
-            let mut colors = String::new();
+            let (mut threshold, mut colors) = (String::new(), String::new());
             for stop in stops {
                 threshold.push_str(&cfvo(stop.get("value"), "")?);
                 colors.push_str(&format!(
@@ -394,11 +358,6 @@ fn serialize_rule(
                 .get("config")
                 .filter(|v| v.is_object())
                 .ok_or("A data bar rule has no configuration.")?;
-            let show = if rule.get("isShowValue") == Some(&Value::Bool(false)) {
-                " showValue=\"0\""
-            } else {
-                ""
-            };
             format!(
                 "<cfRule {}><dataBar{show}>{}{}<color rgb=\"{}\"/></dataBar></cfRule>",
                 attrs("dataBar", priority, stop, None),
@@ -409,32 +368,22 @@ fn serialize_rule(
         }
         Some("iconSet") => {
             let config = rule
-                .get("config")
-                .and_then(Value::as_array)
+                .arr_f("config")
                 .filter(|a| a.len() >= 2)
                 .ok_or("An icon set needs at least two thresholds.")?;
-            let types = config
-                .iter()
-                .map(|v| shown(v.get("iconType")))
-                .collect::<HashSet<_>>();
+            let types: HashSet<_> = config.iter().map(|v| shown(v.get("iconType"))).collect();
             if types.len() != 1 {
                 return Err("Mixed icon sets are extended-format-only and cannot be saved.".into());
             }
-            let name = types.iter().next().cloned().unwrap_or_default();
-            if !ICONS.contains(&name.as_str()) {
+            let name = types.into_iter().next().unwrap_or_default();
+            if !ICONS.split_ascii_whitespace().any(|i| i == name) {
                 return Err(format!("The \"{name}\" icon set cannot be saved to xlsx."));
             }
-            let list = config.iter().rev().collect::<Vec<_>>();
-            let ids = list
-                .iter()
-                .map(|v| shown(v.get("iconId")))
-                .collect::<Vec<_>>();
-            let ascending = (0..list.len()).map(|i| i.to_string()).collect::<Vec<_>>();
-            let descending = (0..list.len())
-                .rev()
-                .map(|i| i.to_string())
-                .collect::<Vec<_>>();
-            let (natural, reversed) = if ["4Rating", "5Rating"].contains(&name.as_str()) {
+            let list: Vec<_> = config.iter().rev().collect();
+            let ids: Vec<_> = list.iter().map(|v| shown(v.get("iconId"))).collect();
+            let ascending: Vec<_> = (0..list.len()).map(|i| i.to_string()).collect();
+            let descending: Vec<_> = (0..list.len()).rev().map(|i| i.to_string()).collect();
+            let (natural, reversed) = if matches!(name.as_str(), "4Rating" | "5Rating") {
                 (&ascending, &descending)
             } else {
                 (&descending, &ascending)
@@ -453,25 +402,18 @@ fn serialize_rule(
                 if i == 0 {
                     values.push_str("<cfvo type=\"percent\" val=\"0\"/>");
                 } else {
-                    values.push_str(&cfvo(
-                        item.get("value"),
-                        if item.get("operator").and_then(Value::as_str) == Some("greaterThan") {
-                            " gte=\"0\""
-                        } else {
-                            ""
-                        },
-                    )?);
+                    let gte = if item.str_f("operator") == Some("greaterThan") {
+                        " gte=\"0\""
+                    } else {
+                        ""
+                    };
+                    values.push_str(&cfvo(item.get("value"), gte)?);
                 }
             }
-            let show = if rule.get("isShowValue") == Some(&Value::Bool(false)) {
-                " showValue=\"0\""
-            } else {
-                ""
-            };
             format!(
                 "<cfRule {}><iconSet iconSet=\"{}\"{show}{reverse}>{values}</iconSet></cfRule>",
                 attrs("iconSet", priority, stop, None),
-                esc(&name)
+                escape_quot(&name)
             )
         }
         _ => {
@@ -487,9 +429,15 @@ fn serialize_rule(
     ))
 }
 fn insert_tail(xml: &str, body: &str) -> Result<String, String> {
-    let at=find(xml,r"<dataValidations\b|<hyperlinks\b|<printOptions\b|<pageMargins\b|<pageSetup\b|<headerFooter\b|<rowBreaks\b|<colBreaks\b|<drawing\b|<legacyDrawing\b|<picture\b|<oleObjects\b|<tableParts\b|<extLst\b")?.first().map(|v|v.0).or_else(||xml.rfind("</worksheet>")).ok_or("Worksheet has no closing element.")?;
-    Ok(format!("{}{body}{}", &xml[..at], &xml[at..]))
+    insert_before_or_end(
+        xml,
+        body,
+        r"<dataValidations\b|<hyperlinks\b|<printOptions\b|<pageMargins\b|<pageSetup\b|<headerFooter\b|<rowBreaks\b|<colBreaks\b|<drawing\b|<legacyDrawing\b|<picture\b|<oleObjects\b|<tableParts\b|<extLst\b",
+        "</worksheet>",
+        "Worksheet has no closing element.",
+    )
 }
+#[derive(Clone)]
 struct Preserved {
     sqref: String,
     text: String,
@@ -503,23 +451,10 @@ fn linked_message(s: &str) -> String {
     }
     .into()
 }
-fn remove_blocks(
-    mut s: String,
-    pattern: &str,
-    predicate: impl Fn(&str) -> bool,
-) -> Result<String, String> {
-    for (start, end) in find(&s, pattern)?.into_iter().rev() {
-        if predicate(&s[start..end]) {
-            s.replace_range(start..end, "");
-        }
-    }
-    Ok(s)
-}
 fn clean_twins(xml: &str, deleted: &[Preserved]) -> Result<String, String> {
-    let mut ids = HashSet::new();
-    let mut refs = HashSet::new();
+    let (mut ids, mut refs) = (HashSet::new(), HashSet::new());
     for b in deleted {
-        let found = find(&b.text, r"<x14:id>[\s\S]*?</x14:id>")?;
+        let found = find_all_spans(&b.text, r"<x14:id>[\s\S]*?</x14:id>")?;
         if found.is_empty() {
             refs.insert(normalized(&b.sqref));
         } else {
@@ -542,9 +477,8 @@ fn clean_twins(xml: &str, deleted: &[Preserved]) -> Result<String, String> {
         return Ok(xml.into());
     }
     let original = &xml[ext.open_end..ext.close_start];
-    let mut content = original.to_owned();
-    content = remove_blocks(
-        content,
+    let mut content = remove_blocks(
+        original.to_owned(),
         r"<x14:cfRule\b[^>]*?/>|<x14:cfRule\b[^>]*>[\s\S]*?</x14:cfRule>",
         |s| styles::attr(s, "id").is_some_and(|id| ids.contains(id.trim())),
     )?;
@@ -555,8 +489,7 @@ fn clean_twins(xml: &str, deleted: &[Preserved]) -> Result<String, String> {
             let sq = s
                 .split_once("<xm:sqref>")
                 .and_then(|(_, s)| s.split_once("</xm:sqref>"))
-                .map(|v| v.0)
-                .unwrap_or("");
+                .map_or("", |v| v.0);
             (!ids.is_empty() && !s.contains("<x14:cfRule")) || refs.contains(&normalized(sq))
         },
     )?;
@@ -576,28 +509,9 @@ fn clean_twins(xml: &str, deleted: &[Preserved]) -> Result<String, String> {
         return Ok(xml.into());
     }
     if content.contains('<') {
-        return Ok(format!(
-            "{}{}{}",
-            &xml[..ext.open_end],
-            content,
-            &xml[ext.close_start..]
-        ));
+        return Ok(splice(xml, ext.open_end, ext.close_start, &content));
     }
-    let lists = xml::root_elements(xml, "extLst")?;
-    if let Some(list) = lists
-        .iter()
-        .find(|e| e.start < ext.start && e.end >= ext.end)
-    {
-        let inside = format!(
-            "{}{}",
-            &xml[list.open_end..ext.start],
-            &xml[ext.end..list.close_start]
-        );
-        if !inside.contains('<') {
-            return Ok(format!("{}{}", &xml[..list.start], &xml[list.end..]));
-        }
-    }
-    Ok(format!("{}{}", &xml[..ext.start], &xml[ext.end..]))
+    remove_empty_ext(xml, ext.start, ext.end)
 }
 fn apply_rules(
     xml: &str,
@@ -605,9 +519,8 @@ fn apply_rules(
     append: bool,
     styles: &mut StylesheetEditor,
 ) -> Result<String, String> {
-    let blocks = find(xml, CF_BLOCK)?;
-    let mut preserved = Vec::new();
-    let mut out = xml.to_owned();
+    let blocks = find_all_spans(xml, CF_BLOCK)?;
+    let (mut preserved, mut out) = (Vec::new(), xml.to_owned());
     if !append {
         for (s, e) in blocks.iter().copied().rev() {
             let block = &xml[s..e];
@@ -625,7 +538,7 @@ fn apply_rules(
         preserved.reverse();
     }
     let mut priority = 0usize;
-    for (s, e) in find(&out, CF_RULE)? {
+    for (s, e) in find_all_spans(&out, CF_RULE)? {
         if let Some(p) = styles::attr(&out[s..e], "priority").and_then(|v| v.parse::<usize>().ok())
         {
             priority = priority.max(p);
@@ -638,24 +551,26 @@ fn apply_rules(
             .iter_mut()
             .find(|p| !p.matched && normalized(&p.sqref) == normalized(&sqref))
         {
-            let rule_pos = find(&link.text, CF_RULE)?.into_iter().next();
-            let n = rule_pos
+            let n = find_all_spans(&link.text, CF_RULE)?
+                .into_iter()
+                .next()
                 .and_then(|(s, e)| styles::attr(&link.text[s..e], "priority"))
                 .and_then(|v| v.parse::<usize>().ok());
             let probe = n.and_then(|n| serialize_rule(rule, n, styles).ok());
             let mut bare = link.text.clone();
-            for (s, e) in find(&bare, r"<extLst\b[\s\S]*?</extLst>")?
+            if let Some((s, e)) = find_all_spans(&bare, r"<extLst\b[\s\S]*?</extLst>")?
                 .into_iter()
-                .rev()
-                .take(1)
+                .last()
             {
                 bare.replace_range(s..e, "");
             }
-            let normalize = |s: String| -> String {
+            let normalize = |s: String| {
                 if let Some(v) = styles::attr(&s, "sqref") {
-                    let old = format!("sqref=\"{v}\"");
-                    let new = format!("sqref=\"{}\"", normalized(v));
-                    s.replacen(&old, &new, 1)
+                    s.replacen(
+                        &format!("sqref=\"{v}\""),
+                        &format!("sqref=\"{}\"", normalized(v)),
+                        1,
+                    )
                 } else {
                     s
                 }
@@ -669,15 +584,7 @@ fn apply_rules(
         priority += 1;
         sections.push(serialize_rule(rule, priority, styles)?);
     }
-    let deleted = preserved
-        .iter()
-        .filter(|p| !p.matched)
-        .map(|p| Preserved {
-            sqref: p.sqref.clone(),
-            text: p.text.clone(),
-            matched: false,
-        })
-        .collect::<Vec<_>>();
+    let deleted: Vec<_> = preserved.iter().filter(|p| !p.matched).cloned().collect();
     if !deleted.is_empty() {
         for p in &deleted {
             if let Some(at) = out.find(&p.text) {
@@ -691,7 +598,7 @@ fn apply_rules(
     }
     let body = sections.concat();
     if append {
-        if let Some((_, end)) = find(&out, CF_BLOCK)?.into_iter().last() {
+        if let Some((_, end)) = find_all_spans(&out, CF_BLOCK)?.into_iter().last() {
             out.insert_str(end, &body);
             return Ok(out);
         }
@@ -711,28 +618,15 @@ pub(super) fn apply(
     let Some(stylesheet) = stylesheet else {
         return Ok(());
     };
-    if let Some(states) = resolved.get("cfStates").and_then(Value::as_array) {
-        for item in states {
-            let name = item
-                .get("sheetName")
-                .and_then(Value::as_str)
-                .ok_or("Conditional formatting needs sheetName.")?;
-            if let Some(sheet) = state.worksheet_mut(name) {
-                let rules = item
-                    .get("rules")
-                    .and_then(Value::as_array)
-                    .ok_or("Conditional-formatting rules are missing.")?;
-                let next = apply_rules(
-                    &sheet.xml,
-                    rules,
-                    item.get("append") == Some(&Value::Bool(true)),
-                    stylesheet,
-                )?;
-                sheet.xml = Arc::new(next);
-            }
-        }
-    }
-    Ok(())
+    state.patch_sheets(
+        resolved,
+        "cfStates",
+        Some("Conditional formatting needs sheetName."),
+        |xml, item| {
+            let rules = item.req_arr("rules", "Conditional-formatting rules are missing.")?;
+            apply_rules(xml, rules, item.is_true("append"), stylesheet)
+        },
+    )
 }
 #[cfg(test)]
 mod tests {

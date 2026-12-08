@@ -11,7 +11,7 @@ use main_core::packages::electron_utils::headless_export::HeadlessExportRequest;
 use main_core::shell::headless_export::HeadlessExportProduct;
 use shell_contract::{
     Surface, ViewId, WindowId,
-    ipc::{NativeInvocationOperation, NativeInvocationSelection, NativeInvocationTarget},
+    ipc::{NativeInvocationOperation, NativeInvocationTarget},
     provided::Provided,
     runtime::{CancelSubscription, RendererGeneration, Views},
 };
@@ -299,23 +299,15 @@ pub(super) fn export_text(
     kind: TextExport,
     done: Done,
 ) -> Result<(), String> {
-    match operation.selection() {
-        NativeInvocationSelection::HeadlessExport {
-            surface,
-            input: selected_input,
-            output,
-            format: selected_format,
-            page,
-            ops,
-            batch,
-        } if *surface == kind.surface()
-            && selected_input == std::path::Path::new(input)
-            && output == std::path::Path::new(out)
-            && selected_format == format
-            && *page == request.page
-            && *ops == request.ops
-            && batch.as_deref() == request.batch => {}
-        _ => return Err("the headless invocation does not match the requested text export".into()),
+    if !crate::headless::matches_export_selection(
+        operation,
+        kind.surface(),
+        input,
+        out,
+        format,
+        request,
+    ) {
+        return Err("the headless invocation does not match the requested text export".into());
     }
     if operation.with_active(|| ()).is_none() {
         return Err("the headless invocation is no longer active".into());

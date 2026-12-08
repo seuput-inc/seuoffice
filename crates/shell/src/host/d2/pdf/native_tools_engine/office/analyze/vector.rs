@@ -145,12 +145,12 @@ pub(in super::super) fn detect_vector_regions(
         } else {
             continue;
         };
-        regions.push(Rect {
-            x0: page_rect.x0.max(chosen.x0 - 2.0),
-            y0: page_rect.y0.max(chosen.y0 - 2.0),
-            x1: page_rect.x1.min(chosen.x1 + 2.0),
-            y1: page_rect.y1.min(chosen.y1 + 2.0),
-        });
+        regions.push(Rect::new(
+            page_rect.x0.max(chosen.x0 - 2.0),
+            page_rect.y0.max(chosen.y0 - 2.0),
+            page_rect.x1.min(chosen.x1 + 2.0),
+            page_rect.y1.min(chosen.y1 + 2.0),
+        ));
     }
     clusters(&regions, 0.0)
         .into_iter()
@@ -162,12 +162,7 @@ mod tests {
     use super::*;
     #[test]
     fn proximity_groups_are_transitive_and_ordered() {
-        let r = |x| Rect {
-            x0: x,
-            y0: 0.0,
-            x1: x + 5.0,
-            y1: 5.0,
-        };
+        let r = |x| Rect::new(x, 0.0, x + 5.0, 5.0);
         let g = clusters(&[r(0.0), r(14.0), r(28.0), r(100.0)], 10.0);
         assert_eq!(g.iter().map(Vec::len).collect::<Vec<_>>(), vec![3, 1]);
     }
@@ -176,41 +171,19 @@ mod tests {
         let subpaths = (0..6)
             .map(|i| RawSubpath {
                 points: vec![(i as f64 * 5.0, 0.0), (i as f64 * 5.0 + 10.0, 30.0)],
-                closed: false,
                 has_curves: true,
-                line_to: None,
+                ..Default::default()
             })
             .collect();
         let path = RawPath {
             subpaths,
             filled: true,
-            stroked: false,
             fill_color: "000000".into(),
             stroke_color: "000000".into(),
             stroke_width: 1.0,
-            fill_alpha: None,
-            from_form: false,
-            z: None,
-            clip_box: None,
+            ..Default::default()
         };
-        let regions = detect_vector_regions(
-            &[path],
-            &[],
-            Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 100.0,
-                y1: 100.0,
-            },
-        );
-        assert_eq!(
-            regions,
-            vec![Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 37.0,
-                y1: 32.0
-            }]
-        );
+        let regions = detect_vector_regions(&[path], &[], Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert_eq!(regions, vec![Rect::new(0.0, 0.0, 37.0, 32.0)]);
     }
 }

@@ -32,14 +32,19 @@ fn request_frame(input: &mut impl Read, limit: usize) -> Result<Vec<u8>, String>
     }
     Ok(body)
 }
+fn be_usize(bytes: &[u8], bad: &str, overflow: &str) -> Result<usize, String> {
+    let raw: [u8; 8] = bytes.try_into().map_err(|_| bad)?;
+    usize::try_from(u64::from_be_bytes(raw)).map_err(|_| overflow.into())
+}
 fn part<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
     if input.len() < 8 {
         return Err("invalid signing field length".into());
     }
-    let length = usize::try_from(u64::from_be_bytes(
-        input[..8].try_into().map_err(|_| "invalid signing field")?,
-    ))
-    .map_err(|_| "signing field overflow")?;
+    let length = be_usize(
+        &input[..8],
+        "invalid signing field",
+        "signing field overflow",
+    )?;
     *input = &input[8..];
     if length > input.len() {
         return Err("truncated signing field".into());
@@ -80,12 +85,11 @@ pub(super) fn decode_retry(mut input: &[u8]) -> Result<RetryEvidence, String> {
 
     let mut range = [0usize; 4];
     for (i, value) in range.iter_mut().enumerate() {
-        *value = usize::try_from(u64::from_be_bytes(
-            input[i * 8..i * 8 + 8]
-                .try_into()
-                .map_err(|_| "invalid signing range")?,
-        ))
-        .map_err(|_| "signing range overflow")?;
+        *value = be_usize(
+            &input[i * 8..i * 8 + 8],
+            "invalid signing range",
+            "signing range overflow",
+        )?;
     }
     input = &input[32..];
     let revision = part(&mut input)?.to_vec();
@@ -106,6 +110,7 @@ pub(super) fn decode_retry(mut input: &[u8]) -> Result<RetryEvidence, String> {
 /// Encode the immutable native request without placing secrets in arguments or environment.
 pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, String> {
     use main_core::pdf::system_certificates::SystemCertificateRef;
+    let empty = || Zeroizing::new(Vec::new());
     let (kind, thumbprint, directory, nickname, p12, password) = match source {
         CertificateSource::P12 { p12, password } => (
             "p12",
@@ -113,7 +118,7 @@ pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, Str
             None,
             None,
             Zeroizing::new(p12.clone()),
-            Zeroizing::new(password.as_bytes().to_vec()),
+            password.as_str(),
         ),
         CertificateSource::System {
             reference: SystemCertificateRef::Windows { thumbprint },
@@ -123,8 +128,8 @@ pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, Str
             Some(thumbprint.clone()),
             None,
             None,
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(store_password.as_deref().unwrap_or("").as_bytes().to_vec()),
+            empty(),
+            store_password.as_deref().unwrap_or(""),
         ),
         CertificateSource::System {
             reference: SystemCertificateRef::Nss { dir, nickname },
@@ -134,8 +139,8 @@ pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, Str
             None,
             Some(dir.clone()),
             Some(nickname.clone()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(store_password.as_deref().unwrap_or("").as_bytes().to_vec()),
+            empty(),
+            store_password.as_deref().unwrap_or(""),
         ),
     };
     let metadata = serde_json::to_vec(&serde_json::json!({
@@ -145,14 +150,57 @@ pub(super) fn open_frames(source: &CertificateSource) -> Result<NonceFrames, Str
     .map_err(|_| "invalid signing metadata")?;
     build_frames(
         [
-            Zeroizing::new(metadata),
-            Zeroizing::new(Vec::new()),
-            p12,
-            password,
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(Vec::new()),
-        ],
+            metadata,
+            Vec::new(),
+            p12.to_vec(),
+            password.as_bytes().to_vec(),
+            Vec::new(),
+            Vec::new(),
+        ]
+        .map(Zeroizing::new),
         None,
+    )
+}
+
+fn document_frames(
+    op: &str,
+    document: &[u8],
+    candidate: &[u8],
+    options: &SignOptions,
+    time: chrono::DateTime<chrono::Utc>,
+    chain: &[Vec<u8>],
+    nonce: Option<[u8; 32]>,
+) -> Result<NonceFrames, String> {
+    let visible = options.visible.as_ref().map(|v| {
+        serde_json::json!({
+            "page": v.page_index, "position": v.position, "width": v.width, "height": v.height,
+        })
+    });
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "op": op, "time": time.timestamp_millis(), "reason": options.reason,
+        "location": options.location, "contact": options.contact_info,
+        "certify": options.certify_level, "visible": visible,
+    }))
+    .map_err(|_| "invalid signing metadata")?;
+    let mut packed = Vec::new();
+    for certificate in chain {
+        append(&mut packed, certificate)?;
+    }
+    let png = options
+        .visible
+        .as_ref()
+        .map_or_else(Vec::new, |visible| visible.png.clone());
+    build_frames(
+        [
+            metadata,
+            document.to_vec(),
+            candidate.to_vec(),
+            Vec::new(),
+            png,
+            packed,
+        ]
+        .map(Zeroizing::new),
+        nonce,
     )
 }
 
@@ -164,33 +212,13 @@ pub(super) fn verification_frames(
     chain: &[Vec<u8>],
     retry: bool,
 ) -> Result<NonceFrames, String> {
-    let visible = options.visible.as_ref().map(|v| {
-        serde_json::json!({
-            "page": v.page_index, "position": v.position, "width": v.width, "height": v.height,
-        })
-    });
-    let metadata = serde_json::to_vec(&serde_json::json!({
-        "op": if retry { "verify-retry" } else { "verify" }, "time": time.timestamp_millis(), "reason": options.reason,
-        "location": options.location, "contact": options.contact_info,
-        "certify": options.certify_level, "visible": visible,
-    })).map_err(|_| "invalid signing metadata")?;
-    let mut packed = Vec::new();
-    for certificate in chain {
-        append(&mut packed, certificate)?;
-    }
-    let png = options
-        .visible
-        .as_ref()
-        .map_or_else(Vec::new, |visible| visible.png.clone());
-    build_frames(
-        [
-            Zeroizing::new(metadata),
-            Zeroizing::new(document.to_vec()),
-            Zeroizing::new(candidate.to_vec()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(png),
-            Zeroizing::new(packed),
-        ],
+    document_frames(
+        if retry { "verify-retry" } else { "verify" },
+        document,
+        candidate,
+        options,
+        time,
+        chain,
         None,
     )
 }
@@ -202,37 +230,7 @@ pub(super) fn sign_frames(
     chain: &[Vec<u8>],
     nonce: [u8; 32],
 ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
-    let visible = options.visible.as_ref().map(|v| {
-        serde_json::json!({
-            "page": v.page_index, "position": v.position, "width": v.width, "height": v.height,
-        })
-    });
-    let metadata = serde_json::to_vec(&serde_json::json!({
-        "op": "sign", "time": time.timestamp_millis(), "reason": options.reason,
-        "location": options.location, "contact": options.contact_info,
-        "certify": options.certify_level, "visible": visible,
-    }))
-    .map_err(|_| "invalid signing metadata")?;
-    let mut packed = Vec::new();
-    for certificate in chain {
-        append(&mut packed, certificate)?;
-    }
-    let png = options
-        .visible
-        .as_ref()
-        .map_or_else(Vec::new, |visible| visible.png.clone());
-    let (_, frames) = build_frames(
-        [
-            Zeroizing::new(metadata),
-            Zeroizing::new(document.to_vec()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(png),
-            Zeroizing::new(packed),
-        ],
-        Some(nonce),
-    )?;
-    Ok(frames)
+    Ok(document_frames("sign", document, &[], options, time, chain, Some(nonce))?.1)
 }
 
 fn build_frames(
@@ -349,17 +347,22 @@ fn send_open_failure(channel: &mut Channel, error: OpenFailure) -> Result<(), St
     }
 }
 fn sign_failure(error: &str) -> &'static str {
-    match error {
-        "cert-password" => "cert-password",
-        "cert-invalid" => "cert-invalid",
-        "cert-no-key" => "cert-no-key",
-        "cert-unsupported-key" => "cert-unsupported-key",
-        "cert-not-exportable" => "cert-not-exportable",
-        "cert-store-tool-missing" => "cert-store-tool-missing",
-        "cert-store-locked" => "cert-store-locked",
-        "cert-store-unsupported" => "cert-store-unsupported",
-        "PDF is encrypted" => "pdf-encrypted",
-        _ => "sign-failed",
+    const CODES: &[&str] = &[
+        "cert-password",
+        "cert-invalid",
+        "cert-no-key",
+        "cert-unsupported-key",
+        "cert-not-exportable",
+        "cert-store-tool-missing",
+        "cert-store-locked",
+        "cert-store-unsupported",
+    ];
+    if let Some(&code) = CODES.iter().find(|&&c| c == error) {
+        code
+    } else if error == "PDF is encrypted" {
+        "pdf-encrypted"
+    } else {
+        "sign-failed"
     }
 }
 fn string(value: &Value, key: &str) -> Option<String> {
@@ -433,27 +436,27 @@ fn pack_opened(chain: &[Vec<u8>]) -> Result<Vec<u8>, String> {
 pub(super) fn unpack_opened(
     mut input: &[u8],
 ) -> Result<(Vec<shell_contract::IpcValue>, Vec<Vec<u8>>), String> {
+    const BAD: &str = "invalid certificate response";
     let chain = chain_from_bytes(part(&mut input)?)?;
-    let summaries: Value =
-        serde_json::from_slice(part(&mut input)?).map_err(|_| "invalid certificate response")?;
+    let summaries: Value = serde_json::from_slice(part(&mut input)?).map_err(|_| BAD)?;
     if !input.is_empty() {
-        return Err("invalid certificate response".into());
+        return Err(BAD.into());
     }
     let summaries = summaries
         .as_array()
-        .ok_or("invalid certificate response")?
+        .ok_or(BAD)?
         .iter()
         .map(|value| {
-            let object = value.as_object().ok_or("invalid certificate response")?;
-            let fields = object
+            let fields = value
+                .as_object()
+                .ok_or(BAD)?
                 .iter()
-                .map(|(key, value)| {
-                    let value = match value {
-                        Value::String(value) => shell_contract::IpcValue::String(value.clone()),
-                        Value::Bool(value) => shell_contract::IpcValue::Bool(*value),
-                        _ => return Err("invalid certificate response"),
-                    };
-                    Ok((key.clone(), value))
+                .map(|(key, value)| match value {
+                    Value::String(v) => {
+                        Ok((key.clone(), shell_contract::IpcValue::String(v.clone())))
+                    }
+                    Value::Bool(v) => Ok((key.clone(), shell_contract::IpcValue::Bool(*v))),
+                    _ => Err(BAD),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(shell_contract::IpcValue::Object(fields))
@@ -461,7 +464,7 @@ pub(super) fn unpack_opened(
         .collect::<Result<Vec<_>, &str>>()
         .map_err(str::to_owned)?;
     if chain.is_empty() || chain.len() != summaries.len() {
-        return Err("invalid certificate response".into());
+        return Err(BAD.into());
     }
     Ok((summaries, chain))
 }
@@ -477,12 +480,11 @@ fn read_bundle(input: &mut impl Read, expected: Option<[u8; 32]>) -> Result<Nonc
     }
     let mut sizes = [0usize; FIELDS];
     for (i, size) in sizes.iter_mut().enumerate() {
-        *size = usize::try_from(u64::from_be_bytes(
-            header[32 + i * 8..40 + i * 8]
-                .try_into()
-                .map_err(|_| "invalid signing request size")?,
-        ))
-        .map_err(|_| "signing request size overflow")?;
+        *size = be_usize(
+            &header[32 + i * 8..40 + i * 8],
+            "invalid signing request size",
+            "signing request size overflow",
+        )?;
     }
     let mut fields = Vec::with_capacity(FIELDS);
     for size in sizes {
@@ -496,6 +498,22 @@ enum Identity {
     Windows(main_core::pdf::system_certificates::InPlaceSigner),
 }
 
+fn with_win_store_env<R>(
+    f: impl FnOnce(&main_core::pdf::system_certificates::SystemStoreEnv<'_>) -> R,
+) -> R {
+    use main_core::pdf::system_certificates::{SystemStoreEnv, run_command};
+    let reader = Reader;
+    let now = || chrono::Utc::now().timestamp_millis() as f64;
+    let env = SystemStoreEnv {
+        platform: main_core::pdf::font_locate::Platform::Win32,
+        home: "",
+        run: &run_command,
+        now: &now,
+        certificates: &reader,
+    };
+    f(&env)
+}
+
 impl Identity {
     fn chain(&self) -> &[Vec<u8>] {
         match self {
@@ -507,20 +525,26 @@ impl Identity {
         match self {
             Self::P12(identity) => identity.sign_digest(digest),
             Self::Windows(signer) => {
-                use main_core::pdf::system_certificates::{SystemStoreEnv, run_command};
-                let reader = Reader;
-                let now = || chrono::Utc::now().timestamp_millis() as f64;
-                let env = SystemStoreEnv {
-                    platform: main_core::pdf::font_locate::Platform::Win32,
-                    home: "",
-                    run: &run_command,
-                    now: &now,
-                    certificates: &reader,
-                };
-                signer.sign_digest(&env, digest).map_err(|error| error.code)
+                with_win_store_env(|env| signer.sign_digest(env, digest).map_err(|e| e.code))
             }
         }
     }
+}
+
+fn lock_channel(channel: &Mutex<Channel>) -> Result<std::sync::MutexGuard<'_, Channel>, String> {
+    channel
+        .lock()
+        .map_err(|_| "signing channel unavailable".to_owned())
+}
+
+fn parse_signing_time(metadata: &Value) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::from_timestamp_millis(
+        metadata
+            .get("time")
+            .and_then(Value::as_i64)
+            .ok_or("invalid signing time")?,
+    )
+    .ok_or_else(|| "invalid signing time".to_owned())
 }
 
 /// Called only by the private pre-CEF worker dispatcher. Input is the inherited pipe.
@@ -539,19 +563,10 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
         nonce,
     }));
     if operation == "verify" || operation == "verify-retry" {
-        let time = chrono::DateTime::from_timestamp_millis(
-            metadata
-                .get("time")
-                .and_then(Value::as_i64)
-                .ok_or("invalid signing time")?,
-        )
-        .ok_or("invalid signing time")?;
+        let time = parse_signing_time(&metadata)?;
         let options = decode_options(&metadata, std::mem::take(&mut *fields[4]))?;
         let document = std::mem::take(&mut *fields[1]);
-        channel
-            .lock()
-            .map_err(|_| "signing channel unavailable")?
-            .query(Kind::Guard, &[])?;
+        lock_channel(&channel)?.query(Kind::Guard, &[])?;
         let chain = chain_from_bytes(&fields[5])?;
         let verified = if operation == "verify-retry" {
             decode_retry(&fields[2]).and_then(|evidence| {
@@ -562,7 +577,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
                 &document, &options, time, &chain, &fields[2],
             )
         };
-        let mut channel = channel.lock().map_err(|_| "signing channel unavailable")?;
+        let mut channel = lock_channel(&channel)?;
         channel.query(Kind::Guard, &[])?;
         return match verified {
             Ok(()) => channel.send(Kind::Verified, &[]),
@@ -572,10 +587,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
     if operation != "open" {
         return Err("invalid signing operation".into());
     }
-    channel
-        .lock()
-        .map_err(|_| "signing channel unavailable")?
-        .query(Kind::Guard, &[])?;
+    lock_channel(&channel)?.query(Kind::Guard, &[])?;
     let opened = (|| -> Result<Identity, OpenFailure> {
         match metadata.get("kind").and_then(Value::as_str) {
             Some("p12") => {
@@ -586,26 +598,14 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
             }
             Some("windows-ref") => {
                 use main_core::pdf::system_certificates::{
-                    SystemCertificateRef, SystemIdentity, SystemStoreEnv, open_system_signer,
-                    run_command,
+                    SystemCertificateRef, SystemIdentity, open_system_signer,
                 };
                 let thumbprint = string(&metadata, "thumbprint").ok_or("cert-invalid")?;
-                channel
-                    .lock()
-                    .map_err(|_| "signing channel unavailable")?
-                    .query(Kind::AdmitFirst, &[])?;
-                let reader = Reader;
-                let now = || chrono::Utc::now().timestamp_millis() as f64;
-                let env = SystemStoreEnv {
-                    platform: main_core::pdf::font_locate::Platform::Win32,
-                    home: "",
-                    run: &run_command,
-                    now: &now,
-                    certificates: &reader,
-                };
-                let identity =
-                    open_system_signer(&SystemCertificateRef::Windows { thumbprint }, None, &env)
-                        .map_err(system_open_failure)?;
+                lock_channel(&channel)?.query(Kind::AdmitFirst, &[])?;
+                let identity = with_win_store_env(|env| {
+                    open_system_signer(&SystemCertificateRef::Windows { thumbprint }, None, env)
+                })
+                .map_err(system_open_failure)?;
                 match identity {
                     SystemIdentity::InPlace(signer) => {
                         signer.worker_identity().map_err(|e| e.code)?;
@@ -619,10 +619,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
                 let dir = string(&metadata, "dir").ok_or("cert-invalid")?;
                 let nickname = string(&metadata, "nickname").ok_or("cert-invalid")?;
                 let password = std::str::from_utf8(&fields[3]).map_err(|_| "cert-invalid")?;
-                channel
-                    .lock()
-                    .map_err(|_| "signing channel unavailable")?
-                    .query(Kind::AdmitFirst, &[])?;
+                lock_channel(&channel)?.query(Kind::AdmitFirst, &[])?;
                 let bundle = nss_bundle::resolve_nss_bundle()?;
                 let child = bundle.spawn_helper()?;
                 let (p12, export_password) = nss_bridge::export(
@@ -630,7 +627,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
                     &dir,
                     &nickname,
                     password,
-                    &mut *channel.lock().map_err(|_| "signing channel unavailable")?,
+                    &mut *lock_channel(&channel)?,
                 )?;
                 Ok(Identity::P12(super::pkcs12::open(
                     &p12,
@@ -646,22 +643,14 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
     drop(fields);
     let identity = match opened {
         Ok(identity) => identity,
-        Err(error) => {
-            return send_open_failure(
-                &mut *channel.lock().map_err(|_| "signing channel unavailable")?,
-                error,
-            );
-        }
+        Err(error) => return send_open_failure(&mut *lock_channel(&channel)?, error),
     };
     {
-        let mut channel = channel.lock().map_err(|_| "signing channel unavailable")?;
+        let mut channel = lock_channel(&channel)?;
         channel.query(Kind::Guard, &[])?;
         channel.send(Kind::Opened, &pack_opened(identity.chain())?)?;
     }
-    let (_, mut fields) = {
-        let mut channel = channel.lock().map_err(|_| "signing channel unavailable")?;
-        read_bundle(&mut channel.input, Some(nonce))?
-    };
+    let (_, mut fields) = read_bundle(&mut lock_channel(&channel)?.input, Some(nonce))?;
     let metadata: Value =
         serde_json::from_slice(&fields[0]).map_err(|_| "invalid signing request metadata")?;
     if metadata.get("op").and_then(Value::as_str) != Some("sign")
@@ -670,13 +659,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
     {
         return Err("invalid retained signing request".into());
     }
-    let time = chrono::DateTime::from_timestamp_millis(
-        metadata
-            .get("time")
-            .and_then(Value::as_i64)
-            .ok_or("invalid signing time")?,
-    )
-    .ok_or("invalid signing time")?;
+    let time = parse_signing_time(&metadata)?;
     let options = decode_options(&metadata, std::mem::take(&mut *fields[4]))?;
     let document = std::mem::take(&mut *fields[1]);
     let expected = chain_from_bytes(&fields[5])?;
@@ -686,22 +669,14 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
     let chain = identity.chain().to_vec();
     drop(fields);
     let guard_channel = channel.clone();
-    let guard = Box::new(move || {
-        guard_channel
-            .lock()
-            .map_err(|_| "signing channel unavailable".to_owned())?
-            .query(Kind::Guard, &[])
-    });
+    let guard = Box::new(move || lock_channel(&guard_channel)?.query(Kind::Guard, &[]));
     let admit_channel = channel.clone();
     let admit = Box::new(move |event: Admission<'_>| {
         let (kind, evidence) = match event {
             Admission::First => (Kind::AdmitFirst, Vec::new()),
             Admission::Retry(evidence) => (Kind::AdmitRetry, encode_retry(evidence)?),
         };
-        admit_channel
-            .lock()
-            .map_err(|_| "signing channel unavailable".to_owned())?
-            .query(kind, &evidence)
+        lock_channel(&admit_channel)?.query(kind, &evidence)
     });
     let result = Session::new(
         document,
@@ -714,7 +689,7 @@ pub(super) fn run_sign_worker(output: std::fs::File) -> Result<(), String> {
         Box::new(move |digest| identity.sign(digest)),
     )
     .and_then(Session::sign);
-    let mut channel = channel.lock().map_err(|_| "signing channel unavailable")?;
+    let mut channel = lock_channel(&channel)?;
     match result {
         Ok(bytes) => channel.send(Kind::Signed, &bytes),
         Err(error) => channel.send(Kind::Error, sign_failure(&error).as_bytes()),
@@ -728,13 +703,14 @@ mod worker_protocol_tests {
     #[test]
     fn private_frames_preserve_fields_and_bind_the_nonce() {
         let fields = [
-            Zeroizing::new(b"{\"op\":\"open\",\"kind\":\"p12\"}".to_vec()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(b"synthetic-p12".to_vec()),
-            Zeroizing::new(b"synthetic-password".to_vec()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(Vec::new()),
-        ];
+            b"{\"op\":\"open\",\"kind\":\"p12\"}".to_vec(),
+            Vec::new(),
+            b"synthetic-p12".to_vec(),
+            b"synthetic-password".to_vec(),
+            Vec::new(),
+            Vec::new(),
+        ]
+        .map(Zeroizing::new);
         let nonce = [7; 32];
         let (_, frames) = build_frames(fields, Some(nonce)).unwrap();
         assert!(

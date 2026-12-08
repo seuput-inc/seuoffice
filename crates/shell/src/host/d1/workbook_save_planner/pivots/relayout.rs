@@ -1,4 +1,10 @@
-use jscompat::TryJsRegex;
+use super::super::package::PackageEditor;
+use super::super::state::resolve_rel_target;
+use super::super::xml::{
+    REL_NS, XML_DECL, decode_basic, find_attr_dq as attr_value, find_str, parse_rels, regex,
+    rels_path,
+};
+use std::collections::HashSet;
 
 fn attributes(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -37,24 +43,9 @@ fn attributes(name: &str) -> Option<&'static str> {
     })
 }
 
-fn attr_value(raw: &str, name: &str) -> Result<Option<String>, String> {
-    let regex =
-        TryJsRegex::new(&format!(r#"\b{name}="([^"]*)""#), "").map_err(|e| e.to_string())?;
-    let found = regex
-        .try_find_iter(raw)
-        .next()
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    Ok(found.and_then(|found| found.get(1).map(str::to_owned)))
-}
-
 pub(super) fn assert_modelled(xml: &str, part: &str) -> Result<(), String> {
-    let tags = TryJsRegex::new(
-        r#"<(\/?)([A-Za-z_][\w.:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>"#,
-        "",
-    )
-    .map_err(|e| e.to_string())?;
-    let attrs = TryJsRegex::new(r#"([A-Za-z_][\w.:-]*)\s*="#, "").map_err(|e| e.to_string())?;
+    let tags = regex(r#"<(\/?)([A-Za-z_][\w.:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>"#)?;
+    let attrs = regex(r#"([A-Za-z_][\w.:-]*)\s*="#)?;
     let unmodelled = |detail: String| {
         format!(
             "The pivot {part} has {detail}, which a layout edit cannot preserve. Re-create the pivot after changing its layout."
@@ -65,18 +56,16 @@ pub(super) fn assert_modelled(xml: &str, part: &str) -> Result<(), String> {
         if tag.get(1) == Some("/") {
             continue;
         }
-        let name = tag.get(2).unwrap_or("");
-        let raw = tag.get(3).unwrap_or("");
+        let (name, raw) = (tag.get(2).unwrap_or(""), tag.get(3).unwrap_or(""));
         let Some(allowed) = attributes(name) else {
             return Err(unmodelled(format!("an unmodelled <{name}> section")));
         };
         for attribute in attrs.try_find_iter(raw) {
-            let attribute = attribute.map_err(|e| e.to_string())?;
-            let key = attribute.get(1).unwrap_or("");
-            if key == "xmlns" || key.starts_with("xmlns:") {
-                continue;
-            }
-            if !allowed.split(' ').any(|item| item == key) {
+            let key = attribute.map_err(|e| e.to_string())?.get(1).unwrap_or("");
+            if key != "xmlns"
+                && !key.starts_with("xmlns:")
+                && !allowed.split(' ').any(|item| item == key)
+            {
                 return Err(unmodelled(format!(
                     "an unmodelled <{name} {key}=\"…\"> attribute"
                 )));
@@ -100,14 +89,13 @@ pub(super) fn assert_modelled(xml: &str, part: &str) -> Result<(), String> {
                 "rankAscending",
                 "rankDescending",
             ];
-            let item_modes = ["percent", "difference", "percentDiff"];
             for (key, allowed) in [
                 ("baseField", &base_modes[..]),
-                ("baseItem", &item_modes[..]),
+                ("baseItem", &["percent", "difference", "percentDiff"][..]),
             ] {
                 if let Some(value) = attr_value(raw, key)?
                     && value != "0"
-                    && !mode.as_deref().is_some_and(|mode| allowed.contains(&mode))
+                    && !mode.as_deref().is_some_and(|m| allowed.contains(&m))
                 {
                     return Err(unmodelled(format!("a dataField {key}")));
                 }
@@ -118,11 +106,11 @@ pub(super) fn assert_modelled(xml: &str, part: &str) -> Result<(), String> {
 }
 
 pub(super) fn apply_parts<Table, Cache>(
-    pkg: &mut super::super::package::PackageEditor<'_>,
+    pkg: &mut PackageEditor<'_>,
     table_path: &str,
     table_xml: &str,
     cache_path: &str,
-    touched: &mut std::collections::HashSet<String>,
+    touched: &mut HashSet<String>,
     table_builder: Table,
     cache_builder: Cache,
 ) -> Result<(), String>
@@ -133,56 +121,24 @@ where
     let cache_xml = pkg.read_text(cache_path)?;
     assert_modelled(table_xml, "table")?;
     assert_modelled(&cache_xml, "cache")?;
-    let root =
-        TryJsRegex::new(r#"<pivotTableDefinition\b[^>]*>"#, "").map_err(|e| e.to_string())?;
-    let found = root
-        .try_find_iter(table_xml)
-        .next()
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    let root = found.as_ref().map(|found| found.as_str()).unwrap_or("");
-    let name = attr_value(root, "name")?
-        .unwrap_or_default()
-        .replace("&quot;", "\"")
-        .replace("&gt;", ">")
-        .replace("&lt;", "<")
-        .replace("&amp;", "&");
-    let cache_id = attr_value(root, "cacheId")?.and_then(|value| value.parse::<u64>().ok());
+    let root = find_str(table_xml, r#"<pivotTableDefinition\b[^>]*>"#)?.unwrap_or("");
+    let name = decode_basic(&attr_value(root, "name")?.unwrap_or_default());
+    let cache_id = attr_value(root, "cacheId")?.and_then(|v| v.parse::<u64>().ok());
     let Some(cache_id) = cache_id.filter(|_| !name.is_empty()) else {
         return Err("The pivot table definition is missing its name or cacheId.".into());
     };
-    pkg.write(table_path, table_builder(&name, cache_id)?)?;
-    touched.insert(table_path.to_owned());
-    let root =
-        TryJsRegex::new(r#"<pivotCacheDefinition\b[^>]*>"#, "").map_err(|e| e.to_string())?;
-    let found = root
-        .try_find_iter(&cache_xml)
-        .next()
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    let root = found.as_ref().map(|found| found.as_str()).unwrap_or("");
+    pkg.write_touched(table_path, table_builder(&name, cache_id)?, touched)?;
+    let root = find_str(&cache_xml, r#"<pivotCacheDefinition\b[^>]*>"#)?.unwrap_or("");
     let records_id = attr_value(root, "r:id")?
         .ok_or("The pivot cache definition is missing its records relationship.")?;
-    pkg.write(cache_path, cache_builder(&records_id)?)?;
-    touched.insert(cache_path.to_owned());
-    let rels = super::rels_path_for(cache_path);
-    if pkg.has(&rels)? {
-        let xml = pkg.read_text(&rels)?;
-        let tags = TryJsRegex::new(r#"<Relationship\b[^>]*>"#, "").map_err(|e| e.to_string())?;
-        for tag in tags.try_find_iter(&xml) {
-            let tag = tag.map_err(|e| e.to_string())?;
-            if !attr_value(tag.as_str(), "Type")?
-                .is_some_and(|kind| kind.contains("pivotCacheRecords"))
-            {
-                continue;
+    pkg.write_touched(cache_path, cache_builder(&records_id)?, touched)?;
+    if let Some(xml) = pkg.read_optional(&rels_path(cache_path))? {
+        for rel in parse_rels(&xml)? {
+            if rel.kind.contains("pivotCacheRecords") && !rel.target.is_empty() {
+                let path = resolve_rel_target(cache_path, &rel.target)?;
+                pkg.write_touched(&path, format!("{XML_DECL}<pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"{REL_NS}\" count=\"0\"/>"), touched)?;
+                break;
             }
-            let Some(target) = attr_value(tag.as_str(), "Target")? else {
-                continue;
-            };
-            let path = super::super::state::resolve_rel_target(cache_path, &target)?;
-            pkg.write(&path, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" count=\"0\"/>".to_owned())?;
-            touched.insert(path);
-            break;
         }
     }
     Ok(())

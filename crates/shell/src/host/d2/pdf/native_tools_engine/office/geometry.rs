@@ -13,11 +13,32 @@ pub(super) struct Interval {
     pub lo: f64,
     pub hi: f64,
 }
+impl Interval {
+    pub const fn new(lo: f64, hi: f64) -> Self {
+        Self { lo, hi }
+    }
+}
+pub(super) fn min_f64(values: impl IntoIterator<Item = f64>) -> f64 {
+    values.into_iter().fold(f64::INFINITY, f64::min)
+}
+pub(super) fn max_f64(values: impl IntoIterator<Item = f64>) -> f64 {
+    values.into_iter().fold(f64::NEG_INFINITY, f64::max)
+}
+pub(super) fn median_of(values: impl IntoIterator<Item = f64>) -> f64 {
+    median(&values.into_iter().collect::<Vec<_>>())
+}
+pub(super) fn median_or(values: impl IntoIterator<Item = f64>, fallback: f64) -> f64 {
+    let m = median_of(values);
+    if m == 0.0 { fallback } else { m }
+}
 
 pub(super) fn approx_eq(a: f64, b: f64, tolerance: f64) -> bool {
     (a - b).abs() <= tolerance
 }
 impl Rect {
+    pub const fn new(x0: f64, y0: f64, x1: f64, y1: f64) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
     pub fn width(self) -> f64 {
         self.x1 - self.x0
     }
@@ -66,6 +87,21 @@ impl Rect {
     pub fn covers(self, outer: Self, ratio: f64) -> bool {
         math_min(self.x1, outer.x1) - math_max(self.x0, outer.x0) >= outer.width() * ratio
             && math_min(self.y1, outer.y1) - math_max(self.y0, outer.y0) >= outer.height() * ratio
+    }
+    pub fn contains_pt(self, x: f64, y: f64) -> bool {
+        x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
+    }
+    pub fn contains_center(self, other: Self) -> bool {
+        self.contains_pt(other.center_x(), other.center_y())
+    }
+    pub fn pad(self, d: f64) -> Self {
+        Self::new(self.x0 - d, self.y0 - d, self.x1 + d, self.y1 + d)
+    }
+    pub fn contains_rect(self, inner: Self) -> bool {
+        inner.x0 >= self.x0 && inner.x1 <= self.x1 && inner.y0 >= self.y0 && inner.y1 <= self.y1
+    }
+    pub fn overlaps(self, other: Self) -> bool {
+        other.x1 > self.x0 && other.x0 < self.x1 && other.y1 > self.y0 && other.y0 < self.y1
     }
 }
 pub(super) fn rect_union_all(rects: &[Rect]) -> Rect {
@@ -217,12 +253,8 @@ pub(super) fn print_content_box(
     {
         return None;
     }
-    let inside = ink
-        .iter()
-        .filter(|r| {
-            r.x0 >= b.x0 - 2.0 && r.x1 <= b.x1 + 2.0 && r.y0 >= b.y0 - 2.0 && r.y1 <= b.y1 + 2.0
-        })
-        .count();
+    let padded = b.pad(2.0);
+    let inside = ink.iter().filter(|r| padded.contains_rect(**r)).count();
     (inside as f64 / ink.len() as f64 >= 0.97).then_some(b)
 }
 
@@ -231,38 +263,16 @@ mod tests {
     use super::*;
     #[test]
     fn intervals_and_geometry_keep_boundaries() {
-        let covered = merge_intervals(
-            &[
-                Interval { lo: 5.0, hi: 8.0 },
-                Interval { lo: 1.0, hi: 3.0 },
-                Interval { lo: 3.5, hi: 4.0 },
-            ],
-            0.5,
-        );
-        assert_eq!(
-            covered,
-            vec![Interval { lo: 1.0, hi: 4.0 }, Interval { lo: 5.0, hi: 8.0 }]
-        );
+        let iv = Interval::new;
+        let covered = merge_intervals(&[iv(5.0, 8.0), iv(1.0, 3.0), iv(3.5, 4.0)], 0.5);
+        assert_eq!(covered, vec![iv(1.0, 4.0), iv(5.0, 8.0)]);
         assert_eq!(
             complement_intervals(&covered, 0.0, 10.0),
-            vec![
-                Interval { lo: 0.0, hi: 1.0 },
-                Interval { lo: 4.0, hi: 5.0 },
-                Interval { lo: 8.0, hi: 10.0 }
-            ]
+            vec![iv(0.0, 1.0), iv(4.0, 5.0), iv(8.0, 10.0)]
         );
         assert_eq!(median(&[f64::NAN, 1.0, 3.0, f64::INFINITY]), 2.0);
         assert_eq!(
-            coverage_ratio(
-                &[Rect {
-                    x0: 0.0,
-                    y0: 0.0,
-                    x1: 50.0,
-                    y1: 100.0
-                }],
-                100.0,
-                100.0
-            ),
+            coverage_ratio(&[Rect::new(0.0, 0.0, 50.0, 100.0)], 100.0, 100.0),
             0.5
         );
     }

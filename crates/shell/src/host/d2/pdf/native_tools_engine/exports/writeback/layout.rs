@@ -1,42 +1,30 @@
 //! Line breaking and fitting for translated PDF text.
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Rect {
-    pub x0: f64,
-    pub y0: f64,
-    pub x1: f64,
-    pub y1: f64,
+macro_rules! layout_structs {
+    ($($(#[$m:meta])* $vis:vis struct $name:ident { $($fvis:vis $f:ident : $ty:ty),* $(,)? })*) => {
+        $($(#[$m])* $vis struct $name { $($fvis $f: $ty),* })*
+    };
 }
-
+layout_structs! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq)] pub(super) struct Rect { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+    #[derive(Debug, Clone, PartialEq)] pub(super) struct LaidLine { pub box_index: usize, pub text: String, pub x: f64, pub y: f64 }
+    #[derive(Debug, Clone, PartialEq)] pub(super) struct Layout { pub size: f64, pub lines: Vec<LaidLine>, pub overflowed: bool, pub overflow_box: usize }
+    #[derive(Clone, Copy, Debug)] pub(super) struct LayoutOptions { pub line_height: f64, pub align: Align }
+}
+impl Rect {
+    pub(super) const fn new(x0: f64, y0: f64, x1: f64, y1: f64) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+}
 pub(super) trait Measurer {
     fn measure(&self, text: &str) -> f64;
     fn ascent(&self) -> f64;
     fn descent(&self) -> f64;
 }
-
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct LaidLine {
-    pub box_index: usize,
-    pub text: String,
-    pub x: f64,
-    pub y: f64,
-}
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct Layout {
-    pub size: f64,
-    pub lines: Vec<LaidLine>,
-    pub overflowed: bool,
-    pub overflow_box: usize,
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Align {
     Left,
     Center,
-}
-#[derive(Clone, Copy, Debug)]
-pub(super) struct LayoutOptions {
-    pub line_height: f64,
-    pub align: Align,
 }
 
 fn cjk(ch: char) -> bool {
@@ -239,20 +227,7 @@ mod tests {
     }
     #[test]
     fn uses_following_boxes_and_reports_overflow() {
-        let boxes = [
-            Rect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 2.0,
-                y1: 1.0,
-            },
-            Rect {
-                x0: 5.0,
-                y0: 0.0,
-                x1: 7.0,
-                y1: 1.0,
-            },
-        ];
+        let boxes = [Rect::new(0.0, 0.0, 2.0, 1.0), Rect::new(5.0, 0.0, 7.0, 1.0)];
         let result = layout_text(
             "abcd ef",
             &boxes,

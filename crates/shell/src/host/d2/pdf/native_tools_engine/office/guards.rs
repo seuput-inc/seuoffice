@@ -1,14 +1,7 @@
 //! Fidelity gates and cross-page text continuation for Office rebuilds.
 use super::analyze::PAGE_CONFIDENCE_MIN;
-use super::geometry::{Rect, bbox_of_points, coverage_ratio};
+use super::geometry::{Rect, bbox_of_points, coverage_ratio, max_f64, min_f64};
 use super::ir::{ExtractedPage, IrPage, PageBlock, PageRender, TextBlock};
-fn block_box(b: &PageBlock) -> Rect {
-    match b {
-        PageBlock::Text(x) => x.bounds,
-        PageBlock::Image(x) => x.bounds,
-        PageBlock::Table(x) => x.bounds,
-    }
-}
 fn text_count(page: &IrPage) -> usize {
     fn count(b: &TextBlock) -> usize {
         b.lines
@@ -62,18 +55,13 @@ fn authored(p: &ExtractedPage) -> Vec<Rect> {
 }
 fn emitted(p: &IrPage) -> Vec<Rect> {
     if p.render.is_some() {
-        return vec![Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: p.width_pt,
-            y1: p.height_pt,
-        }];
+        return vec![Rect::new(0.0, 0.0, p.width_pt, p.height_pt)];
     }
     let mut result: Vec<_> = p
         .blocks
         .iter()
         .filter(|b| !matches!(b,PageBlock::Image(i) if i.synthetic))
-        .map(block_box)
+        .map(PageBlock::bounds)
         .collect();
     result.extend(p.background_panels.iter().map(|i| i.bounds));
     result
@@ -164,26 +152,21 @@ fn eligible(t: &TextBlock) -> bool {
 fn size(line: &super::ir::Line) -> f64 {
     line.spans.iter().map(|s| s.font_size).fold(1.0, f64::max)
 }
+fn stitchable(p: &IrPage) -> bool {
+    !(p.scanned
+        || p.degraded
+        || p.canvas
+        || p.background_render.is_some()
+        || !p.background_panels.is_empty()
+        || p.sections.len() > 1
+        || p.sections.iter().any(|s| s.columns.len() > 1))
+}
 pub(super) fn stitch(pages: &mut [IrPage]) {
     for i in 1..pages.len() {
         let (left, right) = pages.split_at_mut(i);
         let prev = &mut left[i - 1];
         let cur = &mut right[0];
-        if prev.scanned
-            || prev.degraded
-            || prev.canvas
-            || cur.scanned
-            || cur.degraded
-            || cur.canvas
-            || prev.background_render.is_some()
-            || cur.background_render.is_some()
-            || !prev.background_panels.is_empty()
-            || !cur.background_panels.is_empty()
-            || prev.sections.len() > 1
-            || cur.sections.len() > 1
-            || prev.sections.iter().any(|s| s.columns.len() > 1)
-            || cur.sections.iter().any(|s| s.columns.len() > 1)
-        {
+        if !stitchable(prev) || !stitchable(cur) {
             continue;
         }
         let (Some(PageBlock::Text(tail)), Some(PageBlock::Text(head))) =
@@ -194,16 +177,8 @@ pub(super) fn stitch(pages: &mut [IrPage]) {
         if !eligible(tail) || !eligible(head) || tail.direction != head.direction {
             continue;
         }
-        let top = prev
-            .blocks
-            .iter()
-            .map(|b| block_box(b).y1)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let bottom = prev
-            .blocks
-            .iter()
-            .map(|b| block_box(b).y0)
-            .fold(f64::INFINITY, f64::min);
+        let top = max_f64(prev.blocks.iter().map(|b| b.bounds().y1));
+        let bottom = min_f64(prev.blocks.iter().map(|b| b.bounds().y0));
         if prev.height_pt <= 0.0 || (top - bottom) / prev.height_pt < 0.72 {
             continue;
         }

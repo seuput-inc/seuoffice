@@ -1,7 +1,7 @@
 //! Lift confidently identified PDF footnotes into anchored document notes.
 use super::super::{
     chars::analyze_chars,
-    geometry::median,
+    geometry::{max_f64, median_of, median_or, min_f64},
     ir::{Footnote, PageShapes, PdfChar},
     lines::{IndexedRawLine, group_into_indexed_lines, space},
 };
@@ -66,10 +66,7 @@ fn marker(line: &IndexedRawLine, chars: &[PdfChar], body_font: f64) -> Option<us
         .collect::<Vec<_>>();
     if v.is_empty()
         || v.len() > 3
-        || v.iter()
-            .map(|&i| chars[i].font_size)
-            .fold(f64::NEG_INFINITY, f64::max)
-            > 0.85 * body_font
+        || max_f64(v.iter().map(|&i| chars[i].font_size)) > 0.85 * body_font
     {
         return None;
     }
@@ -106,18 +103,8 @@ fn inline_marker(line: &IndexedRawLine, chars: &[PdfChar]) -> Option<(usize, Vec
     if visible_rest.is_empty() {
         return None;
     }
-    let font = median(
-        &visible_rest
-            .iter()
-            .map(|&i| chars[i].font_size)
-            .collect::<Vec<_>>(),
-    );
-    if digits
-        .iter()
-        .map(|&i| chars[i].font_size)
-        .fold(f64::NEG_INFINITY, f64::max)
-        > 0.85 * font
-    {
+    let font = median_of(visible_rest.iter().map(|&i| chars[i].font_size));
+    if max_f64(digits.iter().map(|&i| chars[i].font_size)) > 0.85 * font {
         return None;
     }
     Some((value(&digits, chars), rest))
@@ -133,34 +120,23 @@ fn parse_notes(lines: &[&IndexedRawLine], chars: &[PdfChar], body_font: f64) -> 
     let mut notes = Vec::new();
     let mut current: Option<Note> = None;
     for line in lines {
-        if let Some(n) = marker(line, chars, body_font) {
-            if let Some(note) = current.take() {
-                notes.push(note)
-            }
-            current = Some(Note {
-                num: n,
-                chars: Vec::new(),
-            });
-            continue;
-        }
-        if let Some((n, rest)) = inline_marker(line, chars)
+        let next_note = if let Some(n) = marker(line, chars, body_font) {
+            Some((n, Vec::new()))
+        } else if let Some((n, rest)) = inline_marker(line, chars)
             && current.as_ref().is_none_or(|old| next(old.num, n))
         {
-            if let Some(note) = current.take() {
-                notes.push(note)
-            }
-            current = Some(Note {
-                num: n,
-                chars: rest,
-            });
+            Some((n, rest))
+        } else {
+            None
+        };
+        if let Some((num, chars)) = next_note {
+            notes.extend(current.take());
+            current = Some(Note { num, chars });
             continue;
         }
-        let note = current.as_mut()?;
-        note.chars.extend_from_slice(&line.indices)
+        current.as_mut()?.chars.extend_from_slice(&line.indices);
     }
-    if let Some(note) = current {
-        notes.push(note)
-    }
+    notes.extend(current);
     if notes.is_empty() || notes.len() > 30 || !(1..=150).contains(&notes[0].num) {
         return None;
     }
@@ -229,17 +205,8 @@ pub(super) fn detect_footnotes(
     if visible_chars.is_empty() || shapes.strokes.is_empty() {
         return Ok(none());
     }
-    let left = visible_chars
-        .iter()
-        .map(|c| c.bounds.x0)
-        .fold(f64::INFINITY, f64::min);
-    let font = median(
-        &visible_chars
-            .iter()
-            .map(|c| c.font_size)
-            .collect::<Vec<_>>(),
-    );
-    let font = if font == 0. { 12. } else { font };
+    let left = min_f64(visible_chars.iter().map(|c| c.bounds.x0));
+    let font = median_or(visible_chars.iter().map(|c| c.font_size), 12.0);
     let mut separators = shapes
         .strokes
         .iter()
@@ -332,15 +299,10 @@ pub(super) fn detect_footnotes(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{geometry::Rect, ir::Stroke, script::Script};
+    use super::super::super::{geometry::Rect, ir::Stroke};
     use super::*;
     fn ch(s: &str, x: f64, y: f64, size: f64) -> PdfChar {
-        let bounds = Rect {
-            x0: x,
-            y0: y,
-            x1: x + 4.,
-            y1: y + size,
-        };
+        let bounds = Rect::new(x, y, x + 4., y + size);
         PdfChar {
             code: s.chars().next().unwrap() as u32,
             text: s.into(),
@@ -352,20 +314,14 @@ mod tests {
             font_size: size,
             font_weight: 400.,
             font_family: "A".into(),
-            italic: false,
             color: "000000".into(),
-            hscale: None,
-            invisible: false,
-            is_generated: false,
-            pdf_char_index: None,
-            text_object_id: None,
-            is_hyphen: false,
-            script: Script::Latin,
-            highlight: None,
-            underline: false,
-            strike: false,
-            note_ref: None,
-            href: None,
+            ..Default::default()
+        }
+    }
+    fn separator() -> PageShapes {
+        PageShapes {
+            strokes: vec![Stroke::test(Rect::new(10., 100., 60., 100.), "h", 1.)],
+            ..Default::default()
         }
     }
     #[test]
@@ -376,23 +332,7 @@ mod tests {
             ch("1", 10., 90., 7.),
             ch("N", 15., 90., 10.),
         ];
-        let mut shapes = PageShapes {
-            strokes: vec![Stroke {
-                bounds: Rect {
-                    x0: 10.,
-                    y0: 100.,
-                    x1: 60.,
-                    y1: 100.,
-                },
-                orientation: "h".into(),
-                width_pt: 1.,
-                color: "000000".into(),
-                from_form: false,
-            }],
-            fills: vec![],
-            ignored_paths: 0,
-            curved_fills: vec![],
-        };
+        let mut shapes = separator();
         let result = detect_footnotes(&chars, &mut shapes, 0, 400., 600.).unwrap();
         assert_eq!(result.footnotes.len(), 1);
         assert_eq!(result.footnotes[0].marker.as_deref(), Some("1"));
@@ -407,23 +347,7 @@ mod tests {
     #[test]
     fn separator_with_unmarked_text_stays_unchanged() {
         let chars = vec![ch("A", 10., 500., 12.), ch("N", 10., 90., 10.)];
-        let mut shapes = PageShapes {
-            strokes: vec![Stroke {
-                bounds: Rect {
-                    x0: 10.,
-                    y0: 100.,
-                    x1: 60.,
-                    y1: 100.,
-                },
-                orientation: "h".into(),
-                width_pt: 1.,
-                color: "000000".into(),
-                from_form: false,
-            }],
-            fills: vec![],
-            ignored_paths: 0,
-            curved_fills: vec![],
-        };
+        let mut shapes = separator();
         let result = detect_footnotes(&chars, &mut shapes, 0, 400., 600.).unwrap();
         assert!(result.footnotes.is_empty());
         assert_eq!(result.body_chars.len(), 2);

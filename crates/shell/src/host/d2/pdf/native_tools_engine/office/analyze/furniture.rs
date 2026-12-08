@@ -1,5 +1,6 @@
 //! Document-level repeated header, footer and physical page-number detection.
 use super::super::{
+    geometry::{max_f64, min_f64},
     ir::{ExtractedPage, FurnitureHf, PdfChar},
     lines::{group_into_indexed_lines, space},
 };
@@ -180,14 +181,8 @@ fn shell(
         bold: c.font_weight >= 600.,
         italic: c.italic,
         color: c.color.clone(),
-        x0: visible
-            .iter()
-            .map(|c| c.bounds.x0)
-            .fold(f64::INFINITY, f64::min),
-        x1: visible
-            .iter()
-            .map(|c| c.bounds.x1)
-            .fold(f64::NEG_INFINITY, f64::max),
+        x0: min_f64(visible.iter().map(|c| c.bounds.x0)),
+        x1: max_f64(visible.iter().map(|c| c.bounds.x1)),
         edge_dist_pt: line.edge,
         covers_first_page: first,
     })
@@ -281,13 +276,7 @@ pub(super) fn detect_furniture(pages: &[ExtractedPage], keep_unemitted: bool) ->
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            if norm.is_empty()
-                || visible
-                    .iter()
-                    .map(|c| c.font_size)
-                    .fold(f64::NEG_INFINITY, f64::max)
-                    < 2.5
-            {
+            if norm.is_empty() || max_f64(visible.iter().map(|c| c.font_size)) < 2.5 {
                 continue;
             }
             let from_top = page.height_pt - raw.baseline;
@@ -420,15 +409,10 @@ pub(super) fn detect_furniture(pages: &[ExtractedPage], keep_unemitted: bool) ->
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{geometry::Rect, script::Script};
+    use super::super::super::geometry::Rect;
     use super::*;
     fn page(number: usize) -> ExtractedPage {
-        let bounds = Rect {
-            x0: 20.,
-            y0: 20.,
-            x1: 24.,
-            y1: 30.,
-        };
+        let bounds = Rect::new(20., 20., 24., 30.);
         let c = PdfChar {
             code: ('1' as u32) + number as u32,
             text: (number + 1).to_string(),
@@ -440,39 +424,16 @@ mod tests {
             font_size: 10.,
             font_weight: 400.,
             font_family: "A".into(),
-            italic: false,
             color: "000000".into(),
-            hscale: None,
-            invisible: false,
-            is_generated: false,
-            pdf_char_index: None,
-            text_object_id: None,
-            is_hyphen: false,
-            script: Script::Latin,
-            highlight: None,
-            underline: false,
-            strike: false,
-            note_ref: None,
-            href: None,
+            ..Default::default()
         };
         ExtractedPage {
             index: number,
             width_pt: 400.,
             height_pt: 600.,
             chars: vec![c],
-            images: vec![],
-            paths: vec![],
-            degraded: false,
-            degraded_reason: None,
-            scanned: false,
-            render: None,
-            ocr_text_recovered: false,
-            text_lost: false,
-            cell_data: false,
             bad_unicode_ratio: 0.,
-            background_render: None,
-            content_box: None,
-            decor_images: vec![],
+            ..Default::default()
         }
     }
     #[test]

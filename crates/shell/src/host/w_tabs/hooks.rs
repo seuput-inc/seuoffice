@@ -16,75 +16,229 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "native_diagram.rs"]
 mod native_diagram;
 
+macro_rules! impl_editor_seed_rollback {
+    // Standard delegate where `.0` implements retire_closed/retire_adopted/retire_superseded
+    // and rollback calls `self.0.$rb_fn()` directly returning Result<(), String>.
+    (delegate $ty:ty => $rb_fn:ident) => {
+        impl shell_ipc_w::tabs::host::EditorSeedRollback for $ty {
+            fn retire_closed(
+                &self,
+                proof: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                done(self.0.retire_closed(&proof));
+            }
+            fn retire_adopted(
+                &self,
+                proof: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                done(self.0.retire_adopted(&proof));
+            }
+            fn retire_superseded(
+                &self,
+                proof: shell_contract::ipc::NativeBrowserSuperseded,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                done(self.0.retire_superseded(&proof));
+            }
+            fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
+                done(self.0.$rb_fn());
+            }
+        }
+    };
+    // Delegate where rollback calls `self.0.discard()` returning Result<bool, String>.
+    (discard_bool $ty:ty => $err:expr) => {
+        impl shell_ipc_w::tabs::host::EditorSeedRollback for $ty {
+            fn retire_closed(
+                &self,
+                proof: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                done(self.0.retire_closed(&proof));
+            }
+            fn retire_adopted(
+                &self,
+                proof: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                done(self.0.retire_adopted(&proof));
+            }
+            fn retire_superseded(
+                &self,
+                proof: shell_contract::ipc::NativeBrowserSuperseded,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                done(self.0.retire_superseded(&proof));
+            }
+            fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
+                done(self.0.discard().and_then(
+                    |removed| {
+                        if removed { Ok(()) } else { Err($err.into()) }
+                    },
+                ));
+            }
+        }
+    };
+    // All four hooks forward to the same `self.$method(done)` call.
+    (all_begin $ty:ty => $method:ident) => {
+        impl shell_ipc_w::tabs::host::EditorSeedRollback for $ty {
+            fn retire_closed(
+                &self,
+                _: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                self.$method(done);
+            }
+            fn retire_adopted(
+                &self,
+                _: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                self.$method(done);
+            }
+            fn retire_superseded(
+                &self,
+                _: shell_contract::ipc::NativeBrowserSuperseded,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                self.$method(done);
+            }
+            fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
+                self.$method(done);
+            }
+        }
+    };
+    // Delegate where `.0` holds RefCell<Option<Inner>>.
+    (refcell_option $ty:ty => $missing_err:expr) => {
+        impl shell_ipc_w::tabs::host::EditorSeedRollback for $ty {
+            fn retire_closed(
+                &self,
+                proof: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                done(
+                    self.0
+                        .borrow()
+                        .as_ref()
+                        .ok_or_else(|| $missing_err.to_owned())
+                        .and_then(|receipt| receipt.retire_closed(&proof)),
+                );
+            }
+            fn retire_adopted(
+                &self,
+                proof: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                done(
+                    self.0
+                        .borrow()
+                        .as_ref()
+                        .ok_or_else(|| $missing_err.to_owned())
+                        .and_then(|receipt| receipt.retire_adopted(&proof)),
+                );
+            }
+            fn retire_superseded(
+                &self,
+                proof: shell_contract::ipc::NativeBrowserSuperseded,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                done(
+                    self.0
+                        .borrow()
+                        .as_ref()
+                        .ok_or_else(|| $missing_err.to_owned())
+                        .and_then(|receipt| receipt.retire_superseded(&proof)),
+                );
+            }
+            fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
+                done(
+                    self.0
+                        .borrow()
+                        .as_ref()
+                        .ok_or_else(|| $missing_err.to_owned())
+                        .and_then(|receipt| receipt.rollback()),
+                );
+            }
+        }
+    };
+    // Async delegate where `.0` takes `(proof, done)` / `(done)` directly.
+    (async_delegate $ty:ty) => {
+        impl shell_ipc_w::tabs::host::EditorSeedRollback for $ty {
+            fn retire_closed(
+                &self,
+                proof: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                self.0.retire_closed(proof, done);
+            }
+            fn retire_adopted(
+                &self,
+                proof: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                self.0.retire_adopted(proof, done);
+            }
+            fn retire_superseded(
+                &self,
+                proof: shell_contract::ipc::NativeBrowserSuperseded,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                self.0.retire_superseded(proof, done);
+            }
+            fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
+                self.0.rollback(done);
+            }
+        }
+    };
+    // Custom closures for closed, adopted, superseded, rollback.
+    (custom $ty:ty ;
+        closed |$sc:ident, $pc:ident| $closed:expr ;
+        adopted |$sa:ident, $pa:ident| $adopted:expr ;
+        superseded |$ss:ident, $ps:ident| $superseded:expr ;
+        rollback |$sr:ident| $rollback:expr ;
+    ) => {
+        impl shell_ipc_w::tabs::host::EditorSeedRollback for $ty {
+            fn retire_closed(
+                &self,
+                $pc: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                let $sc = self;
+                done($closed);
+            }
+            fn retire_adopted(
+                &self,
+                $pa: shell_contract::ipc::NativeClosureReceipt,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                let $sa = self;
+                done($adopted);
+            }
+            fn retire_superseded(
+                &self,
+                $ps: shell_contract::ipc::NativeBrowserSuperseded,
+                done: Box<dyn FnOnce(Result<(), String>)>,
+            ) {
+                let $ss = self;
+                done($superseded);
+            }
+            fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
+                let $sr = self;
+                done($rollback);
+            }
+        }
+    };
+}
+pub(super) use impl_editor_seed_rollback;
+
 pub(super) struct DocsRegistrationRollback(
     pub(super) shell_ipc_d2::docs::editors::DocsRegisteredView,
 );
-impl shell_ipc_w::tabs::host::EditorSeedRollback for DocsRegistrationRollback {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_closed(&proof));
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_adopted(&proof));
-    }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_superseded(&proof));
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(self.0.discard().and_then(|removed| {
-            if removed {
-                Ok(())
-            } else {
-                Err("The captured Docs registration was replaced before rollback".into())
-            }
-        }));
-    }
-}
+impl_editor_seed_rollback!(discard_bool DocsRegistrationRollback => "The captured Docs registration was replaced before rollback");
 
 pub(super) struct SheetsRegistrationRollback(pub(super) shell_ipc_d1::sheets::RegisteredTab);
-impl shell_ipc_w::tabs::host::EditorSeedRollback for SheetsRegistrationRollback {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_closed(&proof));
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_adopted(&proof));
-    }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_superseded(&proof));
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(self.0.discard().and_then(|removed| {
-            if removed {
-                Ok(())
-            } else {
-                Err("The captured Sheets registration cannot be rolled back".into())
-            }
-        }));
-    }
-}
+impl_editor_seed_rollback!(discard_bool SheetsRegistrationRollback => "The captured Sheets registration cannot be rolled back");
 
 /// Releases a Slides actor's native registration when its exact closure receipt arrives.
 pub(super) struct SlidesActorRollback(pub(super) ViewId);
@@ -101,172 +255,27 @@ impl SlidesActorRollback {
         result
     }
 }
-impl shell_ipc_w::tabs::host::EditorSeedRollback for SlidesActorRollback {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.retire(&proof));
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.retire(&proof));
-    }
-    fn retire_superseded(
-        &self,
-        _: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(Ok(()));
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(Ok(()));
-    }
-}
+impl_editor_seed_rollback!(custom SlidesActorRollback;
+    closed |s, proof| s.retire(&proof);
+    adopted |s, proof| s.retire(&proof);
+    superseded |_s, _proof| Ok(());
+    rollback |_s| Ok(());
+);
 
 struct DocsOpenRollback(shell_ipc_d2::docs::editors::DocsOpenReceipt);
-impl shell_ipc_w::tabs::host::EditorSeedRollback for DocsOpenRollback {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_closed(&proof));
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_adopted(&proof));
-    }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_superseded(&proof));
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(self.0.discard());
-    }
-}
+impl_editor_seed_rollback!(delegate DocsOpenRollback => discard);
 
 struct WorkbookQueueRollback(shell_ipc_d1::sheets::WorkbookQueueReceipt);
-impl shell_ipc_w::tabs::host::EditorSeedRollback for WorkbookQueueRollback {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_closed(&proof));
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_adopted(&proof));
-    }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_superseded(&proof));
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(self.0.rollback());
-    }
-}
+impl_editor_seed_rollback!(delegate WorkbookQueueRollback => rollback);
 
 struct DocsBlankRollback(shell_ipc_d2::docs::editors::DocsBlankReceipt);
-impl shell_ipc_w::tabs::host::EditorSeedRollback for DocsBlankRollback {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_closed(&proof));
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_adopted(&proof));
-    }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_superseded(&proof));
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(self.0.rollback());
-    }
-}
+impl_editor_seed_rollback!(delegate DocsBlankRollback => rollback);
 
 struct SheetsBlankRollback(shell_ipc_d1::sheets::BlankSeedReceipt);
-impl shell_ipc_w::tabs::host::EditorSeedRollback for SheetsBlankRollback {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_closed(&proof));
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_adopted(&proof));
-    }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_superseded(&proof));
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(self.0.rollback());
-    }
-}
+impl_editor_seed_rollback!(delegate SheetsBlankRollback => rollback);
 
 struct DocsAiRollback(crate::host::d2::docs_tabs::DocsAiSeedRollback);
-impl shell_ipc_w::tabs::host::EditorSeedRollback for DocsAiRollback {
-    fn retire_closed(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_closed(&proof));
-    }
-    fn retire_adopted(
-        &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_adopted(&proof));
-    }
-    fn retire_superseded(
-        &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        done(self.0.retire_superseded(&proof));
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done(self.0.rollback());
-    }
-}
+impl_editor_seed_rollback!(delegate DocsAiRollback => rollback);
 
 type SeedReceipt = std::rc::Rc<dyn shell_ipc_w::tabs::host::EditorSeedRollback>;
 type SeedResult = Result<Option<SeedReceipt>, (String, Option<SeedReceipt>)>;
@@ -516,32 +525,7 @@ impl SupersededDrain {
     }
 }
 
-impl shell_ipc_w::tabs::host::EditorSeedRollback for SupersededDrain {
-    fn retire_closed(
-        &self,
-        _: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        self.begin(done);
-    }
-    fn retire_adopted(
-        &self,
-        _: shell_contract::ipc::NativeClosureReceipt,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        self.begin(done);
-    }
-    fn retire_superseded(
-        &self,
-        _: shell_contract::ipc::NativeBrowserSuperseded,
-        done: Box<dyn FnOnce(Result<(), String>)>,
-    ) {
-        self.begin(done);
-    }
-    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        self.begin(done);
-    }
-}
+impl_editor_seed_rollback!(all_begin SupersededDrain => begin);
 
 type DropCompletion = Box<dyn FnOnce(Option<SkillImportSource>)>;
 thread_local! {
@@ -608,7 +592,353 @@ pub(crate) fn default_save_dir(services: &shell_contract::runtime::Services) -> 
     .expect("default save directory unavailable")
 }
 
+enum OpenerConstraint {
+    Request(shell_contract::ipc::RecoveryRequestConstraint),
+    Startup(shell_contract::ipc::StartupRecoveryConstraint),
+    Command(shell_contract::ipc::CommandRecoveryConstraint),
+}
+
+fn attach_docs_assets(
+    prepared: &mut super::accepted::PreparedEditorView,
+    lease: main_core::docs::byte_handoff::MediaViewLease,
+) -> Result<(), String> {
+    prepared
+        .cx
+        .views
+        .set_docs_media_lease(prepared.view, lease.clone())?;
+    let session = crate::host::document_assets::register_session(
+        prepared.view,
+        crate::host::document_assets::AssetKind::Docs,
+    )?;
+    prepared
+        .cx
+        .views
+        .set_docs_asset_session(prepared.view, session)?;
+    prepared.docs_lease = Some(lease);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_initial_actors(
+    prepared: &mut super::accepted::PreparedEditorView,
+    browser_owner: &crate::views::PreparedBrowserOwner,
+    docs: &mut Option<shell_ipc_d2::docs::editors::DocsPreparedRegistration>,
+    sheets: &mut Option<shell_ipc_d1::sheets::PreparedTabRegistration>,
+    actors: &mut super::OrdinaryActorStages,
+    rollback: &shell_ipc_w::tabs::host::EditorSeedRollbackStore,
+    expired_err: &'static str,
+    admit: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Option<Result<(), String>>,
+) -> Result<(), String> {
+    let view = prepared.view;
+    let slides_rollback = actors.slides_rollback(view);
+    admit(&mut || {
+        prepared
+            .proof
+            .reservation()
+            .with_initial_owner(prepared.proof.owner(), |transition| {
+                let mut browser = Some(browser_owner.validate(transition)?);
+                let mut docs = docs
+                    .as_mut()
+                    .map(|token| token.validate_in_transition(transition, None))
+                    .transpose()?;
+                let mut sheets = sheets
+                    .as_mut()
+                    .map(|token| token.validate_in_transition(transition))
+                    .transpose()?;
+                actors.with_validated(transition, &mut || {
+                    let browser = browser
+                        .take()
+                        .ok_or("The native browser guard was consumed")?;
+                    if let Some(actor) = docs.take() {
+                        actor.commit();
+                    }
+                    if let Some(actor) = sheets.take() {
+                        actor.commit();
+                    }
+                    browser.commit();
+                    Ok(())
+                })
+            })
+    })
+    .ok_or(expired_err)??;
+    if let Some(actor) = slides_rollback {
+        rollback.borrow_mut().push(actor);
+    }
+    if let Some(token) = docs.take() {
+        let receipt = token.finish()?;
+        let lease = receipt.lease();
+        rollback
+            .borrow_mut()
+            .push(std::rc::Rc::new(DocsRegistrationRollback(receipt)));
+        attach_docs_assets(prepared, lease)?;
+    }
+    if let Some(token) = sheets.take() {
+        rollback
+            .borrow_mut()
+            .push(std::rc::Rc::new(SheetsRegistrationRollback(
+                token.finish()?,
+            )));
+    }
+    Ok(())
+}
+
+fn check_reused_target(
+    reused_target: Option<&shell_contract::ipc::NativeRequestOwner>,
+    view: ViewId,
+    created: &shell_contract::runtime::RendererGeneration,
+) -> TabResult<()> {
+    if reused_target.is_some_and(|owner| {
+        owner.view != view
+            || owner
+                .context
+                .renderer()
+                .is_none_or(|generation| !generation.same_generation(created))
+    }) {
+        return Err(TabError("The captured spare editor was replaced".into()));
+    }
+    Ok(())
+}
+
+fn commit_seed_stage(
+    stage: &mut Option<GeneratedSeedStage>,
+    transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+    empty_err: &str,
+    initialize: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<SeedResult, String> {
+    Ok(match stage.take().ok_or(empty_err)? {
+        GeneratedSeedStage::Generated(plan) => plan
+            .commit(transition, initialize)
+            .map(Some)
+            .map_err(|error| (error, None)),
+        GeneratedSeedStage::Docs(plan) => docs_ai_result(plan.commit(transition, initialize)),
+        GeneratedSeedStage::Empty => initialize().map(|()| None).map_err(|error| (error, None)),
+    })
+}
+
+pub(super) fn make_browser_binding(
+    proof: crate::host::window::NativeClosureProof,
+) -> shell_ipc_w::tabs::host::NativeBrowserBinding {
+    let watched = proof.clone();
+    let closure: main_core::shell::tab_manager::ViewClosureWatch<
+        shell_contract::ipc::NativeBrowserRetirement,
+    > = std::sync::Arc::new(move |done| {
+        watched.watch(Box::new(move |receipt| {
+            done(shell_contract::ipc::NativeBrowserRetirement::Closed(
+                receipt,
+            ))
+        }))
+    });
+    shell_ipc_w::tabs::host::NativeBrowserBinding {
+        reservation: proof.reservation().clone(),
+        owner: proof.owner().clone(),
+        producer: std::sync::Arc::new(proof),
+        closure,
+        registration: shell_ipc_w::tabs::host::NativeBrowserRegistration::Unregistered,
+    }
+}
+
+fn warning_box(message: String, detail: Option<String>) -> shell_contract::hosts::MessageBox {
+    shell_contract::hosts::MessageBox {
+        kind: Some("warning".into()),
+        message,
+        detail,
+        ..Default::default()
+    }
+}
+
 impl Hooks {
+    fn effects_host(&self, err: &str) -> Result<shell_contract::hosts::OwnedEffectsHost, String> {
+        self.services
+            .hosts
+            .get::<shell_contract::hosts::OwnedEffectsHost>()
+            .cloned()
+            .ok_or_else(|| err.to_owned())
+    }
+}
+
+fn file_ext_label(path: &str) -> String {
+    let ext = jscompat::node_path::host::extname(path)
+        .trim_start_matches('.')
+        .to_lowercase();
+    if ext.is_empty() {
+        jscompat::node_path::host::basename(path, None)
+    } else {
+        ext
+    }
+}
+
+fn recovery_fail_callback(
+    done: Box<dyn FnOnce(Result<shell_ipc_w::tabs::OwnedLoadedTabView, String>)>,
+) -> Box<dyn FnOnce(Result<(), String>)> {
+    Box::new(move |result| {
+        done(Err(result.err().unwrap_or_else(|| {
+            "Recovery failure unexpectedly succeeded".into()
+        })));
+    })
+}
+
+impl Hooks {
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_seed_plan(
+        &self,
+        view: ViewId,
+        seed: Option<&main_core::shell::tab_manager::EditorSeed>,
+        source: &shell_contract::ipc::NativeRequestOwner,
+        participants: &[shell_contract::ipc::NativeRequestOwner],
+        cancel: &shell_contract::runtime::CancelToken,
+        pending: &shell_contract::runtime::CancelToken,
+        created: &shell_contract::runtime::RendererGeneration,
+        reservation: &shell_contract::ipc::NativeClosureReservation,
+        browser: &shell_contract::ipc::NativeBrowserOwner,
+        effects: &shell_contract::hosts::OwnedEffectsHost,
+        rollback: &shell_ipc_w::tabs::host::EditorSeedRollbackStore,
+    ) -> TabResult<GeneratedSeedStage> {
+        match seed {
+            Some(main_core::shell::tab_manager::EditorSeed::Generate(value)) => {
+                Ok(GeneratedSeedStage::Generated(
+                    crate::host::net::tools::generate::prepare_generate_handoff_owned(
+                        &self.provided,
+                        view,
+                        value,
+                        source,
+                        created,
+                        reservation,
+                        browser,
+                        effects.clone(),
+                    )
+                    .map_err(TabError)?,
+                ))
+            }
+            Some(main_core::shell::tab_manager::EditorSeed::Conversion(value)) => {
+                Ok(GeneratedSeedStage::Generated(
+                    crate::host::net::tools::generate::prepare_converted_content_owned(
+                        &self.provided,
+                        view,
+                        value,
+                        source,
+                        cancel,
+                        created,
+                        reservation,
+                        browser,
+                        effects.clone(),
+                    )
+                    .map_err(TabError)?,
+                ))
+            }
+            Some(main_core::shell::tab_manager::EditorSeed::DocsAi { new_blank, content }) => {
+                match crate::host::d2::docs_tabs::prepare_docs_ai_seed_owned(
+                    &self.provided,
+                    view,
+                    *new_blank,
+                    content.clone(),
+                    source,
+                    participants,
+                    cancel,
+                    pending,
+                    created,
+                    reservation,
+                    browser,
+                ) {
+                    Ok(plan) => Ok(GeneratedSeedStage::Docs(Box::new(plan))),
+                    Err(failure) => {
+                        match retain_seed_result(docs_ai_result(Err(failure)), rollback) {
+                            Err(error) => Err(error),
+                            Ok(()) => Err(TabError("The Docs AI seed preparation failed".into())),
+                        }
+                    }
+                }
+            }
+            None => Ok(GeneratedSeedStage::Empty),
+        }
+    }
+
+    fn capture_shell_dialog_parent(
+        &self,
+    ) -> Result<
+        Option<(
+            crate::host::dialog::OwnedDialogParent,
+            shell_contract::ipc::NativeRequestOwner,
+        )>,
+        String,
+    > {
+        let Some(shell) = super::NATIVE_WINDOWS
+            .get()
+            .and_then(|windows| windows.shell_window())
+        else {
+            return Ok(None);
+        };
+        let generation = self
+            .cx
+            .views
+            .renderer_generation(shell.view)
+            .ok_or("The shell renderer is unavailable")?;
+        let owner =
+            crate::ipc::native_owner::capture_owner(&self.cx.views, shell.view, &generation)?;
+        let (window, lifecycle) = self
+            .cx
+            .views
+            .view_window_captured(shell.view, &generation)?;
+        if window != shell.window {
+            return Err("The shell dialog parent changed".into());
+        }
+        Ok(Some((
+            crate::host::dialog::capture_owned_lifecycle(lifecycle)?,
+            owner,
+        )))
+    }
+
+    fn diagram_refusal_deps(
+        &self,
+        effects_err: &'static str,
+    ) -> Result<
+        (
+            shell_contract::hosts::OwnedEffectsHost,
+            shell_ipc_d1::diagram::DiagramRecoveryLookup,
+            main_core::packages::i18n::Lang,
+        ),
+        String,
+    > {
+        let effects = self
+            .services
+            .hosts
+            .get::<shell_contract::hosts::OwnedEffectsHost>()
+            .cloned()
+            .ok_or(effects_err)?;
+        let views =
+            shell_ipc_d1::diagram::views().ok_or("The diagram recovery service is unavailable")?;
+        let language = self
+            .services
+            .hosts
+            .get::<shell_ipc_w::editor_files::UiLanguageHost>()
+            .ok_or("The application language is unavailable")?;
+        Ok((effects, views.recovery_lookup(), language.lang()))
+    }
+
+    fn post_ui_reveal_checked(
+        &self,
+        done: Box<dyn FnOnce(Result<(), String>)>,
+        admit_err: &'static str,
+        path: std::path::PathBuf,
+        admit: impl Fn(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String> + Send + 'static,
+    ) {
+        let reply = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
+        self.services.ui.post(Box::new(move || {
+            let mut accepted = false;
+            let result = admit(&mut || {
+                accepted = true;
+                Ok(())
+            })
+            .and_then(|()| {
+                if !accepted {
+                    return Err(admit_err.into());
+                }
+                crate::host::os_shell::show_item_in_folder(&path)
+            })
+            .and_then(|()| admit(&mut || Ok(())));
+            reply(result);
+        }));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_generated_seed_stage(
         &self,
@@ -625,73 +955,31 @@ impl Hooks {
         rollback: &shell_ipc_w::tabs::host::EditorSeedRollbackStore,
     ) -> TabResult<PreparedGeneratedSeedStage> {
         let effects = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-            .ok_or_else(|| TabError("Owned initialization effects are unavailable".into()))?;
+            .effects_host("Owned initialization effects are unavailable")
+            .map_err(TabError)?;
         rollback
             .borrow_mut()
             .try_reserve(2)
             .map_err(|error| TabError(error.to_string()))?;
-        let (stage, seed_receipt): (GeneratedSeedStage, Option<SeedReceipt>) = match seed {
-            Some(main_core::shell::tab_manager::EditorSeed::Generate(value)) => {
-                let plan = crate::host::net::tools::generate::prepare_generate_handoff_owned(
-                    &self.provided,
-                    view,
-                    &value,
-                    source,
-                    created,
-                    reservation,
-                    browser,
-                    effects.clone(),
-                )
-                .map_err(TabError)?;
-                let receipt = plan.receipt();
-                (GeneratedSeedStage::Generated(plan), Some(receipt))
+        let stage = self.prepare_seed_plan(
+            view,
+            seed.as_ref(),
+            source,
+            participants,
+            cancel,
+            pending,
+            created,
+            reservation,
+            browser,
+            &effects,
+            rollback,
+        )?;
+        let seed_receipt: Option<SeedReceipt> = match &stage {
+            GeneratedSeedStage::Empty => None,
+            GeneratedSeedStage::Generated(plan) => Some(plan.receipt()),
+            GeneratedSeedStage::Docs(plan) => {
+                Some(std::rc::Rc::new(DocsAiRollback(plan.receipt())))
             }
-            Some(main_core::shell::tab_manager::EditorSeed::Conversion(value)) => {
-                let plan = crate::host::net::tools::generate::prepare_converted_content_owned(
-                    &self.provided,
-                    view,
-                    &value,
-                    source,
-                    cancel,
-                    created,
-                    reservation,
-                    browser,
-                    effects,
-                )
-                .map_err(TabError)?;
-                let receipt = plan.receipt();
-                (GeneratedSeedStage::Generated(plan), Some(receipt))
-            }
-            Some(main_core::shell::tab_manager::EditorSeed::DocsAi { new_blank, content }) => {
-                let plan = match crate::host::d2::docs_tabs::prepare_docs_ai_seed_owned(
-                    &self.provided,
-                    view,
-                    new_blank,
-                    content,
-                    source,
-                    participants,
-                    cancel,
-                    pending,
-                    created,
-                    reservation,
-                    browser,
-                ) {
-                    Ok(plan) => plan,
-                    Err(failure) => {
-                        return match retain_seed_result(docs_ai_result(Err(failure)), rollback) {
-                            Err(error) => Err(error),
-                            Ok(()) => Err(TabError("The Docs AI seed preparation failed".into())),
-                        };
-                    }
-                };
-                let receipt: SeedReceipt = std::rc::Rc::new(DocsAiRollback(plan.receipt()));
-                (GeneratedSeedStage::Docs(Box::new(plan)), Some(receipt))
-            }
-            None => (GeneratedSeedStage::Empty, None),
         };
         let (placement, placement_receipt) = match placement {
             Some(placement) => {
@@ -745,25 +1033,29 @@ impl Hooks {
         }))
     }
 
-    fn open_opener_native_command_impl(
+    fn open_opener_with(
         &self,
         opener: &main_core::shell::tab_manager::Opener,
         context: &main_core::shell::tab_manager::UnloadedTabOpenContext,
-        command: shell_contract::ipc::NativeInvocationOperation,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
+        constraint: OpenerConstraint,
         done: Box<dyn FnOnce(Result<shell_ipc_w::tabs::OwnedLoadedTabView, String>)>,
     ) {
         let reporter = match self.recovery_cleanup_reporter() {
             Ok(reporter) => reporter,
             Err(error) => return done(Err(error)),
         };
-        let mut recovery = match crate::host::recovery_openers::prepare_open_command(
-            opener,
-            context,
-            &command,
-            cancel.clone(),
-        ) {
+        let prepared_recovery = match &constraint {
+            OpenerConstraint::Command(command) => {
+                crate::host::recovery_openers::prepare_open_command(
+                    opener,
+                    context,
+                    &command.command,
+                    command.cancel.clone(),
+                )
+            }
+            _ => crate::host::recovery_openers::prepare_open(opener, context),
+        };
+        let mut recovery = match prepared_recovery {
             Ok(recovery) => recovery,
             Err(error) => return done(Err(error)),
         };
@@ -773,28 +1065,19 @@ impl Hooks {
         let Some(operation) = recovery.operation.take() else {
             return attempt.fail_before_creation(
                 "The selected recovery operation is unavailable".into(),
-                Box::new(move |result| {
-                    done(Err(result.err().unwrap_or_else(|| {
-                        "Recovery failure unexpectedly succeeded".into()
-                    })))
-                }),
+                recovery_fail_callback(done),
             );
         };
         let Some(before) = recovery.before_load.take() else {
             return attempt.fail_before_creation(
                 "The selected recovery initializer is unavailable".into(),
-                Box::new(move |result| {
-                    done(Err(result.err().unwrap_or_else(|| {
-                        "Recovery failure unexpectedly succeeded".into()
-                    })))
-                }),
+                recovery_fail_callback(done),
             );
         };
-        let constraint = shell_contract::ipc::CommandRecoveryConstraint {
-            command,
-            participants: Vec::new(),
-            cancel,
-            pending,
+        let (request, startup, command) = match constraint {
+            OpenerConstraint::Request(v) => (Some(v), None, None),
+            OpenerConstraint::Startup(v) => (None, Some(v), None),
+            OpenerConstraint::Command(v) => (None, None, Some(v)),
         };
         let kind = recovery.kind;
         let path = recovery.path.clone();
@@ -811,9 +1094,9 @@ impl Hooks {
             path.as_deref(),
             untitled,
             shell_contract::ipc::RecoveryOpenContext::NativeStartup(operation),
-            None,
-            None,
-            Some(constraint),
+            request,
+            startup,
+            command,
             attempt.rollback_store(),
             before,
             Box::new(move |result| {
@@ -831,12 +1114,7 @@ impl Hooks {
                 }
                 match result {
                     Err(error) => {
-                        let completion: Box<dyn FnOnce(Result<(), String>)> =
-                            Box::new(move |result: Result<(), String>| {
-                                done(Err(result.err().unwrap_or_else(|| {
-                                    "Recovery failure unexpectedly succeeded".into()
-                                })));
-                            });
+                        let completion = recovery_fail_callback(done);
                         match error.cleanup {
                             shell_ipc_w::tabs::host::ViewCreationCleanupState::Complete => {
                                 completed_attempt.fail_before_creation(error.message, completion)
@@ -872,11 +1150,7 @@ impl Hooks {
                                     error,
                                     Some(discard),
                                     reporter.clone(),
-                                    Box::new(move |result| {
-                                        done(Err(result.err().unwrap_or_else(|| {
-                                            "Recovery failure unexpectedly succeeded".into()
-                                        })));
-                                    }),
+                                    recovery_fail_callback(done),
                                 );
                             }
                         };
@@ -900,11 +1174,7 @@ impl Hooks {
                                     error,
                                     Some(discard),
                                     reporter.clone(),
-                                    Box::new(move |result| {
-                                        done(Err(result.err().unwrap_or_else(|| {
-                                            "Recovery failure unexpectedly succeeded".into()
-                                        })));
-                                    }),
+                                    recovery_fail_callback(done),
                                 );
                             }
                         }
@@ -915,14 +1185,7 @@ impl Hooks {
         if let Err(error) = started
             && let Some(done) = callback.borrow_mut().take()
         {
-            attempt.fail_before_creation(
-                error,
-                Box::new(move |result| {
-                    done(Err(result.err().unwrap_or_else(|| {
-                        "Recovery failure unexpectedly succeeded".into()
-                    })));
-                }),
-            );
+            attempt.fail_before_creation(error, recovery_fail_callback(done));
         }
     }
 
@@ -1065,103 +1328,72 @@ impl Hooks {
     }
 }
 
+fn creation_failure(
+    error: impl Into<String>,
+    cleanup: shell_ipc_w::tabs::host::ViewCreationCleanupState,
+) -> shell_ipc_w::tabs::host::ViewCreationFailure {
+    shell_ipc_w::tabs::host::ViewCreationFailure {
+        error: TabError(error.into()),
+        cleanup,
+    }
+}
+
+fn ipc_err(message: String) -> IpcError {
+    IpcError {
+        name: Some("Error".into()),
+        message,
+    }
+}
+
+fn fail_prepared_done<T: 'static>(
+    prepared: super::accepted::PreparedEditorView,
+    error: String,
+    done: Box<dyn FnOnce(shell_ipc_w::tabs::host::ViewCreationResult<T>)>,
+) {
+    fail_prepared_view(
+        prepared,
+        TabError(error),
+        Box::new(move |failure| done(Err(failure))),
+    );
+}
+
+fn post_note_live_session() {
+    crate::host::w::post_core(|_, _| {
+        if let Err(error) = crate::host::recovery_launch::note_live_session() {
+            eprintln!("shell: recording live session: {error}");
+        }
+    });
+}
+
+macro_rules! delegate_tab_hooks {
+    ($(fn $name:ident(&$this:ident $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)? => $body:expr;)*) => {
+        $(fn $name(&$this $(, $arg: $ty)*) $(-> $ret)? { $body })*
+    };
+}
+
 impl shell_ipc_w::tabs::TabHooks for Hooks {
-    fn cleanup_lifetime(&self) -> shell_contract::runtime::CancelToken {
-        self.cx.cleanup_shutdown.clone()
-    }
-    fn register_generated_path_task(
-        &self,
-        task: std::sync::Arc<dyn shell_contract::hosts::GeneratedPathPending>,
-    ) -> Result<Box<dyn shell_contract::hosts::GeneratedCleanupRegistration>, String> {
-        self.cx.headless_cleanup.register_generated(task)
-    }
-    fn capture_generated_retry_prompt(
-        &self,
-        shell: shell_ipc_w::tabs::ShellWindow,
-        owner: shell_contract::ipc::NativeRequestOwner,
-        output: shell_contract::ipc::SavedPublication,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-    ) -> Result<std::rc::Rc<dyn shell_ipc_w::tabs::host::CapturedGeneratedRetryPrompt>, String>
-    {
-        super::generated_retry::capture(
-            self,
-            shell,
-            owner,
-            output,
-            participants,
-            cancel,
-            pending,
-            additional,
-        )
-    }
-    fn capture_saved_shell(
-        &self,
-        shell: shell_ipc_w::tabs::ShellWindow,
-        owner: shell_contract::ipc::NativeRequestOwner,
-    ) -> Result<std::rc::Rc<dyn shell_ipc_w::tabs::host::CapturedSavedShell>, String> {
-        super::saved_prepare::capture(self, shell, owner)
-    }
-    fn prepare_docs_disposal_owned(
-        &self,
-        view: ViewId,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        target: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-    ) -> Result<std::rc::Rc<dyn shell_ipc_w::tabs::DocsDisposalOperation>, String> {
-        super::disposal::prepare(
-            self,
-            view,
-            origin,
-            destination,
-            participants,
-            target,
-            cancel,
-            pending,
-        )
-    }
-    fn prepare_activation_ui(
-        &self,
-        shell: shell_ipc_w::tabs::ShellWindow,
-        shell_owner: &shell_contract::ipc::NativeRequestOwner,
-        target: Option<ViewId>,
-        effects: &[main_core::shell::tab_manager::TabActivationEffect<
-            ViewId,
-            shell_ipc_w::tabs::host::RetainedSpareBinding,
-        >],
-    ) -> Result<shell_ipc_w::tabs::PreparedTabUiBatch, String> {
-        super::activation::prepare(self, shell, shell_owner, target, effects)
-    }
-
-    fn prepare_activation_publication_owned(
-        &self,
-        origin: shell_ipc_w::tabs::TabActivationAuthority,
-        shell: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-        snapshot: shell_ipc_w::tabs::TabActivationPublicationSnapshot,
-    ) -> Result<shell_ipc_w::tabs::PreparedTabActivationPublication, String> {
-        super::activation_publication::prepare(
-            self,
-            origin,
-            shell,
-            participants,
-            cancel,
-            pending,
-            effects,
-            snapshot,
-        )
-    }
-
-    fn cancel_update_restart(&self) {
-        crate::host::update::cancel_update_restart();
+    delegate_tab_hooks! {
+        fn cleanup_lifetime(&self) -> shell_contract::runtime::CancelToken => self.cx.cleanup_shutdown.clone();
+        fn register_generated_path_task(&self, task: std::sync::Arc<dyn shell_contract::hosts::GeneratedPathPending>) -> Result<Box<dyn shell_contract::hosts::GeneratedCleanupRegistration>, String> => self.cx.headless_cleanup.register_generated(task);
+        fn capture_generated_retry_prompt(&self, shell: shell_ipc_w::tabs::ShellWindow, owner: shell_contract::ipc::NativeRequestOwner, output: shell_contract::ipc::SavedPublication, participants: Vec<shell_contract::ipc::NativeRequestOwner>, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken, additional: Vec<shell_contract::runtime::CancelToken>) -> Result<std::rc::Rc<dyn shell_ipc_w::tabs::host::CapturedGeneratedRetryPrompt>, String> => super::generated_retry::capture(self, shell, owner, output, participants, cancel, pending, additional);
+        fn capture_saved_shell(&self, shell: shell_ipc_w::tabs::ShellWindow, owner: shell_contract::ipc::NativeRequestOwner) -> Result<std::rc::Rc<dyn shell_ipc_w::tabs::host::CapturedSavedShell>, String> => super::saved_prepare::capture(self, shell, owner);
+        fn prepare_docs_disposal_owned(&self, view: ViewId, origin: shell_contract::ipc::NativeRequestOwner, destination: shell_contract::ipc::NativeRequestOwner, participants: Vec<shell_contract::ipc::NativeRequestOwner>, target: shell_contract::ipc::NativeRequestOwner, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken) -> Result<std::rc::Rc<dyn shell_ipc_w::tabs::DocsDisposalOperation>, String> => super::disposal::prepare(self, view, origin, destination, participants, target, cancel, pending);
+        fn prepare_activation_ui(&self, shell: shell_ipc_w::tabs::ShellWindow, shell_owner: &shell_contract::ipc::NativeRequestOwner, target: Option<ViewId>, effects: &[main_core::shell::tab_manager::TabActivationEffect<ViewId, shell_ipc_w::tabs::host::RetainedSpareBinding>]) -> Result<shell_ipc_w::tabs::PreparedTabUiBatch, String> => super::activation::prepare(self, shell, shell_owner, target, effects);
+        fn prepare_activation_publication_owned(&self, origin: shell_ipc_w::tabs::TabActivationAuthority, shell: shell_contract::ipc::NativeRequestOwner, participants: Vec<shell_contract::ipc::NativeRequestOwner>, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken, effects: shell_contract::hosts::OwnedEffectsHost, snapshot: shell_ipc_w::tabs::TabActivationPublicationSnapshot) -> Result<shell_ipc_w::tabs::PreparedTabActivationPublication, String> => super::activation_publication::prepare(self, origin, shell, participants, cancel, pending, effects, snapshot);
+        fn cancel_update_restart(&self) => crate::host::update::cancel_update_restart();
+        fn prepare_saved_publication_owned(&self, origin: shell_contract::ipc::NativeRequestOwner, destination: shell_contract::ipc::NativeRequestOwner, participants: Vec<shell_contract::ipc::NativeRequestOwner>, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken, additional: Vec<shell_contract::runtime::CancelToken>, effects: shell_contract::hosts::OwnedEffectsHost) -> Result<shell_ipc_w::tabs::SavedPublication, String> => super::saved::prepare(self, origin, destination, participants, cancel, pending, additional, effects);
+        fn prepare_saved_publication_recovery(&self, receipt: shell_contract::ipc::RecoverySeedReceipt, receiver: shell_contract::ipc::NativeRequestOwner, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken, effects: shell_contract::hosts::OwnedEffectsHost) -> Result<shell_ipc_w::tabs::SavedPublication, String> => super::saved::prepare_recovery(self, receipt, receiver, cancel, pending, effects);
+        fn prepare_saved_publication_existing_document(&self, destination: shell_contract::ipc::NativeSaveDestination, participants: Vec<shell_contract::ipc::NativeRequestOwner>, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken, additional: Vec<shell_contract::runtime::CancelToken>, effects: shell_contract::hosts::OwnedEffectsHost) -> Result<shell_ipc_w::tabs::SavedPublication, String> => super::saved::prepare_existing_document(self, destination, participants, cancel, pending, additional, effects);
+        fn prepare_saved_publication_saved_document(&self, document: shell_contract::ipc::NativeSavedDocument, participants: Vec<shell_contract::ipc::NativeRequestOwner>, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken, additional: Vec<shell_contract::runtime::CancelToken>, effects: shell_contract::hosts::OwnedEffectsHost) -> Result<shell_ipc_w::tabs::SavedPublication, String> => super::saved::prepare_saved_document(self, document, participants, cancel, pending, additional, effects);
+        fn split_changed(&self, _state: Option<&main_core::shell::tab_manager::SplitViewState>) => post_note_live_session();
+        fn detached_changed(&self) => post_note_live_session();
+        fn create_html_present_view(&self, owner: i64, title: &str, done: Box<dyn FnOnce(shell_ipc_w::tabs::host::ViewCreationResult<ViewId>)>) => Hooks::create_html_present_view(self, owner, title, done);
+        fn docs_query_dirty_owned(&self, view: ViewId, owner: shell_contract::ipc::NativeRequestOwner, cancel: shell_contract::runtime::CancelToken, then: Then<bool>) => self.query_docs_dirty_owned(view, owner, cancel, then);
+        fn open_opener_owned(&self, opener: &main_core::shell::tab_manager::Opener, context: &main_core::shell::tab_manager::UnloadedTabOpenContext, source: shell_contract::ipc::NativeRequestOwner, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken, done: Box<dyn FnOnce(Result<shell_ipc_w::tabs::OwnedLoadedTabView, String>)>) => self.open_opener_with(opener, context, OpenerConstraint::Request(shell_contract::ipc::RecoveryRequestConstraint { source, participants: Vec::new(), cancel, pending }), done);
+        fn open_opener_startup(&self, opener: &main_core::shell::tab_manager::Opener, context: &main_core::shell::tab_manager::UnloadedTabOpenContext, startup: shell_ipc_w::tabs::StartupRecoveryConstraint, done: Box<dyn FnOnce(Result<shell_ipc_w::tabs::OwnedLoadedTabView, String>)>) => self.open_opener_with(opener, context, OpenerConstraint::Startup(shell_contract::ipc::StartupRecoveryConstraint { startup: startup.startup, shell: startup.shell, participants: startup.participants, cancel: startup.cancel, pending: startup.pending }), done);
+        fn open_opener_native_command(&self, opener: &main_core::shell::tab_manager::Opener, context: &main_core::shell::tab_manager::UnloadedTabOpenContext, command: shell_contract::ipc::NativeInvocationOperation, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken, done: Box<dyn FnOnce(Result<shell_ipc_w::tabs::OwnedLoadedTabView, String>)>) => self.open_opener_with(opener, context, OpenerConstraint::Command(shell_contract::ipc::CommandRecoveryConstraint { command, participants: Vec::new(), cancel, pending }), done);
+        fn opener_needs_user_owned(&self, opener: &main_core::shell::tab_manager::Opener, context: &main_core::shell::tab_manager::UnloadedTabOpenContext, source: shell_contract::ipc::NativeRequestOwner, cancel: shell_contract::runtime::CancelToken, pending: shell_contract::runtime::CancelToken, done: Box<dyn FnOnce(Result<bool, String>)>) => crate::host::recovery_openers::query_needs_user(&self.services, opener, context, source, cancel, pending, done);
+        fn reveal_view_owned(&self, view: ViewId, expected: &shell_contract::runtime::RendererGeneration, owner: shell_contract::ipc::NativeRequestOwner, cancel: shell_contract::runtime::CancelToken, then: Box<dyn FnOnce(TabResult<()>)>) => super::accepted::reveal(&self.cx, self.services.core.clone(), view, expected, owner, cancel, then);
     }
     fn tabs_changed(&self, changed: &shell_ipc_w::tabs::TabsChanged) {
         let tabs = changed.tabs.clone();
@@ -1199,97 +1431,6 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             }
         });
     }
-    fn prepare_saved_publication_owned(
-        &self,
-        origin: shell_contract::ipc::NativeRequestOwner,
-        destination: shell_contract::ipc::NativeRequestOwner,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<shell_ipc_w::tabs::SavedPublication, String> {
-        super::saved::prepare(
-            self,
-            origin,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )
-    }
-    fn prepare_saved_publication_recovery(
-        &self,
-        receipt: shell_contract::ipc::RecoverySeedReceipt,
-        receiver: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<shell_ipc_w::tabs::SavedPublication, String> {
-        super::saved::prepare_recovery(self, receipt, receiver, cancel, pending, effects)
-    }
-    fn prepare_saved_publication_existing_document(
-        &self,
-        destination: shell_contract::ipc::NativeSaveDestination,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<shell_ipc_w::tabs::SavedPublication, String> {
-        super::saved::prepare_existing_document(
-            self,
-            destination,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )
-    }
-    fn prepare_saved_publication_saved_document(
-        &self,
-        document: shell_contract::ipc::NativeSavedDocument,
-        participants: Vec<shell_contract::ipc::NativeRequestOwner>,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        additional: Vec<shell_contract::runtime::CancelToken>,
-        effects: shell_contract::hosts::OwnedEffectsHost,
-    ) -> Result<shell_ipc_w::tabs::SavedPublication, String> {
-        super::saved::prepare_saved_document(
-            self,
-            document,
-            participants,
-            cancel,
-            pending,
-            additional,
-            effects,
-        )
-    }
-    fn split_changed(&self, _: Option<&main_core::shell::tab_manager::SplitViewState>) {
-        crate::host::w::post_core(|_, _| {
-            if let Err(error) = crate::host::recovery_launch::note_live_session() {
-                eprintln!("shell: recording live session: {error}");
-            }
-        });
-    }
-    fn detached_changed(&self) {
-        crate::host::w::post_core(|_, _| {
-            if let Err(error) = crate::host::recovery_launch::note_live_session() {
-                eprintln!("shell: recording live session: {error}");
-            }
-        });
-    }
-    fn create_html_present_view(
-        &self,
-        owner: i64,
-        title: &str,
-        done: Box<dyn FnOnce(shell_ipc_w::tabs::host::ViewCreationResult<ViewId>)>,
-    ) {
-        Hooks::create_html_present_view(self, owner, title, done)
-    }
     fn create_spare_view_owned(
         &self,
         startup: shell_contract::ipc::NativeInvocationOperation,
@@ -1307,9 +1448,11 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
     ) {
         use main_core::shell::tab_manager::ViewSpec;
         use shell_contract::{Surface, ipc::NativeEditorCommand};
-        let fail = |error: String| shell_ipc_w::tabs::host::ViewCreationFailure {
-            error: TabError(error),
-            cleanup: shell_ipc_w::tabs::host::ViewCreationCleanupState::Complete,
+        let fail = |error: String| {
+            creation_failure(
+                error,
+                shell_ipc_w::tabs::host::ViewCreationCleanupState::Complete,
+            )
         };
         if !cleanup.same_token(&self.cx.cleanup_shutdown) {
             return done(Err(fail(
@@ -1383,23 +1526,11 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                 .prepare_browser_owner(view, &created, prepared.proof.owner())
             {
                 Ok(owner) => owner,
-                Err(error) => {
-                    return fail_prepared_view(
-                        prepared,
-                        TabError(error),
-                        Box::new(move |failure| done(Err(failure))),
-                    );
-                }
+                Err(error) => return fail_prepared_done(prepared, error, done),
             };
         let target = match child.reserve_target(view, created.clone()) {
             Ok(target) => target,
-            Err(error) => {
-                return fail_prepared_view(
-                    prepared,
-                    TabError(error),
-                    Box::new(move |failure| done(Err(failure))),
-                );
-            }
+            Err(error) => return fail_prepared_done(prepared, error, done),
         };
         let registered = crate::ipc::native_owner::with_startup_command_creation_effect(
             &startup,
@@ -1429,11 +1560,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         .ok_or_else(|| "The startup spare registration authority expired".to_owned())
         .and_then(|result| result);
         if let Err(error) = registered {
-            return fail_prepared_view(
-                prepared,
-                TabError(error),
-                Box::new(move |failure| done(Err(failure))),
-            );
+            return fail_prepared_done(prepared, error, done);
         }
         let receipt = match sheets
             .take()
@@ -1441,13 +1568,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             .and_then(|token| token.finish())
         {
             Ok(receipt) => receipt,
-            Err(error) => {
-                return fail_prepared_view(
-                    prepared,
-                    TabError(error),
-                    Box::new(move |failure| done(Err(failure))),
-                );
-            }
+            Err(error) => return fail_prepared_done(prepared, error, done),
         };
         let actor = super::spare_actor::SheetsSpareActor::new(receipt);
         rollback.borrow_mut().push(actor.clone());
@@ -1484,17 +1605,15 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                     Ok(ready) => ready,
                     Err(error) => return done(Err(error)),
                 };
-                let webview = captured_webview
+                let Some(webview) = captured_webview
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .take();
-                let Some(webview) = webview else {
-                    return done(Err(shell_ipc_w::tabs::host::ViewCreationFailure {
-                        error: TabError("The created spare native view is unavailable".into()),
-                        cleanup: shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(
-                            ready.cleanup,
-                        ),
-                    }));
+                    .take()
+                else {
+                    return done(Err(creation_failure(
+                        "The created spare native view is unavailable",
+                        shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(ready.cleanup),
+                    )));
                 };
                 let gate_root = finish_root.clone();
                 let gate_shell = finish_shell.clone();
@@ -1522,14 +1641,14 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                             .is_some();
                         match result {
                             Ok(()) if admitted => done(Ok(ready)),
-                            other => done(Err(shell_ipc_w::tabs::host::ViewCreationFailure {
-                                error: TabError(other.err().unwrap_or_else(|| {
+                            other => done(Err(creation_failure(
+                                other.err().unwrap_or_else(|| {
                                     "The spare authority expired after hiding".into()
-                                })),
-                                cleanup: shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(
+                                }),
+                                shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(
                                     ready.cleanup,
                                 ),
-                            })),
+                            ))),
                         }
                     },
                 );
@@ -1658,72 +1777,27 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             .map_err(TabError)?;
         let constructor = Box::new(move |done: super::native_command::Done| {
             let registered = (|| -> Result<(), String> {
-                let slides_rollback = actors.slides_rollback(view);
-                crate::ipc::native_owner::with_native_command_creation_effect(
-                    &operation,
-                    &command,
-                    &prepared.generation,
-                    &participants,
-                    &cancel,
-                    &pending,
-                    || -> Result<(), String> {
-                        prepared.proof.reservation().with_initial_owner(
-                            prepared.proof.owner(),
-                            |transition| {
-                                let mut browser = Some(browser_owner.validate(transition)?);
-                                let mut docs = docs
-                                    .as_mut()
-                                    .map(|token| token.validate_in_transition(transition, None))
-                                    .transpose()?;
-                                let mut sheets = sheets
-                                    .as_mut()
-                                    .map(|token| token.validate_in_transition(transition))
-                                    .transpose()?;
-                                actors.with_validated(transition, &mut || {
-                                    let browser = browser
-                                        .take()
-                                        .ok_or("The native browser guard was consumed")?;
-                                    if let Some(actor) = docs.take() {
-                                        actor.commit();
-                                    }
-                                    if let Some(actor) = sheets.take() {
-                                        actor.commit();
-                                    }
-                                    browser.commit();
-                                    Ok(())
-                                })
-                            },
+                let generation = prepared.generation.clone();
+                register_initial_actors(
+                    &mut prepared,
+                    &browser_owner,
+                    &mut docs,
+                    &mut sheets,
+                    &mut actors,
+                    &rollback,
+                    "The native command expired before actor registration",
+                    |f| {
+                        crate::ipc::native_owner::with_native_command_creation_effect(
+                            &operation,
+                            &command,
+                            &generation,
+                            &participants,
+                            &cancel,
+                            &pending,
+                            f,
                         )
                     },
-                )
-                .ok_or("The native command expired before actor registration")??;
-                if let Some(actor) = slides_rollback {
-                    rollback.borrow_mut().push(actor);
-                }
-                if let Some(token) = docs {
-                    let receipt = token.finish()?;
-                    let lease = receipt.lease();
-                    rollback
-                        .borrow_mut()
-                        .push(std::rc::Rc::new(DocsRegistrationRollback(receipt)));
-                    prepared
-                        .cx
-                        .views
-                        .set_docs_media_lease(view, lease.clone())?;
-                    let session = crate::host::document_assets::register_session(
-                        view,
-                        crate::host::document_assets::AssetKind::Docs,
-                    )?;
-                    prepared.cx.views.set_docs_asset_session(view, session)?;
-                    prepared.docs_lease = Some(lease);
-                }
-                if let Some(token) = sheets {
-                    rollback
-                        .borrow_mut()
-                        .push(std::rc::Rc::new(SheetsRegistrationRollback(
-                            token.finish()?,
-                        )));
-                }
+                )?;
                 initialize(
                     view,
                     &prepared.generation,
@@ -1735,11 +1809,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             })();
             if let Err(error) = registered {
                 unstarted.0.take();
-                return fail_prepared_view(
-                    prepared,
-                    TabError(error),
-                    Box::new(move |failure| done(Err(failure))),
-                );
+                return fail_prepared_done(prepared, error, done);
             }
             unstarted.0.take();
             super::native_command::start(
@@ -1759,15 +1829,6 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             );
         });
         Ok((created, constructor))
-    }
-    fn docs_query_dirty_owned(
-        &self,
-        view: ViewId,
-        owner: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        then: Then<bool>,
-    ) {
-        self.query_docs_dirty_owned(view, owner, cancel, then);
     }
     fn docs_query_dirty_captured_many(
         &self,
@@ -1789,10 +1850,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                 pending,
                 then,
             ),
-            Err(error) => then(Err(IpcError {
-                name: Some("Error".into()),
-                message: error.0,
-            })),
+            Err(error) => then(Err(ipc_err(error.0))),
         }
     }
     fn docs_request_close_captured_many(
@@ -1817,10 +1875,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                 pending,
                 then,
             ),
-            Err(error) => then(Err(IpcError {
-                name: Some("Error".into()),
-                message: error.0,
-            })),
+            Err(error) => then(Err(ipc_err(error.0))),
         }
     }
     fn with_request_owner(
@@ -1829,12 +1884,8 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         cancel: &shell_contract::runtime::CancelToken,
         effect: &mut dyn FnMut() -> Result<(), IpcError>,
     ) -> Result<(), IpcError> {
-        crate::ipc::native_owner::with_owner_effect(owner, cancel, effect).ok_or_else(|| {
-            IpcError {
-                name: Some("Error".into()),
-                message: "Renderer document is no longer available.".into(),
-            }
-        })?
+        crate::ipc::native_owner::with_owner_effect(owner, cancel, effect)
+            .ok_or_else(|| ipc_err("Renderer document is no longer available.".into()))?
     }
     fn prepare_view_owned(
         &self,
@@ -1885,82 +1936,28 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         Ok((
             created,
             Box::new(move |owner, cancel, pending, then| {
-                let registered = (|| -> Result<(), String> {
-                    let slides_rollback = actors.slides_rollback(prepared.view);
-                    crate::ipc::native_owner::with_created_effect(
-                        &owner,
-                        &prepared.generation,
-                        &cancel,
-                        &pending,
-                        || {
-                            prepared.proof.reservation().with_initial_owner(
-                                prepared.proof.owner(),
-                                |transition| {
-                                    let mut browser = Some(browser_owner.validate(transition)?);
-                                    let mut docs = docs
-                                        .as_mut()
-                                        .map(|token| token.validate_in_transition(transition, None))
-                                        .transpose()?;
-                                    let mut sheets = sheets
-                                        .as_mut()
-                                        .map(|token| token.validate_in_transition(transition))
-                                        .transpose()?;
-                                    actors.with_validated(transition, &mut || {
-                                        let browser = browser
-                                            .take()
-                                            .ok_or("The native browser guard was consumed")?;
-                                        if let Some(actor) = docs.take() {
-                                            actor.commit();
-                                        }
-                                        if let Some(actor) = sheets.take() {
-                                            actor.commit();
-                                        }
-                                        browser.commit();
-                                        Ok(())
-                                    })
-                                },
-                            )
-                        },
-                    )
-                    .ok_or("The editor creation authority expired")??;
-                    if let Some(actor) = slides_rollback {
-                        rollback.borrow_mut().push(actor);
-                    }
-                    if let Some(docs) = docs {
-                        let receipt = docs.finish()?;
-                        let lease = receipt.lease();
-                        rollback
-                            .borrow_mut()
-                            .push(std::rc::Rc::new(DocsRegistrationRollback(receipt)));
-                        prepared
-                            .cx
-                            .views
-                            .set_docs_media_lease(prepared.view, lease.clone())?;
-                        let session = crate::host::document_assets::register_session(
-                            prepared.view,
-                            crate::host::document_assets::AssetKind::Docs,
-                        )?;
-                        prepared
-                            .cx
-                            .views
-                            .set_docs_asset_session(prepared.view, session)?;
-                        prepared.docs_lease = Some(lease);
-                    }
-                    if let Some(sheets) = sheets {
-                        let receipt = sheets.finish()?;
-                        rollback
-                            .borrow_mut()
-                            .push(std::rc::Rc::new(SheetsRegistrationRollback(receipt)));
-                    }
-                    Ok(())
-                })();
+                let generation = prepared.generation.clone();
+                let registered = register_initial_actors(
+                    &mut prepared,
+                    &browser_owner,
+                    &mut docs,
+                    &mut sheets,
+                    &mut actors,
+                    &rollback,
+                    "The editor creation authority expired",
+                    |f| {
+                        crate::ipc::native_owner::with_created_effect(
+                            &owner,
+                            &generation,
+                            &cancel,
+                            &pending,
+                            f,
+                        )
+                    },
+                );
                 if let Err(error) = registered {
                     unstarted.0.take();
-                    return fail_prepared_view(
-                        prepared,
-                        TabError(error),
-                        Box::new(move |failure| then(Err(failure))),
-                    );
+                    return fail_prepared_done(prepared, error, then);
                 }
                 unstarted.0.take();
                 super::owned_creation::start(prepared, owner, cancel, pending, initialize, then)
@@ -1978,9 +1975,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         placement: Option<Option<main_core::shell::projects::new_documents::NewDocumentPlacement>>,
         rollback: shell_ipc_w::tabs::host::EditorSeedRollbackStore,
     ) -> TabResult<shell_ipc_w::tabs::host::PreparedGeneratedView> {
-        use shell_ipc_w::tabs::host::{
-            NativeBrowserBinding, NativeBrowserRegistration, PreparedGeneratedView,
-        };
+        use shell_ipc_w::tabs::host::PreparedGeneratedView;
         let mut docs = None;
         let mut sheets = None;
         let mut actors = super::OrdinaryActorStages::default();
@@ -2004,23 +1999,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             .map_err(|error| TabError(error.to_string()))?;
         if let Some(token) = docs.as_mut() {
             let receipt = token.prepare_fresh_receipt().map_err(TabError)?;
-            let lease = token.lease();
-            prepared
-                .cx
-                .views
-                .set_docs_media_lease(view, lease.clone())
-                .map_err(TabError)?;
-            let session = crate::host::document_assets::register_session(
-                view,
-                crate::host::document_assets::AssetKind::Docs,
-            )
-            .map_err(TabError)?;
-            prepared
-                .cx
-                .views
-                .set_docs_asset_session(view, session)
-                .map_err(TabError)?;
-            prepared.docs_lease = Some(lease);
+            attach_docs_assets(&mut prepared, token.lease()).map_err(TabError)?;
             rollback
                 .borrow_mut()
                 .push(std::rc::Rc::new(super::saved_prepare::SavedActorReceipt(
@@ -2057,23 +2036,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             &browser,
             &rollback,
         )?;
-        let watched = proof.clone();
-        let closure: main_core::shell::tab_manager::ViewClosureWatch<
-            shell_contract::ipc::NativeBrowserRetirement,
-        > = std::sync::Arc::new(move |done| {
-            watched.watch(Box::new(move |receipt| {
-                done(shell_contract::ipc::NativeBrowserRetirement::Closed(
-                    receipt,
-                ))
-            }))
-        });
-        let binding = NativeBrowserBinding {
-            reservation: reservation.clone(),
-            owner: browser.clone(),
-            producer: std::sync::Arc::new(proof),
-            closure,
-            registration: NativeBrowserRegistration::Unregistered,
-        };
+        let binding = make_browser_binding(proof);
         let barrier = std::sync::Arc::new(super::accepted::GeneratedBarrierSlot::default());
         let installer = barrier.installer();
         let result_created = created.clone();
@@ -2099,12 +2062,10 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                 );
                 if !barrier.is_installed() {
                     unstarted.0.take();
-                    return done(Err(shell_ipc_w::tabs::host::ViewCreationFailure {
-                        error: TabError("The generated preclose barrier is unavailable".into()),
-                        cleanup: shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(
-                            cleanup,
-                        ),
-                    }));
+                    return done(Err(creation_failure(
+                        "The generated preclose barrier is unavailable",
+                        shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(cleanup),
+                    )));
                 }
                 let admitted = crate::ipc::native_owner::with_created_many_effect(
                     &source,
@@ -2161,12 +2122,10 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                 });
                 if let Err(error) = admitted {
                     unstarted.0.take();
-                    return done(Err(shell_ipc_w::tabs::host::ViewCreationFailure {
-                        error: TabError(error),
-                        cleanup: shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(
-                            cleanup,
-                        ),
-                    }));
+                    return done(Err(creation_failure(
+                        error,
+                        shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(cleanup),
+                    )));
                 }
                 unstarted.0.take();
                 super::accepted::schedule_generated(
@@ -2318,10 +2277,10 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                     generation.clone(),
                 );
                 if !barrier.is_installed() {
-                    return done(Err(ViewCreationFailure {
-                        error: TabError("The generated preclose barrier is unavailable".into()),
-                        cleanup: ViewCreationCleanupState::Complete,
-                    }));
+                    return done(Err(creation_failure(
+                        "The generated preclose barrier is unavailable",
+                        ViewCreationCleanupState::Complete,
+                    )));
                 }
                 let admitted = crate::ipc::native_owner::with_created_many_effect(
                     &source,
@@ -2354,10 +2313,10 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                 let (_, proof, ()) = match admitted {
                     Ok(admitted) => admitted,
                     Err(error) => {
-                        return done(Err(ViewCreationFailure {
-                            error: TabError(error),
-                            cleanup: ViewCreationCleanupState::Complete,
-                        }));
+                        return done(Err(creation_failure(
+                            error,
+                            ViewCreationCleanupState::Complete,
+                        )));
                     }
                 };
                 let prior = std::rc::Rc::new(SupersededDrain {
@@ -2381,18 +2340,16 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                             target
                         }
                         Ok(_) => {
-                            return done(Err(ViewCreationFailure {
-                                error: TabError(
-                                    "The spare native document was replaced after adoption".into(),
-                                ),
-                                cleanup: ViewCreationCleanupState::Pending(cleanup),
-                            }));
+                            return done(Err(creation_failure(
+                                "The spare native document was replaced after adoption",
+                                ViewCreationCleanupState::Pending(cleanup),
+                            )));
                         }
                         Err(error) => {
-                            return done(Err(ViewCreationFailure {
-                                error: TabError(error),
-                                cleanup: ViewCreationCleanupState::Pending(cleanup),
-                            }));
+                            return done(Err(creation_failure(
+                                error,
+                                ViewCreationCleanupState::Pending(cleanup),
+                            )));
                         }
                     };
                 participants.push(target.clone());
@@ -2427,18 +2384,18 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                     }
                 });
                 if let Err(error) = registered {
-                    return done(Err(ViewCreationFailure {
-                        error: TabError(error),
-                        cleanup: ViewCreationCleanupState::Pending(cleanup),
-                    }));
+                    return done(Err(creation_failure(
+                        error,
+                        ViewCreationCleanupState::Pending(cleanup),
+                    )));
                 }
                 ready_binding.registration = NativeBrowserRegistration::Registered(target.clone());
                 prior.begin(Box::new(move |retired| {
                     if let Err(error) = retired {
-                        return done(Err(ViewCreationFailure {
-                            error: TabError(error),
-                            cleanup: ViewCreationCleanupState::Pending(cleanup),
-                        }));
+                        return done(Err(creation_failure(
+                            error,
+                            ViewCreationCleanupState::Pending(cleanup),
+                        )));
                     }
                     match shell_ipc_w::tabs::host::GeneratedViewCommit::loaded(target, generation) {
                         Ok(commit) => done(Ok(ViewCreationReady {
@@ -2479,62 +2436,21 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         rollback: &shell_ipc_w::tabs::host::EditorSeedRollbackStore,
     ) -> TabResult<()> {
         let effects = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-            .ok_or_else(|| TabError("Owned initialization effects are unavailable".into()))?;
-        let mut planned = match &seed {
-            Some(main_core::shell::tab_manager::EditorSeed::Generate(value)) => Some(
-                crate::host::net::tools::generate::prepare_generate_handoff_owned(
-                    &self.provided,
-                    view,
-                    value,
-                    source,
-                    created,
-                    reservation,
-                    browser,
-                    effects.clone(),
-                )
-                .map_err(TabError)?,
-            ),
-            Some(main_core::shell::tab_manager::EditorSeed::Conversion(value)) => Some(
-                crate::host::net::tools::generate::prepare_converted_content_owned(
-                    &self.provided,
-                    view,
-                    value,
-                    source,
-                    cancel,
-                    created,
-                    reservation,
-                    browser,
-                    effects.clone(),
-                )
-                .map_err(TabError)?,
-            ),
-            _ => None,
-        };
-        let mut docs_plan = match &seed {
-            Some(main_core::shell::tab_manager::EditorSeed::DocsAi { new_blank, content }) => {
-                match crate::host::d2::docs_tabs::prepare_docs_ai_seed_owned(
-                    &self.provided,
-                    view,
-                    *new_blank,
-                    content.clone(),
-                    source,
-                    participants,
-                    cancel,
-                    pending,
-                    created,
-                    reservation,
-                    browser,
-                ) {
-                    Ok(plan) => Some(plan),
-                    Err(error) => return retain_seed_result(docs_ai_result(Err(error)), rollback),
-                }
-            }
-            _ => None,
-        };
+            .effects_host("Owned initialization effects are unavailable")
+            .map_err(TabError)?;
+        let mut stage = Some(self.prepare_seed_plan(
+            view,
+            seed.as_ref(),
+            source,
+            participants,
+            cancel,
+            pending,
+            created,
+            reservation,
+            browser,
+            &effects,
+            rollback,
+        )?);
         rollback
             .borrow_mut()
             .try_reserve(2)
@@ -2590,25 +2506,12 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                         }
                         Ok(())
                     };
-                    let result = match seed {
-                        Some(main_core::shell::tab_manager::EditorSeed::Generate(_))
-                        | Some(main_core::shell::tab_manager::EditorSeed::Conversion(_)) => planned
-                            .take()
-                            .ok_or("The generated seed was already consumed")?
-                            .commit(transition, &mut initialize)
-                            .map(Some)
-                            .map_err(|error| (error, None)),
-                        Some(main_core::shell::tab_manager::EditorSeed::DocsAi { .. }) => {
-                            docs_ai_result(
-                                docs_plan
-                                    .take()
-                                    .ok_or("The Docs AI seed was already consumed")?
-                                    .commit(transition, &mut initialize),
-                            )
-                        }
-                        None => initialize().map(|()| None).map_err(|error| (error, None)),
-                    };
-                    Ok(result)
+                    commit_seed_stage(
+                        &mut stage,
+                        transition,
+                        "The generated seed was already consumed",
+                        &mut initialize,
+                    )
                 })
             },
         )
@@ -2670,73 +2573,24 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         cancel: &shell_contract::runtime::CancelToken,
         pending: &shell_contract::runtime::CancelToken,
     ) -> TabResult<()> {
-        if reused_target.is_some_and(|owner| {
-            owner.view != view
-                || owner
-                    .context
-                    .renderer()
-                    .is_none_or(|generation| !generation.same_generation(created))
-        }) {
-            return Err(TabError("The captured spare editor was replaced".into()));
-        }
+        check_reused_target(reused_target, view, created)?;
         let participants = reused_target.map(std::slice::from_ref).unwrap_or(&[]);
         let effects = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-            .ok_or_else(|| TabError("Owned initialization effects are unavailable".into()))?;
-        let mut planned = match &seed {
-            Some(main_core::shell::tab_manager::EditorSeed::Generate(value)) => Some(
-                crate::host::net::tools::generate::prepare_generate_handoff_owned(
-                    &self.provided,
-                    view,
-                    value,
-                    source,
-                    created,
-                    reservation,
-                    browser,
-                    effects.clone(),
-                )
-                .map_err(TabError)?,
-            ),
-            Some(main_core::shell::tab_manager::EditorSeed::Conversion(value)) => Some(
-                crate::host::net::tools::generate::prepare_converted_content_owned(
-                    &self.provided,
-                    view,
-                    value,
-                    source,
-                    cancel,
-                    created,
-                    reservation,
-                    browser,
-                    effects.clone(),
-                )
-                .map_err(TabError)?,
-            ),
-            _ => None,
-        };
-        let mut docs_plan = match &seed {
-            Some(main_core::shell::tab_manager::EditorSeed::DocsAi { new_blank, content }) => {
-                match crate::host::d2::docs_tabs::prepare_docs_ai_seed_owned(
-                    &self.provided,
-                    view,
-                    *new_blank,
-                    content.clone(),
-                    source,
-                    participants,
-                    cancel,
-                    pending,
-                    created,
-                    reservation,
-                    browser,
-                ) {
-                    Ok(plan) => Some(plan),
-                    Err(error) => return retain_seed_result(docs_ai_result(Err(error)), rollback),
-                }
-            }
-            _ => None,
-        };
+            .effects_host("Owned initialization effects are unavailable")
+            .map_err(TabError)?;
+        let mut stage = Some(self.prepare_seed_plan(
+            view,
+            seed.as_ref(),
+            source,
+            participants,
+            cancel,
+            pending,
+            created,
+            reservation,
+            browser,
+            &effects,
+            rollback,
+        )?);
         rollback
             .borrow_mut()
             .try_reserve(3)
@@ -2791,25 +2645,12 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                         }
                         Ok(())
                     };
-                    let result = match seed {
-                        Some(main_core::shell::tab_manager::EditorSeed::Generate(_))
-                        | Some(main_core::shell::tab_manager::EditorSeed::Conversion(_)) => planned
-                            .take()
-                            .ok_or("The editor seed was already consumed")?
-                            .commit(transition, &mut initialize)
-                            .map(Some)
-                            .map_err(|error| (error, None)),
-                        Some(main_core::shell::tab_manager::EditorSeed::DocsAi { .. }) => {
-                            docs_ai_result(
-                                docs_plan
-                                    .take()
-                                    .ok_or("The Docs AI seed was already consumed")?
-                                    .commit(transition, &mut initialize),
-                            )
-                        }
-                        None => initialize().map(|()| None).map_err(|error| (error, None)),
-                    };
-                    Ok(result)
+                    commit_seed_stage(
+                        &mut stage,
+                        transition,
+                        "The editor seed was already consumed",
+                        &mut initialize,
+                    )
                 })
             },
         )
@@ -2881,15 +2722,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
     ) -> TabResult<()> {
         use main_core::shell::tab_manager::EditorSeed;
         use shell_contract::{Surface, ipc::NativeEditorCommand};
-        if reused_target.is_some_and(|owner| {
-            owner.view != view
-                || owner
-                    .context
-                    .renderer()
-                    .is_none_or(|generation| !generation.same_generation(created))
-        }) {
-            return Err(TabError("The captured spare editor was replaced".into()));
-        }
+        check_reused_target(reused_target, view, created)?;
         let (docs_blank, sheets_blank) = match (expected, &seed) {
             (NativeEditorCommand::OpenFile { surface, path }, None) => {
                 let selected = path
@@ -2947,11 +2780,8 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         };
         let nudge = workbook.is_some() && reused_target.is_some();
         let effects = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-            .ok_or_else(|| TabError("Owned initialization effects are unavailable".into()))?;
+            .effects_host("Owned initialization effects are unavailable")
+            .map_err(TabError)?;
         let docs_editor = if docs_open_path.is_some() || docs_blank {
             Some(self.editor::<shell_ipc_d2::docs::editors::DocsEditors>("Docs")?)
         } else {
@@ -3114,13 +2944,9 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         pending: shell_contract::runtime::CancelToken,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Owned export reveal effects are unavailable".into()));
+        let effects = match self.effects_host("Owned export reveal effects are unavailable") {
+            Ok(effects) => effects,
+            Err(err) => return done(Err(err)),
         };
         let done = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
         effects.post_ui_owned(
@@ -3141,50 +2967,28 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         additional: Vec<shell_contract::runtime::CancelToken>,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Native export reveal effects are unavailable".into()));
+        let effects = match self.effects_host("Native export reveal effects are unavailable") {
+            Ok(effects) => effects,
+            Err(err) => return done(Err(err)),
         };
-        let reply = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
-        self.services.ui.post(Box::new(move || {
-            let extra: Vec<_> = additional.iter().collect();
-            let path = selection.path();
-            let mut action = Some(|| crate::host::os_shell::show_item_in_folder(path));
-            let mut accepted = None;
-            let result = effects
-                .with_existing_document_destination_effect(
+        let path = selection.path().to_path_buf();
+        self.post_ui_reveal_checked(
+            done,
+            "The native export reveal was not admitted.",
+            path,
+            move |f| {
+                let extra: Vec<_> = additional.iter().collect();
+                effects.with_existing_document_destination_effect(
                     &selection,
-                    path,
+                    selection.path(),
                     &participants,
                     &cancel,
                     &pending,
                     &extra,
-                    &mut || {
-                        accepted = action.take();
-                        Ok(())
-                    },
+                    f,
                 )
-                .and_then(|()| {
-                    let action = accepted.ok_or("The native export reveal was not admitted.")?;
-                    action()
-                })
-                .and_then(|()| {
-                    effects.with_existing_document_destination_effect(
-                        &selection,
-                        path,
-                        &participants,
-                        &cancel,
-                        &pending,
-                        &extra,
-                        &mut || Ok(()),
-                    )
-                });
-            reply(result);
-        }));
+            },
+        );
     }
     fn reveal_written_publication(
         &self,
@@ -3195,13 +2999,9 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         additional: Vec<shell_contract::runtime::CancelToken>,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Saved export reveal authority is unavailable".into()));
+        let effects = match self.effects_host("Saved export reveal authority is unavailable") {
+            Ok(effects) => effects,
+            Err(err) => return done(Err(err)),
         };
         let extra: Vec<_> = additional.iter().collect();
         if let Err(error) = output.with_effect(
@@ -3214,40 +3014,16 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         ) {
             return done(Err(error));
         }
-        let reply = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
-        self.services.ui.post(Box::new(move || {
-            let extra: Vec<_> = additional.iter().collect();
-            let mut accepted = false;
-            let result = output
-                .with_effect(
-                    &*effects,
-                    &participants,
-                    &cancel,
-                    &pending,
-                    &extra,
-                    &mut || {
-                        accepted = true;
-                        Ok(())
-                    },
-                )
-                .and_then(|()| {
-                    if !accepted {
-                        return Err("The saved export reveal was not admitted".into());
-                    }
-                    crate::host::os_shell::show_item_in_folder(output.path())
-                })
-                .and_then(|()| {
-                    output.with_effect(
-                        &*effects,
-                        &participants,
-                        &cancel,
-                        &pending,
-                        &extra,
-                        &mut || Ok(()),
-                    )
-                });
-            reply(result);
-        }));
+        let path = output.path().to_path_buf();
+        self.post_ui_reveal_checked(
+            done,
+            "The saved export reveal was not admitted",
+            path,
+            move |f| {
+                let extra: Vec<_> = additional.iter().collect();
+                output.with_effect(&*effects, &participants, &cancel, &pending, &extra, f)
+            },
+        );
     }
     fn rollback_generated_seed_owned(
         &self,
@@ -3272,404 +3048,6 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                 .forget(i64::from(view.0));
         }
     }
-    fn open_opener_owned(
-        &self,
-        opener: &main_core::shell::tab_manager::Opener,
-        context: &main_core::shell::tab_manager::UnloadedTabOpenContext,
-        source: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<shell_ipc_w::tabs::OwnedLoadedTabView, String>)>,
-    ) {
-        let reporter = match self.recovery_cleanup_reporter() {
-            Ok(reporter) => reporter,
-            Err(error) => return done(Err(error)),
-        };
-        let mut recovery = match crate::host::recovery_openers::prepare_open(opener, context) {
-            Ok(recovery) => recovery,
-            Err(error) => return done(Err(error)),
-        };
-        let Some(attempt) = recovery.take_attempt(self.services.core.clone()) else {
-            return done(Err("The selected recovery attempt is unavailable".into()));
-        };
-        let Some(operation) = recovery.operation.take() else {
-            return attempt.fail_before_creation(
-                "The selected recovery operation is unavailable".into(),
-                Box::new(move |result| {
-                    done(Err(result.err().unwrap_or_else(|| {
-                        "Recovery failure unexpectedly succeeded".into()
-                    })));
-                }),
-            );
-        };
-        let Some(before) = recovery.before_load.take() else {
-            return attempt.fail_before_creation(
-                "The selected recovery initializer is unavailable".into(),
-                Box::new(move |result| {
-                    done(Err(result.err().unwrap_or_else(|| {
-                        "Recovery failure unexpectedly succeeded".into()
-                    })));
-                }),
-            );
-        };
-        let request = shell_contract::ipc::RecoveryRequestConstraint {
-            source,
-            participants: Vec::new(),
-            cancel,
-            pending,
-        };
-        let kind = recovery.kind;
-        let path = recovery.path.clone();
-        let untitled = recovery.untitled;
-        let opener = *opener;
-        let context = context.clone();
-        let callback = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
-        let completed = callback.clone();
-        let completed_attempt = attempt.clone();
-        let started = super::create_recovery_view_owned(
-            &self.services,
-            self.provided.clone(),
-            kind,
-            path.as_deref(),
-            untitled,
-            shell_contract::ipc::RecoveryOpenContext::NativeStartup(operation),
-            Some(request),
-            None,
-            None,
-            attempt.rollback_store(),
-            before,
-            Box::new(move |result| {
-                let Some(done) = completed.borrow_mut().take() else {
-                    return;
-                };
-                let target = match &result {
-                    Ok(ready) => ready.target(),
-                    Err(error) => &error.target,
-                };
-                if let Err(error) = completed_attempt.bind_target(target) {
-                    completed_attempt.retain_unbound_cleanup(Box::new(move || drop(result)));
-                    reporter(error.clone());
-                    return done(Err(error));
-                }
-                match result {
-                    Err(error) => {
-                        let completion: Box<dyn FnOnce(Result<(), String>)> =
-                            Box::new(move |result: Result<(), String>| {
-                                done(Err(result.err().unwrap_or_else(|| {
-                                    "Recovery failure unexpectedly succeeded".into()
-                                })));
-                            });
-                        match error.cleanup {
-                            shell_ipc_w::tabs::host::ViewCreationCleanupState::Complete => {
-                                completed_attempt.fail_before_creation(error.message, completion)
-                            }
-                            shell_ipc_w::tabs::host::ViewCreationCleanupState::Acknowledged(
-                                retirement,
-                            ) => {
-                                let original = error.message.clone();
-                                completed_attempt.fail_after_retirement(
-                                    error.message,
-                                    retirement,
-                                    reporter.clone(),
-                                    Box::new(move || completion(Err(original))),
-                                );
-                            }
-                            shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(cleanup) => {
-                                completed_attempt.fail(
-                                    error.message,
-                                    Some(cleanup),
-                                    reporter.clone(),
-                                    completion,
-                                )
-                            }
-                        }
-                    }
-                    Ok(ready) => {
-                        let view = ready.view();
-                        let document = match ready.invocation_document() {
-                            Ok(document) => document,
-                            Err(error) => {
-                                let (_, discard, _) = ready.into_parts();
-                                return completed_attempt.fail(
-                                    error,
-                                    Some(discard),
-                                    reporter.clone(),
-                                    Box::new(move |result| {
-                                        done(Err(result.err().unwrap_or_else(|| {
-                                            "Recovery failure unexpectedly succeeded".into()
-                                        })));
-                                    }),
-                                );
-                            }
-                        };
-                        match crate::host::recovery_openers::finish_open(
-                            &opener, &context, recovery, view,
-                        ) {
-                            Ok(loaded) => {
-                                let (owner, discard, closure) = ready.into_parts();
-                                done(Ok(shell_ipc_w::tabs::OwnedLoadedTabView {
-                                    loaded,
-                                    owner,
-                                    document,
-                                    discard,
-                                    closure,
-                                    attempt: completed_attempt,
-                                }))
-                            }
-                            Err(error) => {
-                                let (_, discard, _) = ready.into_parts();
-                                completed_attempt.fail(
-                                    error,
-                                    Some(discard),
-                                    reporter.clone(),
-                                    Box::new(move |result| {
-                                        done(Err(result.err().unwrap_or_else(|| {
-                                            "Recovery failure unexpectedly succeeded".into()
-                                        })));
-                                    }),
-                                );
-                            }
-                        }
-                    }
-                }
-            }),
-        );
-        if let Err(error) = started {
-            let done = callback.borrow_mut().take();
-            if let Some(done) = done {
-                attempt.fail_before_creation(
-                    error,
-                    Box::new(move |result| {
-                        done(Err(result.err().unwrap_or_else(|| {
-                            "Recovery failure unexpectedly succeeded".into()
-                        })));
-                    }),
-                );
-            }
-        }
-    }
-    fn open_opener_startup(
-        &self,
-        opener: &main_core::shell::tab_manager::Opener,
-        context: &main_core::shell::tab_manager::UnloadedTabOpenContext,
-        startup: shell_ipc_w::tabs::StartupRecoveryConstraint,
-        done: Box<dyn FnOnce(Result<shell_ipc_w::tabs::OwnedLoadedTabView, String>)>,
-    ) {
-        let reporter = match self.recovery_cleanup_reporter() {
-            Ok(reporter) => reporter,
-            Err(error) => return done(Err(error)),
-        };
-        let mut recovery = match crate::host::recovery_openers::prepare_open(opener, context) {
-            Ok(recovery) => recovery,
-            Err(error) => return done(Err(error)),
-        };
-        let Some(attempt) = recovery.take_attempt(self.services.core.clone()) else {
-            return done(Err("The selected recovery attempt is unavailable".into()));
-        };
-        let Some(operation) = recovery.operation.take() else {
-            return attempt.fail_before_creation(
-                "The selected recovery operation is unavailable".into(),
-                Box::new(move |result| {
-                    done(Err(result.err().unwrap_or_else(|| {
-                        "Recovery failure unexpectedly succeeded".into()
-                    })))
-                }),
-            );
-        };
-        let Some(before) = recovery.before_load.take() else {
-            return attempt.fail_before_creation(
-                "The selected recovery initializer is unavailable".into(),
-                Box::new(move |result| {
-                    done(Err(result.err().unwrap_or_else(|| {
-                        "Recovery failure unexpectedly succeeded".into()
-                    })))
-                }),
-            );
-        };
-        let startup = shell_contract::ipc::StartupRecoveryConstraint {
-            startup: startup.startup,
-            shell: startup.shell,
-            participants: startup.participants,
-            cancel: startup.cancel,
-            pending: startup.pending,
-        };
-        let kind = recovery.kind;
-        let path = recovery.path.clone();
-        let untitled = recovery.untitled;
-        let opener = *opener;
-        let context = context.clone();
-        let callback = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
-        let completed = callback.clone();
-        let completed_attempt = attempt.clone();
-        let started = super::create_recovery_view_owned(
-            &self.services,
-            self.provided.clone(),
-            kind,
-            path.as_deref(),
-            untitled,
-            shell_contract::ipc::RecoveryOpenContext::NativeStartup(operation),
-            None,
-            Some(startup),
-            None,
-            attempt.rollback_store(),
-            before,
-            Box::new(move |result| {
-                let Some(done) = completed.borrow_mut().take() else {
-                    return;
-                };
-                let target = match &result {
-                    Ok(ready) => ready.target(),
-                    Err(error) => &error.target,
-                };
-                if let Err(error) = completed_attempt.bind_target(target) {
-                    completed_attempt.retain_unbound_cleanup(Box::new(move || drop(result)));
-                    reporter(error.clone());
-                    return done(Err(error));
-                }
-                match result {
-                    Err(error) => {
-                        let completion: Box<dyn FnOnce(Result<(), String>)> =
-                            Box::new(move |result: Result<(), String>| {
-                                done(Err(result.err().unwrap_or_else(|| {
-                                    "Recovery failure unexpectedly succeeded".into()
-                                })));
-                            });
-                        match error.cleanup {
-                            shell_ipc_w::tabs::host::ViewCreationCleanupState::Complete => {
-                                completed_attempt.fail_before_creation(error.message, completion)
-                            }
-                            shell_ipc_w::tabs::host::ViewCreationCleanupState::Acknowledged(
-                                retirement,
-                            ) => {
-                                let original = error.message.clone();
-                                completed_attempt.fail_after_retirement(
-                                    error.message,
-                                    retirement,
-                                    reporter.clone(),
-                                    Box::new(move || completion(Err(original))),
-                                );
-                            }
-                            shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(cleanup) => {
-                                completed_attempt.fail(
-                                    error.message,
-                                    Some(cleanup),
-                                    reporter.clone(),
-                                    completion,
-                                )
-                            }
-                        }
-                    }
-                    Ok(ready) => {
-                        let view = ready.view();
-                        let document = match ready.invocation_document() {
-                            Ok(document) => document,
-                            Err(error) => {
-                                let (_, discard, _) = ready.into_parts();
-                                return completed_attempt.fail(
-                                    error,
-                                    Some(discard),
-                                    reporter.clone(),
-                                    Box::new(move |result| {
-                                        done(Err(result.err().unwrap_or_else(|| {
-                                            "Recovery failure unexpectedly succeeded".into()
-                                        })));
-                                    }),
-                                );
-                            }
-                        };
-                        match crate::host::recovery_openers::finish_open(
-                            &opener, &context, recovery, view,
-                        ) {
-                            Ok(loaded) => {
-                                let (owner, discard, closure) = ready.into_parts();
-                                done(Ok(shell_ipc_w::tabs::OwnedLoadedTabView {
-                                    loaded,
-                                    owner,
-                                    document,
-                                    discard,
-                                    closure,
-                                    attempt: completed_attempt,
-                                }));
-                            }
-                            Err(error) => {
-                                let (_, discard, _) = ready.into_parts();
-                                completed_attempt.fail(
-                                    error,
-                                    Some(discard),
-                                    reporter.clone(),
-                                    Box::new(move |result| {
-                                        done(Err(result.err().unwrap_or_else(|| {
-                                            "Recovery failure unexpectedly succeeded".into()
-                                        })));
-                                    }),
-                                );
-                            }
-                        }
-                    }
-                }
-            }),
-        );
-        if let Err(error) = started
-            && let Some(done) = callback.borrow_mut().take()
-        {
-            attempt.fail_before_creation(
-                error,
-                Box::new(move |result| {
-                    done(Err(result.err().unwrap_or_else(|| {
-                        "Recovery failure unexpectedly succeeded".into()
-                    })));
-                }),
-            );
-        }
-    }
-    fn open_opener_native_command(
-        &self,
-        opener: &main_core::shell::tab_manager::Opener,
-        context: &main_core::shell::tab_manager::UnloadedTabOpenContext,
-        command: shell_contract::ipc::NativeInvocationOperation,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<shell_ipc_w::tabs::OwnedLoadedTabView, String>)>,
-    ) {
-        self.open_opener_native_command_impl(opener, context, command, cancel, pending, done);
-    }
-    fn opener_needs_user_owned(
-        &self,
-        opener: &main_core::shell::tab_manager::Opener,
-        context: &main_core::shell::tab_manager::UnloadedTabOpenContext,
-        source: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        pending: shell_contract::runtime::CancelToken,
-        done: Box<dyn FnOnce(Result<bool, String>)>,
-    ) {
-        crate::host::recovery_openers::query_needs_user(
-            &self.services,
-            opener,
-            context,
-            source,
-            cancel,
-            pending,
-            done,
-        );
-    }
-    fn reveal_view_owned(
-        &self,
-        view: ViewId,
-        expected: &shell_contract::runtime::RendererGeneration,
-        owner: shell_contract::ipc::NativeRequestOwner,
-        cancel: shell_contract::runtime::CancelToken,
-        then: Box<dyn FnOnce(TabResult<()>)>,
-    ) {
-        super::accepted::reveal(
-            &self.cx,
-            self.services.core.clone(),
-            view,
-            expected,
-            owner,
-            cancel,
-            then,
-        );
-    }
     fn reveal_captured_many(
         &self,
         authority: shell_ipc_w::tabs::TabActivationAuthority,
@@ -3685,13 +3063,9 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         };
         let window = webview.window().clone();
         participants.push(target);
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Native activation effects are unavailable".into()));
+        let effects = match self.effects_host("Native activation effects are unavailable") {
+            Ok(effects) => effects,
+            Err(err) => return done(Err(err)),
         };
         let reply = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
         let ui = self.services.ui.clone();
@@ -4078,132 +3452,60 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             done(result);
         }));
     }
-    fn sheets_pending_edit_count(&self, id: i64) -> f64 {
-        view_id(id)
-            .and_then(|view| shell_ipc_d1::sheets::views().map(|s| s.pending_edit_count(view)))
-            .unwrap_or(f64::INFINITY)
-    }
-    fn family_is_dirty(&self, kind: TabKind, id: i64) -> TabResult<bool> {
-        self.editor_is_dirty(kind, id)
-    }
-    fn hwp_memo_modal_open(&self, id: i64) -> bool {
-        view_id(id)
-            .and_then(|view| {
-                self.editor::<shell_ipc_d2::hwp::HwpEditors>("HWP")
-                    .ok()
-                    .map(|editor| editor.memo_modal_open(view))
-            })
-            .unwrap_or(true)
-    }
-    fn docs_query_dirty(&self, view: ViewId, then: Then<bool>) {
-        self.query_docs_dirty(view, then);
-    }
-    fn set_active_docs_resolver(&self, view: Option<ViewId>, null_if_destroyed: bool) {
-        crate::host::d2::set_active_docs_resolver(view, null_if_destroyed);
-    }
-    fn set_active_sheets_web_contents(&self, view: Option<ViewId>) {
-        shell_ipc_d1::sheets::views()
-            .expect("Sheets editor unavailable")
-            .set_active_view(view);
-    }
-    fn set_active_slides_web_contents(&self, view: ViewId) {
-        shell_ipc_d1::slides::views()
-            .expect("Slides editor unavailable")
-            .set_active_view(view);
-    }
-    fn apply_menu_for(&self, kind: TabKind) {
-        crate::host::menu::apply_menu(kind);
-    }
-    fn teardown_docs_renderer(&self, view: ViewId) {
-        self.editor::<shell_ipc_d2::docs::editors::DocsEditors>("Docs")
-            .expect("Docs editor unavailable")
-            .teardown(view, false);
-    }
-    fn release_closed_renderer(&self, view: ViewId) {
-        Hooks::release_closed_renderer(self, view);
-    }
-    fn mark_docs_new_blank(&self, id: i64) {
-        self.editor::<shell_ipc_d2::docs::editors::DocsEditors>("Docs")
-            .expect("Docs editor unavailable")
-            .mark_new_blank(view_id(id).expect("invalid view ID"));
-    }
-    fn queue_docs_ai_content(&self, _: i64, _: &serde_json::Value) -> TabResult<()> {
-        Err(TabError(
-            "Native AI document content requires the owned initialized-editor transaction".into(),
-        ))
-    }
-    fn queue_docs_copy(&self, id: i64, path: &str, name: &str) {
-        self.editor::<shell_ipc_d2::docs::editors::DocsEditors>("Docs")
-            .expect("Docs editor unavailable")
-            .queue_copy(
-                view_id(id).expect("invalid view ID"),
-                path.to_owned(),
-                name.to_owned(),
-            );
-    }
-    fn set_sheets_new_blank(&self) {
-        shell_ipc_d1::sheets::views()
-            .expect("Sheets editor unavailable")
-            .set_new_blank();
-    }
-    fn queue_workbook_for_view(&self, view: ViewId, path: &str) {
-        shell_ipc_d1::sheets::views()
-            .expect("Sheets editor unavailable")
-            .queue_workbook(view, path);
-    }
-    fn nudge_queued_workbook(&self, view: ViewId) {
-        shell_ipc_d1::sheets::views()
-            .expect("Sheets editor unavailable")
-            .nudge_queued_workbook(view);
-    }
-    fn mark_pdf_untitled_copy(&self, path: &str) {
-        self.editor::<shell_ipc_d2::pdf::editor::editors::PdfEditors>("PDF")
-            .expect("PDF editor unavailable")
-            .mark_untitled_copy(path);
-    }
-    fn clear_pdf_dirty(&self, id: i64) {
-        self.editor::<shell_ipc_d2::pdf::editor::editors::PdfEditors>("PDF")
-            .expect("PDF editor unavailable")
-            .clear_dirty(view_id(id).expect("invalid view ID"));
-    }
-    fn queue_markdown_seed_for(&self, view: ViewId, text: &str) {
-        self.editor::<shell_ipc_d2::markdown::MarkdownEditors>("Markdown")
-            .expect("Markdown editor unavailable")
-            .queue_seed(view, text);
-    }
-    fn queue_html_seed_for(&self, view: ViewId, text: &str) {
-        self.editor::<shell_ipc_d2::html::HtmlEditors>("HTML")
-            .expect("HTML editor unavailable")
-            .queue_seed(view, text);
-    }
-    fn queue_mindmap_seed_for(&self, view: ViewId, bytes: &[u8]) {
-        shell_ipc_d1::mindmap::handle()
-            .expect("Mindmap editor unavailable")
-            .queue_seed(view, shell_ipc_d1::mindmap::Seed::Copy(bytes.to_vec()));
-    }
-    fn queue_slides_seed_for(&self, view: ViewId, bytes: &[u8], name: &str) {
-        shell_ipc_d1::slides::views()
-            .expect("Slides editor unavailable")
-            .queue_seed(view, bytes, name);
-    }
-    fn queue_generate_handoff_for(&self, view: ViewId, handoff: &serde_json::Value) {
-        self.queue_generate(view, handoff);
-    }
-    fn queue_converted_content(&self, view: ViewId, doc: &serde_json::Value) {
-        self.queue_conversion(view, doc);
-    }
-    fn drop_generate_handoff(&self, id: i64) {
-        crate::host::net::tools::generate::drop_generate_handoff(&self.provided, id);
-    }
-    fn diagram_tab_identity(&self, id: i64) -> Option<DiagramIdentity> {
-        self.diagram_identity(id)
-    }
-    fn reset_sheets_shutting_down(&self) {
-        shell_ipc_d1::sheets::views()
-            .expect("Sheets editor unavailable")
-            .reset_shutting_down();
-        // every guard that refuses a close calls this: a quit under way is off
-        crate::host::quit::quit_vetoed();
+    delegate_tab_hooks! {
+        fn sheets_pending_edit_count(&self, id: i64) -> f64 => view_id(id).and_then(|v| shell_ipc_d1::sheets::views().map(|s| s.pending_edit_count(v))).unwrap_or(f64::INFINITY);
+        fn family_is_dirty(&self, kind: TabKind, id: i64) -> TabResult<bool> => self.editor_is_dirty(kind, id);
+        fn hwp_memo_modal_open(&self, id: i64) -> bool => view_id(id).and_then(|v| self.editor::<shell_ipc_d2::hwp::HwpEditors>("HWP").ok().map(|e| e.memo_modal_open(v))).unwrap_or(true);
+        fn docs_query_dirty(&self, view: ViewId, then: Then<bool>) => self.query_docs_dirty(view, then);
+        fn set_active_docs_resolver(&self, view: Option<ViewId>, null_if_destroyed: bool) => crate::host::d2::set_active_docs_resolver(view, null_if_destroyed);
+        fn set_active_sheets_web_contents(&self, view: Option<ViewId>) => shell_ipc_d1::sheets::views().expect("Sheets editor unavailable").set_active_view(view);
+        fn set_active_slides_web_contents(&self, view: ViewId) => shell_ipc_d1::slides::views().expect("Slides editor unavailable").set_active_view(view);
+        fn apply_menu_for(&self, kind: TabKind) => crate::host::menu::apply_menu(kind);
+        fn teardown_docs_renderer(&self, view: ViewId) => self.editor::<shell_ipc_d2::docs::editors::DocsEditors>("Docs").expect("Docs editor unavailable").teardown(view, false);
+        fn release_closed_renderer(&self, view: ViewId) => Hooks::release_closed_renderer(self, view);
+        fn mark_docs_new_blank(&self, id: i64) => self.editor::<shell_ipc_d2::docs::editors::DocsEditors>("Docs").expect("Docs editor unavailable").mark_new_blank(view_id(id).expect("invalid view ID"));
+        fn queue_docs_ai_content(&self, _id: i64, _v: &serde_json::Value) -> TabResult<()> => Err(TabError("Native AI document content requires the owned initialized-editor transaction".into()));
+        fn queue_docs_copy(&self, id: i64, path: &str, name: &str) => self.editor::<shell_ipc_d2::docs::editors::DocsEditors>("Docs").expect("Docs editor unavailable").queue_copy(view_id(id).expect("invalid view ID"), path.to_owned(), name.to_owned());
+        fn set_sheets_new_blank(&self) => shell_ipc_d1::sheets::views().expect("Sheets editor unavailable").set_new_blank();
+        fn queue_workbook_for_view(&self, view: ViewId, path: &str) => shell_ipc_d1::sheets::views().expect("Sheets editor unavailable").queue_workbook(view, path);
+        fn nudge_queued_workbook(&self, view: ViewId) => shell_ipc_d1::sheets::views().expect("Sheets editor unavailable").nudge_queued_workbook(view);
+        fn mark_pdf_untitled_copy(&self, path: &str) => self.editor::<shell_ipc_d2::pdf::editor::editors::PdfEditors>("PDF").expect("PDF editor unavailable").mark_untitled_copy(path);
+        fn clear_pdf_dirty(&self, id: i64) => self.editor::<shell_ipc_d2::pdf::editor::editors::PdfEditors>("PDF").expect("PDF editor unavailable").clear_dirty(view_id(id).expect("invalid view ID"));
+        fn queue_markdown_seed_for(&self, view: ViewId, text: &str) => self.editor::<shell_ipc_d2::markdown::MarkdownEditors>("Markdown").expect("Markdown editor unavailable").queue_seed(view, text);
+        fn queue_html_seed_for(&self, view: ViewId, text: &str) => self.editor::<shell_ipc_d2::html::HtmlEditors>("HTML").expect("HTML editor unavailable").queue_seed(view, text);
+        fn queue_mindmap_seed_for(&self, view: ViewId, bytes: &[u8]) => shell_ipc_d1::mindmap::handle().expect("Mindmap editor unavailable").queue_seed(view, shell_ipc_d1::mindmap::Seed::Copy(bytes.to_vec()));
+        fn queue_slides_seed_for(&self, view: ViewId, bytes: &[u8], name: &str) => shell_ipc_d1::slides::views().expect("Slides editor unavailable").queue_seed(view, bytes, name);
+        fn queue_generate_handoff_for(&self, view: ViewId, handoff: &serde_json::Value) => self.queue_generate(view, handoff);
+        fn queue_converted_content(&self, view: ViewId, doc: &serde_json::Value) => self.queue_conversion(view, doc);
+        fn drop_generate_handoff(&self, id: i64) => crate::host::net::tools::generate::drop_generate_handoff(&self.provided, id);
+        fn diagram_tab_identity(&self, id: i64) -> Option<DiagramIdentity> => self.diagram_identity(id);
+        fn pdf_close_cancelled(&self, view: ViewId) => self.editor::<shell_ipc_d2::pdf::editor::editors::PdfEditors>("PDF").expect("PDF editor unavailable").close_cancelled(view);
+        fn ui_scale(&self) -> f64 => crate::ui_scale::current();
+        fn no_spare_view_env(&self) -> bool => std::env::var_os("SEUOFFICE_NO_SPARE_VIEW").is_some_and(|value| !value.is_empty());
+        fn renderer_dev_url(&self) -> Option<String> => std::env::var("ELECTRON_RENDERER_URL").ok();
+        fn random_uuid(&self) -> String => jscompat::random_uuid();
+        fn warn(&self, message: &str, error: &str) => eprintln!("{message}: {error}");
+        fn app_menu_popup(&self) -> Option<Vec<shell_ipc_w::tabs::MenuEntry>> => crate::host::menu::app_menu_popup();
+        fn app_menu_activate(&self, id: u32, cx: shell_contract::ipc::CallContext) => crate::host::menu::app_menu_activate(id, cx);
+        fn visible_home_kinds(&self) -> Vec<String> => shell_ipc_w::home_settings::visible_home_kinds(&crate::paths::ShellPaths::new().settings_file().to_string_lossy());
+        fn record_recent_file(&self, path: &str) => self.provided.all::<shell_ipc_w::home_files::Home>().into_iter().next().expect("Home service unavailable").record_recent_file(path);
+        fn reset_sheets_shutting_down(&self) => { shell_ipc_d1::sheets::views().expect("Sheets editor unavailable").reset_shutting_down(); crate::host::quit::quit_vetoed(); };
+        fn notify_unsupported_file(&self, path: &str) => self.show_app_warning(&self.tm_params("errUnsupportedExt", &[("ext", &file_ext_label(path))]), None);
+        fn unique_path_in(&self, dir: &str, name: &str) -> String => main_core::shell::mcp::tools::document_tools::unique_path_in(dir, name);
+        fn drive_reopen(&self, path: &str) -> bool => self.provided.all::<dyn shell_ipc_a::drive::DriveService>().into_iter().next().is_some_and(|s| s.reopen(path, Box::new(|_| {})));
+        fn issue_native_command(&self, command: shell_contract::ipc::NativeEditorCommand, cancel: shell_contract::runtime::CancelToken) -> Result<shell_contract::ipc::NativeInvocationOperation, String> => crate::host::native_commands::issue(command, cancel);
+        fn default_save_dir(&self) -> String => default_save_dir(&self.services);
+        fn open_agent_window(&self) => self.provided.all::<dyn shell_ipc_a::agent::AgentWindowControl>().into_iter().next().expect("agent window service unavailable").open();
+        fn start_queued_workbook_nudge(&self) => shell_ipc_d1::sheets::views().expect("Sheets editor unavailable").start_queued_workbook_nudge();
+        fn blank_xlsx(&self) -> Result<Vec<u8>, String> => Ok(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/shell/build/shell-new/blank.xlsx")).to_vec());
+        fn blank_pdf(&self) -> Vec<u8> => super::blank_pdf();
+        fn sheets_suggested_path_taken(&self, path: &str) -> bool => shell_ipc_d1::sheets::views().expect("Sheets editor unavailable").suggested_path_taken(path);
+        fn mark_sheets_unsaved_new(&self, backing: &str, suggested: &str, dir: &str) => shell_ipc_d1::sheets::views().expect("Sheets editor unavailable").mark_unsaved_new(backing, suggested, dir);
+        fn unmark_sheets_unsaved_new(&self, backing: &str) => shell_ipc_d1::sheets::views().expect("Sheets editor unavailable").unmark_unsaved_new(backing);
+        fn mark_sheets_untitled_path(&self, path: &str) => shell_ipc_d1::sheets::views().expect("Sheets editor unavailable").mark_untitled_path(path);
+        fn mark_pdf_untitled_path(&self, path: &str) => self.editor::<shell_ipc_d2::pdf::editor::editors::PdfEditors>("PDF").expect("PDF editor unavailable").mark_untitled_path(path);
+        fn drop_no_skills_found(&self) => self.provided.all::<shell_ipc_a::user_skills::SkillsCore>().first().expect("Skills service unavailable").queue_dropped(DroppedSkillEntry::NoSkills);
+        fn is_inside_root(&self, root: &str, path: &str) -> bool => main_core::shell::folder_tree::is_inside_root(root, path);
     }
     fn resume_discarded_copies(&self) {
         let state = self
@@ -4218,20 +3520,6 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         let state = state.lock().expect("recovery state poisoned");
         main_core::packages::electron_utils::recovery_store::resume_discarded_copies(&state);
     }
-    fn pdf_close_cancelled(&self, view: ViewId) {
-        self.editor::<shell_ipc_d2::pdf::editor::editors::PdfEditors>("PDF")
-            .expect("PDF editor unavailable")
-            .close_cancelled(view);
-    }
-    fn ui_scale(&self) -> f64 {
-        crate::ui_scale::current()
-    }
-    fn no_spare_view_env(&self) -> bool {
-        std::env::var_os("SEUOFFICE_NO_SPARE_VIEW").is_some_and(|value| !value.is_empty())
-    }
-    fn renderer_dev_url(&self) -> Option<String> {
-        std::env::var("ELECTRON_RENDERER_URL").ok()
-    }
     fn tm(&self, key: &str) -> String {
         use shell_ipc_w::editor_files::UiLanguage;
         let language = crate::host::w_files::ShellLanguage(self.cx.ui.clone()).lang();
@@ -4243,33 +3531,6 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             text = text.replace(&format!("{{{name}}}"), value);
         }
         text
-    }
-    fn random_uuid(&self) -> String {
-        jscompat::random_uuid()
-    }
-    fn warn(&self, message: &str, error: &str) {
-        eprintln!("{message}: {error}");
-    }
-    fn app_menu_popup(&self) -> Option<Vec<shell_ipc_w::tabs::MenuEntry>> {
-        crate::host::menu::app_menu_popup()
-    }
-    fn app_menu_activate(&self, id: u32, cx: shell_contract::ipc::CallContext) {
-        crate::host::menu::app_menu_activate(id, cx);
-    }
-    fn visible_home_kinds(&self) -> Vec<String> {
-        shell_ipc_w::home_settings::visible_home_kinds(
-            &crate::paths::ShellPaths::new()
-                .settings_file()
-                .to_string_lossy(),
-        )
-    }
-    fn record_recent_file(&self, path: &str) {
-        self.provided
-            .all::<shell_ipc_w::home_files::Home>()
-            .into_iter()
-            .next()
-            .expect("Home service unavailable")
-            .record_recent_file(path);
     }
     fn record_recent_file_native(
         &self,
@@ -4320,12 +3581,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             .get()
             .and_then(|windows| windows.shell_window())
             .map(|window| window.window);
-        let options = shell_contract::hosts::MessageBox {
-            kind: Some("warning".into()),
-            message: message.to_owned(),
-            detail: detail.map(str::to_owned),
-            ..Default::default()
-        };
+        let options = warning_box(message.to_owned(), detail.map(str::to_owned));
         self.services.workers.spawn(Box::new(move || {
             dialog.message(parent, &options);
         }));
@@ -4340,42 +3596,15 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         pending: shell_contract::runtime::CancelToken,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        let captured = (|| -> Result<_, String> {
-            let Some(shell) = super::NATIVE_WINDOWS
-                .get()
-                .and_then(|windows| windows.shell_window())
-            else {
-                return Ok(None);
-            };
-            let generation = self
-                .cx
-                .views
-                .renderer_generation(shell.view)
-                .ok_or("The shell renderer is unavailable")?;
-            let owner =
-                crate::ipc::native_owner::capture_owner(&self.cx.views, shell.view, &generation)?;
-            let (window, lifecycle) = self
-                .cx
-                .views
-                .view_window_captured(shell.view, &generation)?;
-            if window != shell.window {
-                return Err("The shell dialog parent changed".into());
+        let parent = match self.capture_shell_dialog_parent() {
+            Ok(Some((parent, owner))) => {
+                participants.push(owner);
+                Some(parent)
             }
-            participants.push(owner);
-            Ok(Some(crate::host::dialog::capture_owned_lifecycle(
-                lifecycle,
-            )?))
-        })();
-        let parent = match captured {
-            Ok(parent) => parent,
+            Ok(None) => None,
             Err(error) => return done(Err(error)),
         };
-        let options = shell_contract::hosts::MessageBox {
-            kind: Some("warning".into()),
-            message,
-            detail,
-            ..Default::default()
-        };
+        let options = warning_box(message, detail);
         let done = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
         crate::host::dialog::owned::run_many_extra(
             self.services.ui.clone(),
@@ -4415,50 +3644,16 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                 "The warning does not match the selected native command".into(),
             ));
         }
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Native command effects are unavailable".into()));
+        let effects = match self.effects_host("Native command effects are unavailable") {
+            Ok(effects) => effects,
+            Err(err) => return done(Err(err)),
         };
-        let captured = (|| -> Result<_, String> {
-            let Some(shell) = super::NATIVE_WINDOWS
-                .get()
-                .and_then(|windows| windows.shell_window())
-            else {
-                return Ok((None, Vec::new()));
-            };
-            let generation = self
-                .cx
-                .views
-                .renderer_generation(shell.view)
-                .ok_or("The shell renderer is unavailable")?;
-            let owner =
-                crate::ipc::native_owner::capture_owner(&self.cx.views, shell.view, &generation)?;
-            let (window, lifecycle) = self
-                .cx
-                .views
-                .view_window_captured(shell.view, &generation)?;
-            if window != shell.window {
-                return Err("The shell dialog parent changed".into());
-            }
-            Ok((
-                Some(crate::host::dialog::capture_owned_lifecycle(lifecycle)?),
-                vec![owner],
-            ))
-        })();
-        let (parent, participants) = match captured {
-            Ok(captured) => captured,
+        let (parent, participants) = match self.capture_shell_dialog_parent() {
+            Ok(Some((parent, owner))) => (Some(parent), vec![owner]),
+            Ok(None) => (None, Vec::new()),
             Err(error) => return done(Err(error)),
         };
-        let options = shell_contract::hosts::MessageBox {
-            kind: Some("warning".into()),
-            message,
-            detail,
-            ..Default::default()
-        };
+        let options = warning_box(message, detail);
         let done = shell_ipc_w::home_files::back_to_core(self.services.core.clone(), done);
         crate::host::dialog::owned::run_native_command(
             self.services.ui.clone(),
@@ -4490,17 +3685,6 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             .workers
             .spawn(Box::new(move || dialog.error(&title, &error)));
     }
-    fn notify_unsupported_file(&self, path: &str) {
-        let ext = jscompat::node_path::host::extname(path)
-            .trim_start_matches('.')
-            .to_lowercase();
-        let ext = if ext.is_empty() {
-            jscompat::node_path::host::basename(path, None)
-        } else {
-            ext
-        };
-        self.show_app_warning(&self.tm_params("errUnsupportedExt", &[("ext", &ext)]), None);
-    }
     fn notify_unsupported_file_native(
         &self,
         path: String,
@@ -4515,14 +3699,7 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
                 "The unsupported file does not match the selected native command".into(),
             ));
         }
-        let ext = jscompat::node_path::host::extname(&path)
-            .trim_start_matches('.')
-            .to_lowercase();
-        let ext = if ext.is_empty() {
-            jscompat::node_path::host::basename(&path, None)
-        } else {
-            ext
-        };
+        let ext = file_ext_label(&path);
         self.show_app_warning_native(
             self.tm_params("errUnsupportedExt", &[("ext", &ext)]),
             None,
@@ -4540,29 +3717,16 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         pending: shell_contract::runtime::CancelToken,
         done: Box<dyn FnOnce(Result<Option<String>, String>)>,
     ) {
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Owned diagram effects are unavailable".into()));
-        };
-        let Some(views) = shell_ipc_d1::diagram::views() else {
-            return done(Err("The diagram recovery service is unavailable".into()));
-        };
-        let Some(language) = self
-            .services
-            .hosts
-            .get::<shell_ipc_w::editor_files::UiLanguageHost>()
-        else {
-            return done(Err("The application language is unavailable".into()));
-        };
+        let (effects, lookup, lang) =
+            match self.diagram_refusal_deps("Owned diagram effects are unavailable") {
+                Ok(deps) => deps,
+                Err(error) => return done(Err(error)),
+            };
         native_diagram::check_owned(
             &self.services,
             effects,
-            views.recovery_lookup(),
-            language.lang(),
+            lookup,
+            lang,
             path,
             origin,
             participants,
@@ -4578,112 +3742,21 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
         expected: shell_contract::ipc::NativeEditorCommand,
         done: Box<dyn FnOnce(Result<Option<String>, String>)>,
     ) {
-        let Some(effects) = self
-            .services
-            .hosts
-            .get::<shell_contract::hosts::OwnedEffectsHost>()
-            .cloned()
-        else {
-            return done(Err("Native command effects are unavailable".into()));
-        };
-        let Some(views) = shell_ipc_d1::diagram::views() else {
-            return done(Err("The diagram recovery service is unavailable".into()));
-        };
-        let Some(language) = self
-            .services
-            .hosts
-            .get::<shell_ipc_w::editor_files::UiLanguageHost>()
-        else {
-            return done(Err("The application language is unavailable".into()));
-        };
+        let (effects, lookup, lang) =
+            match self.diagram_refusal_deps("Native command effects are unavailable") {
+                Ok(deps) => deps,
+                Err(error) => return done(Err(error)),
+            };
         native_diagram::check(
             &self.services,
             effects,
-            views.recovery_lookup(),
-            language.lang(),
+            lookup,
+            lang,
             path,
             operation,
             expected,
             done,
         );
-    }
-    fn unique_path_in(&self, dir: &str, name: &str) -> String {
-        main_core::shell::mcp::tools::document_tools::unique_path_in(dir, name)
-    }
-    fn drive_reopen(&self, path: &str) -> bool {
-        self.provided
-            .all::<dyn shell_ipc_a::drive::DriveService>()
-            .into_iter()
-            .next()
-            .is_some_and(|service| service.reopen(path, Box::new(|_| {})))
-    }
-    fn issue_native_command(
-        &self,
-        command: shell_contract::ipc::NativeEditorCommand,
-        cancel: shell_contract::runtime::CancelToken,
-    ) -> Result<shell_contract::ipc::NativeInvocationOperation, String> {
-        crate::host::native_commands::issue(command, cancel)
-    }
-    fn default_save_dir(&self) -> String {
-        default_save_dir(&self.services)
-    }
-    fn open_agent_window(&self) {
-        self.provided
-            .all::<dyn shell_ipc_a::agent::AgentWindowControl>()
-            .into_iter()
-            .next()
-            .expect("agent window service unavailable")
-            .open();
-    }
-    fn start_queued_workbook_nudge(&self) {
-        shell_ipc_d1::sheets::views()
-            .expect("Sheets editor unavailable")
-            .start_queued_workbook_nudge();
-    }
-    fn blank_xlsx(&self) -> Result<Vec<u8>, String> {
-        Ok(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../apps/shell/build/shell-new/blank.xlsx"
-        ))
-        .to_vec())
-    }
-    fn blank_pdf(&self) -> Vec<u8> {
-        super::blank_pdf()
-    }
-    fn sheets_suggested_path_taken(&self, path: &str) -> bool {
-        shell_ipc_d1::sheets::views()
-            .expect("Sheets editor unavailable")
-            .suggested_path_taken(path)
-    }
-    fn mark_sheets_unsaved_new(&self, backing: &str, suggested: &str, dir: &str) {
-        shell_ipc_d1::sheets::views()
-            .expect("Sheets editor unavailable")
-            .mark_unsaved_new(backing, suggested, dir);
-    }
-    fn unmark_sheets_unsaved_new(&self, backing: &str) {
-        shell_ipc_d1::sheets::views()
-            .expect("Sheets editor unavailable")
-            .unmark_unsaved_new(backing);
-    }
-    fn mark_sheets_untitled_path(&self, path: &str) {
-        shell_ipc_d1::sheets::views()
-            .expect("Sheets editor unavailable")
-            .mark_untitled_path(path);
-    }
-    fn mark_pdf_untitled_path(&self, path: &str) {
-        self.editor::<shell_ipc_d2::pdf::editor::editors::PdfEditors>("PDF")
-            .expect("PDF editor unavailable")
-            .mark_untitled_path(path);
-    }
-    fn drop_no_skills_found(&self) {
-        self.provided
-            .all::<shell_ipc_a::user_skills::SkillsCore>()
-            .first()
-            .expect("Skills service unavailable")
-            .queue_dropped(DroppedSkillEntry::NoSkills);
-    }
-    fn is_inside_root(&self, root: &str, path: &str) -> bool {
-        main_core::shell::folder_tree::is_inside_root(root, path)
     }
     fn open_file_via_dialog(&self) {
         use jscompat::{JsObject, JsonValue};
@@ -4709,46 +3782,14 @@ impl shell_ipc_w::tabs::TabHooks for Hooks {
             .clone();
         let name = self.tm("filterSupported");
         self.services.workers.spawn(Box::new(move || {
-            let extensions = [
-                "docx",
-                "doc",
-                "dot",
-                "odt",
-                "xlsx",
-                "xlsm",
-                "xls",
-                "csv",
-                "tsv",
-                "ods",
-                "pptx",
-                "ppt",
-                "odp",
-                "otp",
-                "pdf",
-                "md",
-                "markdown",
-                "txt",
-                "json",
-                "html",
-                "htm",
-                "xmind",
-                "mm",
-                "hwp",
-                "hwpx",
-                "epub",
-                "drawio",
-                "dio",
-                "drawio.svg",
-                "drawio.png",
-                "vsdx",
-            ];
+            const EXTENSIONS: &str = "docx,doc,dot,odt,xlsx,xlsm,xls,csv,tsv,ods,pptx,ppt,odp,otp,pdf,md,markdown,txt,json,html,htm,xmind,mm,hwp,hwpx,epub,drawio,dio,drawio.svg,drawio.png,vsdx";
             let mut filter = JsObject::new();
             filter.set("name", JsonValue::String(name));
             filter.set(
                 "extensions",
                 JsonValue::Array(
-                    extensions
-                        .into_iter()
+                    EXTENSIONS
+                        .split(',')
                         .map(|s| JsonValue::String(s.into()))
                         .collect(),
                 ),

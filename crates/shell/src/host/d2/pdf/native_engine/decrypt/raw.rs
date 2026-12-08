@@ -1,5 +1,13 @@
 //! The byte-level encryption dictionary selection used by pdf-crypt.ts.
 use jscompat::TryJsRegex;
+use std::fmt::Write as _;
+
+fn regex(pattern: &str) -> Result<TryJsRegex, String> {
+    TryJsRegex::new(pattern, "").map_err(|e| e.to_string())
+}
+fn regex_test(text: &str, pattern: &str) -> Result<bool, String> {
+    regex(pattern)?.try_test(text).map_err(|e| e.to_string())
+}
 
 fn space(b: u8) -> bool {
     jscompat::is_js_space(char::from(b))
@@ -20,11 +28,14 @@ fn digits(data: &[u8], at: &mut usize) -> Option<f64> {
         .parse::<f64>()
         .ok()
 }
-fn spaces(data: &[u8], at: &mut usize) -> bool {
-    let start = *at;
+fn skip_ws(data: &[u8], at: &mut usize) {
     while data.get(*at).copied().is_some_and(space) {
         *at += 1;
     }
+}
+fn spaces(data: &[u8], at: &mut usize) -> bool {
+    let start = *at;
+    skip_ws(data, at);
     *at > start
 }
 fn seek(data: &[u8], needle: &[u8]) -> Option<usize> {
@@ -158,35 +169,33 @@ fn hex(data: &[u8], at: &mut usize) -> Option<Vec<u8>> {
     }
     None
 }
+fn id_array_start(data: &[u8], start: usize) -> Option<usize> {
+    if !data[start..].starts_with(b"/ID") {
+        return None;
+    }
+    let mut at = start + 3;
+    skip_ws(data, &mut at);
+    if data.get(at) != Some(&b'[') {
+        return None;
+    }
+    at += 1;
+    skip_ws(data, &mut at);
+    Some(at)
+}
 /// First raw trailer ID pair, as carried by the original re-protection path.
 pub(super) fn file_id(data: &[u8]) -> Option<[Vec<u8>; 2]> {
     for start in 0..data.len() {
-        if !data[start..].starts_with(b"/ID") {
+        let Some(mut at) = id_array_start(data, start) else {
             continue;
-        }
-        let mut at = start + 3;
-        while data.get(at).copied().is_some_and(space) {
-            at += 1
-        }
-        if data.get(at) != Some(&b'[') {
-            continue;
-        }
-        at += 1;
-        while data.get(at).copied().is_some_and(space) {
-            at += 1
-        }
+        };
         let Some(first) = hex(data, &mut at) else {
             continue;
         };
-        while data.get(at).copied().is_some_and(space) {
-            at += 1
-        }
+        skip_ws(data, &mut at);
         let Some(second) = hex(data, &mut at) else {
             continue;
         };
-        while data.get(at).copied().is_some_and(space) {
-            at += 1
-        }
+        skip_ws(data, &mut at);
         if data.get(at) == Some(&b']') {
             return Some([first, second]);
         }
@@ -196,20 +205,9 @@ pub(super) fn file_id(data: &[u8]) -> Option<[Vec<u8>; 2]> {
 /// The first raw ID value used to derive a legacy file key.
 pub(super) fn first_id(data: &[u8]) -> Vec<u8> {
     for start in 0..data.len() {
-        if !data[start..].starts_with(b"/ID") {
+        let Some(mut at) = id_array_start(data, start) else {
             continue;
-        }
-        let mut at = start + 3;
-        while data.get(at).copied().is_some_and(space) {
-            at += 1
-        }
-        if data.get(at) != Some(&b'[') {
-            continue;
-        }
-        at += 1;
-        while data.get(at).copied().is_some_and(space) {
-            at += 1
-        }
+        };
         let start = at;
         if let Some(value) = hex(data, &mut at)
             && at > start + 2
@@ -221,35 +219,23 @@ pub(super) fn first_id(data: &[u8]) -> Vec<u8> {
 }
 pub(super) fn certificate_encrypted(dict: &[u8]) -> Result<bool, String> {
     let text = latin1(dict);
-    for pattern in [r"/Recipients\b", r"/Filter\s*/(?!Standard\b)"] {
-        if TryJsRegex::new(pattern, "")
-            .map_err(|e| e.to_string())?
-            .try_test(&text)
-            .map_err(|e| e.to_string())?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(regex_test(&text, r"/Recipients\b")? || regex_test(&text, r"/Filter\s*/(?!Standard\b)")?)
 }
 pub(super) fn permissions(dict: &[u8]) -> Result<i32, String> {
     let text = latin1(dict);
-    let re = TryJsRegex::new(r"/P\s+(-?\d+)", "").map_err(|e| e.to_string())?;
-    let Some(found) = re.try_exec(&text).map_err(|e| e.to_string())? else {
+    let Some(found) = capture(&text, r"/P\s+(-?\d+)")? else {
         return Ok(-1);
     };
-    let n = found.get(1).unwrap_or("-1").parse::<f64>().unwrap_or(-1.);
-    Ok(jscompat::to_int32(n))
+    Ok(jscompat::to_int32(found.parse::<f64>().unwrap_or(-1.)))
 }
 fn capture<'a>(text: &'a str, pattern: &str) -> Result<Option<&'a str>, String> {
-    let regex = TryJsRegex::new(pattern, "").map_err(|e| e.to_string())?;
-    Ok(regex
+    Ok(regex(pattern)?
         .try_exec(text)
         .map_err(|e| e.to_string())?
         .and_then(|m| m.get(1)))
 }
 fn number(text: &str, name: &str, max: bool) -> Result<i64, String> {
-    let regex = TryJsRegex::new(&format!(r"/{name}\s+(-?\d+)"), "").map_err(|e| e.to_string())?;
+    let regex = regex(&format!(r"/{name}\s+(-?\d+)"))?;
     let mut value: Option<i64> = None;
     for found in regex.try_find_iter(text) {
         let found = found.map_err(|e| e.to_string())?;
@@ -325,33 +311,28 @@ pub(super) fn normalize(raw: &[u8]) -> Result<(lopdf::Dictionary, Vec<u8>), Stri
     let text = latin1(raw);
     let mut dict = Dictionary::new();
     let mut out = String::from("<<");
-    {
-        let mut name = |key: &str, value: &str| {
-            dict.set(key, Object::Name(value.as_bytes().to_vec()));
-            out.push_str(&format!(" /{key} /{value}"));
-        };
-        let filter = capture(&text, r"/Filter\s*/(\w+)")?.unwrap_or("Standard");
-        name("Filter", filter);
-    }
+    let filter = capture(&text, r"/Filter\s*/(\w+)")?.unwrap_or("Standard");
+    dict.set("Filter", Object::Name(filter.as_bytes().to_vec()));
+    let _ = write!(out, " /Filter /{filter}");
     for key in ["V", "R", "Length", "P"] {
         let n = number(&text, key, key == "Length")?;
         if key != "Length" || n >= 40 {
             dict.set(key, Object::Integer(n));
-            out.push_str(&format!(" /{key} {n}"));
+            let _ = write!(out, " /{key} {n}");
         }
     }
     for key in ["O", "U", "OE", "UE", "Perms"] {
         let bytes = entry(&text, key)?;
         if (key == "O" || key == "U") || !bytes.is_empty() {
-            out.push_str(&format!(" /{key} <"));
+            let _ = write!(out, " /{key} <");
             for byte in &bytes {
-                out.push_str(&format!("{byte:02X}"))
+                let _ = write!(out, "{byte:02X}");
             }
             out.push('>');
             dict.set(key, Object::String(bytes, StringFormat::Hexadecimal));
         }
     }
-    let re = TryJsRegex::new(r"/(\w+)\s*<<([^<>]*)>>", "").map_err(|e| e.to_string())?;
+    let re = regex(r"/(\w+)\s*<<([^<>]*)>>")?;
     let mut filters: Vec<(String, Dictionary, String)> = Vec::new();
     for found in re.try_find_iter(&text) {
         let found = found.map_err(|e| e.to_string())?;
@@ -365,24 +346,24 @@ pub(super) fn normalize(raw: &[u8]) -> Result<(lopdf::Dictionary, Vec<u8>), Stri
         let mut serialized = format!("<< /CFM /{cfm}");
         if let Some(auth) = auth {
             d.set("AuthEvent", Object::Name(auth.as_bytes().to_vec()));
-            serialized.push_str(&format!(" /AuthEvent /{auth}"));
+            let _ = write!(serialized, " /AuthEvent /{auth}");
         }
         if let Some(length) = length {
             d.set("Length", Object::Integer(length));
-            serialized.push_str(&format!(" /Length {length}"));
+            let _ = write!(serialized, " /Length {length}");
         }
         serialized.push_str(" >>");
         if let Some(existing) = filters.iter_mut().find(|(n, _, _)| n == key) {
-            *existing = (key.into(), d, serialized)
+            *existing = (key.into(), d, serialized);
         } else {
-            filters.push((key.into(), d, serialized))
+            filters.push((key.into(), d, serialized));
         }
     }
     if !filters.is_empty() {
         let mut cf = Dictionary::new();
         out.push_str(" /CF <<");
         for (key, value, serialized) in filters {
-            out.push_str(&format!(" /{key} {serialized}"));
+            let _ = write!(out, " /{key} {serialized}");
             cf.set(key, Object::Dictionary(value));
         }
         out.push_str(" >>");
@@ -391,13 +372,9 @@ pub(super) fn normalize(raw: &[u8]) -> Result<(lopdf::Dictionary, Vec<u8>), Stri
     for (key, pattern) in [("StmF", r"/StmF\s*/(\w+)"), ("StrF", r"/StrF\s*/(\w+)")] {
         let value = capture(&text, pattern)?.unwrap_or("StdCF");
         dict.set(key, Object::Name(value.as_bytes().to_vec()));
-        out.push_str(&format!(" /{key} /{value}"));
+        let _ = write!(out, " /{key} /{value}");
     }
-    let metadata = !TryJsRegex::new(r"/EncryptMetadata\s+false", "")
-        .map_err(|e| e.to_string())?
-        .try_test(&text)
-        .map_err(|e| e.to_string())?;
-    if !metadata {
+    if regex_test(&text, r"/EncryptMetadata\s+false")? {
         dict.set("EncryptMetadata", Object::Boolean(false));
         out.push_str(" /EncryptMetadata false");
     }

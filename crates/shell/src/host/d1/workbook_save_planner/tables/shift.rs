@@ -1,8 +1,8 @@
 use super::super::{
     structure::{self, Axis, Shift, Span},
-    xml,
+    xml::{self, JsonExt, first_element, open_tag, set_el_attr, set_kv_attr, splice},
 };
-use super::{Area, attributes, first, open_tag, parse_ref, replace_range, set};
+use super::{Area, parse_ref};
 use serde_json::Value;
 
 #[derive(Clone, Debug)]
@@ -143,7 +143,7 @@ fn reshape(
             columns.len()
         ));
     }
-    let block = first(text, "tableColumns")?.ok_or("Table has no tableColumns.")?;
+    let block = first_element(text, "tableColumns")?.ok_or("Table has no tableColumns.")?;
     let mut parts = columns
         .iter()
         .map(|c| text[c.start..c.end].to_owned())
@@ -190,9 +190,9 @@ fn reshape(
         parts.drain(first_index as usize..=last_index as usize);
         (true, count)
     };
-    let mut attrs = attributes(&block);
+    let mut attrs = block.attributes.clone();
     if block.attribute("count").is_some() {
-        set(&mut attrs, "count", Some(parts.len().to_string()));
+        set_kv_attr(&mut attrs, "count", Some(parts.len().to_string()));
     }
     let result = format!(
         "{}{}</{}>",
@@ -200,14 +200,13 @@ fn reshape(
         parts.concat(),
         block.name
     );
-    let mut xml_text = replace_range(text, block.start, block.end, &result);
-    let filters = xml::root_elements(&xml_text, "filterColumn")?;
-    for f in filters.iter().rev() {
+    let mut xml_text = splice(text, block.start, block.end, &result);
+    for f in xml::root_elements(&xml_text, "filterColumn")?.iter().rev() {
         let Some(id) = f.attribute("colId").and_then(|s| s.parse::<i64>().ok()) else {
             continue;
         };
         if removed && id >= first_index && id <= last_index {
-            xml_text = replace_range(&xml_text, f.start, f.end, "");
+            xml_text = splice(&xml_text, f.start, f.end, "");
             continue;
         }
         let next = if removed && id > last_index {
@@ -218,14 +217,7 @@ fn reshape(
             id
         };
         if next != id {
-            let mut a = attributes(f);
-            set(&mut a, "colId", Some(next.to_string()));
-            xml_text = replace_range(
-                &xml_text,
-                f.start,
-                f.open_end,
-                &open_tag(&f.name, &a, f.open_end == f.end),
-            );
+            xml_text = set_el_attr(&xml_text, f, "colId", Some(next.to_string()));
         }
     }
     if removed {
@@ -234,14 +226,14 @@ fn reshape(
                 .and_then(|r| parse_ref(r).ok())
                 .is_some_and(|a| a.c1 >= area.c1 + first_index && a.c2 <= area.c1 + last_index)
             {
-                xml_text = replace_range(&xml_text, c.start, c.end, "");
+                xml_text = splice(&xml_text, c.start, c.end, "");
             }
         }
-        if let Some(s) = first(&xml_text, "sortState")?
+        if let Some(s) = first_element(&xml_text, "sortState")?
             && s.open_end < s.close_start
             && xml_text[s.open_end..s.close_start].trim().is_empty()
         {
-            xml_text = replace_range(&xml_text, s.start, s.end, "");
+            xml_text = splice(&xml_text, s.start, s.end, "");
         }
     }
     Ok(xml_text)
@@ -260,14 +252,7 @@ fn shift_refs(text: &str, axis: Axis, shift: Shift) -> Result<String, String> {
         let Some(next) = structure::move_ref_range(reference, shift, axis)? else {
             continue;
         };
-        let mut attrs = attributes(&el);
-        set(&mut attrs, "ref", Some(next));
-        result = replace_range(
-            &result,
-            el.start,
-            el.open_end,
-            &open_tag(&el.name, &attrs, el.open_end == el.end),
-        );
+        result = set_el_attr(&result, &el, "ref", Some(next));
     }
     Ok(result)
 }
@@ -281,8 +266,8 @@ pub(in crate::host::d1) fn shift_table_part(
         if op.get("start").is_some() || op.get("summaryBelow").is_some() {
             continue;
         }
-        let root =
-            first(&result, "table")?.ok_or("An Excel table part has no readable ref — aborted.")?;
+        let root = first_element(&result, "table")?
+            .ok_or("An Excel table part has no readable ref — aborted.")?;
         let area = parse_ref(
             root.attribute("ref")
                 .ok_or("An Excel table part has no readable ref — aborted.")?,
@@ -298,9 +283,7 @@ pub(in crate::host::d1) fn shift_table_part(
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         if let Some(range) = op.get("range") {
-            if op.get("kind").and_then(Value::as_str) == Some("merge-cells")
-                && area.overlaps(Area::from_value(range)?)
-            {
+            if op.str_f("kind") == Some("merge-cells") && area.overlaps(Area::from_value(range)?) {
                 return Err(format!(
                     "Merging cells over table \"{name}\" is not supported."
                 ));

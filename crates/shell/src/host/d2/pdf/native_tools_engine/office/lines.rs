@@ -77,113 +77,20 @@ fn same_line(open: &OpenLine, c: &PdfChar) -> bool {
     (on_baseline(open, c) || overlaps)
         && c.origin_x >= anchor.origin_x - 1.5 * c.font_size.max(anchor.font_size).max(1.0)
 }
-fn flush(open: &mut Option<OpenLine>, lines: &mut Vec<RawLine>) {
-    if let Some(line) = open.take().and_then(finalize) {
-        lines.push(line);
-    }
-}
-pub(super) fn group_into_lines(chars: &[PdfChar]) -> Vec<RawLine> {
-    let mut lines = Vec::new();
-    let mut open: Option<OpenLine> = None;
-    let mut pending_break = false;
-    let mut pending_generated = false;
-    for c in chars {
-        if c.code == 0 {
-            continue;
-        }
-        if matches!(c.code, 0x0a | 0x0d) {
-            if c.is_generated {
-                pending_generated = true;
-            } else {
-                pending_break = true;
-            }
-            continue;
-        }
-        if open.is_none() && space(c.code) {
-            continue;
-        }
-        if let Some(current) = &open {
-            let must_flush = if visible(c) {
-                pending_break
-                    || (pending_generated && !on_baseline(current, c))
-                    || !same_line(current, c)
-            } else {
-                pending_break
-            };
-            if must_flush {
-                flush(&mut open, &mut lines);
-            }
-        }
-        if visible(c) || open.is_none() {
-            pending_break = false;
-            pending_generated = false;
-        }
-        let current = open.get_or_insert_with(|| OpenLine {
-            chars: Vec::new(),
-            baseline: c.origin_y,
-            bounds: None,
-            last_visible: None,
-        });
-        current.chars.push(c.clone());
-        if visible(c) {
-            current.bounds = Some(current.bounds.map_or(c.bounds, |r| r.union(c.bounds)));
-            current.last_visible = Some(c.clone());
-            current.baseline = (current.baseline + c.origin_y) / 2.0;
-        }
-    }
-    flush(&mut open, &mut lines);
-    for i in 0..lines.len() {
-        if !lines[i].ends_with_hyphen {
-            continue;
-        }
-        let marker = lines[i]
-            .chars
-            .iter()
-            .rposition(|c| c.code == 2 || visible(c))
-            .filter(|&j| lines[i].chars[j].code == 2);
-        let next_upper = lines
-            .get(i + 1)
-            .and_then(|line| line.chars.iter().find(|c| visible(c)))
-            .is_some_and(|c| jscompat::js_regex!(r"^\p{Lu}", "u").test(&c.text));
-        if let Some(at) = marker.filter(|_| next_upper) {
-            let c = &mut lines[i].chars[at];
-            c.code = 0x2d;
-            c.text = "-".into();
-            let bounds = c.bounds;
-            if bounds.area() > 0.0 {
-                lines[i].bounds = lines[i].bounds.union(bounds);
-            }
-            lines[i].ends_with_hyphen = false;
-        }
-    }
-    lines
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct IndexedRawLine {
-    pub indices: Vec<usize>,
-    pub baseline: f64,
-    pub bounds: Rect,
-    pub ends_with_hyphen: bool,
-}
-pub(super) fn group_into_indexed_lines(chars: &[PdfChar]) -> Vec<IndexedRawLine> {
-    let mut lines: Vec<IndexedRawLine> = Vec::new();
+fn group_lines_raw(chars: &[PdfChar]) -> Vec<(RawLine, Vec<usize>)> {
+    let mut lines: Vec<(RawLine, Vec<usize>)> = Vec::new();
     let mut open: Option<OpenLine> = None;
     let mut indices = Vec::new();
     let mut pending_break = false;
     let mut pending_generated = false;
-    let flush =
-        |open: &mut Option<OpenLine>, indices: &mut Vec<usize>, lines: &mut Vec<IndexedRawLine>| {
-            let ids = std::mem::take(indices);
-            if let Some(line) = open.take().and_then(finalize) {
-                lines.push(IndexedRawLine {
-                    indices: ids,
-                    baseline: line.baseline,
-                    bounds: line.bounds,
-                    ends_with_hyphen: line.ends_with_hyphen,
-                });
-            }
-        };
+    let flush = |open: &mut Option<OpenLine>,
+                 indices: &mut Vec<usize>,
+                 lines: &mut Vec<(RawLine, Vec<usize>)>| {
+        let ids = std::mem::take(indices);
+        if let Some(line) = open.take().and_then(finalize) {
+            lines.push((line, ids));
+        }
+    };
     for (index, c) in chars.iter().enumerate() {
         if c.code == 0 {
             continue;
@@ -231,70 +138,76 @@ pub(super) fn group_into_indexed_lines(chars: &[PdfChar]) -> Vec<IndexedRawLine>
     }
     flush(&mut open, &mut indices, &mut lines);
     for i in 0..lines.len() {
-        if !lines[i].ends_with_hyphen {
+        if !lines[i].0.ends_with_hyphen {
             continue;
         }
         let marker = lines[i]
-            .indices
+            .0
+            .chars
             .iter()
-            .rev()
-            .map(|&j| &chars[j])
-            .find(|c| c.code == 2 || visible(c))
-            .filter(|c| c.code == 2);
+            .rposition(|c| c.code == 2 || visible(c))
+            .filter(|&j| lines[i].0.chars[j].code == 2);
         let next_upper = lines
             .get(i + 1)
-            .and_then(|line| line.indices.iter().map(|&j| &chars[j]).find(|c| visible(c)))
+            .and_then(|(line, _)| line.chars.iter().find(|c| visible(c)))
             .is_some_and(|c| jscompat::js_regex!(r"^\p{Lu}", "u").test(&c.text));
-        if let Some(c) = marker.filter(|_| next_upper) {
-            if c.bounds.area() > 0.0 {
-                lines[i].bounds = lines[i].bounds.union(c.bounds);
+        if let Some(at) = marker.filter(|_| next_upper) {
+            let c = &mut lines[i].0.chars[at];
+            c.code = 0x2d;
+            c.text = "-".into();
+            let bounds = c.bounds;
+            if bounds.area() > 0.0 {
+                lines[i].0.bounds = lines[i].0.bounds.union(bounds);
             }
-            lines[i].ends_with_hyphen = false;
+            lines[i].0.ends_with_hyphen = false;
         }
     }
     lines
 }
+pub(super) fn group_into_lines(chars: &[PdfChar]) -> Vec<RawLine> {
+    group_lines_raw(chars)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(super) struct IndexedRawLine {
+    pub indices: Vec<usize>,
+    pub baseline: f64,
+    pub bounds: Rect,
+    pub ends_with_hyphen: bool,
+}
+pub(super) fn group_into_indexed_lines(chars: &[PdfChar]) -> Vec<IndexedRawLine> {
+    group_lines_raw(chars)
+        .into_iter()
+        .map(|(line, indices)| IndexedRawLine {
+            indices,
+            baseline: line.baseline,
+            bounds: line.bounds,
+            ends_with_hyphen: line.ends_with_hyphen,
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
-    use super::super::script::Script;
     use super::*;
     fn character(code: u32, x: f64, y: f64, generated: bool) -> PdfChar {
         PdfChar {
             code,
             text: char::from_u32(code).unwrap_or('\u{fffd}').to_string(),
-            bounds: Rect {
-                x0: x,
-                y0: y,
-                x1: x + 4.0,
-                y1: y + 8.0,
-            },
-            loose_box: Rect {
-                x0: x,
-                y0: y,
-                x1: x + 4.0,
-                y1: y + 8.0,
-            },
+            bounds: Rect::new(x, y, x + 4.0, y + 8.0),
+            loose_box: Rect::new(x, y, x + 4.0, y + 8.0),
             origin_x: x,
             origin_y: y,
-            angle: 0.0,
             font_size: 10.0,
             font_weight: 400.0,
             font_family: "Helvetica".into(),
-            italic: false,
             color: "000000".into(),
-            hscale: None,
-            invisible: false,
             is_generated: generated,
-            pdf_char_index: None,
-            text_object_id: None,
-            is_hyphen: false,
-            script: Script::Latin,
-            highlight: None,
-            underline: false,
-            strike: false,
-            note_ref: None,
-            href: None,
+            ..Default::default()
         }
     }
     #[test]

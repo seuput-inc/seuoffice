@@ -1,4 +1,5 @@
 //! Bookmark policy is evaluated before any PDF objects are registered.
+use super::{field, list, number};
 use shell_contract::IpcValue;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -7,24 +8,6 @@ pub(super) struct OutlineEntry {
     pub page_index: usize,
     pub top: Option<f64>,
     pub children: Vec<OutlineEntry>,
-}
-fn field<'a>(v: &'a IpcValue, name: &str) -> Option<&'a IpcValue> {
-    match v {
-        IpcValue::Object(entries) => entries.iter().find(|(key, _)| key == name).map(|(_, v)| v),
-        _ => None,
-    }
-}
-fn list(v: Option<&IpcValue>) -> &[IpcValue] {
-    match v {
-        Some(IpcValue::Array(a)) => a,
-        _ => &[],
-    }
-}
-fn number(v: Option<&IpcValue>) -> Option<f64> {
-    match v {
-        Some(IpcValue::Number(n)) => Some(*n),
-        _ => None,
-    }
 }
 
 /// `None` means leave the existing outline untouched. An empty vector means
@@ -91,20 +74,20 @@ pub(super) fn write(
     entries: &[OutlineEntry],
 ) -> Result<(), String> {
     use serde_json::{Value, json};
-    fn handle(session: &mut super::session::Session, command: Value) -> Result<u64, String> {
-        session
-            .exchange(command)?
-            .as_u64()
-            .ok_or_else(|| "invalid PDF object handle".into())
-    }
-    fn set(
+    fn link_children(
         session: &mut super::session::Session,
-        target: u64,
-        key: &str,
-        value: Value,
+        dict: u64,
+        first: Option<u64>,
+        last: Option<u64>,
+        count: usize,
     ) -> Result<(), String> {
-        session.exchange(json!({"op":"set","target":target,"key":key,"value":value}))?;
-        Ok(())
+        if let Some(v) = first {
+            session.set(dict, "First", json!({"ref":v}))?;
+        }
+        if let Some(v) = last {
+            session.set(dict, "Last", json!({"ref":v}))?;
+        }
+        session.set(dict, "Count", json!(count))
     }
     fn build(
         session: &mut super::session::Session,
@@ -113,55 +96,38 @@ pub(super) fn write(
     ) -> Result<(Option<u64>, Option<u64>, usize), String> {
         let (mut first, mut previous, mut count) = (None, None, 0);
         for entry in entries {
-            let page = handle(session, json!({"op":"pageRef","index":entry.page_index}))?;
+            let page = session.page_ref(entry.page_index)?;
             let top = entry
                 .top
                 .map(|v| json!(jscompat::math_round(v * 100.0) / 100.0))
                 .unwrap_or(Value::Null);
-            let item = handle(
-                session,
-                json!({"op":"make","register":true,"value":{"dict":{"Title":{"text":entry.title},"Parent":{"ref":parent},"Dest":{"array":[{"ref":page},{"name":"XYZ"},0,top,null]}}}}),
-            )?;
-            let dict = handle(session, json!({"op":"resolve","target":item}))?;
+            let item = session.make_dict(json!({
+                "Title":{"text":entry.title},"Parent":{"ref":parent},
+                "Dest":{"array":[{"ref":page},{"name":"XYZ"},0,top,null]}
+            }))?;
+            let dict = session.resolve(item)?;
             if let Some(prev) = previous {
-                let prev_dict = handle(session, json!({"op":"resolve","target":prev}))?;
-                set(session, prev_dict, "Next", json!({"ref":item}))?;
-                set(session, dict, "Prev", json!({"ref":prev}))?;
+                let prev_dict = session.resolve(prev)?;
+                session.set(prev_dict, "Next", json!({"ref":item}))?;
+                session.set(dict, "Prev", json!({"ref":prev}))?;
             }
-            if first.is_none() {
-                first = Some(item)
-            }
+            first.get_or_insert(item);
             previous = Some(item);
             count += 1;
             if !entry.children.is_empty() {
                 let (child_first, child_last, children) = build(session, &entry.children, item)?;
-                if let Some(v) = child_first {
-                    set(session, dict, "First", json!({"ref":v}))?;
-                }
-                if let Some(v) = child_last {
-                    set(session, dict, "Last", json!({"ref":v}))?;
-                }
-                set(session, dict, "Count", json!(children))?;
+                link_children(session, dict, child_first, child_last, children)?;
                 count += children;
             }
         }
         Ok((first, previous, count))
     }
-    let root = handle(
-        session,
-        json!({"op":"make","register":true,"value":{"dict":{"Type":{"name":"Outlines"}}}}),
-    )?;
+    let root = session.make_dict(json!({"Type":{"name":"Outlines"}}))?;
     let (first, last, total) = build(session, entries, root)?;
-    let root_dict = handle(session, json!({"op":"resolve","target":root}))?;
-    if let Some(first) = first {
-        set(session, root_dict, "First", json!({"ref":first}))?;
-    }
-    if let Some(last) = last {
-        set(session, root_dict, "Last", json!({"ref":last}))?;
-    }
-    set(session, root_dict, "Count", json!(total))?;
-    let catalog = handle(session, json!({"op":"catalog"}))?;
-    set(session, catalog, "Outlines", json!({"ref":root}))
+    let root_dict = session.resolve(root)?;
+    link_children(session, root_dict, first, last, total)?;
+    let catalog = session.catalog()?;
+    session.set(catalog, "Outlines", json!({"ref":root}))
 }
 #[cfg(test)]
 mod tests {

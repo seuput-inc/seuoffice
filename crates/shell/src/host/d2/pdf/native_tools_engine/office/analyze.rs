@@ -44,27 +44,17 @@ fn background(page: &mut IrPage, fill: &super::ir::Fill) -> Result<usize, String
     Ok(index)
 }
 fn body_bounds(page: &ExtractedPage) -> Rect {
-    Rect {
-        x0: 0.0,
-        y0: 0.0,
-        x1: page.width_pt,
-        y1: page.height_pt,
-    }
+    Rect::new(0.0, 0.0, page.width_pt, page.height_pt)
 }
 fn remove_cell_overlays(images: &mut Vec<super::ir::ImageBlock>, tables: &[super::ir::TableBlock]) {
     images.retain(|img| {
-        let (x, y) = (img.bounds.center_x(), img.bounds.center_y());
-        for t in tables.iter().filter(|t| t.confidence.is_none()) {
-            if x < t.bounds.x0 || x > t.bounds.x1 || y < t.bounds.y0 || y > t.bounds.y1 {
-                continue;
-            }
+        for t in tables
+            .iter()
+            .filter(|t| t.confidence.is_none() && t.bounds.contains_center(img.bounds))
+        {
             for cell in t.rows.iter().flatten() {
-                let b = cell.bounds;
                 if cell.v_merge.as_deref() == Some("continue")
-                    || x < b.x0
-                    || x > b.x1
-                    || y < b.y0
-                    || y > b.y1
+                    || !cell.bounds.contains_center(img.bounds)
                 {
                     continue;
                 }
@@ -81,14 +71,9 @@ fn remove_cell_overlays(images: &mut Vec<super::ir::ImageBlock>, tables: &[super
     });
 }
 fn inside_lattice(img: &super::ir::ImageBlock, tables: &[super::ir::TableBlock]) -> bool {
-    let (x, y) = (img.bounds.center_x(), img.bounds.center_y());
-    tables.iter().any(|t| {
-        t.confidence.is_none()
-            && x >= t.bounds.x0
-            && x <= t.bounds.x1
-            && y >= t.bounds.y0
-            && y <= t.bounds.y1
-    })
+    tables
+        .iter()
+        .any(|t| t.confidence.is_none() && t.bounds.contains_center(img.bounds))
 }
 fn one_page(
     extracted: &mut ExtractedPage,
@@ -260,13 +245,7 @@ fn one_page(
                 .remaining_units
                 .iter()
                 .filter(|u| {
-                    kept.contains(&u.id)
-                        || weak.iter().any(|b| {
-                            u.bounds.center_x() >= b.x0
-                                && u.bounds.center_x() <= b.x1
-                                && u.bounds.center_y() >= b.y0
-                                && u.bounds.center_y() <= b.y1
-                        })
+                    kept.contains(&u.id) || weak.iter().any(|b| b.contains_center(u.bounds))
                 })
                 .cloned()
                 .collect();
@@ -328,11 +307,7 @@ fn one_page(
         })
         .collect();
     elements.extend(other.iter().map(|b| columns::SectionElement {
-        bounds: match b {
-            PageBlock::Text(x) => x.bounds,
-            PageBlock::Table(x) => x.bounds,
-            PageBlock::Image(x) => x.bounds,
-        },
+        bounds: b.bounds(),
         unit: None,
         block: Some(b),
     }));
@@ -461,9 +436,7 @@ fn one_page(
                 bounds,
                 blocks: vec![],
             }],
-            gutter_widths_pt: vec![],
-            direction: Direction::Ltr,
-            column_separator: false,
+            ..Default::default()
         });
     }
     let mut separators = HashSet::new();
@@ -599,7 +572,6 @@ pub(super) fn classify_pages(
 #[cfg(test)]
 mod tests {
     use super::super::ir::PdfChar;
-    use super::super::script::Script;
     use super::*;
 
     #[test]
@@ -609,12 +581,7 @@ mod tests {
             .enumerate()
             .map(|(i, c)| {
                 let x = 72.0 + i as f64 * 6.0;
-                let bounds = Rect {
-                    x0: x,
-                    y0: 700.0,
-                    x1: x + 5.0,
-                    y1: 710.0,
-                };
+                let bounds = Rect::new(x, 700.0, x + 5.0, 710.0);
                 PdfChar {
                     code: c as u32,
                     text: c.to_string(),
@@ -622,45 +589,20 @@ mod tests {
                     loose_box: bounds,
                     origin_x: x,
                     origin_y: 700.0,
-                    angle: 0.0,
                     font_size: 10.0,
                     font_weight: 400.0,
                     font_family: "Arial".into(),
-                    italic: false,
                     color: "000000".into(),
-                    hscale: None,
-                    invisible: false,
-                    is_generated: false,
                     pdf_char_index: Some(i),
-                    text_object_id: None,
-                    is_hyphen: false,
-                    script: Script::Latin,
-                    highlight: None,
-                    underline: false,
-                    strike: false,
-                    note_ref: None,
-                    href: None,
+                    ..Default::default()
                 }
             })
             .collect();
         let mut page = ExtractedPage {
-            index: 0,
             width_pt: 612.0,
             height_pt: 792.0,
             chars,
-            images: vec![],
-            paths: vec![],
-            degraded: false,
-            degraded_reason: None,
-            scanned: false,
-            render: None,
-            ocr_text_recovered: false,
-            text_lost: false,
-            cell_data: false,
-            bad_unicode_ratio: 0.0,
-            background_render: None,
-            content_box: None,
-            decor_images: vec![],
+            ..Default::default()
         };
         let mut analyzer = Analyzer {
             absolute_layout: false,

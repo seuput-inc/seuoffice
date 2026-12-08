@@ -1,34 +1,11 @@
 //! Native policy for PDF drawings, note threads and raster stamps.
 use super::session::Session;
+use super::{field, list, number, page_idx, text};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use shell_contract::IpcValue;
 use std::collections::HashMap;
 
-fn field<'a>(value: &'a IpcValue, key: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-        _ => None,
-    }
-}
-fn list(value: Option<&IpcValue>) -> &[IpcValue] {
-    match value {
-        Some(IpcValue::Array(v)) => v,
-        _ => &[],
-    }
-}
-fn text(value: Option<&IpcValue>) -> Option<&str> {
-    match value {
-        Some(IpcValue::String(v)) => Some(v),
-        _ => None,
-    }
-}
-fn number(value: Option<&IpcValue>) -> Option<f64> {
-    match value {
-        Some(IpcValue::Number(v)) => Some(*v),
-        _ => None,
-    }
-}
 fn numbers<const N: usize>(value: Option<&IpcValue>) -> Result<[f64; N], String> {
     let values = list(value);
     if values.len() != N {
@@ -43,9 +20,7 @@ fn numbers<const N: usize>(value: Option<&IpcValue>) -> Result<[f64; N], String>
     Ok(result)
 }
 fn page_index(value: &IpcValue, count: usize) -> Option<usize> {
-    number(field(value, "pageIndex"))
-        .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n < count as f64)
-        .map(|n| n as usize)
+    page_idx(field(value, "pageIndex"), count)
 }
 fn rounded(value: f64) -> f64 {
     jscompat::math_round(value * 100.0) / 100.0
@@ -55,43 +30,6 @@ fn n(value: f64) -> String {
 }
 fn raw(value: f64) -> String {
     jscompat::number_to_string(value)
-}
-fn handle(session: &mut Session, command: Value) -> Result<u64, String> {
-    session
-        .exchange(command)?
-        .as_u64()
-        .ok_or_else(|| "invalid PDF object handle".into())
-}
-fn read(
-    session: &mut Session,
-    target: u64,
-    key: &str,
-    resolve: bool,
-) -> Result<Option<u64>, String> {
-    let value =
-        session.exchange(json!({"op":"read","target":target,"key":key,"resolve":resolve}))?;
-    if value.is_null() {
-        Ok(None)
-    } else {
-        value
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| "invalid PDF object handle".into())
-    }
-}
-fn optional(session: &mut Session, command: Value) -> Result<Option<u64>, String> {
-    let value = session.exchange(command)?;
-    if value.is_null() {
-        Ok(None)
-    } else {
-        value
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| "invalid PDF object handle".into())
-    }
-}
-fn inspect(session: &mut Session, target: u64) -> Result<Value, String> {
-    session.exchange(json!({"op":"inspect","target":target}))
 }
 fn stream_bytes(stream: &str) -> Vec<u8> {
     stream.encode_utf16().map(|unit| unit as u8).collect()
@@ -107,33 +45,7 @@ fn form(
     if let Some(resources) = resources {
         dict["Resources"] = resources;
     }
-    let bytes = stream_bytes(stream);
-    handle(
-        session,
-        json!({"op":"stream","register":true,"bytesBase64":STANDARD.encode(bytes),"dict":dict}),
-    )
-}
-fn append(session: &mut Session, page: usize, dict: Value) -> Result<u64, String> {
-    let annotation = handle(
-        session,
-        json!({"op":"make","register":true,"value":{"dict":dict}}),
-    )?;
-    let node = handle(session, json!({"op":"page","index":page}))?;
-    let existing = optional(
-        session,
-        json!({"op":"readMaybe","target":node,"key":"Annots","type":"array"}),
-    )?;
-    if let Some(array) = existing {
-        session.exchange(json!({"op":"push","target":array,"value":{"ref":annotation}}))?;
-    } else {
-        session.exchange(
-            json!({"op":"set","target":node,"key":"Annots","value":{"array":[{"ref":annotation}]}}),
-        )?;
-    }
-    Ok(annotation)
-}
-fn page_ref(session: &mut Session, page: usize) -> Result<u64, String> {
-    handle(session, json!({"op":"pageRef","index":page}))
+    session.make_stream(&STANDARD.encode(stream_bytes(stream)), dict)
 }
 fn signature(dict: &mut Value, drawing: &IpcValue) {
     if let Some(name) = text(field(drawing, "formFieldName")).filter(|s| !s.is_empty()) {
@@ -228,15 +140,7 @@ fn ellipse(ops: &mut Vec<String>, rect: [f64; 4]) {
         [cx - rx, cy - k * ry, cx - k * rx, cy - ry, cx, cy - ry],
         [cx + k * rx, cy - ry, cx + rx, cy - k * ry, cx + rx, cy],
     ] {
-        ops.push(format!(
-            "{} {} {} {} {} {} c",
-            n(points[0]),
-            n(points[1]),
-            n(points[2]),
-            n(points[3]),
-            n(points[4]),
-            n(points[5])
-        ));
+        ops.push(format!("{} c", points.map(n).join(" ")));
     }
     ops.push("S".into());
 }
@@ -265,71 +169,60 @@ fn note_match(
     let rect = numbers::<4>(field(target, "rect"))?;
     let contents = text(field(target, contents_key)).ok_or("invalid note contents")?;
     let hint = number(field(target, "objNum"));
-    let node = handle(session, json!({"op":"page","index":page}))?;
-    let Some(array) = optional(
-        session,
-        json!({"op":"readMaybe","target":node,"key":"Annots","type":"array"}),
-    )?
-    else {
+    let node = session.page(page)?;
+    let Some(array) = session.read_typed(node, "Annots", "array")? else {
         return Ok(None);
     };
-    let info = inspect(session, array)?;
-    let size = info
+    let size = session
+        .inspect(array)?
         .get("size")
         .and_then(Value::as_u64)
         .ok_or("invalid annotation array")?;
     let mut first = None;
-    for index in 0..size {
-        let reference = handle(
-            session,
-            json!({"op":"arrayRead","target":array,"index":index}),
-        )?;
-        let identity = inspect(session, reference)?;
+    for index in 0..size as usize {
+        let reference = session.array_read(array, index)?;
+        let identity = session.inspect(reference)?;
         if identity.get("type").and_then(Value::as_str) != Some("ref") {
             continue;
         }
-        let Some(dict) = optional(
-            session,
-            json!({"op":"resolveMaybe","target":reference,"type":"dict"}),
-        )?
+        let Some(dict) =
+            session.optional(json!({"op":"resolveMaybe","target":reference,"type":"dict"}))?
         else {
             continue;
         };
-        let Some(subtype) = optional(
-            session,
-            json!({"op":"readMaybe","target":dict,"key":"Subtype","type":"name"}),
-        )?
-        else {
+        let Some(subtype) = session.read_typed(dict, "Subtype", "name")? else {
             continue;
         };
-        let name = inspect(session, subtype)?;
-        if name.get("value").and_then(Value::as_str) != Some("Text") {
+        if session
+            .inspect(subtype)?
+            .get("value")
+            .and_then(Value::as_str)
+            != Some("Text")
+        {
             continue;
         }
-        let Some(rect_id) = optional(
-            session,
-            json!({"op":"readMaybe","target":dict,"key":"Rect","type":"array"}),
-        )?
-        else {
+        let Some(rect_id) = session.read_typed(dict, "Rect", "array")? else {
             continue;
         };
-        let rect_info = inspect(session, rect_id)?;
-        if rect_info.get("size").and_then(Value::as_u64) != Some(4) {
+        if session
+            .inspect(rect_id)?
+            .get("size")
+            .and_then(Value::as_u64)
+            != Some(4)
+        {
             continue;
         }
         let mut actual = [0.0; 4];
         let mut valid = true;
         for (i, value) in actual.iter_mut().enumerate() {
-            let Some(id) = optional(
-                session,
+            let Some(id) = session.optional(
                 json!({"op":"arrayReadMaybe","target":rect_id,"index":i,"type":"number"}),
             )?
             else {
                 valid = false;
                 break;
             };
-            let item = inspect(session, id)?;
-            let Some(num) = item.get("value").and_then(Value::as_f64) else {
+            let Some(num) = session.inspect(id)?.get("value").and_then(Value::as_f64) else {
                 valid = false;
                 break;
             };
@@ -338,18 +231,19 @@ fn note_match(
         if !valid || !note_rects_close(actual, rect) {
             continue;
         }
-        let value = if let Some(id) = read(session, dict, "Contents", true)? {
-            let info = inspect(session, id)?;
-            if info.get("type").and_then(Value::as_str) == Some("text") {
-                info.get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned()
-            } else {
-                String::new()
+        let value = match session.read(dict, "Contents", true)? {
+            Some(id) => {
+                let info = session.inspect(id)?;
+                if info.get("type").and_then(Value::as_str) == Some("text") {
+                    info.get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned()
+                } else {
+                    String::new()
+                }
             }
-        } else {
-            String::new()
+            None => String::new(),
         };
         if value != contents {
             continue;
@@ -357,9 +251,7 @@ fn note_match(
         if identity.get("objectNumber").and_then(Value::as_f64) == hint {
             return Ok(Some((reference, dict)));
         }
-        if first.is_none() {
-            first = Some((reference, dict));
-        }
+        first.get_or_insert((reference, dict));
     }
     Ok(first)
 }
@@ -375,28 +267,26 @@ fn link(
     count: usize,
 ) -> Result<(), String> {
     let rect = numbers::<4>(field(drawing, "rect"))?.map(rounded);
-    let reference = page_ref(session, page)?;
+    let reference = session.page_ref(page)?;
     let mut dict = json!({"Type":{"name":"Annot"},"Subtype":{"name":"Link"},"Rect":{"array":rect},"F":4,"P":{"ref":reference}});
     if let Some(url) = text(field(drawing, "url")).filter(|s| !s.is_empty()) {
         let address = if url.is_ascii() {
             url.to_owned()
         } else {
-            let parsed = session.exchange(json!({"op":"urlHref","url":url}))?;
-            if let Some(href) = parsed.as_str() {
-                href.to_owned()
-            } else {
-                percent_non_ascii(url)
-            }
+            session
+                .exchange(json!({"op":"urlHref","url":url}))?
+                .as_str()
+                .map_or_else(|| percent_non_ascii(url), str::to_owned)
         };
         dict["A"] = json!({"dict":{"Type":{"name":"Action"},"S":{"name":"URI"},"URI":{"literal":literal(&address)}}});
     } else {
         let Some(target) = link_destination(drawing, count) else {
             return Ok(());
         };
-        let target = page_ref(session, target)?;
+        let target = session.page_ref(target)?;
         dict["Dest"] = json!({"array":[{"ref":target},{"name":"XYZ"},null,null,null]});
     }
-    append(session, page, dict)?;
+    session.append_annot_dict(page, dict)?;
     Ok(())
 }
 fn image_matrix(width: f64, height: f64, rotation: f64) -> String {
@@ -424,14 +314,10 @@ fn image(
     author: &str,
 ) -> Result<(), String> {
     let image = text(field(drawing, "image")).ok_or("invalid image stamp")?;
-    let png = handle(session, json!({"op":"embedPng","image":image}))?;
+    let png = session.handle(json!({"op":"embedPng","image":image}))?;
     let [x1, y1, x2, y2] = numbers::<4>(field(drawing, "rect"))?;
-    let w = x2 - x1;
-    let h = y2 - y1;
-    let rot = session
-        .exchange(json!({"op":"rotation","index":page}))?
-        .as_f64()
-        .ok_or("invalid PDF page rotation")?;
+    let (w, h) = (x2 - x1, y2 - y1);
+    let rot = session.rotation(page)?;
     let matrix = image_matrix(w, h, rot);
     let ap = form(
         session,
@@ -439,10 +325,10 @@ fn image(
         &format!("q {matrix} cm /Im0 Do Q"),
         Some(json!({"dict":{"XObject":{"dict":{"Im0":{"ref":png}}}}})),
     )?;
-    let pref = page_ref(session, page)?;
+    let pref = session.page_ref(page)?;
     let mut dict = json!({"Type":{"name":"Annot"},"Subtype":{"name":"Stamp"},"Rect":{"array":[rounded(x1),rounded(y1),rounded(x2),rounded(y2)]},"F":4,"P":{"ref":pref},"T":{"text":author},"AP":{"dict":{"N":{"ref":ap}}}});
     signature(&mut dict, drawing);
-    append(session, page, dict)?;
+    session.append_annot_dict(page, dict)?;
     Ok(())
 }
 fn note(
@@ -461,7 +347,7 @@ fn note(
         &note_appearance(rect, color),
         Some(json!({"dict":{"ColorSpace":{"dict":{"NoteRGB":{"name":"DeviceRGB"}}}}})),
     )?;
-    let pref = page_ref(session, page)?;
+    let pref = session.page_ref(page)?;
     let time = date(
         session,
         number(field(drawing, "createdMs")).unwrap_or_else(now_ms),
@@ -485,11 +371,19 @@ fn note(
         dict["IRT"] = json!({"ref":parent});
         dict["RT"] = json!({"name":"R"});
     }
-    let reference = append(session, page, dict)?;
+    let reference = session.append_annot_dict(page, dict)?;
     if let Some(id) = text(field(drawing, "localId")).filter(|s| !s.is_empty()) {
         notes.insert(id.to_owned(), reference);
     }
     Ok(())
+}
+fn bounds_of(xs: &[f64], ys: &[f64], pad: f64) -> [f64; 4] {
+    [
+        xs.iter().copied().fold(f64::INFINITY, f64::min) - pad,
+        ys.iter().copied().fold(f64::INFINITY, f64::min) - pad,
+        xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) + pad,
+        ys.iter().copied().fold(f64::NEG_INFINITY, f64::max) + pad,
+    ]
 }
 fn shape(
     session: &mut Session,
@@ -501,15 +395,10 @@ fn shape(
 ) -> Result<(), String> {
     let color = numbers::<3>(field(drawing, "color"))?;
     let [r, g, b] = color;
-    let pref = page_ref(session, page)?;
+    let pref = session.page_ref(page)?;
     if kind == "caret" {
         let [x, y] = numbers::<2>(field(drawing, "point"))?;
-        let rect = [
-            rounded(x - 10.0),
-            rounded(y - 10.0),
-            rounded(x + 10.0),
-            rounded(y + 10.0),
-        ];
+        let rect = [x - 10.0, y - 10.0, x + 10.0, y + 10.0].map(rounded);
         let stream = format!(
             "{} {} {} rg\n{} {} m {} {} l {} {} l f",
             raw(r),
@@ -523,8 +412,7 @@ fn shape(
             n(y - 6.0)
         );
         let ap = form(session, rect, &stream, None)?;
-        append(
-            session,
+        session.append_annot_dict(
             page,
             json!({"Type":{"name":"Annot"},"Subtype":{"name":"Caret"},"Rect":{"array":rect},"F":4,"P":{"ref":pref},"C":{"array":color},"T":{"text":author},"AP":{"dict":{"N":{"ref":ap}}}}),
         )?;
@@ -540,8 +428,7 @@ fn shape(
         raw(g),
         raw(b)
     )];
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
+    let (mut xs, mut ys) = (Vec::new(), Vec::new());
     let subtype;
     if kind == "polygon" {
         let vertices = list(field(drawing, "vertices"));
@@ -562,16 +449,9 @@ fn shape(
             ));
         }
         ops.push("h S".into());
-        let rect = [
-            xs.iter().copied().fold(f64::INFINITY, f64::min),
-            ys.iter().copied().fold(f64::INFINITY, f64::min),
-            xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        ]
-        .map(rounded);
+        let rect = bounds_of(&xs, &ys, 0.0).map(rounded);
         let ap = form(session, rect, &ops.join("\n"), None)?;
-        append(
-            session,
+        session.append_annot_dict(
             page,
             json!({"Type":{"name":"Annot"},"Subtype":{"name":"Polygon"},"Rect":{"array":rect},"Vertices":{"array":flat},"F":4,"P":{"ref":pref},"C":{"array":color},"BS":{"dict":{"W":width}},"AP":{"dict":{"N":{"ref":ap}}},"T":{"text":author}}),
         )?;
@@ -595,11 +475,11 @@ fn shape(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             ops.push(format!("{} {} m", n(vals[0]), n(vals[1])));
-            for p in vals.chunks_exact(2).skip(1) {
+            for p in vals.as_chunks::<2>().0.iter().skip(1) {
                 ops.push(format!("{} {} l", n(p[0]), n(p[1])));
             }
             ops.push("S".into());
-            for p in vals.chunks_exact(2) {
+            for p in vals.as_chunks::<2>().0 {
                 xs.push(p[0]);
                 ys.push(p[1]);
             }
@@ -615,9 +495,9 @@ fn shape(
                 n(y1),
                 n(x2 - x1),
                 n(y2 - y1)
-            ))
+            ));
         } else {
-            ellipse(&mut ops, rect)
+            ellipse(&mut ops, rect);
         }
         xs.extend([x1, x2]);
         ys.extend([y1, y2]);
@@ -631,8 +511,7 @@ fn shape(
         let ang = (ty - fy).atan2(tx - fx);
         if kind == "measure" {
             let label = text(field(drawing, "label")).ok_or("invalid measurement label")?;
-            let mx = (fx + tx) / 2.0;
-            let my = (fy + ty) / 2.0;
+            let (mx, my) = ((fx + tx) / 2.0, (fy + ty) / 2.0);
             let tilt = if ang.abs() > std::f64::consts::FRAC_PI_2 {
                 ang + std::f64::consts::PI
             } else {
@@ -661,8 +540,7 @@ fn shape(
         if kind == "arrow" {
             let len = 9.0_f64.max(width * 4.5);
             for off in [-0.45, 0.45] {
-                let hx = tx - len * (ang + off).cos();
-                let hy = ty - len * (ang + off).sin();
+                let (hx, hy) = (tx - len * (ang + off).cos(), ty - len * (ang + off).sin());
                 ops.push(format!("{} {} m {} {} l S", n(tx), n(ty), n(hx), n(hy)));
                 xs.push(hx);
                 ys.push(hy);
@@ -674,13 +552,7 @@ fn shape(
     if xs.is_empty() {
         return Err("drawing contains no points".into());
     }
-    let pad = width + 2.0;
-    let rect = [
-        xs.iter().copied().fold(f64::INFINITY, f64::min) - pad,
-        ys.iter().copied().fold(f64::INFINITY, f64::min) - pad,
-        xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) + pad,
-        ys.iter().copied().fold(f64::NEG_INFINITY, f64::max) + pad,
-    ];
+    let rect = bounds_of(&xs, &ys, width + 2.0);
     let resources = if kind == "measure" {
         Some(
             json!({"dict":{"Font":{"dict":{"F1":{"ref":font.ok_or("missing measurement font")?}}}}}),
@@ -713,7 +585,7 @@ fn shape(
         dict["Contents"] =
             json!({"text":text(field(drawing,"label")).ok_or("invalid measurement label")?});
     }
-    append(session, page, dict)?;
+    session.append_annot_dict(page, dict)?;
     Ok(())
 }
 
@@ -729,7 +601,7 @@ pub(super) fn apply(
         .iter()
         .any(|d| text(field(d, "kind")) == Some("measure"))
     {
-        Some(handle(session, json!({"op":"embedHelvetica"}))?)
+        Some(session.handle(json!({"op":"embedHelvetica"}))?)
     } else {
         None
     };
@@ -755,10 +627,8 @@ pub(super) fn apply(
         };
         let contents = text(field(edit, "contents")).ok_or("invalid note contents")?;
         let time = date(session, now_ms())?;
-        session.exchange(
-            json!({"op":"set","target":dict,"key":"Contents","value":{"text":contents}}),
-        )?;
-        session.exchange(json!({"op":"set","target":dict,"key":"M","value":{"literal":time}}))?;
+        session.set(dict, "Contents", json!({"text":contents}))?;
+        session.set(dict, "M", json!({"literal":time}))?;
     }
     super::stamps::apply(session, list(field(request, "stamps")), page_count)
 }

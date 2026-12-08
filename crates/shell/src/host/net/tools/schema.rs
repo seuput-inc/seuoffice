@@ -31,6 +31,8 @@ use jsonschema::{Draft, Validator};
 use main_core::packages::mcp_sdk::client::OutputCheck;
 use serde_json::Value;
 
+use crate::host::net::lock_mutex;
+
 /// The compiled validators, by the number `compile` gave
 #[derive(Default)]
 pub(super) struct OutputSchemas {
@@ -60,10 +62,7 @@ impl OutputSchemas {
             options.with_draft(Draft::Draft7)
         };
         let validator = options.build(&schema).map_err(|error| error.to_string())?;
-        let mut compiled = self
-            .validators
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut compiled = lock_mutex(&self.validators);
         compiled.next += 1;
         let number = compiled.next;
         compiled.by_number.insert(number, validator);
@@ -72,10 +71,7 @@ impl OutputSchemas {
 
     /// `validator(structuredContent)`
     pub(super) fn check(&self, number: u64, content: &JsonValue) -> OutputCheck {
-        let compiled = self
-            .validators
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let compiled = lock_mutex(&self.validators);
         let Some(validator) = compiled.by_number.get(&number) else {
             return OutputCheck::Threw(format!("no validator {number}"));
         };
@@ -116,65 +112,49 @@ fn messages(error: &ValidationError<'_>) -> Vec<String> {
 
 /// Ajv's `message` of the keyword
 fn message(kind: &ValidationErrorKind, error: &ValidationError<'_>) -> String {
+    use ValidationErrorKind as K;
     match kind {
-        ValidationErrorKind::Required { property } => {
+        K::Required { property } => {
             let name = property
                 .as_str()
                 .map_or_else(|| property.to_string(), str::to_owned);
             format!("must have required property '{name}'")
         }
-        ValidationErrorKind::Type { kind } => {
+        K::Type { kind } => {
             let names = match kind {
                 TypeKind::Single(single) => single.to_string(),
                 TypeKind::Multiple(set) => set
                     .iter()
-                    .map(|single| single.to_string())
+                    .map(|s| s.to_string())
                     .collect::<Vec<_>>()
                     .join(","),
             };
             format!("must be {names}")
         }
-        ValidationErrorKind::Enum { .. } => "must be equal to one of the allowed values".to_owned(),
-        ValidationErrorKind::Constant { .. } => "must be equal to constant".to_owned(),
-        ValidationErrorKind::Minimum { limit } => format!("must be >= {limit}"),
-        ValidationErrorKind::Maximum { limit } => format!("must be <= {limit}"),
-        ValidationErrorKind::ExclusiveMinimum { limit } => format!("must be > {limit}"),
-        ValidationErrorKind::ExclusiveMaximum { limit } => format!("must be < {limit}"),
-        ValidationErrorKind::MultipleOf { multiple_of } => {
-            format!("must be multiple of {multiple_of}")
-        }
-        ValidationErrorKind::MinLength { limit } => {
-            format!("must NOT have fewer than {limit} characters")
-        }
-        ValidationErrorKind::MaxLength { limit } => {
-            format!("must NOT have more than {limit} characters")
-        }
-        ValidationErrorKind::MinItems { limit } => {
-            format!("must NOT have fewer than {limit} items")
-        }
-        ValidationErrorKind::MaxItems { limit } => {
-            format!("must NOT have more than {limit} items")
-        }
-        ValidationErrorKind::AdditionalItems { limit } => {
-            format!("must NOT have more than {limit} items")
-        }
-        ValidationErrorKind::MinProperties { limit } => {
-            format!("must NOT have fewer than {limit} properties")
-        }
-        ValidationErrorKind::MaxProperties { limit } => {
-            format!("must NOT have more than {limit} properties")
-        }
-        ValidationErrorKind::Pattern { pattern } => format!("must match pattern \"{pattern}\""),
-        ValidationErrorKind::Format { format } => format!("must match format \"{format}\""),
-        ValidationErrorKind::AnyOf { .. } => "must match a schema in anyOf".to_owned(),
-        ValidationErrorKind::OneOfNotValid { .. }
-        | ValidationErrorKind::OneOfMultipleValid { .. } => {
+        K::Enum { .. } => "must be equal to one of the allowed values".to_owned(),
+        K::Constant { .. } => "must be equal to constant".to_owned(),
+        K::Minimum { limit } => format!("must be >= {limit}"),
+        K::Maximum { limit } => format!("must be <= {limit}"),
+        K::ExclusiveMinimum { limit } => format!("must be > {limit}"),
+        K::ExclusiveMaximum { limit } => format!("must be < {limit}"),
+        K::MultipleOf { multiple_of } => format!("must be multiple of {multiple_of}"),
+        K::MinLength { limit } => format!("must NOT have fewer than {limit} characters"),
+        K::MaxLength { limit } => format!("must NOT have more than {limit} characters"),
+        K::MinItems { limit } => format!("must NOT have fewer than {limit} items"),
+        K::MaxItems { limit } => format!("must NOT have more than {limit} items"),
+        K::AdditionalItems { limit } => format!("must NOT have more than {limit} items"),
+        K::MinProperties { limit } => format!("must NOT have fewer than {limit} properties"),
+        K::MaxProperties { limit } => format!("must NOT have more than {limit} properties"),
+        K::Pattern { pattern } => format!("must match pattern \"{pattern}\""),
+        K::Format { format } => format!("must match format \"{format}\""),
+        K::AnyOf { .. } => "must match a schema in anyOf".to_owned(),
+        K::OneOfNotValid { .. } | K::OneOfMultipleValid { .. } => {
             "must match exactly one schema in oneOf".to_owned()
         }
-        ValidationErrorKind::Not { .. } => "must NOT be valid".to_owned(),
-        ValidationErrorKind::UniqueItems => "must NOT have duplicate items".to_owned(),
-        ValidationErrorKind::Contains => "must contain at least 1 valid item(s)".to_owned(),
-        ValidationErrorKind::FalseSchema => "boolean schema is false".to_owned(),
+        K::Not { .. } => "must NOT be valid".to_owned(),
+        K::UniqueItems => "must NOT have duplicate items".to_owned(),
+        K::Contains => "must contain at least 1 valid item(s)".to_owned(),
+        K::FalseSchema => "boolean schema is false".to_owned(),
         _ => error.to_string(),
     }
 }
@@ -189,45 +169,37 @@ mod tests {
         json_parse(text).expect("test JSON")
     }
 
-    const SCHEMA: &str = r#"{
-        "type": "object",
-        "properties": { "name": { "type": "string" }, "count": { "type": "integer" } },
-        "required": ["name"]
-    }"#;
+    const SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"}},"required":["name"]}"#;
+
+    fn check_default(doc: &str) -> OutputCheck {
+        let schemas = OutputSchemas::default();
+        let number = schemas.compile(&json(SCHEMA)).expect("compiles");
+        schemas.check(number, &json(doc))
+    }
 
     #[test]
     fn a_missing_required_property_is_invalid() {
-        let schemas = OutputSchemas::default();
-        let number = schemas.compile(&json(SCHEMA)).expect("compiles");
-        match schemas.check(number, &json(r#"{ "count": 2 }"#)) {
-            OutputCheck::Invalid(message) => {
-                assert_eq!(message, "data must have required property 'name'");
-            }
-            other => panic!("expected Invalid, got {other:?}"),
-        }
+        assert_eq!(
+            check_default(r#"{ "count": 2 }"#),
+            OutputCheck::Invalid("data must have required property 'name'".into())
+        );
     }
 
     #[test]
     fn a_matching_object_is_valid() {
-        let schemas = OutputSchemas::default();
-        let number = schemas.compile(&json(SCHEMA)).expect("compiles");
         assert_eq!(
-            schemas.check(number, &json(r#"{ "name": "a", "count": 2 }"#)),
+            check_default(r#"{ "name": "a", "count": 2 }"#),
             OutputCheck::Valid
         );
     }
 
     #[test]
     fn every_error_is_reported_with_its_path() {
-        let schemas = OutputSchemas::default();
-        let number = schemas.compile(&json(SCHEMA)).expect("compiles");
-        match schemas.check(number, &json(r#"{ "name": 1, "count": "x" }"#)) {
-            OutputCheck::Invalid(message) => {
-                assert!(message.contains("data/name must be string"), "{message}");
-                assert!(message.contains("data/count must be integer"), "{message}");
-            }
-            other => panic!("expected Invalid, got {other:?}"),
-        }
+        let OutputCheck::Invalid(message) = check_default(r#"{ "name": 1, "count": "x" }"#) else {
+            panic!("expected Invalid");
+        };
+        assert!(message.contains("data/name must be string"), "{message}");
+        assert!(message.contains("data/count must be integer"), "{message}");
     }
 
     #[test]

@@ -632,3 +632,205 @@ pub(super) fn complete_reopen(
         (callback.done)(result);
     }
 }
+
+pub(super) fn subscribe_losses(
+    core: &Arc<dyn shell_contract::runtime::Thread>,
+    tokens: impl IntoIterator<Item = CancelToken>,
+    on_cancel: impl Fn() + Send + Sync + 'static,
+) -> Vec<shell_contract::runtime::CancelSubscription> {
+    let on_cancel = Arc::new(on_cancel);
+    tokens
+        .into_iter()
+        .map(|token| {
+            let core = core.clone();
+            let on_cancel = on_cancel.clone();
+            token.on_cancel(move || {
+                let on_cancel = on_cancel.clone();
+                core.post(Box::new(move || on_cancel()));
+            })
+        })
+        .collect()
+}
+
+pub(super) fn capture_verified_owner(
+    views: &Arc<crate::views::ViewTable>,
+    view: ViewId,
+    created: &shell_contract::runtime::RendererGeneration,
+    origin: &crate::native::DocumentContext,
+    mismatch: &str,
+) -> Result<NativeRequestOwner, String> {
+    let owner = crate::ipc::native_owner::capture_owner(views, view, created)?;
+    if owner
+        .context
+        .authority_ref::<crate::ipc::native_owner::NativeOwnerAuthority>()
+        .is_none_or(|proof| &proof.origin != origin)
+    {
+        return Err(mismatch.to_owned());
+    }
+    Ok(owner)
+}
+
+pub(super) struct FrameWatchSpec {
+    pub(super) view: ViewId,
+    pub(super) replaced: &'static str,
+    pub(super) revoked: &'static str,
+    pub(super) nav_failed: &'static str,
+    pub(super) process_failed: Option<&'static str>,
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn document_frame_watcher<T: Send + 'static>(
+    spec: FrameWatchSpec,
+    core: Arc<dyn shell_contract::runtime::Thread>,
+    on_register: impl Fn(&crate::native::DocumentContext) -> Result<T, String> + Send + Sync + 'static,
+    on_registered: impl Fn(Result<T, String>) + Send + Sync + 'static,
+    on_ready: Option<
+        Arc<dyn Fn(Result<crate::native::DocumentReady, String>) + Send + Sync + 'static>,
+    >,
+    on_fail: impl Fn(String) + Send + Sync + 'static,
+) -> InvocationOnFrame {
+    let first = Arc::new(std::sync::OnceLock::<crate::native::DocumentContext>::new());
+    let on_registered = Arc::new(on_registered);
+    let on_fail = Arc::new(on_fail);
+    Arc::new(move |event_view, event| {
+        if event_view != spec.view {
+            return;
+        }
+        let post_fail = |msg: &'static str| {
+            let on_fail = on_fail.clone();
+            core.post(Box::new(move || on_fail(msg.into())));
+        };
+        match &event.kind {
+            crate::native::NativeEventKind::DocumentRegistered { context: origin }
+                if origin.browser().is_same_browser(&event.browser) =>
+            {
+                if let Some(old) = first.get() {
+                    if old != origin {
+                        post_fail(spec.replaced);
+                    }
+                    return;
+                }
+                let result = on_register(origin);
+                if result.is_ok() {
+                    let _ = first.set(origin.clone());
+                }
+                let on_registered = on_registered.clone();
+                core.post(Box::new(move || on_registered(result)));
+            }
+            crate::native::NativeEventKind::DocumentReady { context: origin }
+                if on_ready.is_some()
+                    && first.get() == Some(origin)
+                    && origin.browser().is_same_browser(&event.browser) =>
+            {
+                let ready = origin
+                    .document_ready()
+                    .ok_or_else(|| "The saved editor ready evidence is unavailable".to_owned());
+                let cb = on_ready.as_ref().unwrap().clone();
+                core.post(Box::new(move || cb(ready)));
+            }
+            crate::native::NativeEventKind::DocumentRevoked { document, .. }
+                if first
+                    .get()
+                    .is_some_and(|origin| origin.identity() == document) =>
+            {
+                post_fail(spec.revoked);
+            }
+            crate::native::NativeEventKind::WebviewProcessFailed { .. } => {
+                if let Some(msg) = spec.process_failed {
+                    post_fail(msg);
+                }
+            }
+            crate::native::NativeEventKind::NavigationFailed { .. } => post_fail(spec.nav_failed),
+            _ => {}
+        }
+    })
+}
+
+macro_rules! define_creation_lifecycle {
+    ($fallback_error:expr) => {
+        thread_local! {
+            static PENDING: std::cell::RefCell<std::collections::HashMap<u64, Pending>> =
+                std::cell::RefCell::new(std::collections::HashMap::new());
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+        fn created_result(
+            id: u64,
+            result: shell_ipc_w::tabs::host::ViewCreationResult<shell_contract::ViewId>,
+        ) {
+            match result {
+                Ok(ready) => PENDING.with(|entries| {
+                    if let Some(state) = entries.borrow_mut().get_mut(&id) {
+                        state.ready = Some(ready);
+                    }
+                }),
+                Err(failure) => {
+                    let state = PENDING.with(|entries| entries.borrow_mut().remove(&id));
+                    if let Some(state) = state {
+                        (state.done)(Err(failure));
+                    }
+                    return;
+                }
+            }
+            advance(id);
+        }
+
+        fn fail(id: u64, error: String) {
+            PENDING.with(|entries| {
+                if let Some(state) = entries.borrow_mut().get_mut(&id)
+                    && state.failure.is_none()
+                {
+                    state.failure = Some(error);
+                }
+            });
+            advance(id);
+        }
+
+        fn settle_or_cleanup(id: u64, mut state: Pending) {
+            if state.failure.is_none() || state.ready.is_none() {
+                PENDING.with(|entries| {
+                    entries.borrow_mut().insert(id, state);
+                });
+                return;
+            }
+            let cleanup = state.ready.as_ref().unwrap().cleanup.clone();
+            let core = state.core.clone();
+            state.cleaning = true;
+            PENDING.with(|entries| {
+                entries.borrow_mut().insert(id, state);
+            });
+            cleanup(Box::new(move |result| {
+                core.post(Box::new(move || cleanup_finished(id, result)))
+            }));
+        }
+
+        fn cleanup_finished(
+            id: u64,
+            result: Result<shell_contract::ipc::NativeBrowserRetirement, String>,
+        ) {
+            let Some(mut state) = PENDING.with(|entries| entries.borrow_mut().remove(&id)) else {
+                return;
+            };
+            let mut error = state
+                .failure
+                .take()
+                .unwrap_or_else(|| $fallback_error.into());
+            let cleanup = match result {
+                Ok(receipt) => {
+                    shell_ipc_w::tabs::host::ViewCreationCleanupState::Acknowledged(receipt)
+                }
+                Err(reason) => {
+                    error.push_str(&format!("; native cleanup failed: {reason}"));
+                    shell_ipc_w::tabs::host::ViewCreationCleanupState::Pending(
+                        state.ready.take().unwrap().cleanup,
+                    )
+                }
+            };
+            (state.done)(Err(shell_ipc_w::tabs::host::ViewCreationFailure {
+                error: main_core::shell::tab_manager::TabError(error),
+                cleanup,
+            }));
+        }
+    };
+}
+pub(super) use define_creation_lifecycle;

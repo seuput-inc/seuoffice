@@ -1,33 +1,13 @@
-use jscompat::TryJsRegex;
-use std::collections::HashMap;
+use super::super::xml::{
+    REL_NS, XML_DECL, column_letters, decode_basic, find_cap, regex, regex_flags,
+};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum SourceValue {
     Missing,
     Number(f64),
     Text(String),
-}
-
-fn regex(pattern: &str) -> Result<TryJsRegex, String> {
-    TryJsRegex::new(pattern, "").map_err(|e| e.to_string())
-}
-fn decode(input: &str) -> String {
-    input
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
-fn first_group(xml: &str, pattern: &str, group: usize) -> Result<Option<String>, String> {
-    let re = regex(pattern)?;
-    let found = re
-        .try_find_iter(xml)
-        .next()
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    Ok(found.and_then(|found| found.get(group).map(str::to_owned)))
 }
 
 pub(super) fn shared_strings(xml: &str) -> Result<Vec<String>, String> {
@@ -38,8 +18,9 @@ pub(super) fn shared_strings(xml: &str) -> Result<Vec<String>, String> {
         let string = string.map_err(|e| e.to_string())?;
         let mut value = String::new();
         for text in texts.try_find_iter(string.get(1).unwrap_or("")) {
-            let text = text.map_err(|e| e.to_string())?;
-            value.push_str(&decode(text.get(1).unwrap_or("")));
+            value.push_str(&decode_basic(
+                text.map_err(|e| e.to_string())?.get(1).unwrap_or(""),
+            ));
         }
         result.push(value);
     }
@@ -47,51 +28,38 @@ pub(super) fn shared_strings(xml: &str) -> Result<Vec<String>, String> {
 }
 
 fn cell_value(attributes: &str, body: &str, strings: &[String]) -> Result<SourceValue, String> {
-    let kind = first_group(attributes, r#"\bt="([^"]+)""#, 1)?;
+    let kind = find_cap(attributes, r#"\bt="([^"]+)""#, 1)?;
     if kind.as_deref() == Some("inlineStr") {
-        return Ok(SourceValue::Text(decode(
-            &first_group(body, r#"<t(?:\s[^>]*)?>([\s\S]*?)</t>"#, 1)?.unwrap_or_default(),
+        return Ok(SourceValue::Text(decode_basic(
+            &find_cap(body, r#"<t(?:\s[^>]*)?>([\s\S]*?)</t>"#, 1)?.unwrap_or_default(),
         )));
     }
-    let Some(raw) = first_group(body, r#"<v(?:\s[^>]*)?>([\s\S]*?)</v>"#, 1)? else {
+    let Some(raw) = find_cap(body, r#"<v(?:\s[^>]*)?>([\s\S]*?)</v>"#, 1)? else {
         return Ok(SourceValue::Missing);
     };
-    match kind.as_deref() {
+    Ok(match kind.as_deref() {
         Some("s") => {
             let n = jscompat::to_number(&raw);
-            let value = if n.is_finite() && n >= 0.0 && n.fract() == 0.0 {
-                strings.get(n as usize)
+            if n.is_finite() && n >= 0.0 && n.fract() == 0.0 {
+                strings
+                    .get(n as usize)
+                    .cloned()
+                    .map_or(SourceValue::Missing, SourceValue::Text)
             } else {
-                None
-            };
-            Ok(value
-                .cloned()
-                .map(SourceValue::Text)
-                .unwrap_or(SourceValue::Missing))
-        }
-        Some("str") => Ok(SourceValue::Text(decode(&raw))),
-        Some("b") => Ok(SourceValue::Number(if raw == "1" { 1.0 } else { 0.0 })),
-        _ => {
-            let value = jscompat::to_number(&raw);
-            if value.is_finite() {
-                Ok(SourceValue::Number(value))
-            } else {
-                Ok(SourceValue::Text(decode(&raw)))
+                SourceValue::Missing
             }
         }
-    }
-}
-
-fn column_label(mut column: usize) -> String {
-    let mut out = Vec::new();
-    loop {
-        out.push((b'A' + (column % 26) as u8) as char);
-        if column < 26 {
-            break;
+        Some("str") => SourceValue::Text(decode_basic(&raw)),
+        Some("b") => SourceValue::Number(if raw == "1" { 1.0 } else { 0.0 }),
+        _ => {
+            let v = jscompat::to_number(&raw);
+            if v.is_finite() {
+                SourceValue::Number(v)
+            } else {
+                SourceValue::Text(decode_basic(&raw))
+            }
         }
-        column = column / 26 - 1;
-    }
-    out.iter().rev().collect()
+    })
 }
 
 pub(super) fn source_rows(
@@ -102,9 +70,10 @@ pub(super) fn source_rows(
     end_row: usize,
     end_column: usize,
 ) -> Result<Vec<Vec<SourceValue>>, String> {
-    let cell = regex(r#"<c\b([^>]*?)\br="([A-Z]+\d+)"([^>]*?)(?:/>|>([\s\S]*?)</c>)"#)?;
     let mut cells = HashMap::new();
-    for found in cell.try_find_iter(worksheet) {
+    for found in regex(r#"<c\b([^>]*?)\br="([A-Z]+\d+)"([^>]*?)(?:/>|>([\s\S]*?)</c>)"#)?
+        .try_find_iter(worksheet)
+    {
         let found = found.map_err(|e| e.to_string())?;
         let Some(address) = found.get(2) else {
             continue;
@@ -122,37 +91,34 @@ pub(super) fn source_rows(
             cell_value(&attrs, found.get(4).unwrap_or(""), strings)?,
         );
     }
-    let mut rows = Vec::new();
-    for row in start_row.saturating_add(1)..=end_row {
-        let mut values = Vec::new();
-        for column in start_column..=end_column {
-            let address = format!("{}{}", column_label(column), row + 1);
-            values.push(cells.get(&address).cloned().unwrap_or(SourceValue::Missing));
-        }
-        rows.push(values);
-    }
-    Ok(rows)
+    Ok((start_row.saturating_add(1)..=end_row)
+        .map(|row| {
+            (start_column..=end_column)
+                .map(|col| {
+                    let addr = format!("{}{}", column_letters(col as i64), row + 1);
+                    cells.get(&addr).cloned().unwrap_or(SourceValue::Missing)
+                })
+                .collect()
+        })
+        .collect())
 }
 
 fn date_parts(value: &SourceValue) -> Result<Option<(i32, u32)>, String> {
     use chrono::{Datelike, TimeZone};
     match value {
-        SourceValue::Number(value)
-            if value.is_finite() && *value >= 0.0 && *value <= 2_958_465.0 =>
-        {
-            let serial = value.floor();
+        SourceValue::Number(v) if v.is_finite() && *v >= 0.0 && *v <= 2_958_465.0 => {
+            let serial = v.floor();
             if serial == 60.0 {
                 return Ok(Some((1900, 2)));
             }
             let days = serial + if serial < 60.0 { 1.0 } else { 0.0 };
             Ok(
                 jscompat::utc_date_parts(-2_209_161_600_000.0 + days * 86_400_000.0)
-                    .map(|(year, month, _)| (year as i32, month as u32 + 1)),
+                    .map(|(y, m, _)| (y as i32, m as u32 + 1)),
             )
         }
         SourceValue::Text(value) => {
-            let direct = regex(r#"^\s*(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2}))?"#)?;
-            if let Some(found) = direct
+            if let Some(found) = regex(r#"^\s*(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2}))?"#)?
                 .try_find_iter(value)
                 .next()
                 .transpose()
@@ -172,16 +138,16 @@ fn date_parts(value: &SourceValue) -> Result<Option<(i32, u32)>, String> {
             if !ms.is_finite() {
                 return Ok(None);
             }
-            let zoned = TryJsRegex::new(r#"(?:z|(?:gmt|utc)(?:[+-]\d{1,4})?|[+-]\d\d(?::?\d\d)?|est|edt|cst|cdt|mst|mdt|pst|pdt)\s*$"#, "i")
-                .map_err(|e| e.to_string())?.try_test(value).map_err(|e| e.to_string())?;
+            let zoned = regex_flags(r#"(?:z|(?:gmt|utc)(?:[+-]\d{1,4})?|[+-]\d\d(?::?\d\d)?|est|edt|cst|cdt|mst|mdt|pst|pdt)\s*$"#, "i")?
+                .try_test(value)
+                .map_err(|e| e.to_string())?;
             if zoned {
                 Ok(chrono::Local
                     .timestamp_millis_opt(ms as i64)
                     .single()
-                    .map(|date| (date.year(), date.month())))
+                    .map(|d| (d.year(), d.month())))
             } else {
-                Ok(jscompat::utc_date_parts(ms)
-                    .map(|(year, month, _)| (year as i32, month as u32 + 1)))
+                Ok(jscompat::utc_date_parts(ms).map(|(y, m, _)| (y as i32, m as u32 + 1)))
             }
         }
         _ => Ok(None),
@@ -201,15 +167,15 @@ fn format_boundary(number: f64) -> String {
         return jscompat::number_to_string(number);
     }
     let bits = number.abs().to_bits();
-    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = bits & ((1_u64 << 52) - 1);
-    let (mantissa, exponent) = if exponent_bits == 0 {
-        (fraction, -1074)
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1_u64 << 52) - 1);
+    let (mantissa, exp) = if exp_bits == 0 {
+        (frac, -1074)
     } else {
-        (fraction | (1_u64 << 52), exponent_bits - 1023 - 52)
+        (frac | (1_u64 << 52), exp_bits - 1075)
     };
     let scaled = u128::from(mantissa) * 9_765_625_u128;
-    let shift = exponent + 10;
+    let shift = exp + 10;
     let rounded = if shift >= 0 {
         scaled << (shift as u32)
     } else {
@@ -217,18 +183,17 @@ fn format_boundary(number: f64) -> String {
         if right >= 128 {
             0
         } else {
-            let quotient = scaled >> right;
-            let remainder = scaled & ((1_u128 << right) - 1);
-            quotient + u128::from(remainder >= (1_u128 << (right - 1)))
+            let q = scaled >> right;
+            q + u128::from((scaled & ((1_u128 << right) - 1)) >= (1_u128 << (right - 1)))
         }
     };
     let sign = if number < 0.0 { "-" } else { "" };
-    let decimal = format!(
+    let dec = format!(
         "{sign}{}.{:010}",
         rounded / 10_000_000_000_u128,
         rounded % 10_000_000_000_u128
     );
-    jscompat::number_to_string(jscompat::to_number(&decimal))
+    jscompat::number_to_string(jscompat::to_number(&dec))
 }
 
 fn grouped_value(grouping: &serde_json::Value, value: &SourceValue) -> Result<String, String> {
@@ -282,7 +247,7 @@ pub(super) fn build_records(
 ) -> Result<String, String> {
     let (row_fields, row_items, col_fields, col_items, page_fields, page_items) =
         model.dimensions();
-    let mut dimension_fields: std::collections::HashSet<usize> =
+    let mut dimension_fields: HashSet<usize> =
         row_fields.iter().chain(col_fields).copied().collect();
     dimension_fields.extend(page_fields.iter().take(page_items.len()).copied());
     let mut dimensions: HashMap<usize, HashMap<String, usize>> = HashMap::new();
@@ -292,11 +257,14 @@ pub(super) fn build_records(
         (page_fields, page_items),
     ] {
         for (field, items) in fields.iter().zip(levels) {
-            let mut index = HashMap::new();
-            for (position, item) in items.iter().enumerate() {
-                index.insert(item.clone(), position);
-            }
-            dimensions.insert(*field, index);
+            dimensions.insert(
+                *field,
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.clone(), i))
+                    .collect(),
+            );
         }
     }
     let mut groups = HashMap::new();
@@ -315,34 +283,28 @@ pub(super) fn build_records(
                 let items = dimensions
                     .get(&field)
                     .ok_or("Cannot read properties of undefined (reading 'get')")?;
-                let key = if let Some(group) = groups.get(&field) {
-                    grouped_value(group, value)?
-                } else {
-                    value_string(value)
+                let key = match groups.get(&field) {
+                    Some(group) => grouped_value(group, value)?,
+                    None => value_string(value),
                 };
-                if let Some(index) = items.get(&key) {
-                    records.push_str(&format!("<x v=\"{index}\"/>"));
-                } else {
-                    records.push_str("<m/>");
+                match items.get(&key) {
+                    Some(index) => records.push_str(&format!("<x v=\"{index}\"/>")),
+                    None => records.push_str("<m/>"),
                 }
             } else {
                 match value {
                     SourceValue::Missing => records.push_str("<m/>"),
-                    SourceValue::Text(value) if value.is_empty() => records.push_str("<m/>"),
-                    SourceValue::Number(value) => records.push_str(&format!(
-                        "<n v=\"{}\"/>",
-                        jscompat::number_to_string(*value)
-                    )),
-                    SourceValue::Text(value) => {
-                        let n = jscompat::to_number(value);
+                    SourceValue::Text(v) if v.is_empty() => records.push_str("<m/>"),
+                    SourceValue::Number(v) => {
+                        records.push_str(&format!("<n v=\"{}\"/>", jscompat::number_to_string(*v)))
+                    }
+                    SourceValue::Text(v) => {
+                        let n = jscompat::to_number(v);
                         if n.is_finite() {
                             records
                                 .push_str(&format!("<n v=\"{}\"/>", jscompat::number_to_string(n)));
                         } else {
-                            records.push_str(&format!(
-                                "<s v=\"{}\"/>",
-                                super::escape_attribute(value)
-                            ));
+                            records.push_str(&format!("<s v=\"{}\"/>", super::escape_attribute(v)));
                         }
                     }
                 }
@@ -351,14 +313,14 @@ pub(super) fn build_records(
         records.push_str("</r>");
     }
     let prefix = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" count=\"{}\"",
+        "{XML_DECL}<pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"{REL_NS}\" count=\"{}\"",
         rows.len()
     );
-    if rows.is_empty() {
-        Ok(format!("{prefix}/>"))
+    Ok(if rows.is_empty() {
+        format!("{prefix}/>")
     } else {
-        Ok(format!("{prefix}>{records}</pivotCacheRecords>"))
-    }
+        format!("{prefix}>{records}</pivotCacheRecords>")
+    })
 }
 
 #[cfg(test)]

@@ -1,31 +1,15 @@
 //! Native byte boundary for the isolated PDF vendor page operations.
 
+use super::job_source::value_to_ipc;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value};
 use shell_contract::IpcValue;
 use shell_ipc_d2::pdf::editor::hosts::PdfText;
 
-fn ipc_value(value: Value) -> IpcValue {
-    match value {
-        Value::Null => IpcValue::Null,
-        Value::Bool(value) => IpcValue::Bool(value),
-        Value::Number(value) => IpcValue::Number(value.as_f64().unwrap_or(f64::NAN)),
-        Value::String(value) => IpcValue::String(value),
-        Value::Array(values) => IpcValue::Array(values.into_iter().map(ipc_value).collect()),
-        Value::Object(values) => IpcValue::Object(
-            values
-                .into_iter()
-                .map(|(key, value)| (key, ipc_value(value)))
-                .collect(),
-        ),
-    }
-}
-
 pub(super) fn read_pdf_text(source: &[u8], password: Option<&str>) -> Result<PdfText, String> {
-    let mut options = Map::new();
-    if let Some(password) = password {
-        options.insert("password".into(), Value::String(password.to_owned()));
-    }
+    let options = password
+        .map(|p| object([("password", Value::String(p.to_owned()))]))
+        .unwrap_or_default();
     let value = call("pdf.readPdfText", source, options)?;
     let page_count = value["pageCount"]
         .as_f64()
@@ -43,20 +27,28 @@ pub(super) fn read_pdf_text(source: &[u8], password: Option<&str>) -> Result<Pdf
     Ok(PdfText { page_count, pages })
 }
 
-pub(super) fn read_annot_subjects(source: &[u8]) -> Result<IpcValue, String> {
-    let value = call("pdf.readAnnotSubjects", source, Map::new())?;
+fn read_array(name: &str, source: &[u8], err: &str) -> Result<IpcValue, String> {
+    let value = call(name, source, Map::new())?;
     if !value.is_array() {
-        return Err("PDF engine returned invalid annotation subjects".to_owned());
+        return Err(err.to_owned());
     }
-    Ok(ipc_value(value))
+    Ok(value_to_ipc(value))
+}
+
+pub(super) fn read_annot_subjects(source: &[u8]) -> Result<IpcValue, String> {
+    read_array(
+        "pdf.readAnnotSubjects",
+        source,
+        "PDF engine returned invalid annotation subjects",
+    )
 }
 
 pub(super) fn read_static_form_fills(source: &[u8]) -> Result<IpcValue, String> {
-    let value = call("pdf.readStaticFormFills", source, Map::new())?;
-    if !value.is_array() {
-        return Err("PDF engine returned invalid static form fills".to_owned());
-    }
-    Ok(ipc_value(value))
+    read_array(
+        "pdf.readStaticFormFills",
+        source,
+        "PDF engine returned invalid static form fills",
+    )
 }
 
 fn json_value(value: &IpcValue) -> Result<Value, String> {
@@ -94,12 +86,29 @@ fn binary(name: &str, source: &[u8], input: Map<String, Value>) -> Result<Vec<u8
     bytes(&call(name, source, input)?)
 }
 
-pub(super) fn extract_pages(source: &[u8], pages: &IpcValue) -> Result<Vec<u8>, String> {
-    binary(
-        "pdf.extractPages",
-        source,
-        object([("pages", json_value(pages)?)]),
-    )
+fn num_field(value: &Value, key: &str, err: &str) -> Result<f64, String> {
+    value[key].as_f64().ok_or_else(|| err.to_owned())
+}
+
+macro_rules! binary_ops {
+    ($($name:ident($($arg:ident: $ty:ty),*) => $op:literal [$($k:literal : $v:expr),*];)*) => {
+        $(pub(super) fn $name(source: &[u8], $($arg: $ty),*) -> Result<Vec<u8>, String> {
+            binary($op, source, object([$(($k, $v)),*]))
+        })*
+    };
+}
+
+binary_ops! {
+    extract_pages(pages: &IpcValue) => "pdf.extractPages" ["pages": json_value(pages)?];
+    insert_blank_page(after: f64) => "pdf.insertBlankPage" ["after": Value::from(after)];
+    merge_pages(per_sheet: f64, horizontal: bool, separator: bool) => "pdf.mergePages" [
+        "perSheet": Value::from(per_sheet),
+        "direction": Value::from(if horizontal { "horizontal" } else { "vertical" }),
+        "separator": Value::Bool(separator)
+    ];
+    set_page_size(width: f64, height: f64) => "pdf.setPageSize" ["width": Value::from(width), "height": Value::from(height)];
+    split_pages(per_page: f64) => "pdf.splitPages" ["perPage": Value::from(per_page)];
+    crop_pages(pages: &IpcValue, rect: &IpcValue) => "pdf.cropPages" ["pages": json_value(pages)?, "rect": json_value(rect)?];
 }
 
 pub(super) fn extract_pages_cancellable(
@@ -130,52 +139,21 @@ pub(super) fn insert_pdf(
     )?;
     Ok((
         bytes(&result["merged"])?,
-        result["count"]
-            .as_f64()
-            .ok_or("PDF engine returned no page count")?,
+        num_field(&result, "count", "PDF engine returned no page count")?,
     ))
 }
 
-pub(super) fn insert_blank_page(source: &[u8], after: f64) -> Result<Vec<u8>, String> {
-    binary(
-        "pdf.insertBlankPage",
-        source,
-        object([("after", Value::from(after))]),
-    )
-}
-
 pub(super) fn split_pdf(source: &[u8], size: f64) -> Result<Vec<Vec<u8>>, String> {
-    let result = call(
+    call(
         "pdf.splitPdf",
         source,
         object([("chunkSize", Value::from(size))]),
-    )?;
-    result
-        .as_array()
-        .ok_or_else(|| "PDF engine returned non-array parts".to_owned())?
-        .iter()
-        .map(bytes)
-        .collect()
-}
-
-pub(super) fn merge_pages(
-    source: &[u8],
-    per_sheet: f64,
-    horizontal: bool,
-    separator: bool,
-) -> Result<Vec<u8>, String> {
-    binary(
-        "pdf.mergePages",
-        source,
-        object([
-            ("perSheet", Value::from(per_sheet)),
-            (
-                "direction",
-                Value::from(if horizontal { "horizontal" } else { "vertical" }),
-            ),
-            ("separator", Value::Bool(separator)),
-        ]),
-    )
+    )?
+    .as_array()
+    .ok_or_else(|| "PDF engine returned non-array parts".to_owned())?
+    .iter()
+    .map(bytes)
+    .collect()
 }
 
 pub(super) fn merge_pdf(source: &[u8], others: &[Vec<u8>]) -> Result<(Vec<u8>, f64), String> {
@@ -189,9 +167,7 @@ pub(super) fn merge_pdf(source: &[u8], others: &[Vec<u8>]) -> Result<(Vec<u8>, f
     )?;
     Ok((
         bytes(&result["merged"])?,
-        result["appended"]
-            .as_f64()
-            .ok_or("PDF engine returned no appended count")?,
+        num_field(&result, "appended", "PDF engine returned no appended count")?,
     ))
 }
 
@@ -208,48 +184,19 @@ pub(super) fn replace_pages(
             ("pages", json_value(pages)?),
         ]),
     )?;
-    let removed = result["removed"]
-        .as_f64()
-        .ok_or("PDF engine returned no removed count")?;
-    let inserted = result["inserted"]
-        .as_f64()
-        .ok_or("PDF engine returned no inserted count")?;
     Ok((
         bytes(&result["merged"])?,
-        IpcValue::Number(removed),
-        IpcValue::Number(inserted),
+        IpcValue::Number(num_field(
+            &result,
+            "removed",
+            "PDF engine returned no removed count",
+        )?),
+        IpcValue::Number(num_field(
+            &result,
+            "inserted",
+            "PDF engine returned no inserted count",
+        )?),
     ))
-}
-
-pub(super) fn set_page_size(source: &[u8], width: f64, height: f64) -> Result<Vec<u8>, String> {
-    binary(
-        "pdf.setPageSize",
-        source,
-        object([
-            ("width", Value::from(width)),
-            ("height", Value::from(height)),
-        ]),
-    )
-}
-
-pub(super) fn split_pages(source: &[u8], per_page: f64) -> Result<Vec<u8>, String> {
-    binary(
-        "pdf.splitPages",
-        source,
-        object([("perPage", Value::from(per_page))]),
-    )
-}
-
-pub(super) fn crop_pages(
-    source: &[u8],
-    pages: &IpcValue,
-    rect: &IpcValue,
-) -> Result<Vec<u8>, String> {
-    binary(
-        "pdf.cropPages",
-        source,
-        object([("pages", json_value(pages)?), ("rect", json_value(rect)?)]),
-    )
 }
 
 pub(super) fn apply_page_edits(
@@ -263,15 +210,15 @@ pub(super) fn apply_page_edits(
         .map(|(page, delta)| serde_json::json!({"pageIndex": page, "delta": delta}))
         .collect();
     let deleted = deleted_pages.iter().copied().map(Value::from).collect();
-    let mut input = object([
-        ("rotations", Value::Array(rotations)),
-        ("deletedPages", Value::Array(deleted)),
-    ]);
-    input.insert("bytesBase64".into(), encode(source));
-    let result =
-        crate::engine_host::call_cancellable("pdf.applyPageEdits", &Value::Object(input), cancel)
-            .map_err(|error| error.to_string())?;
-    bytes(&result)
+    bytes(&call_cancellable(
+        "pdf.applyPageEdits",
+        source,
+        object([
+            ("rotations", Value::Array(rotations)),
+            ("deletedPages", Value::Array(deleted)),
+        ]),
+        cancel,
+    )?)
 }
 
 pub(super) fn call(
@@ -279,10 +226,7 @@ pub(super) fn call(
     bytes: &[u8],
     mut input: Map<String, Value>,
 ) -> Result<Value, String> {
-    input.insert(
-        "bytesBase64".to_owned(),
-        Value::String(STANDARD.encode(bytes)),
-    );
+    input.insert("bytesBase64".to_owned(), encode(bytes));
     crate::engine_host::call(name, &Value::Object(input)).map_err(|error| error.to_string())
 }
 
@@ -292,10 +236,7 @@ pub(super) fn call_cancellable(
     mut input: Map<String, Value>,
     cancel: &shell_contract::runtime::CancelToken,
 ) -> Result<Value, String> {
-    input.insert(
-        "bytesBase64".to_owned(),
-        Value::String(STANDARD.encode(bytes)),
-    );
+    input.insert("bytesBase64".to_owned(), encode(bytes));
     crate::engine_host::call_cancellable(name, &Value::Object(input), cancel)
         .map_err(|error| error.to_string())
 }

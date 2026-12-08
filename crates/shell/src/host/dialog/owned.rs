@@ -64,6 +64,17 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    fn append_operation(
+        tokens: &mut Vec<CancelToken>,
+        operation: &shell_contract::ipc::NativeInvocationOperation,
+    ) {
+        tokens.extend([
+            operation.loss_token(),
+            operation.cancel().clone(),
+            operation.shutdown().clone(),
+        ]);
+    }
+
     fn new_many(
         origin: &NativeRequestOwner,
         destinations: &[NativeRequestOwner],
@@ -99,11 +110,8 @@ impl Session {
         operation: &shell_contract::ipc::NativeInvocationOperation,
         participants: &[NativeRequestOwner],
     ) -> Result<Arc<Self>, String> {
-        let mut tokens = vec![
-            operation.loss_token(),
-            operation.cancel().clone(),
-            operation.shutdown().clone(),
-        ];
+        let mut tokens = Vec::new();
+        Self::append_operation(&mut tokens, operation);
         for participant in participants {
             Self::append_recovery_owners(&mut tokens, participant, &[])?;
         }
@@ -117,14 +125,8 @@ impl Session {
         pending: &CancelToken,
         additional: &[CancelToken],
     ) -> Result<Arc<Self>, String> {
-        let operation = binding.operation();
-        let mut tokens = vec![
-            cancel.clone(),
-            pending.clone(),
-            operation.loss_token(),
-            operation.cancel().clone(),
-            operation.shutdown().clone(),
-        ];
+        let mut tokens = vec![cancel.clone(), pending.clone()];
+        Self::append_operation(&mut tokens, binding.operation());
         tokens.extend_from_slice(additional);
         Self::append_recovery_owners(&mut tokens, binding.owner(), participants)?;
         Self::with_tokens(tokens)
@@ -138,15 +140,8 @@ impl Session {
         additional: &[CancelToken],
     ) -> Result<Arc<Self>, String> {
         let binding = snapshot.selection().binding();
-        let operation = binding.operation();
-        let mut tokens = vec![
-            cancel.clone(),
-            pending.clone(),
-            operation.loss_token(),
-            operation.cancel().clone(),
-            operation.shutdown().clone(),
-            snapshot.loss_token(),
-        ];
+        let mut tokens = vec![cancel.clone(), pending.clone(), snapshot.loss_token()];
+        Self::append_operation(&mut tokens, binding.operation());
         tokens.extend_from_slice(additional);
         Self::append_recovery_owners(&mut tokens, binding.owner(), participants)?;
         for alias in snapshot.aliases() {
@@ -167,11 +162,7 @@ impl Session {
         ];
         match &snapshot.context {
             RecoveryOpenContext::NativeStartup(operation) => {
-                tokens.extend([
-                    operation.loss_token(),
-                    operation.cancel().clone(),
-                    operation.shutdown().clone(),
-                ]);
+                Self::append_operation(&mut tokens, operation);
             }
             RecoveryOpenContext::Renderer {
                 source,
@@ -208,11 +199,7 @@ impl Session {
         if let shell_contract::ipc::RecoveryOpenContext::NativeStartup(operation) =
             &snapshot.context
         {
-            tokens.extend([
-                operation.loss_token(),
-                operation.cancel().clone(),
-                operation.shutdown().clone(),
-            ]);
+            Self::append_operation(&mut tokens, operation);
         }
         Self::append_recovery_roots(&mut tokens, snapshot)?;
         Self::with_tokens(tokens)
@@ -223,23 +210,13 @@ impl Session {
         snapshot: &shell_contract::ipc::RecoveryAuthoritySnapshot,
     ) -> Result<(), String> {
         if let Some(startup) = &snapshot.startup {
-            tokens.extend([
-                startup.startup.loss_token(),
-                startup.startup.cancel().clone(),
-                startup.startup.shutdown().clone(),
-                startup.cancel.clone(),
-                startup.pending.clone(),
-            ]);
+            Self::append_operation(tokens, &startup.startup);
+            tokens.extend([startup.cancel.clone(), startup.pending.clone()]);
             Self::append_recovery_owners(tokens, &startup.shell, &startup.participants)?;
         }
         if let Some(command) = &snapshot.command {
-            tokens.extend([
-                command.command.loss_token(),
-                command.command.cancel().clone(),
-                command.command.shutdown().clone(),
-                command.cancel.clone(),
-                command.pending.clone(),
-            ]);
+            Self::append_operation(tokens, &command.command);
+            tokens.extend([command.cancel.clone(), command.pending.clone()]);
             for participant in &command.participants {
                 Self::append_recovery_owners(tokens, participant, &[])?;
             }
@@ -334,6 +311,64 @@ impl Session {
     }
 }
 
+/// Runs a two-phase admitted native dialog session on the UI thread:
+/// 1) admit before showing, 2) prepare & run dialog, 3) re-admit & convert result.
+#[allow(clippy::too_many_arguments)]
+fn run_session<T, U>(
+    ui: Arc<dyn Thread>,
+    session: Result<Arc<Session>, String>,
+    ui_thread_err: Option<&'static str>,
+    admit_err: &'static str,
+    result_err: &'static str,
+    admit: impl Fn(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String> + Send + 'static,
+    effect: impl FnOnce(Arc<Session>) -> Result<T, String> + Send + 'static,
+    finish: impl FnOnce(T) -> Result<U, String> + Send + 'static,
+    done: Box<dyn FnOnce(Result<U, String>) + Send>,
+) where
+    T: Send + 'static,
+    U: Send + 'static,
+{
+    let session = match session {
+        Ok(session) => session,
+        Err(error) => return done(Err(error)),
+    };
+    let current_ui = ui.clone();
+    ui.post(Box::new(move || {
+        let result = (|| -> Result<U, String> {
+            if let Some(err) = ui_thread_err
+                && !current_ui.is_current()
+            {
+                return Err(err.to_owned());
+            }
+            let mut effect = Some(effect);
+            let mut accepted = None;
+            admit(&mut || {
+                accepted = effect.take();
+                Ok(())
+            })?;
+            session.check()?;
+            platform::prepare(&session)?;
+            let value = accepted.ok_or(admit_err)?(session.clone())?;
+            session.check()?;
+            let mut value = Some(value);
+            let mut finish = Some(finish);
+            let mut output = None;
+            admit(&mut || {
+                let f = finish.take().ok_or("The dialog was already completed.")?;
+                let v = value
+                    .take()
+                    .ok_or("The dialog result was already consumed.")?;
+                output = Some(f(v)?);
+                Ok(())
+            })?;
+            output.ok_or_else(|| result_err.to_owned())
+        })();
+        // Native platform guards unregister their exact session before returning.
+        drop(session);
+        done(result);
+    }));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_saved_publication<T: Send + 'static>(
     ui: Arc<dyn Thread>,
@@ -346,62 +381,27 @@ pub(crate) fn run_saved_publication<T: Send + 'static>(
     effect: impl FnOnce(Arc<Session>) -> Result<T, String> + Send + 'static,
     done: Box<dyn FnOnce(Result<T, String>) + Send>,
 ) {
-    let mut tokens = match output.loss_tokens() {
-        Ok(tokens) => tokens,
-        Err(error) => return done(Err(error)),
-    };
-    tokens.extend([cancel.clone(), pending.clone()]);
-    tokens.extend_from_slice(&additional);
-    if let Err(error) =
-        Session::append_recovery_owners(&mut tokens, output.source_owner(), &participants)
-    {
-        return done(Err(error));
-    }
-    let session = match Session::with_tokens(tokens) {
-        Ok(session) => session,
-        Err(error) => return done(Err(error)),
-    };
-    ui.post(Box::new(move || {
-        let extra: Vec<_> = additional.iter().collect();
-        let mut accepted = Some(effect);
-        let mut action = None;
-        let result = output
-            .with_effect(
-                &*effects,
-                &participants,
-                &cancel,
-                &pending,
-                &extra,
-                &mut || {
-                    action = accepted.take();
-                    Ok(())
-                },
-            )
-            .and_then(|()| {
-                session.check()?;
-                platform::prepare(&session)?;
-                action.ok_or("The saved publication dialog was not admitted.")?(session.clone())
-            })
-            .and_then(|value| {
-                session.check()?;
-                let mut value = Some(value);
-                let mut result = None;
-                output.with_effect(
-                    &*effects,
-                    &participants,
-                    &cancel,
-                    &pending,
-                    &extra,
-                    &mut || {
-                        result = value.take();
-                        Ok(())
-                    },
-                )?;
-                result.ok_or_else(|| "The saved publication dialog result was not admitted.".into())
-            });
-        drop(session);
-        done(result);
-    }));
+    let session = (|| {
+        let mut tokens = output.loss_tokens()?;
+        tokens.extend([cancel.clone(), pending.clone()]);
+        tokens.extend_from_slice(&additional);
+        Session::append_recovery_owners(&mut tokens, output.source_owner(), &participants)?;
+        Session::with_tokens(tokens)
+    })();
+    run_session(
+        ui,
+        session,
+        None,
+        "The saved publication dialog was not admitted.",
+        "The saved publication dialog result was not admitted.",
+        move |f| {
+            let extra: Vec<_> = additional.iter().collect();
+            output.with_effect(&*effects, &participants, &cancel, &pending, &extra, f)
+        },
+        effect,
+        Ok,
+        done,
+    );
 }
 
 pub(super) fn run<T: Send + 'static>(
@@ -425,43 +425,27 @@ pub(crate) fn run_many<T: Send + 'static>(
     effect: impl FnOnce(Arc<Session>) -> Result<T, String> + Send + 'static,
     done: Box<dyn FnOnce(Result<T, String>) + Send>,
 ) {
-    let session = match Session::new_many(&origin, &destinations, &cancel, &pending) {
-        Ok(session) => session,
-        Err(error) => {
-            done(Err(error));
-            return;
-        }
-    };
-    let current_ui = ui.clone();
-    ui.post(Box::new(move || {
-        let result = crate::ipc::native_owner::run_accepted_ui_many(
-            current_ui.as_ref(),
-            &origin,
-            &destinations,
-            &cancel,
-            &pending,
-            || {
-                session.check()?;
-                platform::prepare(&session)?;
-                effect(session.clone())
-            },
-        )
-        .and_then(|result| result)
-        .and_then(|value| {
-            session.check()?;
+    let session = Session::new_many(&origin, &destinations, &cancel, &pending);
+    run_session(
+        ui,
+        session,
+        Some("Native UI admission requires the UI thread."),
+        EXPIRED,
+        EXPIRED,
+        move |f| {
             crate::ipc::native_owner::with_many_owner_transition(
                 &origin,
                 &destinations,
                 &cancel,
                 &pending,
-                |_| value,
+                |_| f(),
             )
-            .ok_or_else(|| EXPIRED.to_owned())
-        });
-        // Native platform guards unregister their exact session before returning.
-        drop(session);
-        done(result);
-    }));
+            .ok_or_else(|| EXPIRED.to_owned())?
+        },
+        effect,
+        Ok,
+        done,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -475,47 +459,29 @@ pub(crate) fn run_many_extra<T: Send + 'static>(
     effect: impl FnOnce(Arc<Session>) -> Result<T, String> + Send + 'static,
     done: Box<dyn FnOnce(Result<T, String>) + Send>,
 ) {
-    let session =
-        match Session::new_many_extra(&origin, &destinations, &cancel, &pending, &additional) {
-            Ok(session) => session,
-            Err(error) => return done(Err(error)),
-        };
-    let current_ui = ui.clone();
-    ui.post(Box::new(move || {
-        let extra: Vec<_> = additional.iter().collect();
-        let result = if !current_ui.is_current() {
-            Err("Native dialog requires the UI thread.".to_owned())
-        } else {
+    let session = Session::new_many_extra(&origin, &destinations, &cancel, &pending, &additional);
+    run_session(
+        ui,
+        session,
+        Some("Native dialog requires the UI thread."),
+        EXPIRED,
+        EXPIRED,
+        move |f| {
+            let extra: Vec<_> = additional.iter().collect();
             crate::ipc::native_owner::with_many_owner_effect_extra(
                 &origin,
                 &destinations,
                 &cancel,
                 &pending,
                 &extra,
-                || effect,
+                f,
             )
-            .ok_or_else(|| EXPIRED.to_owned())
-            .and_then(|effect| {
-                session.check()?;
-                platform::prepare(&session)?;
-                effect(session.clone())
-            })
-            .and_then(|value| {
-                session.check()?;
-                crate::ipc::native_owner::with_many_owner_effect_extra(
-                    &origin,
-                    &destinations,
-                    &cancel,
-                    &pending,
-                    &extra,
-                    || value,
-                )
-                .ok_or_else(|| EXPIRED.to_owned())
-            })
-        };
-        drop(session);
-        done(result);
-    }));
+            .ok_or_else(|| EXPIRED.to_owned())?
+        },
+        effect,
+        Ok,
+        done,
+    );
 }
 
 pub(crate) fn run_native_command<T: Send + 'static>(
@@ -527,54 +493,31 @@ pub(crate) fn run_native_command<T: Send + 'static>(
     effect: impl FnOnce(Arc<Session>) -> Result<T, String> + Send + 'static,
     done: Box<dyn FnOnce(Result<T, String>) + Send>,
 ) {
-    let session = match Session::new_native_command(&operation, &participants) {
-        Ok(session) => session,
-        Err(error) => return done(Err(error)),
-    };
-    ui.post(Box::new(move || {
-        let cancel = operation.cancel().clone();
-        let pending = operation.shutdown().clone();
-        let mut effect = Some(effect);
-        let mut accepted = None;
-        let result = effects
-            .with_native_command_preparation_effect(
+    let session = Session::new_native_command(&operation, &participants);
+    run_session(
+        ui,
+        session,
+        None,
+        "The native command dialog was not admitted",
+        "The native command dialog result was not admitted",
+        move |f| {
+            let cancel = operation.cancel().clone();
+            let pending = operation.shutdown().clone();
+            effects.with_native_command_preparation_effect(
                 &operation,
                 &expected,
                 &participants,
                 &cancel,
                 &pending,
-                &mut || {
-                    accepted = effect.take();
-                    Ok(())
-                },
+                f,
             )
-            .and_then(|()| {
-                session.check()?;
-                platform::prepare(&session)?;
-                (accepted.ok_or("The native command dialog was not admitted")?)(session.clone())
-            })
-            .and_then(|value| {
-                session.check()?;
-                let mut value = Some(value);
-                let mut accepted = None;
-                effects.with_native_command_preparation_effect(
-                    &operation,
-                    &expected,
-                    &participants,
-                    &cancel,
-                    &pending,
-                    &mut || {
-                        accepted = value.take();
-                        Ok(())
-                    },
-                )?;
-                accepted
-                    .ok_or_else(|| "The native command dialog result was not admitted".to_owned())
-            });
-        drop(session);
-        done(result);
-    }));
+        },
+        effect,
+        Ok,
+        done,
+    );
 }
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_existing_document<T: Send + 'static, U: Send + 'static>(
     ui: Arc<dyn Thread>,
@@ -590,65 +533,30 @@ pub(crate) fn run_existing_document<T: Send + 'static, U: Send + 'static>(
     + 'static,
     done: Box<dyn FnOnce(Result<U, String>) + Send>,
 ) {
-    let session = match Session::new_existing_document(
-        &binding,
-        &participants,
-        &cancel,
-        &pending,
-        &additional,
-    ) {
-        Ok(session) => session,
-        Err(error) => return done(Err(error)),
-    };
-    ui.post(Box::new(move || {
-        let extra: Vec<_> = additional.iter().collect();
-        let mut effect = Some(effect);
-        let mut accepted = None;
-        let result = effects
-            .with_existing_document_save_effect_extra(
+    let session =
+        Session::new_existing_document(&binding, &participants, &cancel, &pending, &additional);
+    let finish_binding = binding.clone();
+    run_session(
+        ui,
+        session,
+        None,
+        "The native save dialog was not admitted.",
+        "The native save dialog result was not admitted.",
+        move |f| {
+            let extra: Vec<_> = additional.iter().collect();
+            effects.with_existing_document_save_effect_extra(
                 &binding,
                 &participants,
                 &cancel,
                 &pending,
                 &extra,
-                &mut || {
-                    accepted = effect.take();
-                    Ok(())
-                },
+                f,
             )
-            .and_then(|()| {
-                session.check()?;
-                platform::prepare(&session)?;
-                accepted.ok_or("The native save dialog was not admitted.")?(session.clone())
-            })
-            .and_then(|value| {
-                session.check()?;
-                let mut value = Some(value);
-                let mut finish = Some(finish);
-                let mut output = None;
-                effects.with_existing_document_save_effect_extra(
-                    &binding,
-                    &participants,
-                    &cancel,
-                    &pending,
-                    &extra,
-                    &mut || {
-                        output = Some(finish
-                            .take()
-                            .ok_or("The native save dialog was already completed.")?(
-                            value
-                                .take()
-                                .ok_or("The native save dialog result was already consumed.")?,
-                            &binding,
-                        )?);
-                        Ok(())
-                    },
-                )?;
-                output.ok_or_else(|| "The native save dialog result was not admitted.".into())
-            });
-        drop(session);
-        done(result);
-    }));
+        },
+        effect,
+        move |value| finish(value, &finish_binding),
+        done,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -665,47 +573,31 @@ pub(super) fn run_save_revision<T: Send + 'static, U: Send + 'static>(
     + 'static,
     done: Box<dyn FnOnce(Result<U, String>) + Send>,
 ) {
-    let session = match Session::new_save_revision(
-        &snapshot,
-        &participants,
-        &cancel,
-        &pending,
-        &additional,
-    ) {
-        Ok(session) => session,
-        Err(error) => return done(Err(error)),
-    };
-    ui.post(Box::new(move || {
-        let extra: Vec<_> = additional.iter().collect();
-        let result = crate::ipc::native_owner::with_native_save_revision_snapshot(
-            &snapshot,
-            &participants,
-            &cancel,
-            &pending,
-            &extra,
-            || effect,
-        )
-        .ok_or_else(|| EXPIRED.to_owned())
-        .and_then(|effect| {
-            session.check()?;
-            platform::prepare(&session)?;
-            effect(session.clone())
-        })
-        .and_then(|value| {
-            session.check()?;
+    let session =
+        Session::new_save_revision(&snapshot, &participants, &cancel, &pending, &additional);
+    let finish_snapshot = snapshot.clone();
+    run_session(
+        ui,
+        session,
+        None,
+        EXPIRED,
+        EXPIRED,
+        move |f| {
+            let extra: Vec<_> = additional.iter().collect();
             crate::ipc::native_owner::with_native_save_revision_snapshot(
                 &snapshot,
                 &participants,
                 &cancel,
                 &pending,
                 &extra,
-                || finish(value, &snapshot),
+                f,
             )
             .ok_or_else(|| EXPIRED.to_owned())?
-        });
-        drop(session);
-        done(result);
-    }));
+        },
+        effect,
+        move |value| finish(value, &finish_snapshot),
+        done,
+    );
 }
 
 pub(super) fn run_prepared<T: Send + 'static, U: Send + 'static>(
@@ -722,39 +614,23 @@ pub(super) fn run_prepared<T: Send + 'static, U: Send + 'static>(
     + 'static,
     done: Box<dyn FnOnce(Result<U, String>) + Send>,
 ) {
-    let session = match Session::new_recovery(&target, &snapshot) {
-        Ok(session) => session,
-        Err(error) => {
-            done(Err(error));
-            return;
-        }
-    };
-    let current_ui = ui.clone();
-    ui.post(Box::new(move || {
-        let result = crate::ipc::native_owner::run_recovery_snapshot_ui(
-            current_ui.as_ref(),
-            &target,
-            &snapshot,
-            None,
-            None,
-            None,
-            || {
-                session.check()?;
-                platform::prepare(&session)?;
-                effect(session.clone())
-            },
-        )
-        .and_then(|result| result)
-        .and_then(|value| {
-            session.check()?;
-            crate::ipc::native_owner::with_recovery_seed_snapshot(&target, &snapshot, || {
-                finish(value, &target, &snapshot)
-            })
-            .ok_or_else(|| EXPIRED.to_owned())?
-        });
-        drop(session);
-        done(result);
-    }));
+    let session = Session::new_recovery(&target, &snapshot);
+    let finish_target = target.clone();
+    let finish_snapshot = snapshot.clone();
+    run_session(
+        ui,
+        session,
+        Some("Native UI admission requires the UI thread."),
+        EXPIRED,
+        EXPIRED,
+        move |f| {
+            crate::ipc::native_owner::with_recovery_seed_snapshot(&target, &snapshot, f)
+                .ok_or_else(|| EXPIRED.to_owned())?
+        },
+        effect,
+        move |value| finish(value, &finish_target, &finish_snapshot),
+        done,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -776,61 +652,30 @@ pub(super) fn run_committed<T: Send + 'static, U: Send + 'static>(
     + 'static,
     done: Box<dyn FnOnce(Result<U, String>) + Send>,
 ) {
-    let session = match Session::new_committed(&receipt, &snapshot, &receiver, &cancel, &pending) {
-        Ok(session) => session,
-        Err(error) => return done(Err(error)),
-    };
-    ui.post(Box::new(move || {
-        let mut effect = Some(effect);
-        let mut accepted = None;
-        let result = effects
-            .with_recovery_open_snapshot(
+    let session = Session::new_committed(&receipt, &snapshot, &receiver, &cancel, &pending);
+    let finish_receipt = receipt.clone();
+    let finish_snapshot = snapshot.clone();
+    run_session(
+        ui,
+        session,
+        None,
+        "The recovery dialog was not admitted.",
+        "The recovery dialog result was not admitted.",
+        move |f| {
+            effects.with_recovery_open_snapshot(
                 &receipt,
                 &snapshot,
                 &receiver,
                 &[],
                 &cancel,
                 &pending,
-                &mut || {
-                    accepted = effect.take();
-                    Ok(())
-                },
+                f,
             )
-            .and_then(|()| {
-                session.check()?;
-                platform::prepare(&session)?;
-                accepted.ok_or("The recovery dialog was not admitted.")?(session.clone())
-            })
-            .and_then(|value| {
-                session.check()?;
-                let mut value = Some(value);
-                let mut finish = Some(finish);
-                let mut output = None;
-                effects.with_recovery_open_snapshot(
-                    &receipt,
-                    &snapshot,
-                    &receiver,
-                    &[],
-                    &cancel,
-                    &pending,
-                    &mut || {
-                        output = Some(finish
-                            .take()
-                            .ok_or("The recovery dialog was already completed.")?(
-                            value
-                                .take()
-                                .ok_or("The recovery dialog result was already consumed.")?,
-                            &receipt,
-                            &snapshot,
-                        )?);
-                        Ok(())
-                    },
-                )?;
-                output.ok_or_else(|| "The recovery dialog result was not admitted.".into())
-            });
-        drop(session);
-        done(result);
-    }));
+        },
+        effect,
+        move |value| finish(value, &finish_receipt, &finish_snapshot),
+        done,
+    );
 }
 
 #[derive(Debug)]

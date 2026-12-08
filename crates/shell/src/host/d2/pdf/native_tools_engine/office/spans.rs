@@ -39,11 +39,10 @@ fn span(c: &PdfChar, script: Script, text: String, bounds: Rect) -> Span {
         highlight: c.highlight.clone(),
         underline: c.underline,
         strike: c.strike,
-        char_scale: None,
-        char_spacing_pt: None,
         note_ref: c.note_ref.clone(),
         invisible: c.invisible,
         href: c.href.clone(),
+        ..Default::default()
     }
 }
 struct Open<'a> {

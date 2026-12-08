@@ -67,41 +67,9 @@ pub(super) fn normalize_media(op: &mut IpcValue) -> Result<(), String> {
         let IpcValue::String(encoded) = &fields[bytes_at].1 else {
             return Ok(());
         };
-        let ext = encoded.strip_prefix("data:").and_then(|data| {
-            let mime = data.split([';', ',']).next()?;
-            Some(match mime {
-                "image/png" => "png",
-                "image/jpeg" => "jpg",
-                "image/gif" => "gif",
-                "image/bmp" => "bmp",
-                "image/webp" => "webp",
-                "image/tiff" => "tif",
-                "video/mp4" => "mp4",
-                "video/quicktime" => "mov",
-                "video/webm" => "webm",
-                "audio/mpeg" => "mp3",
-                "audio/wav" => "wav",
-                "audio/mp4" => "m4a",
-                _ => return None,
-            })
-        });
-        let base64 = if encoded.starts_with("data:") {
-            encoded
-                .split_once(',')
-                .map_or(encoded.as_str(), |(_, data)| data)
-        } else {
-            encoded.as_str()
-        };
-        let base64: String = base64.chars().filter(|c| !c.is_whitespace()).collect();
-        let alphabet = base64.trim_end_matches('=');
-        if alphabet.is_empty()
-            || base64.len() - alphabet.len() > 2
-            || !alphabet
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
-        {
-            return Err("invalid base64 media bytes".to_owned());
-        }
+        let ext = super::registry::infer_data_url_ext(encoded, true);
+        let (base64, _) = super::registry::strip_base64_payload(encoded)
+            .ok_or_else(|| "invalid base64 media bytes".to_owned())?;
         let decoded = jscompat::buffer_from_base64(&base64);
         if decoded.is_empty() {
             return Err("invalid base64 media bytes".to_owned());
@@ -148,60 +116,43 @@ pub(super) fn normalize_media(op: &mut IpcValue) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::registry::{ipc_obj, num_v, text};
     use super::*;
 
     #[test]
     fn normalizes_nested_lengths_without_touching_other_values() {
-        let mut op = IpcValue::Object(vec![
-            (
-                "box".into(),
-                IpcValue::Object(vec![("x".into(), IpcValue::String("2.54cm".into()))]),
-            ),
-            (
-                "colWidthsEmu".into(),
-                IpcValue::Array(vec![IpcValue::String("1in".into())]),
-            ),
-            ("label".into(), IpcValue::String("1in".into())),
-            ("missing".into(), IpcValue::Undefined),
-        ]);
+        let mut op = ipc_obj! {
+            "box" => ipc_obj! { "x" => text("2.54cm") },
+            "colWidthsEmu" => IpcValue::Array(vec![text("1in")]),
+            "label" => text("1in"),
+            "missing" => IpcValue::Undefined,
+        };
         normalize(&mut op, None, None);
         assert_eq!(
             op,
-            IpcValue::Object(vec![
-                (
-                    "box".into(),
-                    IpcValue::Object(vec![("x".into(), IpcValue::Number(914400.0))])
-                ),
-                (
-                    "colWidthsEmu".into(),
-                    IpcValue::Array(vec![IpcValue::Number(914400.0)])
-                ),
-                ("label".into(), IpcValue::String("1in".into())),
-                ("missing".into(), IpcValue::Undefined),
-            ])
+            ipc_obj! {
+                "box" => ipc_obj! { "x" => num_v(914400.0) },
+                "colWidthsEmu" => IpcValue::Array(vec![num_v(914400.0)]),
+                "label" => text("1in"),
+                "missing" => IpcValue::Undefined,
+            }
         );
     }
 
     #[test]
     fn media_data_url_infers_extension_and_preserves_bytes() {
-        let mut op = IpcValue::Object(vec![
-            ("op".into(), IpcValue::String("addPicture".into())),
-            (
-                "bytes".into(),
-                IpcValue::String("data:image/png;base64,AQID".into()),
-            ),
-        ]);
+        let mut op = ipc_obj! {
+            "op" => text("addPicture"),
+            "bytes" => text("data:image/png;base64,AQID"),
+        };
         normalize_media(&mut op).unwrap();
         assert_eq!(
             op,
-            IpcValue::Object(vec![
-                ("op".into(), IpcValue::String("addPicture".into())),
-                (
-                    "bytes".into(),
-                    IpcValue::Bytes(shell_contract::BytesKind::Uint8Array, vec![1, 2, 3])
-                ),
-                ("ext".into(), IpcValue::String("png".into())),
-            ])
+            ipc_obj! {
+                "op" => text("addPicture"),
+                "bytes" => IpcValue::Bytes(shell_contract::BytesKind::Uint8Array, vec![1, 2, 3]),
+                "ext" => text("png"),
+            }
         );
     }
 }

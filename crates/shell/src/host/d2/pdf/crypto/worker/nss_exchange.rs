@@ -2,10 +2,16 @@
 use super::nss_bundle::NssChild;
 use std::io::{Read, Write};
 use zeroize::Zeroizing;
+const PROTO_ERR: &str = "NSS helper protocol failure";
 fn exact(input: &mut impl Read, bytes: &mut [u8]) -> Result<(), String> {
-    input
-        .read_exact(bytes)
-        .map_err(|_| "NSS helper protocol failure".into())
+    input.read_exact(bytes).map_err(|_| PROTO_ERR.into())
+}
+fn expect_eof(input: &mut impl Read) -> Result<(), String> {
+    let mut end = [0u8; 1];
+    if input.read(&mut end).map_err(|_| PROTO_ERR)? != 0 {
+        return Err(PROTO_ERR.into());
+    }
+    Ok(())
 }
 fn field(input: &mut impl Read, length: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut result = Zeroizing::new(Vec::new());
@@ -27,11 +33,7 @@ fn field(input: &mut impl Read, length: usize) -> Result<Zeroizing<Vec<u8>>, Str
     Ok(result)
 }
 fn length(bytes: &[u8]) -> Result<usize, String> {
-    let value = u64::from_be_bytes(
-        bytes
-            .try_into()
-            .map_err(|_| "NSS helper protocol failure")?,
-    );
+    let value = u64::from_be_bytes(bytes.try_into().map_err(|_| PROTO_ERR)?);
     usize::try_from(value).map_err(|_| "signing frame length overflow".into())
 }
 #[derive(Debug)]
@@ -53,47 +55,33 @@ fn read_response(
         match header[0] {
             5 if second == 0 && first <= 4096 => {
                 let name = field(input, first)?;
-                let name = std::str::from_utf8(&name).map_err(|_| "NSS helper protocol failure")?;
+                let name = std::str::from_utf8(&name).map_err(|_| PROTO_ERR)?;
                 let accepted = confirm(name)?;
                 output
                     .write_all(&[2, u8::from(accepted)])
                     .and_then(|_| output.flush())
-                    .map_err(|_| "NSS helper protocol failure")?;
+                    .map_err(|_| PROTO_ERR)?;
             }
             0 if first != 0 && second != 0 => {
                 let p12 = field(input, first)?;
                 let password = field(input, second)?;
                 let password = Zeroizing::new(
                     std::str::from_utf8(&password)
-                        .map_err(|_| "NSS helper protocol failure")?
+                        .map_err(|_| PROTO_ERR)?
                         .to_owned(),
                 );
-                let mut end = [0u8; 1];
-                if input
-                    .read(&mut end)
-                    .map_err(|_| "NSS helper protocol failure")?
-                    != 0
-                {
-                    return Err("NSS helper protocol failure".into());
-                }
+                expect_eof(input)?;
                 return Ok(Response::Identity(p12, password));
             }
             status @ 1..=3 if first == 0 && second == 0 => {
-                let mut end = [0u8; 1];
-                if input
-                    .read(&mut end)
-                    .map_err(|_| "NSS helper protocol failure")?
-                    != 0
-                {
-                    return Err("NSS helper protocol failure".into());
-                }
+                expect_eof(input)?;
                 return Ok(Response::StoreFailure(match status {
                     1 => "cert-store-locked",
                     2 => "cert-not-exportable",
                     _ => "cert-store-tool-missing",
                 }));
             }
-            _ => return Err("NSS helper protocol failure".into()),
+            _ => return Err(PROTO_ERR.into()),
         }
     }
 }
@@ -105,15 +93,15 @@ pub(super) fn exchange(
     confirm: impl FnMut(&str) -> Result<bool, String>,
 ) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<String>), String> {
     let result = (|| {
-        let mut input = child.take_stdin().ok_or("NSS helper protocol failure")?;
-        let mut output = child.take_stdout().ok_or("NSS helper protocol failure")?;
+        let mut input = child.take_stdin().ok_or(PROTO_ERR)?;
+        let mut output = child.take_stdout().ok_or(PROTO_ERR)?;
         let fields = [dir.as_bytes(), nickname.as_bytes(), password.as_bytes()];
         let mut header = [0u8; 26];
         header[0] = 2;
         header[1] = 1;
         for (index, field) in fields.iter().enumerate() {
             if field.contains(&0) || field.len() > u32::MAX as usize {
-                return Err("NSS helper protocol failure".into());
+                return Err(PROTO_ERR.into());
             }
             header[2 + 8 * index..10 + 8 * index].copy_from_slice(
                 &u64::try_from(field.len())
@@ -121,15 +109,11 @@ pub(super) fn exchange(
                     .to_be_bytes(),
             );
         }
-        input
-            .write_all(&header)
-            .map_err(|_| "NSS helper protocol failure")?;
+        input.write_all(&header).map_err(|_| PROTO_ERR)?;
         for field in fields {
-            input
-                .write_all(field)
-                .map_err(|_| "NSS helper protocol failure")?;
+            input.write_all(field).map_err(|_| PROTO_ERR)?;
         }
-        input.flush().map_err(|_| "NSS helper protocol failure")?;
+        input.flush().map_err(|_| PROTO_ERR)?;
         read_response(&mut output, &mut input, confirm)
     })();
     let response = match result {

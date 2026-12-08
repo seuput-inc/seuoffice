@@ -1,7 +1,9 @@
 //! The generate window host, including its tabs, settings and conversion engines.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +12,6 @@ use jscompat::{JsonValue, random_uuid};
 use main_core::packages::electron_utils::generate_handoff::GenerateHandoff;
 use main_core::packages::i18n::Lang;
 use main_core::shell::app_routing::DocumentTabKind;
-use main_core::shell::app_settings::read_app_settings;
 use main_core::shell::generate::convert::{ConvertedDocument, OpOutcome, XmindTopic};
 use main_core::shell::generate::generate_api::GenerateWindowState;
 use main_core::shell::generate::generate_window::{
@@ -20,10 +21,11 @@ use main_core::shell::generate::materials::ParsedFile;
 use main_core::shell::generate::open_materials::{OpenDocumentTab, SaveAnswer, SaveNeed};
 use main_core::shell::renderer_disposal::Failure;
 use main_core::shell::title_bar_overlay::TitleBarOverlay;
-use shell_contract::hosts::OwnedEffectsHost;
-use shell_contract::hosts::{DialogsHost, FileDialog, OsShellHost};
-use shell_contract::ipc::EventSink;
-use shell_contract::ipc::NativeRequestOwner;
+use shell_contract::hosts::{DialogsHost, FileDialog, OsShellHost, OwnedEffectsHost};
+use shell_contract::ipc::{
+    EventSink, NativeBrowserOwner, NativeBrowserSuperseded, NativeBrowserTransition,
+    NativeClosureReceipt, NativeClosureReservation, NativeRequestOwner,
+};
 use shell_contract::runtime::{CancelToken, RendererGeneration};
 use shell_contract::{Hosts, ViewId, WindowId};
 use shell_ipc_a::Factory;
@@ -33,14 +35,15 @@ use shell_ipc_a::generate::host::{
 };
 use shell_ipc_a::generate::{GenerateWindowEvents, GenerateWindowPort};
 use shell_ipc_a::ports::GenerateWindow as GenerateWindowChannels;
-use std::path::PathBuf;
+use shell_ipc_w::tabs::host::EditorSeedRollback;
 
 #[path = "generate_effects.rs"]
 mod effects;
 
-use super::{current_lang, generate_outline, generate_window::GenerateWindows, now_ms};
+use super::{current_lang, generate_outline, generate_window::GenerateWindows};
 use crate::host::HostContext;
 use crate::host::menu::attach_make_window;
+use crate::host::net::{current_theme, now_ms, parse_view_id, provided_first};
 use crate::paths::ShellPaths;
 
 pub(crate) fn queue_generate_handoff(
@@ -55,70 +58,79 @@ pub(crate) fn queue_generate_handoff(
         .queue_generate_handoff(f64::from(view.0), handoff);
     Ok(())
 }
-type ClosureReceiptHook =
-    Box<dyn Fn(&shell_contract::ipc::NativeClosureReceipt) -> Result<(), String>>;
-type SupersededHook =
-    Box<dyn Fn(&shell_contract::ipc::NativeBrowserSuperseded) -> Result<(), String>>;
-struct SeedRollback {
-    rollback: Box<dyn Fn() -> Result<(), String>>,
-    retire: ClosureReceiptHook,
-    adopted: ClosureReceiptHook,
-    superseded: SupersededHook,
+
+fn with_slot<T, R>(
+    slot: &RefCell<Option<T>>,
+    msg: &'static str,
+    f: impl FnOnce(&T) -> Result<R, String>,
+) -> Result<R, String> {
+    f(slot.borrow().as_ref().ok_or(msg)?)
 }
-impl shell_ipc_w::tabs::host::EditorSeedRollback for SeedRollback {
+
+struct HandoffReceipt {
+    slot: Rc<RefCell<Option<shell_ipc_a::user_skills::GenerateRollback>>>,
+    cancelled: Rc<Cell<bool>>,
+}
+
+impl EditorSeedRollback for HandoffReceipt {
     fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
-        done((self.rollback)())
+        done(match self.slot.borrow().as_ref() {
+            Some(r) => r.rollback(),
+            None => {
+                self.cancelled.set(true);
+                Ok(())
+            }
+        });
     }
     fn retire_closed(
         &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
+        proof: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        done((self.retire)(&proof))
+        done(with_slot(
+            &self.slot,
+            "The generate receipt is not committed",
+            |r| r.retire_closed(&proof),
+        ));
     }
     fn retire_adopted(
         &self,
-        proof: shell_contract::ipc::NativeClosureReceipt,
+        proof: NativeClosureReceipt,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        done((self.adopted)(&proof))
+        done(with_slot(
+            &self.slot,
+            "The generate receipt is not committed",
+            |r| r.retire_adopted(&proof),
+        ));
     }
     fn retire_superseded(
         &self,
-        proof: shell_contract::ipc::NativeBrowserSuperseded,
+        proof: NativeBrowserSuperseded,
         done: Box<dyn FnOnce(Result<(), String>)>,
     ) {
-        done((self.superseded)(&proof))
+        done(with_slot(
+            &self.slot,
+            "The generate receipt is not committed",
+            |r| r.retire_superseded(&proof),
+        ));
     }
-}
-fn seed_rollback(
-    rollback: impl Fn() -> Result<(), String> + 'static,
-    retire: impl Fn(&shell_contract::ipc::NativeClosureReceipt) -> Result<(), String> + 'static,
-    adopted: impl Fn(&shell_contract::ipc::NativeClosureReceipt) -> Result<(), String> + 'static,
-    superseded: impl Fn(&shell_contract::ipc::NativeBrowserSuperseded) -> Result<(), String> + 'static,
-) -> std::rc::Rc<dyn shell_ipc_w::tabs::host::EditorSeedRollback> {
-    std::rc::Rc::new(SeedRollback {
-        rollback: Box::new(rollback),
-        retire: Box::new(retire),
-        adopted: Box::new(adopted),
-        superseded: Box::new(superseded),
-    })
 }
 
 pub(crate) struct PreparedGeneratedSeed {
     commit: PreparedConversionActor,
-    receipt: std::rc::Rc<dyn shell_ipc_w::tabs::host::EditorSeedRollback>,
+    receipt: Rc<dyn EditorSeedRollback>,
 }
 
 impl PreparedGeneratedSeed {
-    pub(crate) fn receipt(&self) -> std::rc::Rc<dyn shell_ipc_w::tabs::host::EditorSeedRollback> {
+    pub(crate) fn receipt(&self) -> Rc<dyn EditorSeedRollback> {
         self.receipt.clone()
     }
     pub(crate) fn commit(
         self,
-        transition: &shell_contract::ipc::NativeBrowserTransition<'_>,
+        transition: &NativeBrowserTransition<'_>,
         initialize: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<std::rc::Rc<dyn shell_ipc_w::tabs::host::EditorSeedRollback>, String> {
+    ) -> Result<Rc<dyn EditorSeedRollback>, String> {
         (self.commit)(transition, initialize)?;
         Ok(self.receipt)
     }
@@ -131,8 +143,8 @@ pub(crate) fn prepare_generate_handoff_owned(
     value: &serde_json::Value,
     source: &NativeRequestOwner,
     created: &RendererGeneration,
-    reservation: &shell_contract::ipc::NativeClosureReservation,
-    browser: &shell_contract::ipc::NativeBrowserOwner,
+    reservation: &NativeClosureReservation,
+    browser: &NativeBrowserOwner,
     effects: OwnedEffectsHost,
 ) -> Result<PreparedGeneratedSeed, String> {
     let handoff: GenerateHandoff =
@@ -147,45 +159,12 @@ pub(crate) fn prepare_generate_handoff_owned(
         browser.clone(),
         effects,
     )?;
-    let slot = std::rc::Rc::new(RefCell::new(
-        None::<shell_ipc_a::user_skills::GenerateRollback>,
-    ));
-    let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
-    let rollback = slot.clone();
-    let closing = slot.clone();
-    let adopted = slot.clone();
-    let superseded = slot.clone();
-    let rollback_cancelled = cancelled.clone();
-    let receipt = seed_rollback(
-        move || match rollback.borrow().as_ref() {
-            Some(receipt) => receipt.rollback(),
-            None => {
-                rollback_cancelled.set(true);
-                Ok(())
-            }
-        },
-        move |proof| {
-            closing
-                .borrow()
-                .as_ref()
-                .ok_or("The generate receipt is not committed")?
-                .retire_closed(proof)
-        },
-        move |proof| {
-            adopted
-                .borrow()
-                .as_ref()
-                .ok_or("The generate receipt is not committed")?
-                .retire_adopted(proof)
-        },
-        move |proof| {
-            superseded
-                .borrow()
-                .as_ref()
-                .ok_or("The generate receipt is not committed")?
-                .retire_superseded(proof)
-        },
-    );
+    let slot = Rc::new(RefCell::new(None));
+    let cancelled = Rc::new(Cell::new(false));
+    let receipt = Rc::new(HandoffReceipt {
+        slot: slot.clone(),
+        cancelled: cancelled.clone(),
+    });
     Ok(PreparedGeneratedSeed {
         receipt,
         commit: Box::new(move |transition, initialize| {
@@ -218,62 +197,48 @@ struct PreparedConversion {
 
 impl PreparedConversion {
     fn parse(doc: &serde_json::Value) -> Result<Self, String> {
-        let content = doc
+        fn req_str<'a>(v: &'a serde_json::Value, key: &str, msg: &str) -> Result<&'a str, String> {
+            v.get(key)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| msg.to_owned())
+        }
+        let content_val = doc
             .get("content")
-            .and_then(serde_json::Value::as_object)
+            .filter(|v| v.is_object())
             .ok_or("missing conversion content")?;
-        let id = doc
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("missing conversion id")?
-            .to_owned();
+        let id = req_str(doc, "id", "missing conversion id")?.to_owned();
         let sources = doc
             .get("sources")
             .and_then(serde_json::Value::as_array)
             .ok_or("missing conversion sources")?
             .iter()
-            .map(|source| {
-                source
-                    .as_str()
+            .map(|s| {
+                s.as_str()
                     .map(str::to_owned)
                     .ok_or("invalid conversion source")
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let target = content
-            .get("target")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("missing conversion target")?;
-        let kind = content
-            .get("kind")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("missing conversion kind")?;
+        let target = req_str(content_val, "target", "missing conversion target")?;
+        let kind = req_str(content_val, "kind", "missing conversion kind")?;
         let seed = match (target, kind) {
             ("markdown", "mindmap-to-markdown") => ConversionSeed::MindmapToMarkdown(
-                content
-                    .get("markdown")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or("missing converted markdown")?
-                    .to_owned(),
+                req_str(content_val, "markdown", "missing converted markdown")?.to_owned(),
             ),
             ("slides", "mindmap-to-slides") => ConversionSeed::MindmapToSlides(
-                content
+                content_val
                     .get("deck")
                     .and_then(serde_json::Value::as_array)
                     .ok_or("missing converted deck")?
                     .iter()
-                    .map(|byte| {
-                        byte.as_u64()
-                            .and_then(|value| u8::try_from(value).ok())
+                    .map(|b| {
+                        b.as_u64()
+                            .and_then(|v| u8::try_from(v).ok())
                             .ok_or("invalid deck byte")
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             ),
             ("mindmap", "markdown-to-mindmap") => ConversionSeed::MarkdownToMindmap(
-                content
-                    .get("outline")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or("missing converted outline")?
-                    .to_owned(),
+                req_str(content_val, "outline", "missing converted outline")?.to_owned(),
             ),
             _ => return Err("invalid conversion target or kind".into()),
         };
@@ -305,12 +270,11 @@ pub(crate) fn queue_converted_content(
     let prepared = PreparedConversion::parse(doc)?;
     let (target, kind) = prepared.metadata();
     match prepared.seed {
-        ConversionSeed::MindmapToMarkdown(text) => provided
-            .all::<shell_ipc_d2::markdown::MarkdownEditors>()
-            .into_iter()
-            .next()
-            .ok_or("markdown editor is unavailable")?
-            .queue_seed(view, &text),
+        ConversionSeed::MindmapToMarkdown(text) => {
+            provided_first::<shell_ipc_d2::markdown::MarkdownEditors>(provided)
+                .ok_or("markdown editor is unavailable")?
+                .queue_seed(view, &text)
+        }
         ConversionSeed::MindmapToSlides(bytes) => shell_ipc_d1::slides::views()
             .ok_or("slides editor is unavailable")?
             .queue_seed(view, &bytes, ""),
@@ -335,16 +299,83 @@ pub(crate) fn queue_converted_content(
 type ConversionActorReceipt = (
     Box<dyn Fn() -> Result<(), String>>,
     Box<dyn Fn() -> bool>,
-    Box<dyn Fn(&shell_contract::ipc::NativeClosureReceipt) -> Result<(), String>>,
-    Box<dyn Fn(&shell_contract::ipc::NativeClosureReceipt) -> Result<(), String>>,
-    Box<dyn Fn(&shell_contract::ipc::NativeBrowserSuperseded) -> Result<(), String>>,
+    Box<dyn Fn(&NativeClosureReceipt) -> Result<(), String>>,
+    Box<dyn Fn(&NativeClosureReceipt) -> Result<(), String>>,
+    Box<dyn Fn(&NativeBrowserSuperseded) -> Result<(), String>>,
 );
 type PreparedConversionActor = Box<
     dyn for<'a> FnOnce(
-        &shell_contract::ipc::NativeBrowserTransition<'a>,
+        &NativeBrowserTransition<'a>,
         &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String>,
 >;
+
+struct ConvertedReceipt {
+    actor: ConversionActorReceipt,
+    metadata: Rc<RefCell<Option<shell_ipc_a::user_skills::ConvertedRollback>>>,
+    cancelled: Rc<Cell<bool>>,
+}
+
+impl EditorSeedRollback for ConvertedReceipt {
+    fn rollback(&self, done: Box<dyn FnOnce(Result<(), String>)>) {
+        done((|| {
+            (self.actor.0)()?;
+            if (self.actor.1)() {
+                return Ok(());
+            }
+            match self.metadata.borrow().as_ref() {
+                Some(r) => r.rollback(),
+                None => {
+                    self.cancelled.set(true);
+                    Ok(())
+                }
+            }
+        })());
+    }
+    fn retire_closed(
+        &self,
+        proof: NativeClosureReceipt,
+        done: Box<dyn FnOnce(Result<(), String>)>,
+    ) {
+        done((|| {
+            (self.actor.2)(&proof)?;
+            with_slot(
+                &self.metadata,
+                "The converted receipt is not committed",
+                |r| r.retire_closed(&proof),
+            )
+        })());
+    }
+    fn retire_adopted(
+        &self,
+        proof: NativeClosureReceipt,
+        done: Box<dyn FnOnce(Result<(), String>)>,
+    ) {
+        done((|| {
+            let consumed = (self.actor.1)();
+            (self.actor.3)(&proof)?;
+            with_slot(
+                &self.metadata,
+                "The converted receipt is not committed",
+                |r| r.retire_adopted(&proof, consumed),
+            )
+        })());
+    }
+    fn retire_superseded(
+        &self,
+        proof: NativeBrowserSuperseded,
+        done: Box<dyn FnOnce(Result<(), String>)>,
+    ) {
+        done((|| {
+            (self.actor.4)(&proof)?;
+            with_slot(
+                &self.metadata,
+                "The converted receipt is not committed",
+                |r| r.retire_superseded(&proof),
+            )
+        })());
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_converted_content_owned(
@@ -354,8 +385,8 @@ pub(crate) fn prepare_converted_content_owned(
     source: &NativeRequestOwner,
     cancel: &CancelToken,
     created: &RendererGeneration,
-    reservation: &shell_contract::ipc::NativeClosureReservation,
-    browser: &shell_contract::ipc::NativeBrowserOwner,
+    reservation: &NativeClosureReservation,
+    browser: &NativeBrowserOwner,
     effects: OwnedEffectsHost,
 ) -> Result<PreparedGeneratedSeed, String> {
     let prepared = PreparedConversion::parse(doc)?;
@@ -375,12 +406,25 @@ pub(crate) fn prepare_converted_content_owned(
         browser.clone(),
         effects,
     )?;
+    macro_rules! wrap_conversion_seed {
+        ($prepared:ident) => {{
+            let r = $prepared.receipt();
+            let (r1, r2, r3, r4) = (r.clone(), r.clone(), r.clone(), r.clone());
+            (
+                Box::new(move |t, init| $prepared.commit(t, init).map(|_| ())),
+                (
+                    Box::new(move || r.rollback()),
+                    Box::new(move || r1.was_consumed()),
+                    Box::new(move |p| r2.retire_closed(p)),
+                    Box::new(move |p| r3.retire_adopted(p)),
+                    Box::new(move |p| r4.retire_superseded(p)),
+                ),
+            )
+        }};
+    }
     let (actor, actor_receipt): (PreparedConversionActor, ConversionActorReceipt) = match seed {
         ConversionSeed::MindmapToMarkdown(text) => {
-            let mut prepared = provided
-                .all::<shell_ipc_d2::markdown::MarkdownEditors>()
-                .into_iter()
-                .next()
+            let mut prepared = provided_first::<shell_ipc_d2::markdown::MarkdownEditors>(provided)
                 .ok_or("markdown editor is unavailable")?
                 .prepare_seed_in_transition(
                     view,
@@ -390,23 +434,7 @@ pub(crate) fn prepare_converted_content_owned(
                     reservation.clone(),
                     browser.clone(),
                 )?;
-            let receipt = prepared.receipt();
-            let observed = receipt.clone();
-            let closing = receipt.clone();
-            let adopted = receipt.clone();
-            let superseded = receipt.clone();
-            (
-                Box::new(move |transition, initialize| {
-                    prepared.commit(transition, initialize).map(|_| ())
-                }),
-                (
-                    Box::new(move || receipt.rollback()),
-                    Box::new(move || observed.was_consumed()),
-                    Box::new(move |proof| closing.retire_closed(proof)),
-                    Box::new(move |proof| adopted.retire_adopted(proof)),
-                    Box::new(move |proof| superseded.retire_superseded(proof)),
-                ),
-            )
+            wrap_conversion_seed!(prepared)
         }
         ConversionSeed::MindmapToSlides(bytes) => {
             let prepared = shell_ipc_d1::slides::views()
@@ -421,23 +449,7 @@ pub(crate) fn prepare_converted_content_owned(
                     reservation.clone(),
                     browser.clone(),
                 )?;
-            let receipt = prepared.receipt();
-            let observed = receipt.clone();
-            let closing = receipt.clone();
-            let adopted = receipt.clone();
-            let superseded = receipt.clone();
-            (
-                Box::new(move |transition, initialize| {
-                    prepared.commit(transition, initialize).map(|_| ())
-                }),
-                (
-                    Box::new(move || receipt.rollback()),
-                    Box::new(move || observed.was_consumed()),
-                    Box::new(move |proof| closing.retire_closed(proof)),
-                    Box::new(move |proof| adopted.retire_adopted(proof)),
-                    Box::new(move |proof| superseded.retire_superseded(proof)),
-                ),
-            )
+            wrap_conversion_seed!(prepared)
         }
         ConversionSeed::MarkdownToMindmap(outline) => {
             let prepared = shell_ipc_d1::mindmap::handle()
@@ -451,79 +463,16 @@ pub(crate) fn prepare_converted_content_owned(
                     reservation.clone(),
                     browser.clone(),
                 )?;
-            let receipt = prepared.receipt();
-            let observed = receipt.clone();
-            let closing = receipt.clone();
-            let adopted = receipt.clone();
-            let superseded = receipt.clone();
-            (
-                Box::new(move |transition, initialize| {
-                    prepared.commit(transition, initialize).map(|_| ())
-                }),
-                (
-                    Box::new(move || receipt.rollback()),
-                    Box::new(move || observed.was_consumed()),
-                    Box::new(move |proof| closing.retire_closed(proof)),
-                    Box::new(move |proof| adopted.retire_adopted(proof)),
-                    Box::new(move |proof| superseded.retire_superseded(proof)),
-                ),
-            )
+            wrap_conversion_seed!(prepared)
         }
     };
-    let actor_receipt = std::rc::Rc::new(actor_receipt);
-    let closing_actor = actor_receipt.clone();
-    let adopted_actor = actor_receipt.clone();
-    let superseded_actor = actor_receipt.clone();
-    let metadata_receipt = std::rc::Rc::new(RefCell::new(
-        None::<shell_ipc_a::user_skills::ConvertedRollback>,
-    ));
-    let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
-    let rollback_cancelled = cancelled.clone();
-    let rollback_metadata = metadata_receipt.clone();
-    let closing_metadata = metadata_receipt.clone();
-    let adopted_metadata = metadata_receipt.clone();
-    let superseded_metadata = metadata_receipt.clone();
-    let receipt = seed_rollback(
-        move || {
-            (actor_receipt.0)()?;
-            if (actor_receipt.1)() {
-                Ok(())
-            } else {
-                match rollback_metadata.borrow().as_ref() {
-                    Some(receipt) => receipt.rollback(),
-                    None => {
-                        rollback_cancelled.set(true);
-                        Ok(())
-                    }
-                }
-            }
-        },
-        move |proof| {
-            (closing_actor.2)(proof)?;
-            closing_metadata
-                .borrow()
-                .as_ref()
-                .ok_or("The converted receipt is not committed")?
-                .retire_closed(proof)
-        },
-        move |proof| {
-            let consumed = (adopted_actor.1)();
-            (adopted_actor.3)(proof)?;
-            adopted_metadata
-                .borrow()
-                .as_ref()
-                .ok_or("The converted receipt is not committed")?
-                .retire_adopted(proof, consumed)
-        },
-        move |proof| {
-            (superseded_actor.4)(proof)?;
-            superseded_metadata
-                .borrow()
-                .as_ref()
-                .ok_or("The converted receipt is not committed")?
-                .retire_superseded(proof)
-        },
-    );
+    let metadata_receipt = Rc::new(RefCell::new(None));
+    let cancelled = Rc::new(Cell::new(false));
+    let receipt = Rc::new(ConvertedReceipt {
+        actor: actor_receipt,
+        metadata: metadata_receipt.clone(),
+        cancelled: cancelled.clone(),
+    });
     Ok(PreparedGeneratedSeed {
         receipt,
         commit: Box::new(move |transition, initialize| {
@@ -555,7 +504,7 @@ pub(super) fn install(hosts: &mut Hosts, cx: &HostContext) {
     hosts.insert(Factory::<dyn GenerateWindowChannels>::new(
         move |services, provided| {
             let port = build(services, provided)?;
-            if let Some(window) = provided.all::<GenerateWindowPort>().into_iter().next() {
+            if let Some(window) = provided_first::<GenerateWindowPort>(provided) {
                 attach_make_window(window.handoff_store(), window.make_window_opener());
             }
             Ok(port)
@@ -601,20 +550,15 @@ fn take_deck(authority: &GenerateAuthority, id: u64) -> Result<OwnedDeck, String
 fn generate_document_tab(
     tab: main_core::shell::tab_manager::OpenDocumentTab,
 ) -> Option<OpenDocumentTab> {
-    use main_core::shell::tab_manager::TabKind;
-    let kind = match tab.kind {
-        TabKind::Docs => DocumentTabKind::Docs,
-        TabKind::Sheets => DocumentTabKind::Sheets,
-        TabKind::Slides => DocumentTabKind::Slides,
-        TabKind::Pdf => DocumentTabKind::Pdf,
-        TabKind::Markdown => DocumentTabKind::Markdown,
-        TabKind::Html => DocumentTabKind::Html,
-        TabKind::Mindmap => DocumentTabKind::Mindmap,
-        TabKind::Hwp => DocumentTabKind::Hwp,
-        TabKind::Epub => DocumentTabKind::Epub,
-        TabKind::Diagram => DocumentTabKind::Diagram,
-        TabKind::Home | TabKind::Help => return None,
-    };
+    use main_core::shell::tab_manager::TabKind as T;
+    macro_rules! map_tab_kind {
+        ($v:expr, $($k:ident),* $(,)?) => {
+            match $v { $(T::$k => DocumentTabKind::$k,)* T::Home | T::Help => return None }
+        };
+    }
+    let kind = map_tab_kind!(
+        tab.kind, Docs, Sheets, Slides, Pdf, Markdown, Html, Mindmap, Hwp, Epub, Diagram
+    );
     Some(OpenDocumentTab {
         id: tab.id,
         kind,
@@ -664,6 +608,27 @@ impl GenerateCommittedTarget for NativeCommittedTarget {
     }
 }
 
+fn with_tabs_cb<R>(
+    then: Box<dyn FnOnce(R) + Send>,
+    on_err: impl FnOnce(String) -> R,
+    consumed_msg: &'static str,
+    work: impl FnOnce(&shell_ipc_w::tabs::TabsState, Box<dyn FnOnce(R) + Send>),
+) {
+    let mut then = Some(then);
+    let result = effects::on_core(|provided| {
+        let tabs = provided_first::<shell_ipc_w::tabs::TabsState>(provided)
+            .ok_or("tab manager is unavailable")?;
+        let done = then.take().ok_or(consumed_msg)?;
+        work(&tabs, done);
+        Ok(())
+    });
+    if let Err(error) = result
+        && let Some(then) = then
+    {
+        then(on_err(error));
+    }
+}
+
 fn open_generated_tab(
     authority: &GenerateAuthority,
     editor: shell_ipc_w::tabs::GeneratedEditorOpen,
@@ -676,38 +641,96 @@ fn open_generated_tab(
         Err(error) => return then(Err(error)),
     };
     let cancel = authority.cancel.clone();
-    let mut then = Some(then);
-    let result = effects::on_core(|provided| {
-        let tabs = provided
-            .all::<shell_ipc_w::tabs::TabsState>()
-            .into_iter()
-            .next()
-            .ok_or("tab manager is unavailable")?;
-        let done = then
-            .take()
-            .ok_or("tab open continuation already consumed")?;
-        tabs.open_generated_editor_owned(
-            editor,
-            owner,
-            cancel,
-            Box::new(move |answer| {
-                // Only the actual constructor/queue/load receipt consumes the core
-                // token. Source closure after transfer must not re-authorize it.
-                done(answer.and_then(|target| {
-                    GenerateCommittedOpen::new(
-                        request.token,
-                        Box::new(NativeCommittedTarget(target)),
-                        cleanup,
-                    )
-                }));
-            }),
-        );
-        Ok(())
-    });
-    if let Err(error) = result
-        && let Some(then) = then
-    {
-        then(Err(error));
+    with_tabs_cb(
+        then,
+        Err,
+        "tab open continuation already consumed",
+        |tabs, done| {
+            tabs.open_generated_editor_owned(
+                editor,
+                owner,
+                cancel,
+                Box::new(move |answer| {
+                    // Only the actual constructor/queue/load receipt consumes the core
+                    // token. Source closure after transfer must not re-authorize it.
+                    done(answer.and_then(|target| {
+                        GenerateCommittedOpen::new(
+                            request.token,
+                            Box::new(NativeCommittedTarget(target)),
+                            cleanup,
+                        )
+                    }));
+                }),
+            );
+        },
+    );
+}
+
+macro_rules! delegate_window {
+    ($(fn $name:ident(&self, $auth:ident: &GenerateAuthority $(, $arg:ident: $ty:ty)*) -> $ret:ty => $method:ident($($call:expr),*);)*) => {
+        $(
+            fn $name(&self, $auth: &GenerateAuthority $(, $arg: $ty)*) -> $ret {
+                self.windows.$method($auth $(, $call)*)
+            }
+        )*
+    };
+}
+
+impl ShellGenerate {
+    fn owner_checked(&self, authority: &GenerateAuthority) -> Result<NativeRequestOwner, String> {
+        self.check_authority(authority)?;
+        effects::owner(authority)
+    }
+
+    fn open_editor_tab(
+        &self,
+        authority: &GenerateAuthority,
+        request: GenerateOpenRequest,
+        then: Box<dyn FnOnce(GenerateOpenResult) + Send>,
+        build: impl FnOnce() -> Result<shell_ipc_w::tabs::GeneratedEditorOpen, String>,
+    ) {
+        let prepared = self
+            .check_authority(authority)
+            .and_then(|()| {
+                self.windows
+                    .prepare_committed_cleanup(authority, request.window)
+            })
+            .and_then(|cleanup| Ok((cleanup, build()?)));
+        match prepared {
+            Ok((cleanup, editor)) => open_generated_tab(authority, editor, request, cleanup, then),
+            Err(error) => then(Err(error)),
+        }
+    }
+
+    fn with_owner_tabs<R>(
+        &self,
+        authority: &GenerateAuthority,
+        then: Box<dyn FnOnce(R) + Send>,
+        on_err: impl Fn(String) -> R,
+        consumed_msg: &'static str,
+        work: impl FnOnce(&shell_ipc_w::tabs::TabsState, NativeRequestOwner, Box<dyn FnOnce(R) + Send>),
+    ) {
+        let owner = match self.owner_checked(authority) {
+            Ok(owner) => owner,
+            Err(error) => return then(on_err(error)),
+        };
+        with_tabs_cb(then, on_err, consumed_msg, |tabs, done| {
+            work(tabs, owner, done)
+        });
+    }
+
+    fn run_ui_effect<T: Send + 'static>(
+        &self,
+        authority: &GenerateAuthority,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        self.check_authority(authority)?;
+        let owner = effects::owner(authority)?;
+        let cancel = authority.cancel.clone();
+        let ui = self.cx.ui.clone();
+        crate::host::on_ui(&self.cx.ui, move || {
+            native_owner::run_accepted_ui(ui.as_ref(), &owner, &cancel, f)
+        })
     }
 }
 
@@ -727,16 +750,8 @@ impl GenerateShell for ShellGenerate {
         parent: WindowId,
         options: &FileDialog,
     ) -> Result<Option<Vec<PathBuf>>, String> {
-        self.check_authority(authority)?;
-        let owner = effects::owner(authority)?;
-        let cancel = authority.cancel.clone();
-        let ui = self.cx.ui.clone();
         let options = options.clone();
-        let picked = crate::host::on_ui(&self.cx.ui, move || {
-            native_owner::run_accepted_ui(ui.as_ref(), &owner, &cancel, || {
-                dialogs.open(Some(parent), &options)
-            })
-        })?;
+        let picked = self.run_ui_effect(authority, move || dialogs.open(Some(parent), &options))?;
         self.check_authority(authority)?;
         Ok(picked)
     }
@@ -747,16 +762,8 @@ impl GenerateShell for ShellGenerate {
         os_shell: OsShellHost,
         url: &str,
     ) -> Result<(), String> {
-        self.check_authority(authority)?;
-        let owner = effects::owner(authority)?;
-        let cancel = authority.cancel.clone();
-        let ui = self.cx.ui.clone();
         let url = url.to_owned();
-        crate::host::on_ui(&self.cx.ui, move || {
-            native_owner::run_accepted_ui(ui.as_ref(), &owner, &cancel, || {
-                os_shell.open_external(&url)
-            })
-        })?
+        self.run_ui_effect(authority, move || os_shell.open_external(&url))?
     }
 
     fn send_state(
@@ -778,109 +785,27 @@ impl GenerateShell for ShellGenerate {
         deliver()
     }
 
-    fn create_window(
-        &self,
-        authority: &GenerateAuthority,
-        options: &GenerateWindowOptions,
-        events: GenerateWindowEvents,
-    ) -> Result<WindowId, String> {
-        self.windows.create(authority, options, events)
-    }
-
-    fn window_view(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<Option<ViewId>, String> {
-        self.windows.view(authority, window)
-    }
-
-    fn window_is_destroyed(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<bool, String> {
-        self.windows.is_destroyed(authority, window)
-    }
-
-    fn window_is_minimized(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<bool, String> {
-        self.windows.is_minimized(authority, window)
-    }
-
-    fn window_restore(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<(), String> {
-        self.windows.restore(authority, window)
-    }
-
-    fn window_show(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> {
-        self.windows.show(authority, window)
-    }
-
-    fn window_focus(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> {
-        self.windows.focus(authority, window)
-    }
-
-    fn window_close(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> {
-        self.windows.close(authority, window)
-    }
-
-    fn window_remove_menu(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<(), String> {
-        self.windows.remove_menu(authority, window)
-    }
-
-    fn window_set_title_bar_overlay(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-        overlay: &TitleBarOverlay,
-    ) -> Result<(), String> {
-        self.windows.update_caption(authority, window, overlay)
-    }
-
-    fn watch_theme(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> {
-        self.windows.watch_theme(authority, window, true)
-    }
-
-    fn unwatch_theme(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> {
-        self.windows.watch_theme(authority, window, false)
+    delegate_window! {
+        fn create_window(&self, authority: &GenerateAuthority, options: &GenerateWindowOptions, events: GenerateWindowEvents) -> Result<WindowId, String> => create(options, events);
+        fn window_view(&self, authority: &GenerateAuthority, window: WindowId) -> Result<Option<ViewId>, String> => view(window);
+        fn window_is_destroyed(&self, authority: &GenerateAuthority, window: WindowId) -> Result<bool, String> => is_destroyed(window);
+        fn window_is_minimized(&self, authority: &GenerateAuthority, window: WindowId) -> Result<bool, String> => is_minimized(window);
+        fn window_restore(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> => restore(window);
+        fn window_show(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> => show(window);
+        fn window_focus(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> => focus(window);
+        fn window_close(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> => close(window);
+        fn window_remove_menu(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> => remove_menu(window);
+        fn window_set_title_bar_overlay(&self, authority: &GenerateAuthority, window: WindowId, overlay: &TitleBarOverlay) -> Result<(), String> => update_caption(window, overlay);
+        fn watch_theme(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> => watch_theme(window, true);
+        fn unwatch_theme(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> => watch_theme(window, false);
+        fn window_load_url(&self, authority: &GenerateAuthority, window: WindowId, url: &str) -> Result<(), String> => load(window, url);
+        fn window_load_generate_page(&self, authority: &GenerateAuthority, window: WindowId) -> Result<(), String> => load(window, "genoffice-app://shell/generate.html");
+        fn should_use_dark_colors(&self, authority: &GenerateAuthority) -> Result<bool, String> => dark_colors();
     }
 
     /// `process.env.ELECTRON_RENDERER_URL`: only the Electron dev server sets it
     fn renderer_url(&self) -> Option<String> {
         std::env::var("ELECTRON_RENDERER_URL").ok()
-    }
-
-    fn window_load_url(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-        url: &str,
-    ) -> Result<(), String> {
-        self.windows.load(authority, window, url)
-    }
-
-    fn window_load_generate_page(
-        &self,
-        authority: &GenerateAuthority,
-        window: WindowId,
-    ) -> Result<(), String> {
-        self.windows
-            .load(authority, window, "genoffice-app://shell/generate.html")
-    }
-
-    fn should_use_dark_colors(&self, authority: &GenerateAuthority) -> Result<bool, String> {
-        self.windows.dark_colors(authority)
     }
 
     // ---- `GenerateWindowDeps` ----
@@ -889,14 +814,8 @@ impl GenerateShell for ShellGenerate {
         current_lang()
     }
 
-    /// `currentTheme()`: the saved choice, else `system`
     fn theme(&self) -> String {
-        let path = ShellPaths::new().settings_file();
-        let settings = read_app_settings(&path.to_string_lossy());
-        match settings.get("theme") {
-            Some(JsonValue::String(theme)) if theme == "light" || theme == "dark" => theme.clone(),
-            _ => "system".to_owned(),
-        }
+        current_theme()
     }
 
     fn generate_text(&self, lang: Lang, key: GenerateText) -> String {
@@ -925,13 +844,7 @@ impl GenerateShell for ShellGenerate {
     }
 
     fn tab_id_for(&self, web_contents_id: f64) -> Option<String> {
-        if !web_contents_id.is_finite()
-            || web_contents_id.fract() != 0.0
-            || !(0.0..=u32::MAX as f64).contains(&web_contents_id)
-        {
-            return None;
-        }
-        let view = ViewId(web_contents_id as u32);
+        let view = parse_view_id(web_contents_id)?;
         effects::on_core(|provided| {
             Ok(
                 crate::host::shell_tabs::shell_tabs(provided)
@@ -950,32 +863,20 @@ impl GenerateShell for ShellGenerate {
         request: GenerateOpenRequest,
         then: Box<dyn FnOnce(GenerateOpenResult) + Send>,
     ) {
-        if let Err(error) = self.check_authority(authority) {
-            return then(Err(error));
-        }
-        let cleanup = match self
-            .windows
-            .prepare_committed_cleanup(authority, request.window)
-        {
-            Ok(cleanup) => cleanup,
-            Err(error) => return then(Err(error)),
-        };
-        use main_core::packages::electron_utils::generate_handoff::GenerateHandoffTarget as Target;
-        let target = match &handoff.target {
-            Target::Slides => Target::Slides,
-            Target::Html => Target::Html,
-            Target::Mindmap => Target::Mindmap,
-        };
-        let value = match serde_json::to_value(handoff) {
-            Ok(value) => value,
-            Err(error) => return then(Err(error.to_string())),
-        };
-        let editor = shell_ipc_w::tabs::GeneratedEditorOpen::Generate {
-            target,
-            handoff: value,
-            opener: tab_opener(opener),
-        };
-        open_generated_tab(authority, editor, request, cleanup, then)
+        self.open_editor_tab(authority, request, then, || {
+            use main_core::packages::electron_utils::generate_handoff::GenerateHandoffTarget as Target;
+            let target = match &handoff.target {
+                Target::Slides => Target::Slides,
+                Target::Html => Target::Html,
+                Target::Mindmap => Target::Mindmap,
+            };
+            let value = serde_json::to_value(handoff).map_err(|error| error.to_string())?;
+            Ok(shell_ipc_w::tabs::GeneratedEditorOpen::Generate {
+                target,
+                handoff: value,
+                opener: tab_opener(opener),
+            })
+        });
     }
 
     fn can_open_converted(&self) -> bool {
@@ -990,47 +891,38 @@ impl GenerateShell for ShellGenerate {
         request: GenerateOpenRequest,
         then: Box<dyn FnOnce(GenerateOpenResult) + Send>,
     ) {
-        if let Err(error) = self.check_authority(authority) {
-            return then(Err(error));
-        }
-        let cleanup = match self
-            .windows
-            .prepare_committed_cleanup(authority, request.window)
-        {
-            Ok(cleanup) => cleanup,
-            Err(error) => return then(Err(error)),
-        };
-        use main_core::packages::electron_utils::generate_handoff::GenerateConvertTarget as Target;
-        use main_core::shell::generate::convert::ConvertedContent;
-        let (target, content) = match &doc.content {
-            ConvertedContent::MindmapToMarkdown { markdown } => (
-                Target::Markdown,
-                serde_json::json!({
-                    "kind": "mindmap-to-markdown", "target": "markdown", "markdown": markdown
-                }),
-            ),
-            ConvertedContent::MindmapToSlides { deck, slide_count } => (
-                Target::Slides,
-                serde_json::json!({
-                    "kind": "mindmap-to-slides", "target": "slides", "deck": deck, "slideCount": slide_count
-                }),
-            ),
-            ConvertedContent::MarkdownToMindmap { outline } => (
-                Target::Mindmap,
-                serde_json::json!({
-                    "kind": "markdown-to-mindmap", "target": "mindmap", "outline": outline
-                }),
-            ),
-        };
-        let value = serde_json::json!({
-            "id": doc.id, "content": content, "sources": doc.sources, "createdAt": doc.created_at
+        self.open_editor_tab(authority, request, then, || {
+            use main_core::packages::electron_utils::generate_handoff::GenerateConvertTarget as Target;
+            use main_core::shell::generate::convert::ConvertedContent;
+            let (target, content) = match &doc.content {
+                ConvertedContent::MindmapToMarkdown { markdown } => (
+                    Target::Markdown,
+                    serde_json::json!({
+                        "kind": "mindmap-to-markdown", "target": "markdown", "markdown": markdown
+                    }),
+                ),
+                ConvertedContent::MindmapToSlides { deck, slide_count } => (
+                    Target::Slides,
+                    serde_json::json!({
+                        "kind": "mindmap-to-slides", "target": "slides", "deck": deck, "slideCount": slide_count
+                    }),
+                ),
+                ConvertedContent::MarkdownToMindmap { outline } => (
+                    Target::Mindmap,
+                    serde_json::json!({
+                        "kind": "markdown-to-mindmap", "target": "mindmap", "outline": outline
+                    }),
+                ),
+            };
+            let document = serde_json::json!({
+                "id": doc.id, "content": content, "sources": doc.sources, "createdAt": doc.created_at
+            });
+            Ok(shell_ipc_w::tabs::GeneratedEditorOpen::Conversion {
+                target,
+                document,
+                opener: tab_opener(opener),
+            })
         });
-        let editor = shell_ipc_w::tabs::GeneratedEditorOpen::Conversion {
-            target,
-            document: value,
-            opener: tab_opener(opener),
-        };
-        open_generated_tab(authority, editor, request, cleanup, then)
     }
 
     // ---- `deps.openMaterials` ----
@@ -1040,42 +932,26 @@ impl GenerateShell for ShellGenerate {
         authority: &GenerateAuthority,
         then: Box<dyn FnOnce(Result<Vec<OpenDocumentTab>, String>) + Send>,
     ) {
-        let owner = match self
-            .check_authority(authority)
-            .and_then(|_| effects::owner(authority))
-        {
-            Ok(owner) => owner,
-            Err(error) => return then(Err(error)),
-        };
         let authority = authority.clone();
-        let mut then = Some(then);
-        let result = effects::on_core(|provided| {
-            let tabs = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-                .ok_or("tab manager is unavailable")?;
-            let done = then
-                .take()
-                .ok_or("document list continuation already consumed")?;
-            tabs.open_documents_owned(
-                owner,
-                authority.cancel.clone(),
-                Box::new(move |result| {
-                    let result = result.and_then(|tabs| {
-                        effects::owner(&authority)?;
-                        Ok(tabs.into_iter().filter_map(generate_document_tab).collect())
-                    });
-                    done(result);
-                }),
-            );
-            Ok(())
-        });
-        if let Err(error) = result
-            && let Some(then) = then
-        {
-            then(Err(error));
-        }
+        self.with_owner_tabs(
+            &authority,
+            then,
+            Err,
+            "document list continuation already consumed",
+            |tabs, owner, done| {
+                let auth = authority.clone();
+                tabs.open_documents_owned(
+                    owner,
+                    authority.cancel.clone(),
+                    Box::new(move |result| {
+                        done(result.and_then(|tabs| {
+                            effects::owner(&auth)?;
+                            Ok(tabs.into_iter().filter_map(generate_document_tab).collect())
+                        }));
+                    }),
+                );
+            },
+        );
     }
 
     fn tab_contents(
@@ -1085,10 +961,7 @@ impl GenerateShell for ShellGenerate {
     ) -> Result<Option<TabContents>, String> {
         self.check_authority(authority)?;
         let view = effects::on_core(|provided| {
-            let tabs = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
+            let tabs = provided_first::<shell_ipc_w::tabs::TabsState>(provided)
                 .ok_or("tab manager is unavailable")?;
             Ok(tabs.tab_contents(tab_id))
         })?;
@@ -1104,32 +977,14 @@ impl GenerateShell for ShellGenerate {
         tab_id: String,
         then: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) {
-        let owner = match self
-            .check_authority(authority)
-            .and_then(|_| effects::owner(authority))
-        {
-            Ok(owner) => owner,
-            Err(error) => return then(Err(error)),
-        };
         let cancel = authority.cancel.clone();
-        let mut then = Some(then);
-        let result = effects::on_core(|provided| {
-            let tabs = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-                .ok_or("tab manager is unavailable")?;
-            let done = then
-                .take()
-                .ok_or("tab reveal continuation already consumed")?;
-            tabs.reveal_tab_owned(&tab_id, owner, cancel, done);
-            Ok(())
-        });
-        if let Err(error) = result
-            && let Some(then) = then
-        {
-            then(Err(error));
-        }
+        self.with_owner_tabs(
+            authority,
+            then,
+            Err,
+            "tab reveal continuation already consumed",
+            |tabs, owner, done| tabs.reveal_tab_owned(&tab_id, owner, cancel, done),
+        );
     }
 
     fn has_save(&self, kind: DocumentTabKind) -> bool {
@@ -1151,40 +1006,27 @@ impl GenerateShell for ShellGenerate {
         then: Box<dyn FnOnce(SaveAnswer) + Send>,
     ) {
         let to_path = matches!(&need, SaveNeed::ToPath { .. });
-        let owner = match self
-            .check_authority(authority)
-            .and_then(|_| effects::owner(authority))
-        {
-            Ok(owner) => owner,
-            Err(error) => return then(failed_save(to_path, error)),
-        };
         let authority = authority.clone();
-        let mut then = Some(then);
-        let result = effects::on_core(|provided| {
-            let tabs = provided
-                .all::<shell_ipc_w::tabs::TabsState>()
-                .into_iter()
-                .next()
-                .ok_or("tab manager is unavailable")?;
-            let done = then.take().ok_or("save continuation already consumed")?;
-            tabs.save_material_owned(
-                owner,
-                authority.cancel.clone(),
-                need,
-                Box::new(move |answer| {
-                    done(match effects::owner(&authority) {
-                        Ok(_) => answer,
-                        Err(error) => failed_save(to_path, error),
-                    });
-                }),
-            );
-            Ok(())
-        });
-        if let Err(error) = result
-            && let Some(then) = then
-        {
-            then(failed_save(to_path, error));
-        }
+        self.with_owner_tabs(
+            &authority,
+            then,
+            |error| failed_save(to_path, error),
+            "save continuation already consumed",
+            |tabs, owner, done| {
+                let auth = authority.clone();
+                tabs.save_material_owned(
+                    owner,
+                    authority.cancel.clone(),
+                    need,
+                    Box::new(move |answer| {
+                        done(match effects::owner(&auth) {
+                            Ok(_) => answer,
+                            Err(error) => failed_save(to_path, error),
+                        });
+                    }),
+                );
+            },
+        );
     }
 
     /// A timer wakes the owned core continuation, including on owner loss so
@@ -1378,15 +1220,24 @@ fn apply_outline_deck_op(
 mod tests {
     use super::*;
 
+    fn blank_deck() -> pptx_engine::deck::OpenedPptx {
+        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
+        pptx_engine::deck::open_pptx(&bytes).unwrap()
+    }
+
+    fn conv_doc(source: &str, target: &str, deck: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": "conversion", "sources": [source],
+            "content": { "kind": "mindmap-to-slides", "target": target, "deck": deck }
+        })
+    }
+
     #[test]
     fn outline_deck_operations_survive_save_and_reopen() {
-        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let mut deck = pptx_engine::deck::open_pptx(&bytes).unwrap();
+        let mut deck = blank_deck();
         apply_outline_deck_op(
             &mut deck,
-            &serde_json::json!({
-                "op": "addBlankSlide", "target": { "slide": 0 }
-            }),
+            &serde_json::json!({ "op": "addBlankSlide", "target": { "slide": 0 } }),
         )
         .unwrap();
         apply_outline_deck_op(
@@ -1411,53 +1262,58 @@ mod tests {
 
     #[test]
     fn outline_deck_rejects_invalid_slide_before_mutating() {
-        let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let mut deck = pptx_engine::deck::open_pptx(&bytes).unwrap();
-        assert!(
-            apply_outline_deck_op(
-                &mut deck,
-                &serde_json::json!({
-                    "op": "addBlankSlide", "target": { "slide": 9 }
-                })
-            )
-            .is_err()
-        );
+        let mut deck = blank_deck();
+        let bad = serde_json::json!({ "op": "addBlankSlide", "target": { "slide": 9 } });
+        assert!(apply_outline_deck_op(&mut deck, &bad).is_err());
         assert_eq!(deck.deck.slides.len(), 1);
     }
 
     #[test]
     fn converted_seed_rejects_mismatched_target_and_invalid_bytes_before_queueing() {
-        let invalid = serde_json::json!({
-            "id": "conversion", "sources": ["/synthetic/input.xmind"],
-            "content": { "kind": "mindmap-to-slides", "target": "markdown", "deck": [80, 75] }
-        });
-        assert!(PreparedConversion::parse(&invalid).is_err());
+        assert!(
+            PreparedConversion::parse(&conv_doc(
+                "/synthetic/input.xmind",
+                "markdown",
+                serde_json::json!([80, 75])
+            ))
+            .is_err()
+        );
         for byte in [
             serde_json::json!(-1),
             serde_json::json!(256),
             serde_json::json!(1.5),
         ] {
-            let invalid = serde_json::json!({
-                "id": "conversion", "sources": ["/synthetic/input.xmind"],
-                "content": { "kind": "mindmap-to-slides", "target": "slides", "deck": [byte] }
-            });
-            assert!(PreparedConversion::parse(&invalid).is_err());
+            assert!(
+                PreparedConversion::parse(&conv_doc(
+                    "/synthetic/input.xmind",
+                    "slides",
+                    serde_json::json!([byte])
+                ))
+                .is_err()
+            );
         }
     }
 
     #[test]
     fn converted_seed_retains_real_deck_bytes_and_original_sources() {
         let bytes = pptx_engine::blank::create_blank_pptx(0.0).unwrap();
-        let document = serde_json::json!({
-            "id": "conversion", "sources": ["/synthetic/자료.xmind"],
-            "content": { "kind": "mindmap-to-slides", "target": "slides", "deck": bytes }
-        });
-        let prepared = PreparedConversion::parse(&document).unwrap();
+        let prepared = PreparedConversion::parse(&conv_doc(
+            "/synthetic/자료.xmind",
+            "slides",
+            serde_json::json!(bytes),
+        ))
+        .unwrap();
         assert_eq!(prepared.sources, ["/synthetic/자료.xmind"]);
         let ConversionSeed::MindmapToSlides(bytes) = prepared.seed else {
             panic!("wrong target");
         };
-        let reopened = pptx_engine::deck::open_pptx(&bytes).unwrap();
-        assert_eq!(reopened.deck.slides.len(), 1);
+        assert_eq!(
+            pptx_engine::deck::open_pptx(&bytes)
+                .unwrap()
+                .deck
+                .slides
+                .len(),
+            1
+        );
     }
 }

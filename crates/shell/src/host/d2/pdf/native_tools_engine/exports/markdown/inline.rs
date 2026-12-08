@@ -35,6 +35,29 @@ struct Seg {
     text: String,
     marks: Marks,
 }
+impl Seg {
+    fn plain(kind: Kind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            marks: Marks::default(),
+        }
+    }
+    fn text(text: String, marks: Marks) -> Self {
+        Self {
+            kind: Kind::Text,
+            text,
+            marks,
+        }
+    }
+}
+fn close_mark(out: &mut String, mark: u8, href: Option<String>) {
+    if mark == 0 {
+        out.push_str(&format!("]({})", href.unwrap_or_default()));
+    } else {
+        out.push_str(open(mark));
+    }
+}
 fn regex(p: &str) -> TryJsRegex {
     TryJsRegex::new(p, if p.contains("\\p{") { "u" } else { "" }).expect("static Markdown regex")
 }
@@ -101,14 +124,9 @@ fn escape(s: &str, brackets: bool, dollars: bool, table: bool) -> String {
 }
 pub(super) fn escape_line_start(line: &str, index: usize) -> String {
     if index > 0
-        && line.contains('|')
-        && test(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$", line)
+        && ((line.contains('|') && test(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$", line))
+            || test(r"^ {0,3}-+\s*$", line))
     {
-        return replace(line, r"^(\s*)", |_, g| {
-            format!("{}\\", g[0].as_deref().unwrap_or(""))
-        });
-    }
-    if index > 0 && test(r"^ {0,3}-+\s*$", line) {
         return replace(line, r"^(\s*)", |_, g| {
             format!("{}\\", g[0].as_deref().unwrap_or(""))
         });
@@ -240,24 +258,12 @@ pub(super) fn render(
                     last.text.push_str(&text);
                     continue;
                 }
-                segs.push(Seg {
-                    kind: Kind::Text,
-                    text,
-                    marks,
-                });
+                segs.push(Seg::text(text, marks));
             }
-            "lineBreak" => segs.push(Seg {
-                kind: if mode == Mode::Heading {
-                    Kind::Text
-                } else {
-                    Kind::Break
-                },
-                text: if mode == Mode::Heading {
-                    " ".into()
-                } else {
-                    String::new()
-                },
-                marks: Marks::default(),
+            "lineBreak" => segs.push(if mode == Mode::Heading {
+                Seg::plain(Kind::Text, " ")
+            } else {
+                Seg::plain(Kind::Break, "")
             }),
             "math" => {
                 let text = string(r, "latex");
@@ -268,29 +274,17 @@ pub(super) fn render(
                     last.text.push_str(text);
                     continue;
                 }
-                segs.push(Seg {
-                    kind: Kind::Math,
-                    text: text.into(),
-                    marks: Marks::default(),
-                });
+                segs.push(Seg::plain(Kind::Math, text));
             }
             "footnoteRef" => {
                 let id = string(r, "id");
                 if let Some(n) = host.footnote_number(id) {
-                    segs.push(Seg {
-                        kind: Kind::Footnote,
-                        text: format!("[^{n}]"),
-                        marks: Marks::default(),
-                    })
+                    segs.push(Seg::plain(Kind::Footnote, format!("[^{n}]")));
                 } else {
                     host.missing_footnote(id);
                     let marker = string(r, "marker");
                     if !marker.is_empty() {
-                        segs.push(Seg {
-                            kind: Kind::Marker,
-                            text: esc(marker),
-                            marks: Marks::default(),
-                        });
+                        segs.push(Seg::plain(Kind::Marker, esc(marker)));
                     }
                 }
             }
@@ -385,11 +379,7 @@ pub(super) fn render(
                 if prev.text.is_empty() {
                     peeled.pop();
                 }
-                peeled.push(Seg {
-                    kind: Kind::Text,
-                    text: tail,
-                    marks: shared,
-                });
+                peeled.push(Seg::text(tail, shared));
                 peeled.push(s);
                 continue;
             }
@@ -403,11 +393,7 @@ pub(super) fn render(
                 && let Some(head) = head
             {
                 s.text = s.text[head.len()..].into();
-                peeled.push(Seg {
-                    kind: Kind::Text,
-                    text: head,
-                    marks: shared,
-                });
+                peeled.push(Seg::text(head, shared));
                 if !s.text.is_empty() {
                     peeled.push(s)
                 }
@@ -444,11 +430,7 @@ pub(super) fn render(
         }
         let mut between = String::new();
         for (mark, href) in stack.drain(keep..).rev() {
-            if mark == 0 {
-                between.push_str(&format!("]({})", href.unwrap_or_default()))
-            } else {
-                between.push_str(open(mark));
-            }
+            close_mark(&mut between, mark, href);
         }
         let mut opening = (0..3)
             .filter(|&m| marked(target, m) && !stack.iter().any(|v| v.0 == m))
@@ -518,11 +500,7 @@ pub(super) fn render(
         pending = trail;
     }
     for (mark, href) in stack.into_iter().rev() {
-        if mark == 0 {
-            out.push_str(&format!("]({})", href.unwrap_or_default()))
-        } else {
-            out.push_str(open(mark));
-        }
+        close_mark(&mut out, mark, href);
     }
     Ok(out)
 }

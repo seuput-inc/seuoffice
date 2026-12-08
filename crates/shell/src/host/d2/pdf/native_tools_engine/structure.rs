@@ -5,16 +5,15 @@ use serde_json::{Map, Value};
 use shell_contract::{IpcValue, runtime::CancelToken};
 use shell_ipc_d2::pdf::tools::{JobFailure, JobOutcome};
 
-use super::super::{job_source::Source, native_callbacks};
+#[cfg(test)]
+use super::super::job_source::ipc_obj;
+use super::super::{
+    job_source::{Source, ipc_field, ipc_num, ipc_str},
+    native_callbacks,
+};
 
-fn field<'a>(value: &'a IpcValue, key: &str) -> Option<&'a IpcValue> {
-    match value {
-        IpcValue::Object(fields) => fields
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value),
-        _ => None,
-    }
+fn fail(msg: &str) -> JobFailure {
+    JobFailure::new("failed", Some(msg))
 }
 
 fn failure(value: &Value) -> JobFailure {
@@ -32,9 +31,8 @@ fn failure(value: &Value) -> JobFailure {
     let mut result = JobFailure::new(kind, value.get("message").and_then(Value::as_str));
     if kind == "page-range" {
         let range = &value["validRange"];
-        let count = |value: &Value| {
-            value
-                .as_f64()
+        let count = |v: &Value| {
+            v.as_f64()
                 .filter(|n| *n >= 0.0 && *n <= 9_007_199_254_740_991.0 && n.fract() == 0.0)
         };
         result.valid_range = range
@@ -58,30 +56,27 @@ pub(super) fn extract(
         "bytesBase64".into(),
         Value::String(STANDARD.encode(&source.bytes)),
     );
-    let available = native_callbacks::ocr_available()
-        .map_err(|error| JobFailure::new("failed", Some(&error)))?;
+    let available = native_callbacks::ocr_available().map_err(|e| fail(&e))?;
     input.insert("ocrAvailable".into(), Value::Bool(available));
-    if let Some(job_source) = field(job, "source") {
-        if let Some(IpcValue::String(password)) = field(job_source, "password") {
-            input.insert("password".into(), Value::String(password.clone()));
+    if let Some(job_source) = ipc_field(job, "source") {
+        if let Some(password) = ipc_str(job_source, "password") {
+            input.insert("password".into(), Value::String(password.to_owned()));
         }
-        if let Some(IpcValue::Array(pages)) = field(job_source, "pages") {
+        if let Some(IpcValue::Array(pages)) = ipc_field(job_source, "pages") {
             let pages = pages
                 .iter()
                 .map(|page| match page {
-                    IpcValue::Number(number) => {
-                        serde_json::Number::from_f64(*number).map(Value::Number)
-                    }
+                    IpcValue::Number(n) => serde_json::Number::from_f64(*n).map(Value::Number),
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| JobFailure::new("failed", Some("invalid PDF page range")))?;
+                .ok_or_else(|| fail("invalid PDF page range"))?;
             input.insert("pages".into(), Value::Array(pages));
         }
     }
-    if let Some(IpcValue::Number(minimum)) = field(job, "minImagePx") {
-        let minimum = serde_json::Number::from_f64(*minimum)
-            .ok_or_else(|| JobFailure::new("failed", Some("invalid image size")))?;
+    if let Some(minimum) = ipc_num(job, "minImagePx") {
+        let minimum =
+            serde_json::Number::from_f64(minimum).ok_or_else(|| fail("invalid image size"))?;
         input.insert("minImagePx".into(), Value::Number(minimum));
     }
     let result = crate::engine_host::call_with_progress(
@@ -109,22 +104,20 @@ fn decode_response(result: &Value) -> JobOutcome {
     }
     let header = result
         .get("header")
-        .ok_or_else(|| JobFailure::new("failed", Some("invalid PDF structure response")))?;
+        .ok_or_else(|| fail("invalid PDF structure response"))?;
     let buffers = result
         .get("buffersBase64")
         .and_then(Value::as_array)
-        .ok_or_else(|| JobFailure::new("failed", Some("invalid PDF structure buffers")))?
+        .ok_or_else(|| fail("invalid PDF structure buffers"))?
         .iter()
-        .map(|buffer| {
-            buffer
-                .as_str()
+        .map(|b| {
+            b.as_str()
                 .ok_or(())
-                .and_then(|text| STANDARD.decode(text).map_err(|_| ()))
+                .and_then(|t| STANDARD.decode(t).map_err(|_| ()))
         })
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| JobFailure::new("failed", Some("invalid PDF structure buffers")))?;
-    shell_core::wire::decode(header, &buffers)
-        .map_err(|error| JobFailure::new("failed", Some(&error.to_string())))
+        .map_err(|_| fail("invalid PDF structure buffers"))?;
+    shell_core::wire::decode(header, &buffers).map_err(|e| fail(&e.to_string()))
 }
 
 #[cfg(test)]
@@ -161,13 +154,9 @@ mod tests {
         let value = decode_response(&response).unwrap();
         assert_eq!(
             value,
-            IpcValue::Object(vec![(
-                "images".into(),
-                IpcValue::Array(vec![IpcValue::Object(vec![(
-                    "png".into(),
-                    IpcValue::Bytes(shell_contract::BytesKind::Uint8Array, vec![0, 255, 128])
-                )])])
-            )])
+            ipc_obj!("images" => IpcValue::Array(vec![ipc_obj!(
+                "png" => IpcValue::Bytes(shell_contract::BytesKind::Uint8Array, vec![0, 255, 128])
+            )]))
         );
     }
 }

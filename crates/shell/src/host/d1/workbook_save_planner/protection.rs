@@ -1,52 +1,29 @@
 //! Password-preserving worksheet and workbook protection writers.
-use super::state::PlannerState;
-use jscompat::TryJsRegex;
+use super::{
+    state::PlannerState,
+    xml::{JsonExt, escape_quot, find_span, insert_at, is_match, replace_first, splice},
+};
 use serde_json::Value;
-use std::sync::Arc;
 
 const SHEET: &str = r"<sheetProtection\b[^>]*\/>|<sheetProtection\b[^>]*>\s*<\/sheetProtection>";
 const WORKBOOK: &str =
     r"<workbookProtection\b[^>]*\/>|<workbookProtection\b[^>]*>\s*<\/workbookProtection>";
 const RANGES: &str =
     r"<protectedRanges\b[^>]*\/>|<protectedRanges\b[^>]*>[\s\S]*?<\/protectedRanges>";
-fn find(text: &str, pattern: &str) -> Result<Option<(usize, usize)>, String> {
-    let re = TryJsRegex::new(pattern, "").map_err(|e| e.to_string())?;
-    Ok(re
-        .try_exec(text)
-        .map_err(|e| e.to_string())?
-        .map(|m| (m.start(), m.end())))
-}
-fn has(text: &str, pattern: &str) -> Result<bool, String> {
-    Ok(find(text, pattern)?.is_some())
-}
-fn splice(text: &str, start: usize, end: usize, insert: &str) -> String {
-    let mut out = String::with_capacity(text.len() + insert.len());
-    out.push_str(&text[..start]);
-    out.push_str(insert);
-    out.push_str(&text[end..]);
-    out
-}
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-fn string<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
-}
+const PERMS: &str = "objects scenarios formatCells formatColumns formatRows insertColumns insertRows insertHyperlinks deleteColumns deleteRows selectLockedCells sort autoFilter pivotTables selectUnlockedCells";
+
 fn password_attributes(value: Option<&Value>) -> String {
     let Some(p) = value.filter(|p| !p.is_null()) else {
         return String::new();
     };
     if p.get("legacy").is_some() {
-        return format!(" password=\"{}\"", string(p, "legacy"));
+        return format!(" password=\"{}\"", p.str_or("legacy"));
     }
     format!(
         " algorithmName=\"{}\" hashValue=\"{}\" saltValue=\"{}\" spinCount=\"{}\"",
-        escape(string(p, "algorithmName")),
-        escape(string(p, "hashValue")),
-        escape(string(p, "saltValue")),
+        escape_quot(p.str_or("algorithmName")),
+        escape_quot(p.str_or("hashValue")),
+        escape_quot(p.str_or("saltValue")),
         p.get("spinCount").map(Value::to_string).unwrap_or_default()
     )
 }
@@ -56,30 +33,13 @@ fn protection_element(write: &Value) -> String {
         password_attributes(write.get("password"))
     );
     let allow = write.get("allow");
-    for name in [
-        "objects",
-        "scenarios",
-        "formatCells",
-        "formatColumns",
-        "formatRows",
-        "insertColumns",
-        "insertRows",
-        "insertHyperlinks",
-        "deleteColumns",
-        "deleteRows",
-        "selectLockedCells",
-        "sort",
-        "autoFilter",
-        "pivotTables",
-        "selectUnlockedCells",
-    ] {
+    for name in PERMS.split_ascii_whitespace() {
         let default_allowed = matches!(
             name,
             "objects" | "scenarios" | "selectLockedCells" | "selectUnlockedCells"
         );
         let enabled = allow
-            .and_then(|v| v.get(name))
-            .and_then(Value::as_bool)
+            .and_then(|v| v.bool_f(name))
             .unwrap_or(matches!(name, "selectLockedCells" | "selectUnlockedCells"));
         if default_allowed && !enabled {
             out.push_str(&format!(" {name}=\"1\""));
@@ -91,52 +51,40 @@ fn protection_element(write: &Value) -> String {
     out
 }
 fn apply_sheet(xml: &str, write: &Value) -> Result<String, String> {
-    let protected = write.as_bool().unwrap_or_else(|| {
-        write
-            .get("protected")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    });
-    let existing = find(xml, SHEET)?;
+    let protected = write
+        .as_bool()
+        .unwrap_or_else(|| write.is_true("protected"));
+    let existing = find_span(xml, SHEET)?;
     if !protected {
         let Some((a, b)) = existing else {
             return Ok(xml.into());
         };
-        if !write
-            .get("verified")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            && has(&xml[a..b], r#"\b(?:password|hashValue)=""#)?
-        {
+        if !write.is_true("verified") && is_match(&xml[a..b], r#"\b(?:password|hashValue)=""#)? {
             return Err("This sheet is protected with a password — removing its protection is not supported.".into());
         }
         return Ok(splice(xml, a, b, ""));
     }
-    let explicit = write.get("allow").is_some() || write.get("password").is_some();
-    let element = explicit.then(|| protection_element(write));
+    let element = (write.get("allow").is_some() || write.get("password").is_some())
+        .then(|| protection_element(write));
     if let Some((a, b)) = existing {
         let old = &xml[a..b];
         if let Some(new) = element {
             return Ok(splice(xml, a, b, &new));
         }
-        if has(old, r#"\bsheet="(?:1|true)""#)? {
+        if is_match(old, r#"\bsheet="(?:1|true)""#)? {
             return Ok(xml.into());
         }
-        let next = if let Some((x, y)) = find(old, r#" sheet="[^"]*""#)? {
-            splice(old, x, y, " sheet=\"1\"")
-        } else {
-            old.replacen("<sheetProtection", "<sheetProtection sheet=\"1\"", 1)
+        let next = match find_span(old, r#" sheet="[^"]*""#)? {
+            Some((x, y)) => splice(old, x, y, " sheet=\"1\""),
+            None => old.replacen("<sheetProtection", "<sheetProtection sheet=\"1\"", 1),
         };
         return Ok(splice(xml, a, b, &next));
     }
-    let anchor = match find(xml, r"<sheetCalcPr\b[^>]*\/?>")? {
-        Some(anchor) => Some(anchor),
-        None => find(xml, r"<\/sheetData>|<sheetData\b[^>]*\/>")?,
-    }
-    .ok_or("Worksheet has no sheetData element.")?;
-    Ok(splice(
+    let anchor = find_span(xml, r"<sheetCalcPr\b[^>]*\/?>")?
+        .or(find_span(xml, r"<\/sheetData>|<sheetData\b[^>]*\/>")?)
+        .ok_or("Worksheet has no sheetData element.")?;
+    Ok(insert_at(
         xml,
-        anchor.1,
         anchor.1,
         element
             .as_deref()
@@ -144,9 +92,9 @@ fn apply_sheet(xml: &str, write: &Value) -> Result<String, String> {
     ))
 }
 fn apply_ranges(xml: &str, ranges: &[Value]) -> Result<String, String> {
-    let existing = find(xml, RANGES)?;
+    let existing = find_span(xml, RANGES)?;
     if let Some((a, b)) = existing
-        && has(
+        && is_match(
             &xml[a..b],
             r#"\b(?:password|hashValue)="|securityDescriptor"#,
         )?
@@ -161,70 +109,38 @@ fn apply_ranges(xml: &str, ranges: &[Value]) -> Result<String, String> {
     for range in ranges {
         element.push_str(&format!(
             "<protectedRange sqref=\"{}\" name=\"{}\"{}/>",
-            escape(string(range, "sqref")),
-            escape(string(range, "name")),
+            escape_quot(range.str_or("sqref")),
+            escape_quot(range.str_or("name")),
             password_attributes(range.get("password"))
         ));
     }
     element.push_str("</protectedRanges>");
-    let anchor = match find(&stripped, r"<sheetProtection\b[^>]*\/?>")? {
-        Some(anchor) => Some(anchor),
-        None => match find(&stripped, r"<sheetCalcPr\b[^>]*\/?>")? {
-            Some(anchor) => Some(anchor),
-            None => find(&stripped, r"<\/sheetData>|<sheetData\b[^>]*\/>")?,
-        },
-    }
-    .ok_or("Worksheet has no sheetData element.")?;
-    Ok(splice(&stripped, anchor.1, anchor.1, &element))
+    let anchor = find_span(&stripped, r"<sheetProtection\b[^>]*\/?>")?
+        .or(find_span(&stripped, r"<sheetCalcPr\b[^>]*\/?>")?)
+        .or(find_span(&stripped, r"<\/sheetData>|<sheetData\b[^>]*\/>")?)
+        .ok_or("Worksheet has no sheetData element.")?;
+    Ok(insert_at(&stripped, anchor.1, &element))
 }
 pub(super) fn sheets(state: &mut PlannerState, request: &Value) -> Result<(), String> {
-    for item in request
-        .get("sheetProtections")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(sheet) = state.worksheet_mut(string(item, "sheetName")) {
-            sheet.xml = Arc::new(apply_sheet(&sheet.xml, item)?);
-        }
-    }
-    Ok(())
+    state.patch_sheets(request, "sheetProtections", None, apply_sheet)
 }
 pub(super) fn ranges(state: &mut PlannerState, request: &Value) -> Result<(), String> {
-    for item in request
-        .get("protectedRangeStates")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(sheet) = state.worksheet_mut(string(item, "sheetName")) {
-            sheet.xml = Arc::new(apply_ranges(
-                &sheet.xml,
-                item.get("ranges")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-            )?);
-        }
-    }
-    Ok(())
+    state.patch_sheets(request, "protectedRangeStates", None, |xml, item| {
+        apply_ranges(xml, item.arr_or_empty("ranges"))
+    })
 }
 pub(super) fn workbook(xml: &str, lock: bool) -> Result<String, String> {
-    let existing = find(xml, WORKBOOK)?;
+    let existing = find_span(xml, WORKBOOK)?;
     if !lock {
         let Some((a, b)) = existing else {
             return Ok(xml.into());
         };
         let old = &xml[a..b];
-        if has(old, r#"\bworkbook(?:Password|HashValue)=""#)? {
+        if is_match(old, r#"\bworkbook(?:Password|HashValue)=""#)? {
             return Err("The workbook structure is protected with a password — removing its protection is not supported.".into());
         }
-        let stripped = if let Some((x, y)) = find(old, r#"\s+lockStructure="[^"]*""#)? {
-            splice(old, x, y, "")
-        } else {
-            old.to_owned()
-        };
-        let empty = has(
+        let stripped = replace_first(old, r#"\s+lockStructure="[^"]*""#, "")?;
+        let empty = is_match(
             &stripped,
             r"^<workbookProtection\s*(?:\/>|>\s*<\/workbookProtection>)$",
         )?;
@@ -232,24 +148,23 @@ pub(super) fn workbook(xml: &str, lock: bool) -> Result<String, String> {
     }
     if let Some((a, b)) = existing {
         let old = &xml[a..b];
-        if has(old, r#"\blockStructure="(?:1|true)""#)? {
+        if is_match(old, r#"\blockStructure="(?:1|true)""#)? {
             return Ok(xml.into());
         }
-        let next = if let Some((x, y)) = find(old, r#"\s+lockStructure="[^"]*""#)? {
-            splice(old, x, y, " lockStructure=\"1\"")
-        } else {
-            old.replacen(
+        let next = match find_span(old, r#"\s+lockStructure="[^"]*""#)? {
+            Some((x, y)) => splice(old, x, y, " lockStructure=\"1\""),
+            None => old.replacen(
                 "<workbookProtection",
                 "<workbookProtection lockStructure=\"1\"",
                 1,
-            )
+            ),
         };
         return Ok(splice(xml, a, b, &next));
     }
-    let anchor = find(xml, r"<bookViews\b|<sheets\b")?.ok_or("Workbook has no sheets element.")?;
-    Ok(splice(
+    let anchor =
+        find_span(xml, r"<bookViews\b|<sheets\b")?.ok_or("Workbook has no sheets element.")?;
+    Ok(insert_at(
         xml,
-        anchor.0,
         anchor.0,
         "<workbookProtection lockStructure=\"1\"/>",
     ))

@@ -66,16 +66,6 @@ fn dominant(blocks: &[TextBlock]) -> Option<Font> {
     }
     best.filter(|f| *f != Font::default())
 }
-fn starts(row: &[TableCell]) -> Vec<usize> {
-    let mut n = 0;
-    row.iter()
-        .map(|c| {
-            let v = n;
-            n += c.grid_span.max(1);
-            v
-        })
-        .collect()
-}
 fn bounds(t: &TableBlock) -> Vec<f64> {
     let mut b = vec![t.bounds.x0];
     for w in &t.col_widths_pt {
@@ -98,23 +88,17 @@ fn header(t: &TableBlock) -> Vec<String> {
             .collect()
     })
 }
-fn first(page: &IrPage) -> Option<&TableBlock> {
-    page.blocks.iter().find_map(|b| {
-        if let PageBlock::Table(t) = b {
-            Some(t)
-        } else {
-            None
-        }
+fn table_in<'a>(mut blocks: impl Iterator<Item = &'a PageBlock>) -> Option<&'a TableBlock> {
+    blocks.find_map(|b| match b {
+        PageBlock::Table(t) => Some(t),
+        _ => None,
     })
 }
+fn first(page: &IrPage) -> Option<&TableBlock> {
+    table_in(page.blocks.iter())
+}
 fn last(page: &IrPage) -> Option<&TableBlock> {
-    page.blocks.iter().rev().find_map(|b| {
-        if let PageBlock::Table(t) = b {
-            Some(t)
-        } else {
-            None
-        }
-    })
+    table_in(page.blocks.iter().rev())
 }
 fn continues(a: &TableBlock, b: &TableBlock) -> bool {
     if a.col_widths_pt.len() != b.col_widths_pt.len()
@@ -250,17 +234,7 @@ impl Builder {
     fn table(&mut self, styles: &mut StylePool, t: &TableBlock, drop_header: bool, grid: &[f64]) {
         let start_row = self.row;
         let skip = usize::from(drop_header);
-        let tops: Vec<f64> = t
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(r, row)| {
-                row.iter()
-                    .find(|c| c.v_merge.as_deref() != Some("continue"))
-                    .or_else(|| row.first())
-                    .map_or(t.bounds.y1 - r as f64, |c| c.bounds.y1)
-            })
-            .collect();
+        let tops = t.row_tops();
         for (i, w) in t.col_widths_pt.iter().enumerate() {
             let col = self.slot(grid[i]);
             if self.widths.len() <= col {
@@ -274,7 +248,7 @@ impl Builder {
             self.sheet
                 .heights
                 .insert(sheet_row, (tops[r] - bottom).clamp(1.0, 409.0));
-            let positions = starts(row);
+            let positions = TableBlock::col_starts(row);
             for (i, c) in row.iter().enumerate() {
                 let col_start = positions[i];
                 let span = c.grid_span.max(1);
@@ -286,23 +260,11 @@ impl Builder {
                     self.covered(styles, sheet_row, col, width, c.fill.clone(), edge);
                     continue;
                 }
-                let mut rows = 1;
-                if c.v_merge.as_deref() == Some("restart") {
-                    for subsequent in t.rows.iter().skip(r + 1) {
-                        let indices = starts(subsequent);
-                        if indices
-                            .iter()
-                            .position(|v| *v == col_start)
-                            .is_some_and(|idx| {
-                                subsequent[idx].v_merge.as_deref() == Some("continue")
-                            })
-                        {
-                            rows += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
+                let rows = if c.v_merge.as_deref() == Some("restart") {
+                    t.v_merge_span(r, col_start)
+                } else {
+                    1
+                };
                 if width > 1 || rows > 1 {
                     self.sheet.merges.push(format!(
                         "{}:{}",
@@ -509,8 +471,8 @@ fn paper(page: Option<&IrPage>) -> PageSetup {
     };
     let w = page.width_pt.min(page.height_pt);
     let h = page.width_pt.max(page.height_pt);
-    let sizes = [
-        (612.0_f64, 792.0_f64, 1),
+    const SIZES: [(f64, f64, u32); 6] = [
+        (612.0, 792.0, 1),
         (612.0, 1008.0, 5),
         (842.0, 1191.0, 8),
         (595.0, 842.0, 9),
@@ -518,7 +480,7 @@ fn paper(page: Option<&IrPage>) -> PageSetup {
         (516.0, 729.0, 13),
     ];
     PageSetup {
-        paper_size: sizes
+        paper_size: SIZES
             .iter()
             .find(|(a, b, _)| (a - w).abs() <= 3.0 && (b - h).abs() <= 3.0)
             .map(|(_, _, n)| *n),
@@ -602,19 +564,9 @@ mod tests {
     use super::*;
     fn table(x: f64) -> TableBlock {
         TableBlock {
-            bounds: Rect {
-                x0: x,
-                y0: 0.0,
-                x1: x + 100.0,
-                y1: 20.0,
-            },
+            bounds: Rect::new(x, 0.0, x + 100.0, 20.0),
             col_widths_pt: vec![50.0, 50.0],
-            rows: Vec::new(),
-            confidence: None,
-            border_color: None,
-            form: false,
-            separator_rule: None,
-            spacing_before_pt: None,
+            ..Default::default()
         }
     }
     #[test]

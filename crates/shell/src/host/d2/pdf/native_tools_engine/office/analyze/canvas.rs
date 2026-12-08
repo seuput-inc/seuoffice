@@ -153,10 +153,7 @@ fn background_share(page: &IrPage) -> f64 {
         for gx in 0..24 {
             let x = (gx as f64 + 0.5) / 24. * page.width_pt;
             let y = (gy as f64 + 0.5) / 24. * page.height_pt;
-            if boxes
-                .iter()
-                .any(|b| x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1)
-            {
+            if boxes.iter().any(|b| b.contains_pt(x, y)) {
                 covered += 1;
             }
         }
@@ -339,12 +336,7 @@ pub(super) fn is_newsletter_strong_page(page: &IrPage) -> bool {
             .first()
             .and_then(|c| c.blocks.iter().find(|b| behind(b).is_none()));
         if let (Some(bottom), Some(first)) = (previous, first) {
-            let bounds = match first {
-                PageBlock::Text(b) => b.bounds,
-                PageBlock::Image(b) => b.bounds,
-                PageBlock::Table(b) => b.bounds,
-            };
-            worst = worst.max(bounds.y1 - bottom)
+            worst = worst.max(first.bounds().y1 - bottom)
         }
         previous = Some(section.bounds.y0);
     }

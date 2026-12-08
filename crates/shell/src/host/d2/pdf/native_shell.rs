@@ -41,6 +41,30 @@ pub(super) fn host(cx: &HostContext) -> PdfShellHost {
     })
 }
 
+fn map_saved(
+    done: Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<String>, String>)>,
+) -> Box<dyn FnOnce(Result<shell_contract::hosts::SavedFile<std::path::PathBuf>, String>)> {
+    Box::new(move |result| {
+        done(result.map(|saved| saved.map_path(|path| path.to_string_lossy().into_owned())))
+    })
+}
+
+fn on_core_tabs(
+    f: impl FnOnce(std::rc::Rc<TabsState>, &shell_contract::Provided) -> Result<(), String>
+    + Send
+    + 'static,
+) -> Result<(), String> {
+    on_core(move |provided| {
+        let tabs = provided
+            .all::<TabsState>()
+            .into_iter()
+            .next()
+            .ok_or("The tab manager is not available")?;
+        f(tabs, provided)
+    })
+    .ok_or("Core services are not available")?
+}
+
 impl PdfShell for Shell {
     fn ui_lang(&self) -> String {
         ShellLanguage(self.cx.ui.clone()).lang().as_str().to_owned()
@@ -51,13 +75,7 @@ impl PdfShell for Shell {
             .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
     }
     fn platform(&self) -> Platform {
-        if cfg!(target_os = "macos") {
-            Platform::Darwin
-        } else if cfg!(windows) {
-            Platform::Win32
-        } else {
-            Platform::Other
-        }
+        super::native_callbacks::platform()
     }
     fn is_path_open_elsewhere(&self, path: &str) -> bool {
         let path = path.to_owned();
@@ -145,9 +163,7 @@ impl PdfShell for Shell {
             effects,
             path.into(),
             false,
-            Box::new(move |result| {
-                done(result.map(|saved| saved.map_path(|path| path.to_string_lossy().into_owned())))
-            }),
+            map_saved(done),
         );
     }
     fn redaction_saved_existing_document(
@@ -175,43 +191,28 @@ impl PdfShell for Shell {
             effects,
             false,
             on_revision,
-            Box::new(move |result| {
-                done(result.map(|saved| saved.map_path(|path| path.to_string_lossy().into_owned())))
-            }),
+            map_saved(done),
         );
     }
     fn redaction_saved(&self, view: ViewId, path: &str) -> Result<(), String> {
         let path = path.to_owned();
-        on_core(move |provided| {
-            let tabs = provided
-                .all::<TabsState>()
-                .into_iter()
-                .next()
-                .ok_or("The tab manager is not available")?;
+        on_core_tabs(move |tabs, _| {
             tabs.docs_file_saved(view, &path);
             Ok(())
         })
-        .ok_or("Core services are not available")?
     }
     fn renamed(&self, view: ViewId, old_path: &str, new_path: &str) -> Result<(), String> {
-        let old = old_path.to_owned();
-        let new = new_path.to_owned();
-        on_core(move |provided| {
-            let tabs = provided
-                .all::<TabsState>()
-                .into_iter()
-                .next()
-                .ok_or("The tab manager is not available")?;
+        let (old, new) = (old_path.to_owned(), new_path.to_owned());
+        on_core_tabs(move |tabs, provided| {
             tabs.set_document_file(view, &new);
-            let home = provided
+            provided
                 .all::<shell_ipc_w::home_files::Home>()
                 .into_iter()
                 .next()
-                .ok_or("Home services are not available")?;
-            home.after_file_moved(&old, &new)
+                .ok_or("Home services are not available")?
+                .after_file_moved(&old, &new)
                 .map_err(|error| error.to_string())
         })
-        .ok_or("Core services are not available")?
     }
     fn reload(&self, view: ViewId) {
         let windows = self.cx.windows.clone();
