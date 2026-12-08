@@ -4,8 +4,8 @@ import { Dropdown } from '@seuoffice/ui'
 import { BooleanNumber } from '@univerjs/core'
 import type { IFilterColumn } from '@univerjs/preset-sheets-filter'
 
+import { DialogFrame } from './DialogFrame'
 import { t, useI18n, type StringKey } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
 
 /// Excel's custom auto-filter ("Advanced" in Data → Sort & Filter), minimal:
 /// one column, up to two conditions joined by AND/OR. OK hands the criteria
@@ -97,120 +97,102 @@ export function AdvancedFilterDialog({
   const [and, setAnd] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  const modal = useModalDialog(onClose)
+  const opOpts = OPERATOR_OPTIONS.map((option) => ({
+    value: option.value,
+    label: t(option.labelKey),
+  }))
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgAdvFilterTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgAdvFilterTitle')}</header>
-        {columns.length === 0 ? (
-          <p className="dialog-note">{t('dlgAdvFilterNoColumns')}</p>
-        ) : (
-          <div className="dialog-grid">
-            <label className="dialog-span">
-              {t('dlgAdvFilterColumn')}
-              <Dropdown
-                ariaLabel={t('dlgAdvFilterColumn')}
-                value={String(colId)}
-                options={columns.map((column) => ({
-                  value: String(column.colId),
-                  label: column.label,
-                }))}
-                onPick={(v) => setColId(Number(v))}
-              />
-            </label>
-            <label>
-              {t('dlgAdvFilterCondition1')}
-              <Dropdown
-                ariaLabel={t('dlgAdvFilterCondition1')}
-                value={operator1}
-                options={OPERATOR_OPTIONS.map((option) => ({
-                  value: option.value,
-                  label: t(option.labelKey),
-                }))}
-                onPick={setOperator1}
-              />
-            </label>
-            <label>
-              {t('dlgAdvFilterValue')}
-              <input value={value1} onChange={(event) => setValue1(event.target.value)} />
-            </label>
-            <label className="dialog-check">
-              <input
-                type="radio"
-                name="advanced-filter-join"
-                checked={and}
-                onChange={() => setAnd(true)}
-              />
-              {t('dlgAdvFilterAnd')}
-            </label>
-            <label className="dialog-check">
-              <input
-                type="radio"
-                name="advanced-filter-join"
-                checked={!and}
-                onChange={() => setAnd(false)}
-              />
-              {t('dlgAdvFilterOr')}
-            </label>
-            <label>
-              {t('dlgAdvFilterCondition2')}
-              <Dropdown
-                ariaLabel={t('dlgAdvFilterCondition2')}
-                value={operator2}
-                options={OPERATOR_OPTIONS.map((option) => ({
-                  value: option.value,
-                  label: t(option.labelKey),
-                }))}
-                onPick={setOperator2}
-              />
-            </label>
-            <label>
-              {t('dlgAdvFilterValue')}
-              <input value={value2} onChange={(event) => setValue2(event.target.value)} />
-            </label>
-            <p className="dialog-note dialog-span">{t('dlgAdvFilterNote')}</p>
-          </div>
-        )}
-        {error && (
-          <p className="dialog-note" role="alert">
-            {error}
-          </p>
-        )}
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgCancel')}
-          </button>
-          {columns.length > 0 && (
-            <button
-              className="primary-action"
-              onClick={() => {
-                if (value1 === '') {
-                  setError(t('dlgAdvFilterNeedValue1'))
-                  return
-                }
-                const failure = onApply({
-                  colId,
-                  and,
-                  filters: [
-                    { operator: operator1, val: value1 },
-                    ...(value2 === '' ? [] : [{ operator: operator2, val: value2 }]),
-                  ],
-                })
-                setError(failure)
-                if (failure === null) onClose()
-              }}
-            >
-              {t('dlgOk')}
-            </button>
-          )}
+    <DialogFrame
+      title={t('dlgAdvFilterTitle')}
+      rawBody
+      actionVariant="primary-action"
+      onClose={onClose}
+      cancelLabel={t('cancel')}
+      error={error}
+      onConfirm={
+        columns.length > 0
+          ? () => {
+              if (value1 === '') {
+                setError(t('dlgAdvFilterNeedValue1'))
+                return
+              }
+              const failure = onApply({
+                colId,
+                and,
+                filters: [
+                  { operator: operator1, val: value1 },
+                  ...(value2 === '' ? [] : [{ operator: operator2, val: value2 }]),
+                ],
+              })
+              setError(failure)
+              if (failure === null) onClose()
+            }
+          : undefined
+      }
+    >
+      {columns.length === 0 ? (
+        <p className="dialog-note">{t('dlgAdvFilterNoColumns')}</p>
+      ) : (
+        <div className="dialog-grid">
+          <label className="dialog-span">
+            {t('appSparkColumn')}
+            <Dropdown
+              ariaLabel={t('appSparkColumn')}
+              value={String(colId)}
+              options={columns.map((column) => ({
+                value: String(column.colId),
+                label: column.label,
+              }))}
+              onPick={(v) => setColId(Number(v))}
+            />
+          </label>
+          <label>
+            {t('dlgAdvFilterCondition1')}
+            <Dropdown
+              ariaLabel={t('dlgAdvFilterCondition1')}
+              value={operator1}
+              options={opOpts}
+              onPick={setOperator1}
+            />
+          </label>
+          <label>
+            {t('appLabelValue')}
+            <input value={value1} onChange={(event) => setValue1(event.target.value)} />
+          </label>
+          <label className="dialog-check">
+            <input
+              type="radio"
+              name="advanced-filter-join"
+              checked={and}
+              onChange={() => setAnd(true)}
+            />
+            {t('dlgAdvFilterAnd')}
+          </label>
+          <label className="dialog-check">
+            <input
+              type="radio"
+              name="advanced-filter-join"
+              checked={!and}
+              onChange={() => setAnd(false)}
+            />
+            {t('dlgAdvFilterOr')}
+          </label>
+          <label>
+            {t('dlgAdvFilterCondition2')}
+            <Dropdown
+              ariaLabel={t('dlgAdvFilterCondition2')}
+              value={operator2}
+              options={opOpts}
+              onPick={setOperator2}
+            />
+          </label>
+          <label>
+            {t('appLabelValue')}
+            <input value={value2} onChange={(event) => setValue2(event.target.value)} />
+          </label>
+          <p className="dialog-note dialog-span">{t('dlgAdvFilterNote')}</p>
         </div>
-      </div>
-    </div>
+      )}
+    </DialogFrame>
   )
 }

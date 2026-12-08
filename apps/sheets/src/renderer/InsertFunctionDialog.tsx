@@ -10,7 +10,7 @@ import {
   type FunctionSpec,
 } from './function-catalog'
 import { useI18n, type StringKey } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
+import { DialogFrame } from './DialogFrame'
 
 /// Excel's Insert Function (step one): browse/search the engine's function
 /// catalog, read the syntax, hand the pick to Function Arguments.
@@ -379,65 +379,52 @@ export function InsertFunctionDialog({
     return [...list].sort((a, b) => recent.indexOf(a.name) - recent.indexOf(b.name))
   }, [catalog, query, category, recent])
 
-  const modal = useModalDialog(onClose)
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog insert-function-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('appInsertFunction')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgFnTitle', { target: targetLabel })}</header>
-        <div className="fn-filter-row">
-          <input
-            autoFocus
-            placeholder={t('dlgFnSearchPlaceholder')}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-          <Dropdown
-            value={category}
-            options={categories.map((name) => ({ value: name, label: t(CATEGORY_LABELS[name]) }))}
-            onPick={setCategory}
-          />
-        </div>
-        <div className="fn-list" role="listbox">
-          {matches.map((spec) => (
-            <button
-              key={spec.name}
-              className={`fn-row${picked?.name === spec.name ? ' active' : ''}`}
-              role="option"
-              aria-selected={picked?.name === spec.name}
-              onClick={() => setPicked(spec)}
-              onDoubleClick={() => onPick(spec)}
-            >
-              <strong>{spec.syntax}</strong>
-              <span>{spec.abstract}</span>
-            </button>
-          ))}
-          {matches.length === 0 && <p className="dialog-note">{t('dlgFnNoMatch')}</p>}
-        </div>
-        {picked && (
-          <p className="dialog-note fn-syntax">
-            <code>{picked.syntax}</code>
-            {picked.description !== picked.abstract && <span>{picked.description}</span>}
-          </p>
-        )}
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgCancel')}
-          </button>
-          <button
-            className="primary-action"
-            disabled={picked === null}
-            onClick={() => picked && onPick(picked)}
-          >
-            {t('dlgOk')}
-          </button>
-        </div>
+    <DialogFrame
+      className="format-cells-dialog insert-function-dialog"
+      title={t('appInsertFunction')}
+      header={<header>{t('dlgFnTitle', { target: targetLabel })}</header>}
+      rawBody
+      onClose={onClose}
+      actionVariant="primary-action"
+      onConfirm={() => picked && onPick(picked)}
+      confirmDisabled={picked === null}
+    >
+      <div className="fn-filter-row">
+        <input
+          autoFocus
+          placeholder={t('dlgFnSearchPlaceholder')}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+        <Dropdown
+          value={category}
+          options={categories.map((name) => ({ value: name, label: t(CATEGORY_LABELS[name]) }))}
+          onPick={setCategory}
+        />
       </div>
-    </div>
+      <div className="fn-list" role="listbox">
+        {matches.map((spec) => (
+          <button
+            key={spec.name}
+            className={`fn-row${picked?.name === spec.name ? ' active' : ''}`}
+            role="option"
+            aria-selected={picked?.name === spec.name}
+            onClick={() => setPicked(spec)}
+            onDoubleClick={() => onPick(spec)}
+          >
+            <strong>{spec.syntax}</strong>
+            <span>{spec.abstract}</span>
+          </button>
+        ))}
+        {matches.length === 0 && <p className="dialog-note">{t('dlgFnNoMatch')}</p>}
+      </div>
+      {picked && (
+        <p className="dialog-note fn-syntax">
+          <code>{picked.syntax}</code>
+          {picked.description !== picked.abstract && <span>{picked.description}</span>}
+        </p>
+      )}
+    </DialogFrame>
   )
 }

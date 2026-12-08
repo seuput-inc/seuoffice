@@ -1,7 +1,7 @@
 import { useState } from 'react'
 
+import { DialogFrame } from './DialogFrame'
 import { useI18n, type StringKey } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
 
 /// Excel's Insert → Symbol, minimal: a tabbed grid of common special
 /// characters. Clicking a symbol emits it to App (which appends it to the
@@ -25,151 +25,23 @@ const SYMBOL_CATEGORIES: readonly {
 }[] = [
   {
     labelKey: 'dlgSymbolCatCurrency',
-    symbols: [
-      '€',
-      '£',
-      '¥',
-      '¢',
-      '₩',
-      '₽',
-      '₹',
-      '©',
-      '®',
-      '™',
-      '§',
-      '¶',
-      '†',
-      '‡',
-      '•',
-      '…',
-      '°',
-      '‰',
-      '№',
-      '¿',
-    ],
+    symbols: '€ £ ¥ ¢ ₩ ₽ ₹ © ® ™ § ¶ † ‡ • … ° ‰ № ¿'.split(' '),
   },
   {
-    labelKey: 'dlgSymbolCatMath',
-    symbols: [
-      '±',
-      '×',
-      '÷',
-      '≠',
-      '≈',
-      '≤',
-      '≥',
-      '∞',
-      '√',
-      '∑',
-      '∏',
-      '∫',
-      '∂',
-      '∆',
-      'π',
-      'µ',
-      '∈',
-      '∉',
-      '⊂',
-      '⊃',
-      '∩',
-      '∪',
-      '∀',
-      '∃',
-      '∅',
-      '∝',
-      '∴',
-      '∵',
-      '⊥',
-      '∥',
-    ],
+    labelKey: 'dlgFnCatMath',
+    symbols: '± × ÷ ≠ ≈ ≤ ≥ ∞ √ ∑ ∏ ∫ ∂ ∆ π µ ∈ ∉ ⊂ ⊃ ∩ ∪ ∀ ∃ ∅ ∝ ∴ ∵ ⊥ ∥'.split(' '),
   },
   {
-    labelKey: 'dlgSymbolCatArrows',
-    symbols: [
-      '←',
-      '→',
-      '↑',
-      '↓',
-      '↔',
-      '↕',
-      '⇐',
-      '⇒',
-      '⇑',
-      '⇓',
-      '⇔',
-      '↗',
-      '↘',
-      '↙',
-      '↖',
-      '↩',
-      '↪',
-      '⇄',
-      '⇅',
-      '↦',
-    ],
+    labelKey: 'dlgIconsCatArrows',
+    symbols: '← → ↑ ↓ ↔ ↕ ⇐ ⇒ ⇑ ⇓ ⇔ ↗ ↘ ↙ ↖ ↩ ↪ ⇄ ⇅ ↦'.split(' '),
   },
   {
     labelKey: 'dlgSymbolCatGreek',
-    symbols: [
-      'α',
-      'β',
-      'γ',
-      'δ',
-      'ε',
-      'ζ',
-      'η',
-      'θ',
-      'λ',
-      'μ',
-      'π',
-      'ρ',
-      'σ',
-      'τ',
-      'φ',
-      'χ',
-      'ψ',
-      'ω',
-      'Α',
-      'Β',
-      'Γ',
-      'Δ',
-      'Θ',
-      'Λ',
-      'Σ',
-      'Φ',
-      'Ω',
-    ],
+    symbols: 'α β γ δ ε ζ η θ λ μ π ρ σ τ φ χ ψ ω Α Β Γ Δ Θ Λ Σ Φ Ω'.split(' '),
   },
   {
     labelKey: 'dlgSymbolCatMisc',
-    symbols: [
-      '★',
-      '☆',
-      '●',
-      '○',
-      '◆',
-      '◇',
-      '■',
-      '□',
-      '▲',
-      '△',
-      '▼',
-      '▽',
-      '✓',
-      '✗',
-      '☑',
-      '☐',
-      '♠',
-      '♣',
-      '♥',
-      '♦',
-      '♪',
-      '♫',
-      '☀',
-      '☁',
-      '☂',
-      '☎',
-    ],
+    symbols: '★ ☆ ● ○ ◆ ◇ ■ □ ▲ △ ▼ ▽ ✓ ✗ ☑ ☐ ♠ ♣ ♥ ♦ ♪ ♫ ☀ ☁ ☂ ☎'.split(' '),
   },
 ]
 
@@ -184,49 +56,40 @@ export function SymbolDialog({
   const [categoryIndex, setCategoryIndex] = useState(0)
   const active = SYMBOL_CATEGORIES[categoryIndex]
 
-  const modal = useModalDialog(onClose)
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgSymbolTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgSymbolTitle')}</header>
-        <nav className="dialog-tabs">
-          {SYMBOL_CATEGORIES.map((candidate, index) => (
+    <DialogFrame
+      title={t('dlgSymbolTitle')}
+      rawBody
+      actionVariant="primary-action"
+      onClose={onClose}
+      cancelLabel={t('close')}
+    >
+      <nav className="dialog-tabs">
+        {SYMBOL_CATEGORIES.map((candidate, index) => (
+          <button
+            key={candidate.labelKey}
+            className={index === categoryIndex ? 'active' : ''}
+            onClick={() => setCategoryIndex(index)}
+          >
+            {t(candidate.labelKey)}
+          </button>
+        ))}
+      </nav>
+      <section className="dialog-body">
+        <div className="symbol-grid">
+          {(active?.symbols ?? []).map((symbol) => (
             <button
-              key={candidate.labelKey}
-              className={index === categoryIndex ? 'active' : ''}
-              onClick={() => setCategoryIndex(index)}
+              key={symbol}
+              type="button"
+              data-tip={t('dlgSymbolInsertHint', { symbol })}
+              onClick={() => onInsert(symbol)}
             >
-              {t(candidate.labelKey)}
+              {symbol}
             </button>
           ))}
-        </nav>
-        <section className="dialog-body">
-          <div className="symbol-grid">
-            {(active?.symbols ?? []).map((symbol) => (
-              <button
-                key={symbol}
-                type="button"
-                data-tip={t('dlgSymbolInsertHint', { symbol })}
-                onClick={() => onInsert(symbol)}
-              >
-                {symbol}
-              </button>
-            ))}
-          </div>
-          <p className="dialog-note">{t('dlgSymbolNote')}</p>
-        </section>
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgClose')}
-          </button>
         </div>
-      </div>
-    </div>
+        <p className="dialog-note">{t('dlgSymbolNote')}</p>
+      </section>
+    </DialogFrame>
   )
 }

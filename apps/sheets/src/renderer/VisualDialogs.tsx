@@ -1,12 +1,8 @@
-/**
- * Picture/shape right-click dialogs: Edit Alt Text, Size and Properties,
- * Hyperlink. Each hands a ShapeEditChanges back to the app.
- */
 import { useState } from 'react'
 
 import type { WorkbookVisualObject } from '../shared/desktop-api'
+import { DialogFrame } from './DialogFrame'
 import { useI18n } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
 import type { VisualDialogKind } from './visual-arrange-actions'
 import { EMU_PER_PIXEL, type ShapeEditChanges } from './WorkbookVisuals'
 
@@ -15,8 +11,6 @@ const pxToCm = (px: number): number => (px * EMU_PER_PIXEL) / EMU_PER_CM
 const cmToPx = (cm: number): number => (cm * EMU_PER_CM) / EMU_PER_PIXEL
 const format = (value: number): string => (Math.round(value * 100) / 100).toString()
 
-/// Size and Properties commits size/rotation and placement in one apply so
-/// they land as a single undo step.
 export interface SizeDialogResult {
   size?: { width: number; height: number; rotation: number }
   editAs?: NonNullable<WorkbookVisualObject['editAs']>
@@ -25,7 +19,6 @@ export interface SizeDialogResult {
 export interface VisualDialogProps {
   readonly kind: VisualDialogKind
   readonly visual: WorkbookVisualObject
-  /// Unzoomed frame in sheet pixels (the true, unrotated frame).
   readonly frame: { readonly width: number; readonly height: number } | null
   readonly onApply: (changes: ShapeEditChanges | SizeDialogResult) => void
   readonly onClose: () => void
@@ -37,7 +30,7 @@ export function VisualDialog(props: VisualDialogProps): React.JSX.Element {
   return <SizePropertiesDialog {...props} />
 }
 
-function Frame({
+const Frame = ({
   title,
   onClose,
   onApply,
@@ -47,43 +40,18 @@ function Frame({
   readonly onClose: () => void
   readonly onApply: () => void
   readonly children: React.ReactNode
-}): React.JSX.Element {
-  const { t } = useI18n()
-  const modal = useModalDialog(onClose)
-  return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        {...modal}
-        className="format-cells-dialog visual-dialog"
-        role="dialog"
-        aria-label={title}
-        onClick={(event) => event.stopPropagation()}
-        onKeyDown={(event) => {
-          modal.onKeyDown(event)
-          if (
-            event.key === 'Enter' &&
-            !(event.target instanceof HTMLButtonElement) &&
-            !(event.target instanceof HTMLTextAreaElement)
-          ) {
-            event.preventDefault()
-            onApply()
-          }
-        }}
-      >
-        <header>{title}</header>
-        <section className="dialog-body">{children}</section>
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgCancel')}
-          </button>
-          <button className="primary-action" onClick={onApply}>
-            {t('dlgOk')}
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-}
+}): React.JSX.Element => (
+  <DialogFrame
+    title={title}
+    className="format-cells-dialog visual-dialog"
+    actionVariant="primary-action"
+    onClose={onClose}
+    onConfirm={onApply}
+    confirmOnEnter
+  >
+    {children}
+  </DialogFrame>
+)
 
 function AltTextDialog({ visual, onApply, onClose }: VisualDialogProps): React.JSX.Element {
   const { t } = useI18n()
@@ -135,7 +103,7 @@ function HyperlinkDialog({ visual, onApply, onClose }: VisualDialogProps): React
             onClose()
           }}
         >
-          {t('dlgHyperlinkRemove')}
+          {t('appRemoveLink')}
         </button>
       )}
     </Frame>
@@ -215,9 +183,9 @@ function SizePropertiesDialog({
     <Frame title={t('dlgSizeTitle')} onClose={onClose} onApply={apply}>
       {canResize && (
         <fieldset className="visual-dialog-size">
-          <legend>{t('dlgSizeSection')}</legend>
+          <legend>{t('dlgFcSize')}</legend>
           <label className="visual-dialog-field">
-            <span>{t('dlgSizeHeight')}</span>
+            <span>{t('appHeight')}</span>
             <input
               type="number"
               step="0.01"
@@ -229,7 +197,7 @@ function SizePropertiesDialog({
             <span>cm</span>
           </label>
           <label className="visual-dialog-field">
-            <span>{t('dlgSizeWidth')}</span>
+            <span>{t('appWidth')}</span>
             <input
               type="number"
               step="0.01"

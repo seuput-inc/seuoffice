@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Dropdown } from '@seuoffice/ui'
+import { DialogFrame } from './DialogFrame'
 import { useI18n } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
 
 /// The Name Manager dialog, minimal: list, add, edit (name / refers-to), and
 /// delete. Scope is chosen at creation and cannot be changed afterwards.
@@ -60,132 +60,119 @@ export function NameManagerDialog({
     }
   }
 
-  const modal = useModalDialog(onClose)
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog name-manager-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgNmTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgNmTitle')}</header>
-        <section className="dialog-body">
-          <table className="name-manager-table">
-            <thead>
-              <tr>
-                <th>{t('dlgNmName')}</th>
-                <th>{t('dlgNmRefersTo')}</th>
-                <th>{t('dlgNmScope')}</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {names.length === 0 && (
-                <tr>
-                  <td colSpan={4} className="name-manager-empty">
-                    {t('dlgNmNoNames')}
-                  </td>
-                </tr>
-              )}
-              {names.map((row) => (
-                <tr
-                  key={`${row.scopeSheetId ?? ''}!${row.name}`}
-                  className={
-                    selected?.name === row.name && selected.scopeSheetId === row.scopeSheetId
-                      ? 'selected'
-                      : ''
-                  }
-                  onClick={() => pick(row)}
-                >
-                  <td>{row.name}</td>
-                  <td>{row.ref}</td>
-                  <td>{row.scopeLabel}</td>
-                  <td>
-                    <button
-                      data-tip={t('dlgNmDeleteName')}
-                      aria-label={t('dlgNmDeleteName')}
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        run({ kind: 'remove', name: row.name, scopeSheetId: row.scopeSheetId })
-                      }}
-                    >
-                      🗑
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <div className="dialog-grid">
-            <label>
-              {t('dlgNmName')}
-              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="MyRange" />
-            </label>
-            <label>
-              {t('dlgNmRefersTo')}
-              <input
-                value={ref}
-                onChange={(e) => setRef(e.target.value)}
-                placeholder="=Sheet1!$A$1:$B$9"
-              />
-            </label>
-            {selected === null && (
-              <label>
-                {t('dlgNmScope')}
-                <Dropdown
-                  ariaLabel={t('dlgNmScope')}
-                  value={scope}
-                  options={[
-                    { value: '', label: t('dlgNmWorkbook') },
-                    ...sheets.map((sheet) => ({ value: sheet.id, label: sheet.name })),
-                  ]}
-                  onPick={setScope}
-                />
-              </label>
-            )}
-          </div>
-          {error && <p className="dialog-note dialog-error">{error}</p>}
-        </section>
-        <footer className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgClose')}
-          </button>
-          {selected !== null && (
-            <button
-              className="secondary"
-              onClick={() => {
-                setSelected(null)
-                setName('')
-                setRef('')
-                setError(null)
-              }}
-            >
-              {t('dlgNmNew')}
-            </button>
-          )}
+    <DialogFrame
+      title={t('dlgNmTitle')}
+      className="format-cells-dialog name-manager-dialog"
+      actionVariant="primary-action"
+      onClose={onClose}
+      cancelLabel={t('close')}
+      confirmLabel={selected === null ? t('dlgNmAdd') : t('dlgNmUpdate')}
+      confirmDisabled={name.trim() === '' || ref.trim() === ''}
+      error={error}
+      extraActions={
+        selected !== null ? (
           <button
-            className="primary-action"
-            disabled={name.trim() === '' || ref.trim() === ''}
-            onClick={() =>
-              run(
-                selected === null
-                  ? { kind: 'add', name: name.trim(), ref: ref.trim(), sheetId: scope || null }
-                  : {
-                      kind: 'update',
-                      originalName: selected.name,
-                      scopeSheetId: selected.scopeSheetId,
-                      name: name.trim(),
-                      ref: ref.trim(),
-                    },
-              )
-            }
+            className="secondary"
+            onClick={() => {
+              setSelected(null)
+              setName('')
+              setRef('')
+              setError(null)
+            }}
           >
-            {selected === null ? t('dlgNmAdd') : t('dlgNmUpdate')}
+            {t('dlgNmNew')}
           </button>
-        </footer>
+        ) : null
+      }
+      onConfirm={() =>
+        run(
+          selected === null
+            ? { kind: 'add', name: name.trim(), ref: ref.trim(), sheetId: scope || null }
+            : {
+                kind: 'update',
+                originalName: selected.name,
+                scopeSheetId: selected.scopeSheetId,
+                name: name.trim(),
+                ref: ref.trim(),
+              },
+        )
+      }
+    >
+      <table className="name-manager-table">
+        <thead>
+          <tr>
+            <th>{t('dlgNmName')}</th>
+            <th>{t('dlgNmRefersTo')}</th>
+            <th>{t('dlgNmScope')}</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {names.length === 0 && (
+            <tr>
+              <td colSpan={4} className="name-manager-empty">
+                {t('dlgNmNoNames')}
+              </td>
+            </tr>
+          )}
+          {names.map((row) => (
+            <tr
+              key={`${row.scopeSheetId ?? ''}!${row.name}`}
+              className={
+                selected?.name === row.name && selected.scopeSheetId === row.scopeSheetId
+                  ? 'selected'
+                  : ''
+              }
+              onClick={() => pick(row)}
+            >
+              <td>{row.name}</td>
+              <td>{row.ref}</td>
+              <td>{row.scopeLabel}</td>
+              <td>
+                <button
+                  data-tip={t('dlgNmDeleteName')}
+                  aria-label={t('dlgNmDeleteName')}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    run({ kind: 'remove', name: row.name, scopeSheetId: row.scopeSheetId })
+                  }}
+                >
+                  🗑
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="dialog-grid">
+        <label>
+          {t('dlgNmName')}
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="MyRange" />
+        </label>
+        <label>
+          {t('dlgNmRefersTo')}
+          <input
+            value={ref}
+            onChange={(e) => setRef(e.target.value)}
+            placeholder="=Sheet1!$A$1:$B$9"
+          />
+        </label>
+        {selected === null && (
+          <label>
+            {t('dlgNmScope')}
+            <Dropdown
+              ariaLabel={t('dlgNmScope')}
+              value={scope}
+              options={[
+                { value: '', label: t('dlgNmWorkbook') },
+                ...sheets.map((sheet) => ({ value: sheet.id, label: sheet.name })),
+              ]}
+              onPick={setScope}
+            />
+          </label>
+        )}
       </div>
-    </div>
+    </DialogFrame>
   )
 }

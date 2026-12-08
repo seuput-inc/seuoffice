@@ -120,8 +120,8 @@ export function cellContextMenuLayout(): readonly ContextMenuNode[] {
     },
     {
       id: FILTER_MENU_ID,
-      title: t('appCtxFilter'),
-      titleKey: 'appCtxFilter',
+      title: t('appFilter'),
+      titleKey: 'appFilter',
       group: ContextMenuGroup.DATA,
       order: -1,
       children: [
@@ -139,7 +139,7 @@ export function cellContextMenuLayout(): readonly ContextMenuNode[] {
     // Threaded comments sit beside Univer's note entries (OTHERS, order 0).
     shell(
       'seuoffice.ctx.new-comment',
-      'appCtxNewComment',
+      'appNewComment',
       'comment-new',
       ContextMenuGroup.OTHERS,
       0.1,

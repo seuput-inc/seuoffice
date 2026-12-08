@@ -36,10 +36,7 @@
   --sheets-statusbar-hover: rgb(0 0 0 / 8%);
   --sheets-zoom-slider: #8a8886;
   --sheets-focus-ring: rgb(35 36 37 / 20%);
-  --sheets-shimmer-base: #666666;
-  --sheets-shimmer-hi: #d9d9d9;
   --sheets-scroll-thumb: rgb(0 0 0 / 25%);
-  --sheets-chip-bg: #f3f7f4;
   --sheets-member-bg: #f6f8f7;
   --sheets-member-ink: #5c6660;
   --sheets-validation-prompt-bg: #ffffe1;
@@ -71,28 +68,17 @@
   --sheets-shape-ink: #596068;
   --sheets-content-danger: #b42318;
 
-  /* dark chips and black translucent masks/shadows hold in both themes */
-  --sheets-chip-remove-bg: #000;
-  --sheets-chip-remove-hover: #4b4e51;
-  --sheets-chip-remove-ink: #fff;
-  --sheets-toast-bg: rgb(35 35 37 / 92%);
-  --sheets-toast-error-bg: rgb(196 49 75 / 95%);
-  --sheets-toast-ink: #fff;
-  --sheets-toast-ok: #34c759;
+  /* black translucent masks/shadows hold in both themes */
   --sheets-toast-close-hover: rgb(255 255 255 / 16%);
   --sheets-on-accent-hover: rgb(255 255 255 / 22%);
   --sheets-mask-bg: rgb(0 0 0 / 50%);
-  --sheets-mask-bg-strong: rgb(0 0 0 / 50%);
   --sheets-shadow-drop: 0 6px 20px rgb(0 0 0 / 14%), 0 1px 3px rgb(0 0 0 / 8%);
   --sheets-shadow-menu: 0 6px 20px rgb(0 0 0 / 18%);
   --sheets-shadow-pane: 0 4px 18px rgb(0 0 0 / 12%);
   --sheets-shadow-card: 0 1px 2px rgb(0 0 0 / 4%);
   --sheets-shadow-chart: 0 1px 3px rgb(0 0 0 / 12%);
   --sheets-shadow-copilot: 4px 0 16px rgb(24 60 40 / 5%);
-  --sheets-shadow-badge: 0 2px 6px rgb(74 92 255 / 25%);
   --sheets-shadow-slicer: 0 6px 18px rgb(15 40 30 / 14%);
-  --sheets-shadow-toast: 0 4px 16px rgb(0 0 0 / 18%);
-  --sheets-shadow-composer: 0 1px 3px rgb(0 0 0 / 8%);
 
   /* Same stack as docs/slides — an Inter fallback here made ribbon labels
      render in a different face than the other apps on machines with Inter */
@@ -129,10 +115,7 @@
   --sheets-statusbar-hover: rgb(255 255 255 / 10%);
   --sheets-zoom-slider: #777;
   --sheets-focus-ring: rgb(228 228 228 / 25%);
-  --sheets-shimmer-base: #8a8a8a;
-  --sheets-shimmer-hi: #d0d0d0;
   --sheets-scroll-thumb: rgb(255 255 255 / 28%);
-  --sheets-chip-bg: #24312a;
   --sheets-member-bg: #2f2f2f;
   --sheets-member-ink: #a9b2ac;
   --sheets-validation-prompt-bg: #3c3826;
@@ -164,10 +147,7 @@
     --sheets-statusbar-hover: rgb(255 255 255 / 10%);
     --sheets-zoom-slider: #777;
     --sheets-focus-ring: rgb(228 228 228 / 25%);
-    --sheets-shimmer-base: #8a8a8a;
-    --sheets-shimmer-hi: #d0d0d0;
     --sheets-scroll-thumb: rgb(255 255 255 / 28%);
-    --sheets-chip-bg: #24312a;
     --sheets-member-bg: #2f2f2f;
     --sheets-member-ink: #a9b2ac;
     --sheets-validation-prompt-bg: #3c3826;
@@ -366,10 +346,6 @@ textarea:disabled {
 }
 
 /* A phone is narrower than the desktop window's 720px floor. */
-body:has(.app-shell.web-view) {
-  min-width: 0;
-}
-
 /* View mode shows what a cell holds and takes no edit. Univer has no switch for the cancel,
    confirm and function buttons (the icon spans between the name box and the content line) or
    for the name manager behind the name box's arrow, so they are hidden here. */
@@ -411,10 +387,6 @@ body:has(.app-shell.web-view) {
   cursor: pointer;
 }
 
-.goto-in-bar:hover {
-  background: var(--hover);
-}
-
 /* Go To dialog: defined-name list, one row per name with its ref. */
 .goto-name-list {
   max-height: 180px;
@@ -441,14 +413,6 @@ body:has(.app-shell.web-view) {
   background: transparent;
   font-size: 12px;
   text-align: left;
-}
-
-.goto-name-list button:hover {
-  background: var(--surface-hover);
-}
-
-.goto-name-list button span {
-  color: var(--text-muted);
 }
 
 .excel-header {
@@ -533,10 +497,6 @@ html.seuoffice-popover-open .ribbon-tabs {
   white-space: nowrap;
 }
 
-.ribbon-tabs-spacer {
-  flex: 1;
-}
-
 .qa-sep {
   width: 1px;
   height: 16px;
@@ -569,7 +529,9 @@ html.seuoffice-popover-open .ribbon-tabs {
   height: 16px;
 }
 
-.ribbon-tabs .qa-btn:hover:not(:disabled) {
+.ribbon-tabs .qa-btn:hover:not(:disabled),
+.ribbon-tool:not(.large):hover,
+.ribbon-tool.large:not(.reserved):hover .tool-icon-row {
   background: var(--ribbon-hover);
 }
 
@@ -594,10 +556,6 @@ html.seuoffice-popover-open .ribbon-tabs {
   user-select: none;
 }
 
-.autosave-toggle input {
-  display: none;
-}
-
 .autosave-knob {
   width: 26px;
   height: 14px;
@@ -619,7 +577,10 @@ html.seuoffice-popover-open .ribbon-tabs {
   transition: left 0.15s;
 }
 
-.autosave-toggle.on .autosave-knob {
+.autosave-toggle.on .autosave-knob,
+.formula-bar-resize-handle:hover,
+.formula-bar-resize-handle:focus-visible,
+.formula-bar-resize-handle.dragging {
   background: var(--accent);
 }
 
@@ -648,11 +609,6 @@ html.seuoffice-popover-open .ribbon-tabs {
   color: var(--accent-dark);
 }
 
-.ribbon-tabs .ribbon-tab-strip > button.active {
-  color: var(--accent-dark);
-  font-weight: 600;
-}
-
 /* active underline: about the label's width (insets past the tab padding),
  * ends slightly rounded — same as the slides ribbon */
 .ribbon-tabs .ribbon-tab-strip > button.active::after {
@@ -668,6 +624,7 @@ html.seuoffice-popover-open .ribbon-tabs {
 
 /* Contextual tabs (Chart Design) stand out even while inactive, with a
    colored caption. */
+.ribbon-tabs .ribbon-tab-strip > button.active,
 .ribbon-tabs .ribbon-tab-strip > button.contextual {
   color: var(--accent-dark);
   font-weight: 600;
@@ -741,10 +698,6 @@ html.seuoffice-popover-open .ribbon-tabs {
   background: linear-gradient(to left, var(--surface) 60%, transparent);
 }
 
-.ribbon-scroll-cue:hover {
-  color: var(--accent-dark);
-}
-
 .ribbon-group {
   position: relative;
   display: flex;
@@ -774,10 +727,6 @@ html.seuoffice-popover-open .ribbon-tabs {
   padding: 2px 4px;
 }
 
-.ribbon-group:last-child::after {
-  display: none;
-}
-
 .ribbon-group-content {
   display: flex;
   align-items: center;
@@ -799,10 +748,6 @@ html.seuoffice-popover-open .ribbon-tabs {
   /* icon-beside-label rows match the slides ribbon's .rb-small */
   padding: 3px 8px;
   border-radius: var(--radius-small);
-}
-
-.ribbon-tool:not(.large):hover {
-  background: var(--ribbon-hover);
 }
 
 /* Icon over label for the tall Insert-tab buttons — same metrics as the
@@ -871,21 +816,8 @@ html.seuoffice-popover-open .ribbon-tabs {
 
 /* Hovering a tall button tints only its icon row — the label below
    stays outside the gray (slides .rb-big:hover .rb-big-icon) */
-.ribbon-tool.large:not(.reserved):hover .tool-icon-row {
-  background: var(--ribbon-hover);
-}
-
 .ribbon-tool.large.as-button:disabled:hover .tool-icon-row {
   background: transparent;
-}
-
-/* The active workbook view (View tab's Normal) shows a pressed state. */
-.ribbon-tool:not(.large).is-current {
-  background: var(--ribbon-active);
-}
-
-.ribbon-tool.large.is-current .tool-icon-row {
-  background: var(--ribbon-active);
 }
 
 .ribbon-tool.accent {
@@ -1070,7 +1002,10 @@ html.seuoffice-popover-open .ribbon-tabs {
   stroke-width: 1.8; /* 20px → 1.5px */
 }
 
-.ribbon-tool.reserved .tool-symbol {
+.ribbon-tool.reserved .tool-symbol,
+.goto-name-list button span,
+.name-manager-empty,
+.tc-time {
   color: var(--text-muted);
 }
 
@@ -1167,11 +1102,6 @@ html.seuoffice-popover-open .ribbon-tabs {
   background: var(--ribbon-hover);
 }
 
-.tool-stack button.is-active,
-.tool-stack button.is-active:hover {
-  background: var(--ribbon-active);
-}
-
 .inline-tools button.labeled {
   display: flex;
   align-items: center;
@@ -1255,11 +1185,6 @@ html.seuoffice-popover-open .ribbon-tabs {
 
 /* Selection echo: the active cell's B/I/U/S state shows as pressed
    toggles (same neutral pressed gray as the slides ribbon). */
-.inline-tools button.is-active,
-.inline-tools button.is-active:hover {
-  background: var(--ribbon-active);
-}
-
 /* alignment glyphs use the shared 15px inline size (slides .rb-icon) */
 
 /* the glyph span nested inside a toggle / trigger / swatch must not re-apply
@@ -1316,15 +1241,17 @@ html.seuoffice-popover-open .ribbon-tabs {
   background: var(--ribbon-hover);
 }
 
-.ribbon-tool.as-button:not(.large).active {
-  background: var(--ribbon-active);
-}
-
+.tool-stack button.is-active,
+.tool-stack button.is-active:hover,
+.inline-tools button.is-active,
+.inline-tools button.is-active:hover,
+.ribbon-tool.as-button:not(.large).active,
 .ribbon-tool.large.as-button.active .tool-icon-row {
   background: var(--ribbon-active);
 }
 
-.ribbon-tool.as-button:disabled {
+.ribbon-tool.as-button:disabled,
+.ribbon-tool.reserved {
   opacity: 0.45;
   cursor: default;
 }
@@ -1334,15 +1261,6 @@ html.seuoffice-popover-open .ribbon-tabs {
 }
 
 /* Reserved ribbon slots that are not implemented yet. */
-.ribbon-tool.reserved {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.ribbon-tool.reserved:hover {
-  background: transparent;
-}
-
 /* dropdown chevron svg (copied from the slides ribbon's RbCaret) */
 .chev {
   flex-shrink: 0;
@@ -1608,32 +1526,6 @@ html.seuoffice-popover-open .ribbon-tabs {
   margin-top: 4px;
 }
 
-/* Insert tab shape gallery: grouped preview grid inside the dropdown */
-.shape-gallery-drop {
-  width: 322px;
-  max-height: 420px;
-}
-
-.shape-gallery-title {
-  padding: 6px 6px 2px;
-  font-size: 11px;
-  color: var(--text-dim);
-}
-
-.shape-gallery-grid {
-  display: grid;
-  grid-template-columns: repeat(9, 1fr);
-}
-
-.menu-select-drop .shape-gallery-grid button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: auto;
-  padding: 5px 0;
-  color: var(--text);
-}
-
 /* Insert tab's small chart-type buttons, arranged as an icon cluster. */
 .chart-grid {
   display: grid;
@@ -1665,15 +1557,6 @@ html.seuoffice-popover-open .ribbon-tabs {
   cursor: pointer;
   border-radius: var(--radius-small);
   font-size: 11px;
-}
-
-.chart-grid button:hover {
-  background: var(--surface-hover);
-}
-
-.chart-grid .reserved {
-  opacity: 0.45;
-  cursor: default;
 }
 
 .check-column {
@@ -1711,10 +1594,6 @@ html.seuoffice-popover-open .ribbon-tabs {
   text-align: left;
 }
 
-button.check-item:hover {
-  background: var(--surface-hover);
-}
-
 .check-box {
   display: grid;
   width: 13px;
@@ -1726,10 +1605,6 @@ button.check-item:hover {
   color: var(--text-primary);
   font-size: 9px;
   font-style: normal;
-}
-
-.reserved-check {
-  opacity: 0.45;
 }
 
 /* Interface scale (issue #1913).
@@ -1780,12 +1655,6 @@ button.check-item:hover {
   touch-action: none;
   user-select: none;
   pointer-events: auto;
-}
-
-.formula-bar-resize-handle:hover,
-.formula-bar-resize-handle:focus-visible,
-.formula-bar-resize-handle.dragging {
-  background: var(--accent);
 }
 
 /* formula-bar row + spreadsheet */
@@ -1924,10 +1793,6 @@ button.check-item:hover {
   color: var(--sheets-notice-error-text);
 }
 
-.csv-empty-notice.error button.csv-empty-notice-close {
-  background: transparent;
-}
-
 /* ================= status bar (unified with docs/slides) ================= */
 
 .status-bar {
@@ -2012,10 +1877,6 @@ button.check-item:hover {
   line-height: 1;
 }
 
-.zoom-btn:hover {
-  background: var(--sheets-statusbar-hover);
-}
-
 .zoom-slider {
   width: 110px;
   accent-color: var(--sheets-zoom-slider);
@@ -2035,6 +1896,7 @@ button.check-item:hover {
   cursor: pointer;
 }
 
+.zoom-btn:hover,
 .zoom-value:hover,
 .view-btn:hover {
   background: var(--sheets-statusbar-hover);
@@ -2091,10 +1953,6 @@ button.check-item:hover {
   cursor: pointer;
 }
 
-.status-stats-menu button:hover {
-  background: var(--hover);
-}
-
 /* the quick-access row's customize trigger: a caret, narrower than a button */
 .ribbon-tabs .qa-btn.qa-customize {
   width: 18px;
@@ -2141,11 +1999,6 @@ button.check-item:hover {
   gap: 2px;
 }
 
-.quick-access-row > button:first-child {
-  flex: 1;
-  min-width: 0;
-}
-
 .quick-access-label {
   flex: 1;
   min-width: 0;
@@ -2163,10 +2016,6 @@ button.check-item:hover {
 .quick-access-menu button:disabled {
   color: var(--text-dim);
   cursor: default;
-}
-
-.quick-access-menu button:disabled:hover {
-  background: transparent;
 }
 
 .quick-access-menu .quick-access-move {
@@ -2201,7 +2050,7 @@ button.check-item:hover {
   color: var(--text-dim);
 }
 
-.zoom-dialog .dialog-check {
+.dialog-check {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2300,20 +2149,10 @@ button.check-item:hover {
 /* drag handle on the panel's right edge — resize the panel horizontally
  * (.copilot is overflow: hidden, so the handle must sit fully inside the panel) */
 .ai-panel-resizer {
-  position: absolute;
+  inset-inline-start: auto;
   right: 0;
-  top: 0;
-  bottom: 0;
-  width: 6px;
-  cursor: col-resize;
   z-index: 20;
   background: transparent;
-}
-
-/* while dragging: keep the col-resize cursor everywhere, no text selection */
-.ai-panel-resizing {
-  cursor: col-resize;
-  user-select: none;
 }
 
 .expand-copilot {
@@ -2329,104 +2168,11 @@ button.check-item:hover {
   cursor: pointer;
 }
 
-.expand-copilot:hover {
-  background: var(--hover);
-}
-
 .expand-copilot span {
   writing-mode: vertical-rl;
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.08em;
-}
-
-.ai-panel-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 12px 10px 14px;
-  border-bottom: 1px solid var(--color-border-default);
-  font-weight: 600;
-  font-size: 14px;
-  color: var(--color-text-primary);
-}
-
-.ai-panel-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  white-space: nowrap;
-}
-
-/* AI entry points all use the app icon (shared by the collapse button and the AI panel title) */
-.app-badge {
-  display: block;
-  width: 22px;
-  height: 22px;
-  border-radius: 7px;
-  box-shadow: var(--sheets-shadow-badge);
-}
-
-.ai-panel-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-}
-
-.ai-header-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  flex-shrink: 0;
-  border: none;
-  background: none;
-  border-radius: var(--radius-8);
-  color: var(--color-text-secondary);
-  padding: 0;
-  transition: all var(--transition-fast);
-}
-
-.ai-header-btn:hover {
-  background: var(--color-bg-subtle);
-  color: var(--color-text-primary);
-}
-
-.ai-notice {
-  margin: 10px 12px 0;
-  padding: 7px 12px;
-  border: 1px solid var(--sheets-notice-border);
-  border-radius: 9px;
-  background: var(--accent-soft);
-  color: var(--accent-dark);
-  font-size: 11.5px;
-  line-height: 1.5;
-}
-
-.copilot-footer {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 6px 14px 8px;
-  background: var(--surface);
-}
-
-.copilot-file {
-  margin: 0;
-  font-size: 11px;
-  color: var(--text-muted);
-  line-height: 1.5;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.copilot-file strong {
-  font-weight: 600;
-  color: var(--text);
 }
 
 textarea {
@@ -2451,7 +2197,8 @@ textarea:focus {
   padding: 7px 12px;
 }
 
-.primary-action {
+.primary-action,
+.chart-editor-apply {
   border: 1px solid var(--accent);
   color: var(--sheets-on-accent);
   background: var(--accent);
@@ -2461,14 +2208,11 @@ textarea:focus {
   background: var(--accent-dark);
 }
 
-.secondary {
+.secondary,
+.chart-editor-cancel {
   border: 1px solid var(--border-strong);
   color: var(--text);
   background: var(--surface);
-}
-
-.secondary:hover {
-  background: var(--surface-hover);
 }
 
 .preview {
@@ -2497,12 +2241,6 @@ textarea:focus {
 .change span {
   color: var(--text-muted);
   overflow-wrap: anywhere;
-}
-
-.preview-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2610,16 +2348,6 @@ textarea:focus {
   background: none;
 }
 
-.chart-editor-series {
-  display: grid;
-  gap: 4px;
-}
-
-.chart-editor-series-name {
-  color: var(--text-muted);
-  font-size: 10px;
-}
-
 .chart-editor input.chart-editor-range {
   height: 22px;
   min-width: 0;
@@ -2654,22 +2382,6 @@ textarea:focus {
   border-radius: var(--radius-small);
   padding: 2px 10px;
   font-size: 11px;
-}
-
-.chart-editor-cancel {
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--text);
-}
-
-.chart-editor-apply {
-  border: 1px solid var(--accent);
-  background: var(--accent);
-  color: var(--sheets-on-accent);
-}
-
-.xlsx-chart {
-  position: relative;
 }
 
 .xlsx-chart figcaption {
@@ -2729,7 +2441,8 @@ textarea:focus {
 /* Rotated shape: the anchor box stores rotated bounds; the inner box
    restores the true frame (sized in cq units by the component), centered
    on the anchor center before the rotate. */
-.xlsx-shape-rotated-inner {
+.xlsx-shape-rotated-inner,
+.xlsx-image-rotated-inner {
   position: absolute;
   left: 50%;
   top: 50%;
@@ -2967,10 +2680,7 @@ textarea:focus {
 }
 
 .univer-z-10:has(.data-validation-dropdown-button),
-.univer-z-10:has(.data-validation-input-message) {
-  overflow: visible !important;
-}
-
+.univer-z-10:has(.data-validation-input-message),
 .univer-z-10:has(.data-validation-input-message) > .univer-overflow-hidden {
   overflow: visible !important;
 }
@@ -3020,10 +2730,6 @@ textarea:focus {
   pointer-events: none;
   user-select: none;
   transform: translateY(4px);
-}
-
-.data-validation-input-message-title {
-  font-weight: 600;
 }
 
 .page-break-line {
@@ -3179,10 +2885,6 @@ textarea:focus {
   cursor: pointer;
 }
 
-.chart-menu button:hover {
-  background: var(--surface-hover);
-}
-
 /* Chart format pane, docked to the right edge as a task pane */
 .chart-format-pane {
   position: fixed;
@@ -3203,14 +2905,16 @@ textarea:focus {
   gap: 10px;
 }
 
-.chart-format-pane header {
+.chart-format-pane header,
+.pivot-fields-pane header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   font-weight: 600;
 }
 
-.chart-format-pane header button {
+.chart-format-pane header button,
+.pivot-fields-pane header button {
   border: none;
   background: none;
   font-size: 14px;
@@ -3252,7 +2956,9 @@ textarea:focus {
 }
 
 /* Select Data dialog */
-.select-data-dialog {
+.select-data-dialog,
+.icons-dialog,
+.equation-dialog {
   width: 560px;
 }
 
@@ -3299,7 +3005,9 @@ textarea:focus {
   background: var(--surface);
 }
 
-.select-data-row input:focus {
+.select-data-row input:focus,
+.select-data-row select:focus,
+.tc-composer textarea:focus {
   outline: none;
   border-color: var(--accent);
 }
@@ -3320,11 +3028,6 @@ textarea:focus {
   background: var(--surface);
 }
 
-.select-data-row select:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-
 .select-data-row input[type='checkbox'] {
   justify-self: center;
   height: auto;
@@ -3334,7 +3037,8 @@ textarea:focus {
   accent-color: var(--accent);
 }
 
-.select-data-row > span:last-child {
+.select-data-row > span:last-child,
+.icons-colors {
   display: flex;
   gap: 4px;
 }
@@ -3377,10 +3081,6 @@ textarea:focus {
   flex-direction: column;
 }
 
-.pie-legend-top {
-  flex-direction: column-reverse;
-}
-
 /* Excel lays top/bottom pie legends out as a wrapping row, not a column. */
 .pie-legend-bottom > .chart-legend,
 .pie-legend-top > .chart-legend {
@@ -3388,10 +3088,6 @@ textarea:focus {
   flex-wrap: wrap;
   justify-content: center;
   gap: 4px 12px;
-}
-
-.pie-legend-left {
-  flex-direction: row-reverse;
 }
 
 /* Legend placement for axis charts; default keeps the legacy below-chart row. */
@@ -3417,6 +3113,7 @@ textarea:focus {
   padding: 0 10px 6px;
 }
 
+.pie-legend-top,
 .chart-body.chart-legend-top {
   flex-direction: column-reverse;
 }
@@ -3430,6 +3127,7 @@ textarea:focus {
   flex-direction: row;
 }
 
+.pie-legend-left,
 .chart-body.chart-legend-left {
   flex-direction: row-reverse;
 }
@@ -3596,10 +3294,6 @@ textarea:focus {
   font-size: 12px;
 }
 
-.inline-tools .color-tool:hover {
-  background: var(--ribbon-hover);
-}
-
 .inline-tools .color-tool input[type='color'] {
   position: absolute;
   inset: 0;
@@ -3723,13 +3417,15 @@ textarea:focus {
   min-height: 150px;
 }
 
-.dialog-grid {
+.dialog-grid,
+.numfmt-row {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
 }
 
-.dialog-grid label {
+.dialog-grid label,
+.numfmt-field {
   display: grid;
   gap: 4px;
   color: var(--text-muted);
@@ -3752,9 +3448,6 @@ textarea:focus {
 }
 
 .dialog-grid .dialog-check {
-  display: flex;
-  align-items: center;
-  gap: 6px;
   align-self: end;
 }
 
@@ -3804,13 +3497,6 @@ textarea:focus {
   min-width: 0;
 }
 
-.numfmt-field {
-  display: grid;
-  gap: 4px;
-  color: var(--text-muted);
-  font-size: 11px;
-}
-
 .numfmt-field select,
 .numfmt-field input {
   height: 26px;
@@ -3822,16 +3508,7 @@ textarea:focus {
   background: var(--surface);
 }
 
-.numfmt-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-
 .numfmt-body .dialog-check {
-  display: flex;
-  align-items: center;
-  gap: 6px;
   font-size: 12px;
   color: var(--text);
 }
@@ -3887,6 +3564,7 @@ textarea:focus {
   color: var(--text-muted);
 }
 
+.preview-actions,
 .dialog-actions {
   display: flex;
   justify-content: flex-end;
@@ -3958,10 +3636,6 @@ textarea:focus {
 }
 
 /* Consolidate dialog */
-.dialog-grid .dialog-span {
-  grid-column: 1 / -1;
-}
-
 .cells-dialog {
   min-width: 280px;
 }
@@ -3990,7 +3664,9 @@ textarea:focus {
 }
 
 /* fieldsets don't shrink below min-content unless min-width is reset */
-.pivot-dialog .dialog-grid fieldset {
+.pivot-dialog .dialog-grid fieldset,
+body:has(.app-shell.web-view),
+.visual-dialog-field input {
   min-width: 0;
 }
 
@@ -3999,6 +3675,7 @@ textarea:focus {
   gap: 6px;
 }
 
+.quick-access-row > button:first-child,
 .input-row input {
   flex: 1;
   min-width: 0;
@@ -4036,10 +3713,6 @@ textarea:focus {
   gap: 8px;
 }
 
-.fn-filter-row input {
-  flex: 1;
-}
-
 .fn-list {
   display: flex;
   flex-direction: column;
@@ -4060,7 +3733,8 @@ textarea:focus {
   font-size: 12px;
 }
 
-.fn-row span {
+.fn-row span,
+.fn-args-row label {
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4075,10 +3749,6 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 4px;
-}
-
-.fn-row.active {
-  background: var(--accent-soft);
 }
 
 .fn-syntax code {
@@ -4121,13 +3791,6 @@ textarea:focus {
   align-items: center;
   gap: 8px;
   font-size: 12px;
-}
-
-.fn-args-row label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-muted);
 }
 
 .fn-args-row label.required {
@@ -4184,16 +3847,7 @@ textarea:focus {
   line-height: 1;
 }
 
-.symbol-grid button:hover {
-  background: var(--surface-hover);
-  border-color: var(--border-strong);
-}
-
 /* Insert Screenshot dialog */
-.screenshot-dialog {
-  width: 520px;
-}
-
 .screenshot-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -4214,11 +3868,6 @@ textarea:focus {
   font-size: 11px;
 }
 
-.screenshot-grid button:hover:not(:disabled) {
-  background: var(--surface-hover);
-  border-color: var(--border-strong);
-}
-
 .screenshot-grid button.capturing {
   opacity: 0.6;
 }
@@ -4237,10 +3886,6 @@ textarea:focus {
 }
 
 /* Insert Icons dialog */
-.icons-dialog {
-  width: 560px;
-}
-
 .icons-toolbar {
   display: flex;
   gap: 10px;
@@ -4255,11 +3900,6 @@ textarea:focus {
   border-radius: var(--radius-small);
   background: var(--surface);
   font-size: 12px;
-}
-
-.icons-colors {
-  display: flex;
-  gap: 4px;
 }
 
 .icons-colors button {
@@ -4292,16 +3932,7 @@ textarea:focus {
   font-size: 24px;
 }
 
-.icons-grid button:hover:not(:disabled) {
-  background: var(--surface-hover);
-  border-color: var(--border-strong);
-}
-
 /* Equation dialog */
-.equation-dialog {
-  width: 560px;
-}
-
 .equation-presets {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -4319,11 +3950,6 @@ textarea:focus {
   background: none;
   font-family: 'STIX Two Math', 'Cambria Math', 'Latin Modern Math', serif;
   font-size: 13px;
-}
-
-.equation-presets button:hover {
-  background: var(--surface-hover);
-  border-color: var(--border-strong);
 }
 
 .equation-latex {
@@ -4379,6 +4005,10 @@ textarea:focus {
   font-size: 11px;
 }
 
+.symbol-grid button:hover,
+.screenshot-grid button:hover:not(:disabled),
+.icons-grid button:hover:not(:disabled),
+.equation-presets button:hover,
 .recommended-charts-grid button:hover {
   background: var(--surface-hover);
   border-color: var(--border-strong);
@@ -4395,9 +4025,6 @@ textarea:focus {
 }
 
 /* Insert/Edit Link dialog */
-.link-dialog {
-  width: 420px;
-}
 .link-dialog .dialog-body label {
   display: grid;
   gap: 6px;
@@ -4412,6 +4039,7 @@ textarea:focus {
 }
 
 /* Sort / Remove Duplicates dialogs */
+.link-dialog,
 .sort-dialog {
   width: 420px;
 }
@@ -4421,9 +4049,11 @@ textarea:focus {
   font-size: 12px;
   color: var(--text-secondary);
 }
+.dialog-grid .dialog-span,
 .format-cells-dialog .dialog-note {
   grid-column: 1 / -1;
 }
+.screenshot-dialog,
 .name-manager-dialog {
   width: 520px;
 }
@@ -4443,14 +4073,8 @@ textarea:focus {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.name-manager-table tbody tr {
-  cursor: pointer;
-}
 .name-manager-table tbody tr.selected {
   background: var(--accent-soft);
-}
-.name-manager-empty {
-  color: var(--text-muted);
 }
 .dialog-error {
   color: var(--sheets-error);
@@ -4479,69 +4103,12 @@ textarea:focus {
   font: inherit;
   padding: 0;
 }
+.ribbon-scroll-cue:hover,
 .styles-row.as-button:hover {
   color: var(--accent-dark);
 }
 
-/* AI settings modal (ported from apps/docs' SettingsModal, excel-green themed) */
-
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: var(--sheets-mask-bg-strong);
-  backdrop-filter: blur(4px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-}
-
-.modal {
-  width: 440px;
-  background: var(--surface);
-  border-radius: 16px;
-  padding: 22px 24px;
-  box-shadow: var(--shadow-modal);
-}
-
-.modal h2 {
-  margin: 0 0 16px;
-  font-size: 17px;
-}
-
-.modal label {
-  display: block;
-  font-size: 12px;
-  color: var(--text-muted);
-  margin-bottom: 12px;
-}
-
-.modal input,
-.modal select {
-  display: block;
-  width: 100%;
-  margin-top: 4px;
-  height: 34px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-small);
-  padding: 0 10px;
-  font-size: 13px;
-  outline: none;
-  background: var(--surface);
-}
-
-.modal input:focus,
-.modal select:focus {
-  border-color: var(--accent);
-}
-
-.modal-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 18px;
-}
-
+/* Sheets-specific modal button overrides (base modal chrome in @seuoffice/ui/dialogs.css) */
 .btn-primary {
   height: 34px;
   padding: 0 16px;
@@ -4567,61 +4134,7 @@ textarea:focus {
   border-radius: 12px;
 }
 
-.btn-ghost:hover {
-  background: var(--surface-hover);
-}
-
-.provider-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 16px;
-}
-
-.provider-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  border-radius: 999px;
-  padding: 5px 13px;
-  font-size: 12.5px;
-  cursor: pointer;
-  color: inherit;
-}
-
-.provider-tab:hover {
-  border-color: var(--accent);
-}
-
-.provider-tab-active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-dark);
-  font-weight: 600;
-}
-
-.provider-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-
-/* ---- AI chat panel ---- */
-
-.ai-chat {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  flex-direction: column;
-  /* uniform 16px flex gap between blocks, messages carry no margin */
-  gap: 16px;
-  overflow-y: auto;
-  padding: 32px 16px;
-  font-family: var(--gs-font-sans);
-}
+/* ---- AI chat panel (sheets-specific overrides over @seuoffice/ui/ai-panel.css) ---- */
 
 /* Boundary between the restored transcript and the live turn */
 .ai-history-sep {
@@ -4633,107 +4146,6 @@ textarea:focus {
   color: var(--color-text-tertiary);
 }
 
-.ai-chat-empty {
-  margin-top: 36px;
-  padding: 0 10px;
-  text-align: center;
-}
-
-.ai-chat-empty-title {
-  font-size: var(--text-body-lg);
-  font-weight: 600;
-  color: var(--color-text-primary);
-  margin-bottom: 8px;
-}
-
-.ai-chat-empty-body {
-  color: var(--color-text-secondary);
-  font-size: var(--text-small);
-  line-height: 1.5;
-}
-
-/* Chat messages (scaled to the 14px panel): user = gray pill, AI = plain text without a bubble, no accent colors */
-.ai-msg {
-  position: relative;
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
-}
-
-/* User pill: gray, fully rounded (no tail) */
-.ai-msg-user {
-  align-self: flex-end;
-  color: var(--color-text-primary);
-  background: var(--color-bg-subtle);
-  padding: 8px 16px;
-  border-radius: 14px;
-  max-width: 80%;
-  line-height: 1.5;
-}
-
-.ai-msg-assistant {
-  align-self: stretch;
-  border: none;
-  background: none;
-  padding: 0;
-  max-width: 100%;
-  color: var(--color-text-primary);
-  white-space: normal;
-}
-
-.ai-msg-error {
-  border-color: var(--sheets-ai-error-border);
-  color: var(--sheets-ai-error);
-}
-
-.ai-md p,
-.ai-md ul,
-.ai-md ol {
-  margin: 0 0 16px;
-}
-
-.ai-md :last-child {
-  margin-bottom: 0;
-}
-
-/* blank markdown paragraphs would each eat a 16px margin — the stream never renders them */
-.ai-md p:empty {
-  display: none;
-}
-
-.ai-md .ai-md-h {
-  font-weight: 700;
-  line-height: 1.3;
-  margin: 20px 0 8px;
-}
-
-.ai-md .ai-md-h:first-child {
-  margin-top: 0;
-}
-
-.ai-md ul,
-.ai-md ol {
-  margin-bottom: 20px;
-  padding-left: 20px;
-}
-
-.ai-md li {
-  margin-left: 20px;
-  line-height: 28px;
-}
-
-/* inline code: neutral gray chip (deliberately not red), 2px below body size */
-.ai-md code {
-  border-radius: 4px;
-  padding: 1px 6px;
-  background: var(--color-bg-subtle);
-  color: var(--color-text-secondary);
-  font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
-  font-size: 14px;
-}
-
 /* in-answer citation links: click jumps the grid to the cited cell/range */
 .ai-md .ai-md-nav {
   color: var(--accent);
@@ -4742,317 +4154,14 @@ textarea:focus {
   cursor: pointer;
 }
 
-/* Collapsible tool-activity group.
-   Unlike docs/slides, this app renders the group BEFORE the reply text, so the
-   gap to the surrounding content comes from margin-bottom, not margin-top. */
+/* Sheets renders the tool-activity group BEFORE the reply text. */
 .ai-work-group {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+  margin-top: 0;
   margin-bottom: 12px;
 }
 
-.ai-msg-assistant .ai-work-group:last-child,
 .ai-work-group:only-child {
   margin-bottom: 0;
-}
-
-.ai-work-group-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 0;
-  margin: 0;
-  background: none;
-  border: none;
-  cursor: pointer;
-  user-select: none;
-  font-family: inherit;
-  font-size: 14px;
-  line-height: 1.5;
-  color: var(--color-text-tertiary);
-  transition: color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-work-group-summary:hover {
-  color: var(--color-text-secondary);
-}
-
-.ai-work-group-summary:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--sheets-focus-ring);
-  border-radius: 4px;
-}
-
-.ai-work-group-summary.running {
-  color: var(--color-text-secondary);
-}
-
-.ai-work-group-summary.running .ai-work-group-label {
-  animation: ai-summary-pulse 1500ms linear infinite;
-}
-
-@keyframes ai-summary-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.45;
-  }
-}
-
-.ai-work-group-body {
-  align-self: stretch;
-  display: grid;
-  grid-template-rows: 0fr;
-  transition: grid-template-rows 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-work-group-body.open {
-  grid-template-rows: 1fr;
-}
-
-.ai-work-group-body-inner {
-  overflow: hidden;
-  min-height: 0;
-  padding: 0 0 0 8px;
-  transition: padding 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-work-group-body.open .ai-work-group-body-inner {
-  padding: 4px 0 8px 8px;
-}
-
-/* Step rows inside the group: 20px icon slot + 1px connector */
-.ai-step-row {
-  position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 8px 0;
-  color: var(--color-text-tertiary);
-  animation: ai-row-ease-in 320ms ease-out;
-}
-
-.ai-step-row:not(:last-child) {
-  padding-bottom: 16px;
-}
-
-.ai-step-row:not(:last-child)::after {
-  content: '';
-  position: absolute;
-  left: 9.5px;
-  top: 32px;
-  bottom: -4px;
-  width: 1px;
-  background: var(--color-border-default);
-}
-
-.ai-step-icon {
-  flex-shrink: 0;
-  width: 20px;
-  height: 20px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-text-tertiary);
-}
-
-.ai-step-icon.done {
-  color: var(--color-text-secondary);
-}
-
-.ai-step-icon.error {
-  color: var(--sheets-ai-error);
-}
-
-.ai-step-icon.running svg {
-  animation: ai-hourglass-flip 1.8s ease-in-out infinite;
-}
-
-@keyframes ai-hourglass-flip {
-  0%,
-  12% {
-    transform: rotate(0);
-  }
-  44%,
-  56% {
-    transform: rotate(180deg);
-  }
-  88%,
-  100% {
-    transform: rotate(360deg);
-  }
-}
-
-.ai-step-content {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-top: 1px;
-}
-
-.ai-step-title {
-  font-size: 14px;
-  line-height: 1.3;
-  color: var(--color-text-secondary);
-  text-align: left;
-  background: none;
-  border: none;
-  padding: 0;
-  margin: 0;
-  font-family: inherit;
-}
-
-.ai-step-title.clickable {
-  cursor: pointer;
-  transition: color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-step-title.clickable:hover {
-  color: var(--color-text-primary);
-}
-
-.ai-step-title.clickable:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--sheets-focus-ring);
-  border-radius: 4px;
-}
-
-/* Step detail opens instantly, no animation */
-.ai-step-detail {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ai-step-row,
-  .ai-step-icon.running svg,
-  .ai-work-group-summary.running .ai-work-group-label {
-    animation: none;
-  }
-}
-
-/* Running tool row: two grow/shrink brand dots */
-.ai-tool-chip-spinner {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  height: 12px;
-}
-
-.ai-tool-chip-spinner::before,
-.ai-tool-chip-spinner::after {
-  content: '';
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: var(--color-brand-secondary);
-}
-
-.ai-tool-chip-spinner::before {
-  animation: ai-tool-dot-grow 2s infinite;
-}
-
-.ai-tool-chip-spinner::after {
-  animation: ai-tool-dot-shrink 2s infinite;
-}
-
-@keyframes ai-tool-dot-grow {
-  0%,
-  100% {
-    transform: scale(0.333);
-    opacity: 0.45;
-  }
-  50% {
-    transform: scale(1);
-    opacity: 1;
-  }
-}
-
-@keyframes ai-tool-dot-shrink {
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 1;
-  }
-  50% {
-    transform: scale(0.333);
-    opacity: 0.45;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ai-tool-chip-spinner::before,
-  .ai-tool-chip-spinner::after {
-    animation: none;
-    opacity: 0.65;
-  }
-}
-
-/* Elapsed run time next to the typing indicator */
-.ai-typing-row {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 8px;
-}
-
-.ai-elapsed {
-  font-size: 14px;
-  color: var(--color-text-tertiary);
-  font-variant-numeric: tabular-nums;
-}
-
-/* caret: text glyph right after the label, always visible, rotates open */
-.ai-tool-chip-caret {
-  margin-left: 4px;
-  opacity: 0.7;
-  display: inline-block;
-  transition: transform 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.ai-tool-chip-caret.open {
-  transform: rotate(90deg);
-}
-
-/* stream rows ease in */
-@keyframes ai-row-ease-in {
-  from {
-    opacity: 0;
-    transform: translateY(5px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-/* expanded step detail: subtle gray card, no border */
-.ai-tool-output {
-  background: var(--color-bg-subtle);
-  border: none;
-  border-radius: 12px;
-  font-family:
-    ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
-  font-size: 14px;
-  color: var(--color-text-primary);
-  max-height: 300px;
-  overflow-y: auto;
-  width: 100%;
-  box-sizing: border-box;
-}
-
-.ai-tool-output-pre {
-  padding: 12px 16px;
-  white-space: pre-wrap;
-  word-break: break-word;
-  line-height: 1.5;
 }
 
 /* Inline "Applied N edits [Undo]" banner shown after auto-apply */
@@ -5085,191 +4194,13 @@ textarea:focus {
   transition: background 0.1s;
 }
 
-.ai-undo-btn:hover {
-  background: var(--accent);
-  color: var(--sheets-on-accent);
-  border-color: var(--accent);
-}
-
-/* Thinking indicator (white background, no container):
- * phase one = two bouncing blue dots (alternating small/large); phase two = shimmering "Thinking…" text + streaming caret block */
-.ai-typing {
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 0;
-  font-size: 15px;
-} /* Thinking indicator: shimmer label above two grow/shrink dots */
-.ai-typing {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 4px 0;
-}
-
-.ai-typing-label {
-  display: inline-block;
-  position: relative;
-  font-size: 14px;
-  line-height: 1;
-  letter-spacing: 0.01em;
-  color: var(--sheets-shimmer-base);
-  -webkit-text-fill-color: transparent;
-  background: var(--sheets-shimmer-base)
-    linear-gradient(
-      to left,
-      var(--sheets-shimmer-base),
-      var(--sheets-shimmer-hi) 50%,
-      var(--sheets-shimmer-base)
-    );
-  background-clip: text;
-  -webkit-background-clip: text;
-  background-repeat: no-repeat;
-  background-size: 70% 100%;
-  animation: ai-thinking-shimmer 1.2s infinite alternate linear;
-}
-
-.ai-typing-elapsed {
-  font-variant-numeric: tabular-nums;
-}
-
-@keyframes ai-thinking-shimmer {
-  0% {
-    background-position: -100% top;
-  }
-  100% {
-    background-position: 250% top;
-  }
-}
-
-.ai-typing-dots {
-  height: 12px;
-  display: flex;
-  gap: 2px;
-}
-
-.ai-typing-dot-slot {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  width: 12px;
-}
-
-.ai-typing-dot-grow,
-.ai-typing-dot-shrink {
-  background: var(--color-brand-secondary);
-  border-radius: 50%;
-}
-
-.ai-typing-dot-grow {
-  animation: ai-dot-grow 2s infinite;
-}
-
-.ai-typing-dot-shrink {
-  animation: ai-dot-shrink 2s infinite;
-}
-
-@keyframes ai-dot-grow {
-  0%,
-  100% {
-    width: 4px;
-    height: 4px;
-    opacity: 0.45;
-  }
-  50% {
-    width: 12px;
-    height: 12px;
-    opacity: 1;
-  }
-}
-
-@keyframes ai-dot-shrink {
-  0%,
-  100% {
-    width: 12px;
-    height: 12px;
-    opacity: 1;
-  }
-  50% {
-    width: 4px;
-    height: 4px;
-    opacity: 0.45;
-  }
-}
-
-/* streaming caret at the tail of streaming assistant text */
-.ai-msg-streaming .ai-md > :last-child::after {
-  content: '';
-  display: inline-block;
-  width: 6px;
-  height: 1em;
-  margin-left: 2px;
-  border-radius: 1px;
-  background: var(--color-text-secondary);
-  vertical-align: text-bottom;
-  animation: ai-caret-blink 900ms steps(1, end) infinite;
-}
-
-@keyframes ai-caret-blink {
-  0%,
-  50% {
-    opacity: 1;
-  }
-  51%,
-  100% {
-    opacity: 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ai-typing-label,
-  .ai-msg-streaming .ai-md > :last-child::after {
-    animation: none;
-  }
-}
-
 .ai-preview-card {
   align-self: stretch;
 }
 
-/* Composer floats over the chat scroll area — no top border (agent-shell §4.6) */
 .ai-composer {
   border-top: none;
-  padding: 8px 12px 12px;
   background: var(--color-bg-page);
-}
-
-/* composer card — 16px radius, default border, production float shadow */
-.ai-input-box {
-  border: 1px solid var(--color-border-default);
-  border-radius: var(--radius-16);
-  background: var(--color-bg-page);
-  box-shadow: var(--sheets-shadow-composer);
-  transition:
-    border-color var(--transition-fast),
-    box-shadow var(--transition-fast);
-}
-
-/* textarea: 16px / 24px fixed line-height (chat body size), auto-grow band
- * (resting height 25% taller than default) */
-.ai-input-box textarea {
-  display: block;
-  width: 100%;
-  resize: none;
-  border: none;
-  background: none;
-  border-radius: var(--radius-16) var(--radius-16) 0 0;
-  /* vertical gaps live on margin, not padding: textarea padding scrolls away
-   * with the content, so clipped lines would sit flush against chips/footer */
-  padding: 0 14px;
-  margin: 12px 0 4px;
-  font-size: 14px;
-  line-height: 24px;
-  outline: none;
-  color: var(--color-text-primary);
-  min-height: 48px;
-  max-height: 168px;
-  overflow-y: auto;
 }
 
 .ai-input-box textarea:focus,
@@ -5278,104 +4209,33 @@ textarea:focus {
   box-shadow: none;
 }
 
-.ai-input-box textarea::placeholder {
-  color: var(--color-text-tertiary);
-}
-
-.ai-input-footer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 8px 8px 10px;
-}
-
-.ai-input-hint {
-  font-size: var(--text-caption);
-  color: var(--color-text-tertiary);
-  user-select: none;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* icon-only enter key: transparent button chrome, visuals come from brand-supplied PNGs
- * (gray arrow = disabled, black arrow = enabled), size stays 36×36 */
 .ai-send-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   width: 36px;
   height: 36px;
   padding: 0;
   margin-left: auto;
   flex-shrink: 0;
-  border: none;
   border-radius: 35%;
-  background: transparent;
-  cursor: pointer;
-  transition: all var(--transition-fast);
-}
-
-.ai-send-btn img {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.ai-send-btn:hover:not(:disabled) {
-  filter: brightness(0.92);
-}
-
-.ai-send-btn:active:not(:disabled) {
-  filter: brightness(0.88);
-  transform: scale(0.98);
 }
 
 .ai-send-btn:disabled {
-  cursor: default;
-  /* the send-enter-off art already encodes the disabled look;
-     without this the global button:disabled 0.48 opacity washes it out vs slides */
   opacity: 1;
 }
 
-/* Stop button while generating: brand-supplied art (white square on black), transparent button chrome */
-.ai-send-btn.ai-stop-btn {
-  background: transparent;
-}
-
-.ai-send-btn.ai-stop-btn:hover {
-  filter: brightness(0.92);
-}
-
-/* ─── Chat attachments (📎 button + chips, same structure as docs/slides AI panels) ── */
-
-/* attach — brand-supplied paperclip art, 20×20 (5/9 of the 36px enter button) */
 .ai-attach-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   width: 20px;
   height: 20px;
-  flex-shrink: 0;
-  border: none;
-  background: transparent;
-  cursor: pointer;
   padding: 0;
-  transition: all var(--transition-fast);
+  flex-shrink: 0;
 }
 
+.ai-send-btn img,
 .ai-attach-btn img {
   display: block;
   width: 100%;
   height: 100%;
 }
 
-.ai-attach-btn:hover {
-  filter: brightness(0.7);
-}
-
-/* Selection-scope chip above the composer: shown only for a deliberate
-   multi-cell selection, so the resting single-cell state adds no chrome. */
 .ai-scope-row {
   padding: 13px 14px 0;
 }
@@ -5392,7 +4252,6 @@ textarea:focus {
   font-weight: 500;
 }
 
-/* the run in flight owns this scope: no dismiss control, so no room for one */
 .ai-scope-hint.is-locked {
   padding-right: 10px;
 }
@@ -5405,34 +4264,9 @@ textarea:focus {
   background: currentColor;
 }
 
-.ai-scope-clear {
-  display: inline-flex;
-  align-items: center;
-  border: none;
-  background: none;
-  padding: 0;
-  color: inherit;
-  opacity: 0.65;
-  cursor: pointer;
-}
-
-.ai-scope-clear:hover {
-  opacity: 1;
-}
-
-/* attachment chips above the composer */
 .ai-attachments {
-  display: flex;
-  gap: 8px;
-  /* single row inside the prompt box, above the textarea:
-     extra images run past the box edge and scroll horizontally.
-     scroll (not auto) + zero bottom padding: the always-present 4px scrollbar lane
-     doubles as the bottom padding, so overflowing never grows the strip and
-     shifts its content up */
+  flex-wrap: nowrap;
   overflow-x: scroll;
-  /* side insets are transparent borders, not padding: overflow clips at the
-     padding edge, so side padding would let scrolled items slide flush against
-     the box edges — borders keep the 14px gaps while scrolling */
   padding: 13px 0 0;
   border-inline: 14px solid transparent;
   margin-bottom: -6px;
@@ -5442,8 +4276,6 @@ textarea:focus {
   flex-shrink: 0;
 }
 
-/* The 4px scrollbar lane is always reserved (no layout jump when it appears);
-   the thumb is painted only while scrolling (.is-scrolling from the strip's onScroll) */
 .ai-attachments::-webkit-scrollbar {
   height: 4px;
 }
@@ -5453,218 +4285,8 @@ textarea:focus {
   background: transparent;
 }
 
-.ai-attachments.is-scrolling::-webkit-scrollbar-thumb {
-  background: var(--sheets-scroll-thumb);
-}
-
-/* Image attachments: square thumbnail with a round dark remove button on its corner */
-.ai-attachment-thumb {
-  position: relative;
-}
-
-.ai-attachment-thumb img {
-  display: block;
-  width: 56px;
-  height: 56px;
-  object-fit: cover;
-  border-radius: 12px;
-}
-
-.ai-attachment-thumb-remove {
-  position: absolute;
-  top: -10px;
-  right: -2px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  border: none;
-  border-radius: 50%;
-  background: var(--sheets-chip-remove-bg);
-  color: var(--sheets-chip-remove-ink);
-  font-size: 15px;
-  font-weight: 700;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.ai-attachment-thumb-remove:hover {
-  background: var(--sheets-chip-remove-hover);
-}
-
-/* The card's 1px border shifts its absolutely-positioned button inward by 1px
-   on both axes; land the borderless thumbs' button on the exact same spot */
-.ai-attachment-thumb .ai-attachment-thumb-remove {
-  top: -9px;
-  right: -1px;
-}
-
-/* image thumb before its preview arrives (or when reading fails): neutral tile + type icon */
-.ai-attachment-thumb-pending {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 56px;
-  height: 56px;
-  border-radius: 12px;
-  background: var(--bg-content);
-}
-
-.ai-attachment-thumb .ai-attachment-thumb-pending img {
-  width: 26px;
-  height: 26px;
-}
-
-/* Non-image attachments (pdf, xlsx, …): fixed-width bordered card — brand type
-   icon + truncated name and size, same height and remove button as the thumbs */
-.ai-attachment-card {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 190px;
-  height: 56px;
-  padding: 0 14px 0 8px;
-  border: 1px solid var(--color-border-default);
-  border-radius: 12px;
-  background: var(--bg-content);
-}
-
-/* the type icon sits in its own bordered white tile */
-.ai-attachment-card-icon {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  border-radius: 10px;
-  background: var(--surface);
-}
-
-.ai-attachment-card-icon img {
-  display: block;
-  width: 26px;
-  height: 26px;
-}
-
-.ai-attachment-card-meta {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.ai-attachment-card-name {
-  overflow: hidden;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--color-text-primary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ai-attachment-card-size {
-  margin-top: 4px;
-  font-size: 11px;
-  color: var(--color-text-tertiary);
-}
-
-/* attachments echoed on a sent user message (read-only: no remove button, smaller thumbs) */
-.ai-msg-attachments {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-
-.ai-msg-attachments .ai-attachment-thumb img {
-  width: 44px;
-  height: 44px;
-  border-radius: 8px;
-}
-
-.ai-msg-attachments .ai-attachment-card {
-  width: auto;
-  max-width: 190px;
-  height: 44px;
-  background: var(--surface);
-}
-
-.ai-msg-attachments .ai-attachment-card-icon {
-  width: 32px;
-  height: 32px;
-  background: var(--surface-subtle);
-}
-
-.ai-msg-attachments .ai-attachment-card-icon img {
-  width: 22px;
-  height: 22px;
-}
-
-.ai-attachment-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 4px 2px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--sheets-chip-bg);
-  font-size: 11.5px;
-  color: var(--text);
-  max-width: 100%;
-}
-
-.ai-attachment-chip svg {
-  flex-shrink: 0;
-  color: var(--accent);
-}
-
-.ai-attachment-remove {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border: none;
-  border-radius: 50%;
-  background: none;
-  color: var(--text-muted);
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-  padding: 0;
-}
-
-.ai-attachment-remove:hover {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.ai-attach-notice {
-  margin-bottom: 7px;
-  font-size: 11.5px;
-  color: var(--sheets-ai-error);
-}
-
-/* whole-panel drop target highlight */
 .ai-panel-dragover {
-  outline: 2px dashed var(--accent);
-  outline-offset: -4px;
-}
-
-.link-button {
-  display: inline;
-  border: none;
-  padding: 0;
-  color: var(--accent-dark);
-  background: none;
-  font-size: inherit;
-  text-decoration: underline;
-  cursor: pointer;
+  outline-color: var(--accent);
 }
 
 /* ─── Slicer ─────────────────────────────────────────────────────────── */
@@ -5713,17 +4335,6 @@ textarea:focus {
   overflow: hidden;
 }
 
-.slicer-panel header {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 8px 6px 10px;
-  background: var(--accent);
-  color: var(--sheets-on-accent);
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
 .slicer-title {
   flex: 1;
   overflow: hidden;
@@ -5743,14 +4354,10 @@ textarea:focus {
   border-radius: 4px;
 }
 
+.chart-grid .reserved,
 .slicer-clear:disabled {
   opacity: 0.45;
   cursor: default;
-}
-
-.slicer-clear:hover:not(:disabled),
-.slicer-close:hover {
-  background: var(--sheets-on-accent-hover);
 }
 
 .slicer-members {
@@ -5813,14 +4420,11 @@ textarea:focus {
   white-space: nowrap;
 }
 
+.ai-undo-btn:hover,
 .timeline-month.selected {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--sheets-on-accent);
-}
-
-.timeline-month:hover:not(.selected) {
-  border-color: var(--accent);
 }
 
 /* Univer's bottom sheet-switcher: the selected tab label ships in Univer's
@@ -5867,75 +4471,27 @@ textarea:focus {
   max-height: max(120px, calc(100vh - 16px)) !important;
 }
 
-.ai-msg-undelivered {
-  margin-top: 6px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--sheets-ai-error);
-}
-
-.ai-retry-btn {
-  border: 1px solid var(--sheets-ai-error-border);
-  border-radius: 4px;
-  background: none;
-  padding: 1px 8px;
-  font-size: 12px;
-  color: var(--sheets-ai-error);
-  cursor: pointer;
-}
-
-.ai-retry-btn:hover {
-  background: var(--sheets-ai-error-bg);
-}
-
-/* ================= transient toast (save feedback) ================= */
+/* ================= transient toast (sheets top-anchored overrides over @seuoffice/ui/dialogs.css) ================= */
 
 .app-toast {
-  position: fixed;
-  /* the toast host sets top to just below the ribbon (the sheet area's top);
-     this covers screens without a sheet area */
   top: 132px;
-  left: 50%;
+  bottom: auto;
   transform: translate(-50%, -8px);
   z-index: 2000;
-  display: flex;
   align-items: flex-start;
-  gap: 8px;
-  box-sizing: border-box;
   padding: 8px 16px;
-  border-radius: 8px;
-  background: var(--sheets-toast-bg);
-  color: var(--sheets-toast-ink);
-  font-size: 13px;
   line-height: 18px;
-  box-shadow: var(--sheets-shadow-toast);
-  opacity: 0;
-  pointer-events: none;
-  transition:
-    opacity 0.18s ease,
-    transform 0.18s ease;
-  /* long messages wrap in full instead of being cut */
   width: max-content;
   max-width: min(640px, calc(100vw - 32px));
   white-space: normal;
-  /* Korean lines break between words, not inside one; a run with no break
-     opportunity (a long path) still wraps rather than overflowing */
   word-break: keep-all;
   overflow-wrap: anywhere;
 }
 
 .app-toast.show {
-  opacity: 1;
-  transform: translate(-50%, 0);
+  pointer-events: none;
 }
 
-.app-toast.error {
-  background: var(--sheets-toast-error-bg);
-}
-
-/* an error can be pointed at (holds it) and closed */
 .app-toast.error.show {
   pointer-events: auto;
 }
@@ -5950,28 +4506,18 @@ textarea:focus {
   width: 16px;
   height: 16px;
   margin-top: 1px;
-  flex: none;
 }
 
 .app-toast-close {
-  flex: none;
   margin: -2px -8px -2px 0;
   padding: 0 6px;
-  border: 0;
   border-radius: 4px;
-  background: transparent;
-  color: inherit;
   font-size: 16px;
   line-height: 22px;
-  cursor: pointer;
 }
 
 .app-toast-close:hover {
   background: var(--sheets-toast-close-hover);
-}
-
-.app-toast.success .app-toast-icon {
-  color: var(--sheets-toast-ok);
 }
 
 /* Shape gallery dropdown (slides/docs parity: grouped, outline-icon grid) */
@@ -6038,6 +4584,7 @@ textarea:focus {
   z-index: 1000;
 }
 
+.slicer-panel header,
 .watch-window header {
   display: flex;
   align-items: center;
@@ -6047,10 +4594,6 @@ textarea:focus {
   color: var(--sheets-on-accent);
   font-size: 12.5px;
   font-weight: 600;
-}
-
-.watch-title {
-  flex: 1;
 }
 
 .watch-add,
@@ -6065,6 +4608,8 @@ textarea:focus {
   border-radius: 4px;
 }
 
+.slicer-clear:hover:not(:disabled),
+.slicer-close:hover,
 .watch-add:hover,
 .watch-close:hover {
   background: var(--sheets-on-accent-hover);
@@ -6118,13 +4663,10 @@ textarea:focus {
   padding: 2px 4px;
 }
 
-.watch-remove:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
 /* View > Formula Bar toggle: an app-level setting (not in the file), hiding
    Univer's formula-bar row; the flex workbench reflows the grid below. */
+.autosave-toggle input,
+.ribbon-group:last-child::after,
 #univer-container.formula-bar-hidden [data-u-comp='formula-bar'] {
   display: none;
 }
@@ -6148,10 +4690,6 @@ textarea:focus {
 }
 
 /* pivot rows: the field pickers keep their old inline flex: 1 stretch */
-.pivot-dialog .gs-dd.pivot-dd-grow {
-  flex: 1;
-  min-width: 0;
-}
 
 /* floating chart editor: old `.chart-editor select` was 120px+ × 24px, 11px type */
 .chart-editor .gs-dd {
@@ -6213,6 +4751,7 @@ textarea:focus {
   margin-left: 0;
 }
 
+.inline-tools .color-tool:hover,
 .inline-tools .color-split:hover .color-tool:not(:disabled),
 .inline-tools .color-split:hover .color-tool-caret:not(:disabled) {
   background: var(--ribbon-hover);
@@ -6234,6 +4773,9 @@ textarea:focus {
   vertical-align: -3px;
 }
 
+.ribbon-tool.reserved:hover,
+.csv-empty-notice.error button.csv-empty-notice-close,
+.quick-access-menu button:disabled:hover,
 .menu-select-drop .menu-option-icon:hover {
   background: transparent;
 }
@@ -6267,7 +4809,9 @@ textarea:focus {
   touch-action: none;
 }
 
-.find-replace-panel .fr-close {
+.find-replace-panel .fr-close,
+.threaded-comments-pane .tc-close,
+.note-pictures-pane .np-close {
   border: 0;
   background: transparent;
   color: var(--text-muted);
@@ -6278,7 +4822,8 @@ textarea:focus {
   cursor: pointer;
 }
 
-.find-replace-panel .fr-close:hover {
+.find-replace-panel .fr-close:hover,
+.note-pictures-pane .np-close:hover {
   background: var(--hover);
   color: var(--text);
 }
@@ -6375,6 +4920,7 @@ textarea:focus {
   background: var(--surface);
 }
 
+.name-manager-table tbody tr,
 .find-replace-panel .fr-results tbody tr {
   cursor: pointer;
 }
@@ -6383,19 +4929,17 @@ textarea:focus {
   background: var(--hover);
 }
 
-.find-replace-panel .fr-results-count {
+.find-replace-panel .fr-results-count,
+.table-name-label,
+.thread-hover-card .tc-hint {
   font-size: 11px;
   color: var(--text-muted);
 }
 
 /* Spelling panel (F7 / Review ▸ Proofing) rides the find-replace panel chrome;
-   these only add its note line, selected row and the suggestion chips. */
+   these only add its selected row and the suggestion chips. */
 
-.find-replace-panel .spell-note {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
+.fn-row.active,
 .find-replace-panel .fr-results tbody tr.spell-selected {
   background: var(--accent-soft);
 }
@@ -6414,12 +4958,6 @@ textarea:focus {
   word-break: break-word;
 }
 
-.find-replace-panel .spell-suggestions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
 .find-replace-panel .spell-suggestion {
   border: 1px solid var(--border-strong);
   border-radius: 6px;
@@ -6430,15 +4968,7 @@ textarea:focus {
   cursor: pointer;
 }
 
-.find-replace-panel .spell-suggestion:hover {
-  background: var(--hover);
-}
-
-.find-replace-panel .spell-no-suggestion {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
+.find-replace-panel .spell-suggestions,
 .find-replace-panel .spell-actions {
   display: flex;
   flex-wrap: wrap;
@@ -6478,10 +5008,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   min-width: 120px;
   gap: 2px;
 }
-.table-name-label {
-  font-size: 11px;
-  color: var(--text-muted);
-}
 .table-name-input,
 .table-range-input {
   width: 100%;
@@ -6497,12 +5023,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
 .table-range-input {
   margin: 6px 0 10px;
   font-family: ui-monospace, monospace;
-}
-.table-options .check-item[disabled] {
-  opacity: 0.5;
-}
-.table-style-gallery {
-  position: relative;
 }
 .table-style-panel {
   position: absolute;
@@ -6543,9 +5063,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   background: var(--hover);
   border-color: var(--border);
 }
-.table-style-swatch.active {
-  border-color: var(--accent);
-}
 .table-style-swatch .swatch-row {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -6580,14 +5097,9 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   border-radius: 6px;
 }
 
+.table-options .check-item[disabled],
 .fill-series-groups fieldset:disabled {
   opacity: 0.5;
-}
-
-.fill-series-groups .dialog-check {
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 
 .paste-special-body {
@@ -6625,12 +5137,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   padding: 0 12px;
 }
 
-.paste-special-body .dialog-check {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
 .paste-special-body .dialog-check.is-disabled {
   color: var(--text-dim);
 }
@@ -6654,7 +5160,8 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   box-shadow: var(--shadow-menu);
 }
 
-.sheet-tab-menu hr {
+.sheet-tab-menu hr,
+.chart-menu-separator {
   margin: 4px 6px;
   border: none;
   border-top: 1px solid var(--border);
@@ -6674,20 +5181,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   font-size: 12px;
   text-align: left;
   cursor: pointer;
-}
-
-.sheet-tab-menu [role='menuitem']:hover:not(:disabled),
-.sheet-tab-menu [role='menuitem'][aria-expanded='true'] {
-  background: var(--hover);
-}
-
-.sheet-tab-menu [role='menuitem']:disabled {
-  color: var(--text-muted);
-  cursor: default;
-}
-
-.sheet-tab-menu-sub {
-  position: relative;
 }
 
 .sheet-tab-menu-pop {
@@ -6762,9 +5255,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
 }
 
 .sheet-tab-dialog .dialog-check {
-  display: flex;
-  align-items: center;
-  gap: 6px;
   font-size: 12px;
 }
 
@@ -6774,8 +5264,9 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   min-height: 1px;
 }
 
-/* Review ▸ Comments task pane (threaded comments) */
-.threaded-comments-pane {
+/* Review ▸ Comments and Note Pictures task panes */
+.threaded-comments-pane,
+.note-pictures-pane {
   position: fixed;
   top: 96px;
   right: 24px;
@@ -6791,7 +5282,8 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   overflow: hidden;
 }
 
-.threaded-comments-pane > header {
+.threaded-comments-pane > header,
+.note-pictures-pane > header {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -6801,23 +5293,8 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   border-bottom: 1px solid var(--border);
 }
 
-.threaded-comments-pane .tc-close {
-  border: 0;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 16px;
-  line-height: 1;
-  padding: 2px 6px;
-  border-radius: var(--radius-small);
-  cursor: pointer;
-}
-
-.threaded-comments-pane .tc-close:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.threaded-comments-pane .tc-list {
+.threaded-comments-pane .tc-list,
+.note-pictures-pane .np-list {
   flex: 1;
   overflow-y: auto;
   padding: 10px;
@@ -6841,6 +5318,8 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   background: var(--surface);
 }
 
+.timeline-month:hover:not(.selected),
+.table-style-swatch.active,
 .tc-thread.focused {
   border-color: var(--accent);
 }
@@ -6854,10 +5333,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   align-items: center;
   gap: 8px;
   font-size: 12px;
-}
-
-.tc-spacer {
-  flex: 1;
 }
 
 .tc-cell {
@@ -6878,6 +5353,7 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   font-size: 11px;
 }
 
+.chart-editor-series,
 .tc-entry {
   display: grid;
   gap: 4px;
@@ -6896,12 +5372,9 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   font-size: 12px;
 }
 
+.data-validation-input-message-title,
 .tc-author {
   font-weight: 600;
-}
-
-.tc-time {
-  color: var(--text-muted);
 }
 
 .tc-text {
@@ -6950,11 +5423,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   color: var(--text);
 }
 
-.tc-composer textarea:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-
 .tc-actions {
   display: flex;
   justify-content: flex-end;
@@ -7000,11 +5468,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   background: var(--surface);
   box-shadow: var(--shadow-modal);
   pointer-events: none;
-}
-
-.thread-hover-card .tc-hint {
-  color: var(--text-muted);
-  font-size: 11px;
 }
 
 /* Print with Preview */
@@ -7063,10 +5526,10 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   color: var(--text);
 }
 
-.print-preview-bar button:disabled {
-  opacity: 0.4;
-}
-
+.ribbon-tabs-spacer,
+.fn-filter-row input,
+.watch-title,
+.tc-spacer,
 .print-preview-spacer {
   flex: 1;
 }
@@ -7117,18 +5580,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
 .pivot-fields-pane .dialog-backdrop {
   user-select: auto;
 }
-.pivot-fields-pane header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-weight: 600;
-}
-.pivot-fields-pane header button {
-  border: none;
-  background: none;
-  font-size: 14px;
-  cursor: pointer;
-}
 .pivot-fields-pane > strong,
 .pivot-field-list > strong,
 .pivot-areas > strong,
@@ -7160,9 +5611,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   padding: 2px 4px;
   border-radius: 3px;
   cursor: grab;
-}
-.pivot-field-list li label:hover {
-  background: var(--hover);
 }
 .pivot-field-list li span {
   overflow: hidden;
@@ -7215,6 +5663,7 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   background: var(--surface);
   cursor: grab;
 }
+.print-preview-bar button:disabled,
 .pivot-chip.is-dragging {
   opacity: 0.4;
 }
@@ -7228,6 +5677,7 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.chart-editor-series-name,
 .pivot-chip-label small {
   color: var(--text-muted);
   font-size: 10px;
@@ -7239,9 +5689,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   border-left: 1px solid var(--border-subtle);
   background: none;
   cursor: pointer;
-}
-.pivot-chip > button:hover {
-  background: var(--hover);
 }
 .pivot-drop-marker {
   height: 2px;
@@ -7281,9 +5728,18 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   text-align: start;
   cursor: pointer;
 }
+.goto-in-bar:hover,
+.status-stats-menu button:hover,
+.expand-copilot:hover,
+.find-replace-panel .spell-suggestion:hover,
+.sheet-tab-menu [role='menuitem']:hover:not(:disabled),
+.sheet-tab-menu [role='menuitem'][aria-expanded='true'],
+.pivot-field-list li label:hover,
+.pivot-chip > button:hover,
 .pivot-chip-menu button:hover:not(:disabled) {
   background: var(--hover);
 }
+.sheet-tab-menu [role='menuitem']:disabled,
 .pivot-chip-menu button:disabled {
   color: var(--text-muted);
   cursor: default;
@@ -7302,12 +5758,9 @@ body > div:has([data-u-comp='find-replace-dialog']) {
 }
 
 /* Picture/shape right-click menu: separators and nested submenus */
-.chart-menu-separator {
-  margin: 4px 6px;
-  border: none;
-  border-top: 1px solid var(--border);
-}
-
+.xlsx-chart,
+.table-style-gallery,
+.sheet-tab-menu-sub,
 .chart-menu-sub {
   position: relative;
 }
@@ -7319,6 +5772,12 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   justify-content: space-between;
 }
 
+.goto-name-list button:hover,
+.chart-grid button:hover,
+button.check-item:hover,
+.secondary:hover,
+.chart-menu button:hover,
+.btn-ghost:hover,
 .chart-menu-sub.open > button {
   background: var(--surface-hover);
 }
@@ -7341,12 +5800,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   position: absolute;
   inset: 0;
   container-type: size;
-}
-
-.xlsx-image-rotated-inner {
-  position: absolute;
-  top: 50%;
-  left: 50%;
 }
 
 .xlsx-image-rotated .xlsx-image,
@@ -7372,10 +5825,6 @@ body > div:has([data-u-comp='find-replace-dialog']) {
   grid-template-columns: 90px 1fr auto;
   align-items: center;
   gap: 8px;
-}
-
-.visual-dialog-field input {
-  min-width: 0;
 }
 
 .visual-dialog-size,
@@ -7423,57 +5872,15 @@ body > div:has([data-u-comp='find-replace-dialog']) {
    pane of its own. Both panes want the right edge, so each steps aside while
    the other is open rather than covering it. */
 .note-pictures-pane {
-  position: fixed;
-  top: 96px;
-  right: 24px;
-  bottom: 48px;
   z-index: 121;
-  display: flex;
-  flex-direction: column;
-  width: min(340px, calc(100vw - 32px));
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  background: var(--surface);
-  box-shadow: var(--shadow-modal);
-  overflow: hidden;
 }
 
 body:has(.note-pictures-pane) .threaded-comments-pane {
   right: 380px;
 }
 
-.note-pictures-pane > header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 14px;
-  font-size: 14px;
-  font-weight: 600;
-  border-bottom: 1px solid var(--border);
-}
-
-.note-pictures-pane .np-close {
-  border: 0;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 16px;
-  line-height: 1;
-  padding: 2px 6px;
-  border-radius: var(--radius-small);
-  cursor: pointer;
-}
-
-.note-pictures-pane .np-close:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
 .note-pictures-pane .np-list {
-  flex: 1;
-  overflow-y: auto;
-  padding: 10px;
-  display: grid;
-  gap: 10px;
+  align-content: stretch;
 }
 
 .note-pictures-pane .np-empty {
@@ -7517,6 +5924,7 @@ body:has(.note-pictures-pane) .threaded-comments-pane {
   color: var(--accent);
 }
 
+.find-replace-panel .spell-no-suggestion,
 .note-pictures-pane .np-author,
 .note-hover-card .np-author {
   color: var(--text-muted);
@@ -7536,6 +5944,8 @@ body:has(.note-pictures-pane) .threaded-comments-pane {
   cursor: pointer;
 }
 
+.watch-remove:hover,
+.threaded-comments-pane .tc-close:hover,
 .note-pictures-pane .np-remove:hover,
 .note-hover-card .np-remove:hover {
   background: var(--hover);

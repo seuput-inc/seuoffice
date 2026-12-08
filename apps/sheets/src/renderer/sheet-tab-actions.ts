@@ -116,8 +116,8 @@ export function createSheetTabActions(deps: {
           id: 'seuoffice.sheet-tab.delete',
           title: { title: t('dlgSheetDeleteTitle') },
           children: { title: t('dlgSheetDeleteBody', { count: ids.length }) },
-          cancelText: t('dlgCancel'),
-          confirmText: t('dlgSheetDeleteConfirm'),
+          cancelText: t('cancel'),
+          confirmText: t('delete'),
         })
       if (!confirmed) return false
       let removed = false

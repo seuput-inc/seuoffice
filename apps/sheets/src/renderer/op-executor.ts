@@ -563,6 +563,33 @@ async function applyChangePlanNow(
 async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
   const { ctx, workbook, sheetById, plannedCellContents, imageData, notices } = run
   const { runtime, state, lazyWorkbookRef, setMessage, setPendingEdits } = ctx
+  const inChunks = (
+    sheet: ReturnType<typeof sheetById>,
+    bounds: ReturnType<typeof parseRange>,
+    apply: (
+      chunk: ReturnType<typeof parseRange>,
+      chunkRange: ReturnType<ReturnType<typeof sheetById>['getRange']>,
+    ) => void,
+    options?: { neighborColumns?: boolean },
+  ): Promise<void> =>
+    applyRangeInLoadedChunks(
+      runtime,
+      lazyWorkbookRef,
+      sheet,
+      bounds,
+      (chunk) =>
+        apply(
+          chunk,
+          sheet.getRange(
+            chunk.startRow,
+            chunk.startColumn,
+            chunk.endRow - chunk.startRow + 1,
+            chunk.endColumn - chunk.startColumn + 1,
+          ),
+        ),
+      setMessage,
+      options,
+    )
   // BeforeCommandExecute gates cancel commands silently; re-check them
   // here so a gated op fails loud instead of reporting success.
   const gate = lazyGateFailure(state, op)
@@ -812,24 +839,13 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
     // is loaded first so the clear lands on real cells and the edit
     // journal records it; preloaded workbooks clear in one command.
     const targetSheet = sheetById(op.sheetId)
-    await applyRangeInLoadedChunks(
-      runtime,
-      lazyWorkbookRef,
+    await inChunks(
       targetSheet,
       parseRange(op.range),
-      (chunk) => {
-        targetSheet
-          .getRange(
-            chunk.startRow,
-            chunk.startColumn,
-            chunk.endRow - chunk.startRow + 1,
-            chunk.endColumn - chunk.startColumn + 1,
-          )
-          .clearContent()
+      (_chunk, chunkRange) => chunkRange.clearContent(),
+      {
+        neighborColumns: false,
       },
-      setMessage,
-      // Clearing writes no formulas; neighbor columns are irrelevant.
-      { neighborColumns: false },
     )
   } else if (op.op === 'fill_range') {
     // Fill/copy: tile the source block across the target with bulk
@@ -1024,12 +1040,10 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
       refresh()
       return
     }
-    await applyRangeInLoadedChunks(
-      runtime,
-      lazyWorkbookRef,
+    await inChunks(
       targetSheet,
       dst,
-      (chunk) => {
+      (chunk, chunkRange) => {
         const matrix: FillMatrixCell[][] = []
         for (let row = chunk.startRow; row <= chunk.endRow; row += 1) {
           const matrixRow: FillMatrixCell[] = []
@@ -1058,16 +1072,8 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
           }
           matrix.push(matrixRow)
         }
-        targetSheet
-          .getRange(
-            chunk.startRow,
-            chunk.startColumn,
-            chunk.endRow - chunk.startRow + 1,
-            chunk.endColumn - chunk.startColumn + 1,
-          )
-          .setValues(matrix)
+        chunkRange.setValues(matrix)
       },
-      setMessage,
       { neighborColumns: fillWritesFormulas },
     )
   } else if (op.op === 'copy_range') {
@@ -1129,18 +1135,10 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
       }
     }
     if (!directSource)
-      await applyRangeInLoadedChunks(
-        runtime,
-        lazyWorkbookRef,
+      await inChunks(
         sourceSheet,
         src,
-        (chunk) => {
-          const chunkRange = sourceSheet.getRange(
-            chunk.startRow,
-            chunk.startColumn,
-            chunk.endRow - chunk.startRow + 1,
-            chunk.endColumn - chunk.startColumn + 1,
-          )
+        (chunk, chunkRange) => {
           const values = chunkRange.getValues() as (string | number | boolean | null)[][]
           const rawCells = chunkRange.getCellDatas()
           const formulas = chunkRange.getFormulas()
@@ -1163,7 +1161,6 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
             sourceCells[row - src.startRow] = rowCells
           }
         },
-        setMessage,
         // Reading source values/formula text never needs neighbor columns.
         { neighborColumns: false },
       )
@@ -1252,12 +1249,10 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
     const copyWritesFormulas =
       carriedFormulas.size > 0 ||
       (!filtered && sourceCells.some((row) => row?.some((cell) => cell.f !== null)))
-    await applyRangeInLoadedChunks(
-      runtime,
-      lazyWorkbookRef,
+    await inChunks(
       targetSheet,
       writeBounds,
-      (chunk) => {
+      (chunk, chunkRange) => {
         const matrix: {
           v: string | number | boolean | null
           f: string | null
@@ -1300,101 +1295,64 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
           }
           matrix.push(matrixRow)
         }
-        targetSheet
-          .getRange(
-            chunk.startRow,
-            chunk.startColumn,
-            chunk.endRow - chunk.startRow + 1,
-            chunk.endColumn - chunk.startColumn + 1,
-          )
-          .setValues(matrix)
+        chunkRange.setValues(matrix)
       },
-      setMessage,
       { neighborColumns: copyWritesFormulas },
     )
   } else if (op.op === 'convert_to_values') {
-    // Freeze formulas into their computed values, chunk by chunk. The
-    // write is a sparse object matrix (absolute row/column keys) with
-    // only the formula cells, one command per chunk — non-formula
-    // cells, including rich text, are never touched.
     const targetSheet = sheetById(op.sheetId)
-    await applyRangeInLoadedChunks(
-      runtime,
-      lazyWorkbookRef,
-      targetSheet,
-      parseRange(op.range),
-      (chunk) => {
-        const chunkRange = targetSheet.getRange(
-          chunk.startRow,
-          chunk.startColumn,
-          chunk.endRow - chunk.startRow + 1,
-          chunk.endColumn - chunk.startColumn + 1,
-        )
-        // Raw model values: getValues() reads the view model, where the
-        // numfmt interceptor rewrote formatted results into display
-        // strings — freezing those would turn dates/percentages into
-        // text (the cell keeps its number format, so the raw value
-        // still renders identically). Formulas the engine cannot
-        // compute still SHOW the file's cached result via a
-        // display-only interceptor while the model holds an error —
-        // freezing that error would lose the visible value, so those
-        // fall back to the display text.
-        const rawCells = chunkRange.getCellDatas()
-        const displays = chunkRange.getValues() as (string | number | boolean | null)[][]
-        const formulas = chunkRange.getFormulas()
-        const updates: Record<
-          number,
-          Record<number, { v: string | number | boolean | null; t?: number; f: null; si: null }>
-        > = {}
-        let touched = 0
-        for (let row = chunk.startRow; row <= chunk.endRow; row += 1) {
-          for (let column = chunk.startColumn; column <= chunk.endColumn; column += 1) {
-            if (!formulas[row - chunk.startRow]?.[column - chunk.startColumn]) continue
-            const raw = rawCells[row - chunk.startRow]?.[column - chunk.startColumn]
-            const display = displays[row - chunk.startRow]?.[column - chunk.startColumn] ?? null
-            let value = (raw?.v as string | number | boolean | null | undefined) ?? null
-            let keepType = true
-            const engineError = typeof value === 'string' && value.startsWith('#')
-            if ((value === null || engineError) && display !== null && display !== value) {
-              value = display
-              keepType = false
-            }
-            ;(updates[row] ??= {})[column] = {
-              v: value,
-              f: null,
-              si: null,
-              ...(keepType && raw?.t != null ? { t: raw.t } : {}),
-            }
-            touched += 1
+    await inChunks(targetSheet, parseRange(op.range), (chunk, chunkRange) => {
+      // Raw model values: getValues() reads the view model, where the
+      // numfmt interceptor rewrote formatted results into display
+      // strings — freezing those would turn dates/percentages into
+      // text (the cell keeps its number format, so the raw value
+      // still renders identically). Formulas the engine cannot
+      // compute still SHOW the file's cached result via a
+      // display-only interceptor while the model holds an error —
+      // freezing that error would lose the visible value, so those
+      // fall back to the display text.
+      const rawCells = chunkRange.getCellDatas()
+      const displays = chunkRange.getValues() as (string | number | boolean | null)[][]
+      const formulas = chunkRange.getFormulas()
+      const updates: Record<
+        number,
+        Record<number, { v: string | number | boolean | null; t?: number; f: null; si: null }>
+      > = {}
+      let touched = 0
+      for (let row = chunk.startRow; row <= chunk.endRow; row += 1) {
+        for (let column = chunk.startColumn; column <= chunk.endColumn; column += 1) {
+          if (!formulas[row - chunk.startRow]?.[column - chunk.startColumn]) continue
+          const raw = rawCells[row - chunk.startRow]?.[column - chunk.startColumn]
+          const display = displays[row - chunk.startRow]?.[column - chunk.startColumn] ?? null
+          let value = (raw?.v as string | number | boolean | null | undefined) ?? null
+          let keepType = true
+          const engineError = typeof value === 'string' && value.startsWith('#')
+          if ((value === null || engineError) && display !== null && display !== value) {
+            value = display
+            keepType = false
           }
+          ;(updates[row] ??= {})[column] = {
+            v: value,
+            f: null,
+            si: null,
+            ...(keepType && raw?.t != null ? { t: raw.t } : {}),
+          }
+          touched += 1
         }
-        if (touched > 0) chunkRange.setValues(updates)
-      },
-      setMessage,
-    )
+      }
+      if (touched > 0) chunkRange.setValues(updates)
+    })
   } else if (op.op === 'find_replace') {
-    // Range-level replace (>MAX_EXPANDED_CELL_OPS cells): scan loaded
-    // chunks and rewrite only the matching text cells with a sparse
-    // object-matrix write (one command per chunk). Formula cells and
-    // non-string values are skipped, matching the per-cell path.
     const targetSheet = sheetById(op.sheetId)
     const matchCase = op.matchCase ?? false
     const needle = matchCase ? op.find : op.find.toLowerCase()
     // Spaces trimmed, line breaks kept — same convention as the find
     // dialog (lazy-find.ts) so chunk replaces agree with per-cell ones.
     const trimSpaces = (s: string): string => s.replace(/^ +/g, '').replace(/ +$/g, '')
-    await applyRangeInLoadedChunks(
-      runtime,
-      lazyWorkbookRef,
+    await inChunks(
       targetSheet,
       parseRange(op.range),
-      (chunk) => {
-        const chunkRange = targetSheet.getRange(
-          chunk.startRow,
-          chunk.startColumn,
-          chunk.endRow - chunk.startRow + 1,
-          chunk.endColumn - chunk.startColumn + 1,
-        )
+      (chunk, chunkRange) => {
         // Raw model values: the view model shows formatted numbers and
         // dates as strings, so matching on it would overwrite them with
         // replacement text (type corruption). Mirrors the per-cell path.
@@ -1434,7 +1392,6 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
         }
         if (touched > 0) chunkRange.setValues(updates)
       },
-      setMessage,
       // Replacing text in value cells never involves formulas.
       { neighborColumns: false },
     )
@@ -1460,18 +1417,10 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
     const sortCells: SortCell[][] = Array.from({ length: sortHeight }, () =>
       Array.from({ length: sortWidth }, (): SortCell => ({ v: null, t: null, rich: false })),
     )
-    await applyRangeInLoadedChunks(
-      runtime,
-      lazyWorkbookRef,
+    await inChunks(
       targetSheet,
       bounds,
-      (chunk) => {
-        const chunkRange = targetSheet.getRange(
-          chunk.startRow,
-          chunk.startColumn,
-          chunk.endRow - chunk.startRow + 1,
-          chunk.endColumn - chunk.startColumn + 1,
-        )
+      (chunk, chunkRange) => {
         const rawCells = chunkRange.getCellDatas()
         const formulas = chunkRange.getFormulas()
         for (let row = chunk.startRow; row <= chunk.endRow; row += 1) {
@@ -1501,7 +1450,6 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
           }
         }
       },
-      setMessage,
       // Sorting only moves plain values; formulas are rejected above.
       { neighborColumns: false },
     )
@@ -1515,12 +1463,10 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
       .map((sourceIndex, target) => ({ sourceIndex, target }))
       .filter((entry) => entry.sourceIndex !== entry.target)
     if (movedRows.length > 0) {
-      await applyRangeInLoadedChunks(
-        runtime,
-        lazyWorkbookRef,
+      await inChunks(
         targetSheet,
         bounds,
-        (chunk) => {
+        (chunk, chunkRange) => {
           const updates: Record<
             number,
             Record<
@@ -1552,31 +1498,14 @@ async function executeOp(op: PlannedOp, run: OpRun): Promise<void> {
                 v: sourceCell.v,
                 f: null,
                 si: null,
-                // Always written: the sparse patch merges into the
-                // target, so an omitted t would leave the target's old
-                // type on the moved value (a number landing on a
-                // forced-text cell would keep t=text).
                 t: sourceCell.t,
-                // targets that held rich text must clear the document,
-                // or setValues merges and the old rich text keeps
-                // rendering
                 ...(targetCell.rich ? { p: null } : {}),
               }
               touched += 1
             }
           }
-          if (touched > 0) {
-            targetSheet
-              .getRange(
-                chunk.startRow,
-                chunk.startColumn,
-                chunk.endRow - chunk.startRow + 1,
-                chunk.endColumn - chunk.startColumn + 1,
-              )
-              .setValues(updates)
-          }
+          if (touched > 0) chunkRange.setValues(updates)
         },
-        setMessage,
         { neighborColumns: false },
       )
     }

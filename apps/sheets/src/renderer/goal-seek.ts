@@ -24,7 +24,7 @@ const MAX_CHANGE = 0.001
 /// Runs `mutate` and resolves after the recalc it triggers. The listener is
 /// attached before the write so the end event cannot be missed; the timeout
 /// only covers edits that trigger no recalculation at all.
-function mutateAndAwaitRecalc(runtime: UniverRuntime, mutate: () => void): Promise<void> {
+export function mutateAndAwaitRecalc(runtime: UniverRuntime, mutate: () => void): Promise<void> {
   const formula = runtime.univerAPI.getFormula()
   return new Promise((resolve) => {
     let settled = false

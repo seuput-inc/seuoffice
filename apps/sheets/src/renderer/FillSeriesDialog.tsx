@@ -1,5 +1,6 @@
 import { useState } from 'react'
 
+import { DialogFrame } from './DialogFrame'
 import {
   type FillSeriesDateUnit,
   type FillSeriesDirection,
@@ -9,7 +10,6 @@ import {
 } from './fill-series'
 import type { FillSeriesContext } from './fill-series-apply'
 import { type StringKey, useI18n } from './i18n/locale'
-import { useModalDialog } from './modal-dialog'
 
 const DIRECTIONS: readonly [FillSeriesDirection, string][] = [
   ['rows', 'dlgFsRows'],
@@ -18,7 +18,7 @@ const DIRECTIONS: readonly [FillSeriesDirection, string][] = [
 const TYPES: readonly [FillSeriesType, string][] = [
   ['linear', 'dlgFsLinear'],
   ['growth', 'dlgFsGrowth'],
-  ['date', 'dlgFsDate'],
+  ['date', 'dlgHfDate'],
   ['autofill', 'dlgFsAutoFill'],
 ]
 const DATE_UNITS: readonly [FillSeriesDateUnit, string][] = [
@@ -28,7 +28,6 @@ const DATE_UNITS: readonly [FillSeriesDateUnit, string][] = [
   ['year', 'dlgFsYear'],
 ]
 
-/// Excel's Home > Fill > Series… dialog.
 export function FillSeriesDialog({
   context,
   defaultType,
@@ -37,7 +36,6 @@ export function FillSeriesDialog({
 }: {
   readonly context: FillSeriesContext
   readonly defaultType: FillSeriesType
-  /// Returns a user-facing error, or null when the fill was applied.
   readonly onApply: (options: FillSeriesOptions) => string | null
   readonly onClose: () => void
 }): React.JSX.Element {
@@ -70,7 +68,6 @@ export function FillSeriesDialog({
     else onClose()
   }
 
-  const modal = useModalDialog(onClose)
   const radioGroup = <T extends string>(
     name: string,
     label: string,
@@ -96,71 +93,55 @@ export function FillSeriesDialog({
   )
 
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div
-        className="format-cells-dialog fill-series-dialog"
-        role="dialog"
-        {...modal}
-        aria-label={t('dlgFillSeriesTitle')}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header>{t('dlgFillSeriesTitle')}</header>
-        <section className="dialog-body">
-          <div className="fill-series-groups">
-            {radioGroup('fs-direction', t('dlgFsSeriesIn'), DIRECTIONS, direction, setDirection)}
-            {radioGroup('fs-type', t('dlgFsType'), TYPES, type, setType)}
-            {radioGroup(
-              'fs-unit',
-              t('dlgFsDateUnit'),
-              DATE_UNITS,
-              dateUnit,
-              setDateUnit,
-              type !== 'date',
-            )}
-          </div>
-          <div className="dialog-grid">
-            <label className="dialog-check dialog-span">
-              <input
-                type="checkbox"
-                checked={trend && trendable}
-                disabled={!trendable}
-                onChange={(event) => setTrend(event.target.checked)}
-              />
-              {t('dlgFsTrend')}
-            </label>
-            <label>
-              {t('dlgFsStepValue')}
-              <input
-                autoFocus
-                value={step}
-                disabled={trend && trendable}
-                onChange={(event) => setStep(event.target.value)}
-              />
-            </label>
-            <label>
-              {t('dlgFsStopValue')}
-              <input
-                value={stop}
-                disabled={trend && trendable}
-                onChange={(event) => setStop(event.target.value)}
-              />
-            </label>
-          </div>
-          {error && (
-            <p className="dialog-note dialog-error" role="alert">
-              {error}
-            </p>
-          )}
-        </section>
-        <div className="dialog-actions">
-          <button className="secondary" onClick={onClose}>
-            {t('dlgCancel')}
-          </button>
-          <button className="primary-action" disabled={!valid} onClick={apply}>
-            {t('dlgOk')}
-          </button>
-        </div>
+    <DialogFrame
+      title={t('dlgFillSeriesTitle')}
+      className="format-cells-dialog fill-series-dialog"
+      actionVariant="primary-action"
+      onClose={onClose}
+      onConfirm={apply}
+      confirmDisabled={!valid}
+      error={error}
+    >
+      <div className="fill-series-groups">
+        {radioGroup('fs-direction', t('dlgFsSeriesIn'), DIRECTIONS, direction, setDirection)}
+        {radioGroup('fs-type', t('dlgFsType'), TYPES, type, setType)}
+        {radioGroup(
+          'fs-unit',
+          t('dlgFsDateUnit'),
+          DATE_UNITS,
+          dateUnit,
+          setDateUnit,
+          type !== 'date',
+        )}
       </div>
-    </div>
+      <div className="dialog-grid">
+        <label className="dialog-check dialog-span">
+          <input
+            type="checkbox"
+            checked={trend && trendable}
+            disabled={!trendable}
+            onChange={(event) => setTrend(event.target.checked)}
+          />
+          {t('dlgFsTrend')}
+        </label>
+        <label>
+          {t('dlgFsStepValue')}
+          <input
+            autoFocus
+            value={step}
+            disabled={trend && trendable}
+            onChange={(event) => setStep(event.target.value)}
+          />
+        </label>
+        <label>
+          {t('dlgFsStopValue')}
+          <input
+            value={stop}
+            disabled={trend && trendable}
+            onChange={(event) => setStop(event.target.value)}
+          />
+        </label>
+      </div>
+    </DialogFrame>
   )
 }

@@ -124,11 +124,6 @@ body {
   color: var(--text);
 }
 
-.memo-toggle:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .autosave-toggle {
   display: flex;
   align-items: center;
@@ -271,10 +266,7 @@ body {
   padding: 0;
 }
 
-.hwp-notice-close:hover {
-  background: var(--hover);
-}
-
+.memo-toggle:focus-visible,
 .hwp-notice-close:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -295,17 +287,6 @@ body {
 
 .hwp-topbar-button:hover {
   background: var(--hover);
-}
-
-.hwp-topbar-button:focus-visible {
-  outline: 2px solid var(--hwp-focus-ring-blue);
-  outline-offset: 1px;
-}
-
-.hwp-topbar-button[aria-pressed='true'] {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
 }
 
 /* ---- document check: the format rules of @seuoffice/doc-rules over the open document ---- */
@@ -356,10 +337,6 @@ body {
   align-items: center;
   justify-content: center;
   padding: 0;
-}
-
-.doc-check-close:hover {
-  background: var(--hover);
 }
 
 .doc-check-body {
@@ -424,15 +401,6 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.doc-check-why,
-.doc-check-detail,
-.doc-check-source {
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: var(--text-caption);
-  line-height: 1.5;
-}
-
 .doc-check-detail {
   overflow-wrap: anywhere;
 }
@@ -467,11 +435,9 @@ body {
   text-decoration: underline;
 }
 
-.doc-check-place:focus-visible {
-  outline: 2px solid var(--hwp-focus-ring-blue);
-  outline-offset: 1px;
-}
-
+.doc-check-why,
+.doc-check-detail,
+.doc-check-source,
 .doc-check-note {
   margin: 0;
   color: var(--text-secondary);
@@ -519,15 +485,6 @@ body {
   cursor: pointer;
 }
 
-.doc-check-again:hover:not(:disabled) {
-  background: var(--hover);
-}
-
-.doc-check-again:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
 /* the font finding: one row per font, with a plain edit that needs no model */
 .doc-check-fonts {
   display: flex;
@@ -553,20 +510,6 @@ body {
   font: inherit;
   font-size: var(--text-caption);
   cursor: pointer;
-}
-
-.doc-check-fix:hover:not(:disabled) {
-  background: var(--hover);
-}
-
-.doc-check-fix:focus-visible {
-  outline: 2px solid var(--hwp-focus-ring-blue);
-  outline-offset: 1px;
-}
-
-.doc-check-fix:disabled {
-  opacity: 0.45;
-  cursor: default;
 }
 
 .doc-check-hint {
@@ -617,15 +560,24 @@ body {
   cursor: pointer;
 }
 
+.hwp-notice-close:hover,
+.doc-check-close:hover,
+.doc-check-again:hover:not(:disabled),
+.doc-check-fix:hover:not(:disabled),
 .hwp-preview-button:hover:not(:disabled) {
   background: var(--hover);
 }
 
+.hwp-topbar-button:focus-visible,
+.doc-check-place:focus-visible,
+.doc-check-fix:focus-visible,
 .hwp-preview-button:focus-visible {
   outline: 2px solid var(--hwp-focus-ring-blue);
   outline-offset: 1px;
 }
 
+.doc-check-again:disabled,
+.doc-check-fix:disabled,
 .hwp-preview-button:disabled {
   opacity: 0.45;
   cursor: default;
@@ -642,6 +594,7 @@ body {
   background: var(--accent-dark);
 }
 
+.hwp-topbar-button[aria-pressed='true'],
 .hwp-preview-button.active {
   border-color: var(--accent);
   background: var(--accent-soft);
