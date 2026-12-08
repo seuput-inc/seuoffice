@@ -1,5 +1,6 @@
 import type { AiPanelPrefs, AutoSaveDefault } from '@seuoffice/ui'
 import { contextBridge, ipcRenderer } from 'electron'
+import { projectChatBridge } from '@seuoffice/electron-utils/preload-bridge'
 import { driveAiBridge } from '@seuoffice/electron-utils/drive-ai-bridge'
 import { mcpToolsBridge } from '@seuoffice/electron-utils/mcp-tools-bridge'
 import { outboundBridge } from '@seuoffice/electron-utils/outbound-bridge'
@@ -417,18 +418,6 @@ const api: PdfApi = {
   },
 }
 
-// Shared project chat store (registered app-wide by the shell's main init):
-// AI PDF conversations persist per file, like Docs/Sheets
-const projectApi = {
-  resolveChat: (args: { filePath: string | null; tempChatId?: string }) =>
-    ipcRenderer.invoke('project:resolveChat', args),
-  appendChat: (args: unknown) => ipcRenderer.invoke('project:appendChat', args),
-  loadChat: (args: { projectId: string; chatId: string; limit?: number }) =>
-    ipcRenderer.invoke('project:loadChat', args),
-  rebindChat: (args: { projectId: string; tempChatId: string; newFilePath: string }) =>
-    ipcRenderer.invoke('project:rebindChat', args),
-}
-
 contextBridge.exposeInMainWorld('pdfApi', api)
 // The split-pane role and focus calls the shell drives this pane with
 contextBridge.exposeInMainWorld('aiOfficeSplit', splitPaneBridge(ipcRenderer))
@@ -439,7 +428,8 @@ contextBridge.exposeInMainWorld('aiOfficeOutbound', outboundBridge())
 contextBridge.exposeInMainWorld('aiOfficeMcpTools', mcpToolsBridge())
 // the person's skills: the AI panel's `/` list and skill reads, skill cards (shell main checks each)
 contextBridge.exposeInMainWorld(USER_SKILLS_BRIDGE_KEY, userSkillsBridge())
-contextBridge.exposeInMainWorld('projectApi', projectApi)
+// chat persistence: the shell registers the shared project:* handlers once
+contextBridge.exposeInMainWorld('projectApi', projectChatBridge(ipcRenderer))
 // project folders (decision 0088): main identifies this window, the bridge forwards ids only
 contextBridge.exposeInMainWorld(PROJECT_FOLDER_BRIDGE_KEY, projectFolderBridge(ipcRenderer))
 

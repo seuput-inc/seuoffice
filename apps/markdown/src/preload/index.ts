@@ -1,5 +1,6 @@
 import type { AiPanelPrefs } from '@seuoffice/ui'
 import { contextBridge, ipcRenderer } from 'electron'
+import { aiNamingBridge, projectChatBridge } from '@seuoffice/electron-utils/preload-bridge'
 import { driveAiBridge } from '@seuoffice/electron-utils/drive-ai-bridge'
 import { mcpToolsBridge } from '@seuoffice/electron-utils/mcp-tools-bridge'
 import { outboundBridge } from '@seuoffice/electron-utils/outbound-bridge'
@@ -12,7 +13,6 @@ import { USER_SKILLS_BRIDGE_KEY } from '@seuoffice/electron-utils/user-skills-ch
 import type { Lang } from '@seuoffice/i18n'
 import type { AiStreamChunk } from '@seuoffice/ai-provider'
 import { SUBSCRIPTION_IPC_CHANNELS } from '@seuoffice/ai-provider/browser'
-import type { ProjectApi } from '@seuoffice/project-store'
 import { installDropOpenBridge } from '@seuoffice/electron-utils/drop-open'
 import { splitPaneBridge } from '@seuoffice/electron-utils/split-pane-bridge'
 import { AI_CHANNELS, AI_TOOL_CAPABILITIES_CHANNEL, MARKDOWN_CHANNELS } from '../shared/ipc'
@@ -255,34 +255,6 @@ const api: MarkdownApi = {
   aiGenerateImage: (op) => ipcRenderer.invoke(MARKDOWN_CHANNELS.aiGenerateImage, op),
 }
 
-/** Chat persistence: the shared project:* handlers are registered once by the shell (docs-main registerProjectIpc) */
-const projectApi: Pick<ProjectApi, 'resolveChat' | 'appendChat' | 'loadChat' | 'rebindChat'> = {
-  resolveChat: (args) => ipcRenderer.invoke('project:resolveChat', args),
-  appendChat: (args) => ipcRenderer.invoke('project:appendChat', args),
-  loadChat: (args) => ipcRenderer.invoke('project:loadChat', args),
-  rebindChat: (args) => ipcRenderer.invoke('project:rebindChat', args),
-}
-
-/**
- * Model file naming: the transport half of `suggestFileName`.
- *
- * Inlined rather than imported — a preload entry must stay a single-file bundle,
- * or the sandbox drops every global it exposed. The one `ai:` channel is
- * registered app-wide by the shell rather than by this app, the same arrangement
- * the `project:*` bridge below already depends on.
- *
- * `content` crosses this bridge verbatim and the main process cannot see what
- * this editor withheld, so what the caller hands over is exactly what the model
- * sees. A caller that passed raw document text would undo its own redactions.
- *
- * The global is `aiNamingApi`, not `aiOffice`: `aiOffice` is the shell's home
- * API, and a partial one in an editor window would shadow it there.
- */
-const aiNamingApi = {
-  suggestFileName: (input: { content: string }) =>
-    ipcRenderer.invoke('ai:suggest-file-name', input),
-}
-
 contextBridge.exposeInMainWorld('markdownApi', api)
 // The split-pane role and focus calls the shell drives this pane with
 contextBridge.exposeInMainWorld('aiOfficeSplit', splitPaneBridge(ipcRenderer))
@@ -293,8 +265,11 @@ contextBridge.exposeInMainWorld('aiOfficeOutbound', outboundBridge())
 contextBridge.exposeInMainWorld('aiOfficeMcpTools', mcpToolsBridge())
 // the person's skills: the AI panel's `/` list and skill reads, skill cards (shell main checks each)
 contextBridge.exposeInMainWorld(USER_SKILLS_BRIDGE_KEY, userSkillsBridge())
-contextBridge.exposeInMainWorld('aiNamingApi', aiNamingApi)
-contextBridge.exposeInMainWorld('projectApi', projectApi)
+// model file naming; `content` reaches the model verbatim, so callers pass only what they
+// already redacted. Not `aiOffice`: that is the shell's home API and would be shadowed.
+contextBridge.exposeInMainWorld('aiNamingApi', aiNamingBridge(ipcRenderer))
+// chat persistence: the shell registers the shared project:* handlers once
+contextBridge.exposeInMainWorld('projectApi', projectChatBridge(ipcRenderer))
 // project folders (decision 0088): main identifies this window, the bridge forwards ids only
 contextBridge.exposeInMainWorld(PROJECT_FOLDER_BRIDGE_KEY, projectFolderBridge(ipcRenderer))
 

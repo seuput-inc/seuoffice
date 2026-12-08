@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import { projectChatBridge } from '@seuoffice/electron-utils/preload-bridge'
 import { driveAiBridge } from '@seuoffice/electron-utils/drive-ai-bridge'
 import { mcpToolsBridge } from '@seuoffice/electron-utils/mcp-tools-bridge'
 import { outboundBridge } from '@seuoffice/electron-utils/outbound-bridge'
@@ -14,7 +15,6 @@ import { SPLIT_PANE_BRIDGE_KEY, splitPaneBridge } from '@seuoffice/electron-util
 import type { AiStreamChunk } from '@seuoffice/ai-provider'
 import { SUBSCRIPTION_IPC_CHANNELS } from '@seuoffice/ai-provider/browser'
 import type { Lang } from '@seuoffice/i18n'
-import type { ProjectApi } from '@seuoffice/project-store'
 import type { AiPanelPrefs, AutoSaveDefault } from '@seuoffice/ui'
 import {
   DROP_OPEN_CHANNEL,
@@ -265,15 +265,8 @@ contextBridge.exposeInMainWorld(DOC_ATTACH_BRIDGE_KEY, docAttachBridge())
 // The shell's split panes: this view's pane role, and its way to ask for focus
 contextBridge.exposeInMainWorld(SPLIT_PANE_BRIDGE_KEY, splitPaneBridge(ipcRenderer))
 
-/** Chat persistence: the shared project:* handlers are registered once by the shell (docs-main registerProjectIpc) */
-const projectApi: Pick<ProjectApi, 'resolveChat' | 'appendChat' | 'loadChat' | 'rebindChat'> = {
-  resolveChat: (args) => ipcRenderer.invoke('project:resolveChat', args),
-  appendChat: (args) => ipcRenderer.invoke('project:appendChat', args),
-  loadChat: (args) => ipcRenderer.invoke('project:loadChat', args),
-  rebindChat: (args) => ipcRenderer.invoke('project:rebindChat', args),
-}
-
-contextBridge.exposeInMainWorld('projectApi', projectApi)
+// chat persistence: the shell registers the shared project:* handlers once
+contextBridge.exposeInMainWorld('projectApi', projectChatBridge(ipcRenderer))
 // project folders (decision 0088): main identifies this window, the bridge forwards ids only
 contextBridge.exposeInMainWorld(PROJECT_FOLDER_BRIDGE_KEY, projectFolderBridge(ipcRenderer))
 
