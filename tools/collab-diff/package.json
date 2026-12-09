@@ -1,0 +1,12 @@
+{
+  "name": "collab-diff",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "Conformance gate of crates/collab-server: the same frames against the JavaScript server and the Rust server, compared byte for byte, and the JavaScript client engine against the Rust server",
+  "scripts": {
+    "build": "cargo build --manifest-path ../../crates/Cargo.toml -p collab-server --bin seuoffice-collab-server",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --import ./loader.mjs --test --test-concurrency=1 transcripts.test.mjs engines.test.mjs"
+  }
+}
