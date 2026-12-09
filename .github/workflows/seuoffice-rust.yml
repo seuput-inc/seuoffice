@@ -27,6 +27,8 @@ on:
         'tools/fileparse-diff/**',
         'tools/epub-diff/**',
         'tools/ipc-diff/**',
+        'tools/collab-diff/**',
+        'packages/collab/src/**',
         'tools/shell-inventory/**',
         'packages/docx-engine/src/**',
         'packages/pptx-engine/src/**',
@@ -179,6 +181,15 @@ jobs:
         run: |
           npm --prefix tools/ipc-diff run typecheck
           npm --prefix tools/ipc-diff run test
+
+      # crates/collab-server against packages/collab: the same frames to both
+      # servers compared byte for byte, and the JavaScript client engine
+      # against the Rust binary
+      - name: Collab server conformance
+        if: ${{ !cancelled() }}
+        run: |
+          npm --prefix tools/collab-diff run build
+          npm --prefix tools/collab-diff run test
 
       - name: Fault planning regressions
         if: ${{ !cancelled() }}
