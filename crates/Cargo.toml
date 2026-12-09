@@ -23,6 +23,8 @@ members = [
   # and the Rust side of tools/ipc-diff (stage 3, batch W)
   "shell-core",
   "ipc-probe",
+  # the co-editing server of @seuoffice/collab without Node
+  "collab-server",
 ]
 # vendor and .rhwp-source are third-party trees outside workspace checks;
 # the CEF shell has its own workspace and lock.
