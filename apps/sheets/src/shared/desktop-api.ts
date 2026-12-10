@@ -3298,6 +3298,10 @@ export const workbookPrintResultSchema = z.union([
 ])
 export type WorkbookPrintResult = z.infer<typeof workbookPrintResultSchema>
 
+/// The error a web page's print reports when its embed does not let it open the print
+/// dialog (a sandboxed frame without allow-modals); the renderer explains it in words.
+export const PRINT_BLOCKED_ERROR = 'print-blocked'
+
 /// CSV export of the active sheet: the renderer serializes display values,
 /// the main process runs the loss warning + save dialog and writes the bytes.
 export const workbookExportCsvRequestSchema = z
