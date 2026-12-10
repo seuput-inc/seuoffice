@@ -9,6 +9,7 @@ import {
   joinPageCollab,
   onHostSaveRequest,
   onHostThumbnailRequest,
+  onPrintShortcut,
   registerCollabCapable,
   reportDirty,
   reportError,
@@ -37,6 +38,7 @@ import type { DocsOp } from './collab-adapter'
 import { docsPresence } from './collab-presence'
 import type { DocsCollabHandles } from './collab-side'
 import { WEB_RENDERER, openDecryptedDocx, openDocxFromBytes } from './open-docx'
+import { printDocsPage } from './print-page'
 
 // `ready` must say so before anything asks for the document
 registerCollabCapable({ history: true })
@@ -287,7 +289,11 @@ const desktop: Partial<DesktopApi> = {
   reportDirty: (dirty) => {
     if (!coEditing) reportDirty(dirty)
   },
-  onMenuCommand: unsubscribe,
+  // Ctrl+P / Cmd+P opens the app's print sheet, as the desktop menu accelerator does
+  onMenuCommand: (handler) => onPrintShortcut(() => handler('print')),
+  // the browser's print dialog prints the page itself; it lists no printers
+  print: (_scale, _job, paper) => printDocsPage(paper),
+  listPrinters: async () => [],
   consumeHeadlessExport: async () => null,
   // the desktop main process's password state, kept for the page's one renderer
   docPasswordIntentRevision: async () => currentDocPasswordIntentRevision(),
