@@ -1322,6 +1322,10 @@ export interface ExportPdfResult {
 }
 
 /** Print: same page assembly as ExportPdfOp, using the system print dialog. */
+/** The error a web page's print reports when its embed does not let it open the print
+ *  dialog (a sandboxed frame without allow-modals); the renderer explains it in words. */
+export const PRINT_BLOCKED_ERROR = 'print-blocked'
+
 export interface PrintSlidesOp {
   pngsBase64: string[]
   widthPx: number

@@ -183,6 +183,8 @@ export const ko = {
   appPrintRendering: '미리 보기 생성 중…',
   appGuideDragTip: '끌어서 이동, 두 번 클릭하거나 캔버스 밖으로 끌면 삭제',
   appPrintFailed: '인쇄 실패: {error}',
+  appPrintBlocked:
+    '이 화면에서는 인쇄 창을 열 수 없습니다. 문서를 내려받거나 새 창에서 열어 인쇄해 주세요.',
   appCtxBringToFront: '맨 앞으로 가져오기',
   appCtxSendToBack: '맨 뒤로 보내기',
   appCtxBringForward: '앞으로 가져오기',
