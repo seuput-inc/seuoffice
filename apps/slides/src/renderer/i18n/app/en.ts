@@ -183,6 +183,8 @@ export const en = {
   appPrintRendering: 'Generating preview…',
   appGuideDragTip: 'Drag to move; double-click or drag off canvas to remove',
   appPrintFailed: 'Print failed: {error}',
+  appPrintBlocked:
+    'This view cannot open the print dialog. Download the document or open it in its own window to print it.',
   appCtxBringToFront: 'Bring to Front',
   appCtxSendToBack: 'Send to Back',
   appCtxBringForward: 'Bring Forward',
