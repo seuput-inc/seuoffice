@@ -7,6 +7,7 @@ import {
   installWebBridge,
   joinPageCollab,
   onHostThumbnailRequest,
+  onPrintShortcut,
   registerCollabCapable,
   reportError,
   reportOpened,
@@ -27,6 +28,7 @@ import type { Redraw, SlidesCollabHandles } from './collab-side'
 import type { SlidePresence } from '../renderer/slide-presence'
 import { coEditDeck, deckEdits, installHostSave, requestRendererSave } from './deck-edits'
 import { deckReads } from './deck-reads'
+import { printSlidesOnPage } from './print'
 import { guardUnansweredRefusals } from './refusals'
 import { currentSession, openPptxForWeb, renderDeck } from './session'
 
@@ -148,17 +150,14 @@ const EDIT_MEMBERS = [
   'undo',
 ] as const satisfies ReadonlyArray<keyof SlidesApi>
 
-/** Members that write or hand the deck to the desktop (files, export, print) */
+/** Members that write or hand the deck to the desktop (files, export) */
 const SAVE_MEMBERS = [
   'askWithheldExport',
   'exportImages',
   'exportPdf',
-  'listPrinters',
   'pickExportDir',
   'pickExportPdfPath',
   'pickPictureFile',
-  'printSlides',
-  'printerOptions',
   'save',
   'saveAs',
   'saveIntoProject',
@@ -396,7 +395,11 @@ const slidesApi: Partial<SlidesApi> = {
     return () => void deckListeners.delete(handler)
   },
   onThumbnailRequest: onHostThumbnailRequest,
-  onMenuCommand: unsubscribe,
+  // Ctrl+P / Cmd+P opens the app's print dialog, as the desktop menu accelerator does
+  onMenuCommand: (handler) => onPrintShortcut(() => handler('print')),
+  printSlides: printSlidesOnPage,
+  listPrinters: async () => [],
+  printerOptions: async () => [],
   onOpened: unsubscribe,
   onRenamed: unsubscribe,
   onAudienceNav: unsubscribe,

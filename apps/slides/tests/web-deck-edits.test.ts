@@ -41,6 +41,7 @@ const dirtyReports: boolean[] = []
 vi.mock('@seuoffice/web-platform', () => ({
   documentByPath: () => undefined,
   onHostSaveRequest: () => {},
+  onPrintShortcut: () => () => {},
   reportDirty: (dirty: boolean) => dirtyReports.push(dirty),
   saveReason: () => 'user',
   saveToHost: async () => {},

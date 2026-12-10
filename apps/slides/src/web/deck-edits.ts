@@ -10,6 +10,7 @@ import { runTxn, type TxnRequest, type TxnResult } from '@seuoffice/pptx-ops'
 import {
   documentByPath,
   onHostSaveRequest,
+  onPrintShortcut,
   reportDirty,
   saveReason,
   saveToHost,
@@ -636,7 +637,8 @@ export const deckEdits: Partial<SlidesApi> = {
       if (closeSaveHandler === handler) closeSaveHandler = undefined
     }
   },
-  // The desktop's File > Save accelerator: the page has no application menu to own Ctrl/Cmd+S
+  // The desktop's File > Save and File > Print accelerators: the page has no application menu
+  // to own Ctrl/Cmd+S and Ctrl/Cmd+P
   onMenuCommand: (handler) => {
     const onKey = (e: KeyboardEvent): void => {
       if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 's') return
@@ -644,7 +646,11 @@ export const deckEdits: Partial<SlidesApi> = {
       handler('save')
     }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    const stopPrint = onPrintShortcut(() => handler('print'))
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      stopPrint()
+    }
   },
   reportCloseSaveResult: (ok) => hostSaves.shift()?.(ok),
 }

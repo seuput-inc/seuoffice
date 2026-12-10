@@ -18,6 +18,7 @@ import {
   type PrintOrientation,
 } from '../../shared/print-html'
 import { renderSlidesToPngBase64 } from '../export-render'
+import { PRINT_BLOCKED_ERROR } from '../../shared/ipc'
 import type { PrintDuplex, PrinterInfo, PrinterOption } from '../../shared/ipc'
 
 type RangeMode = 'all' | 'current' | 'custom'
@@ -215,6 +216,7 @@ export function PrintDialog({
         ...(job ? { job } : {}),
       })
       if (r.ok) onClose()
+      else if (r.error === PRINT_BLOCKED_ERROR) setStatus(t('appPrintBlocked'))
       else if (r.error) setStatus(t('appPrintFailed', { error: r.error }))
       // ok=false without an error = canceled in the system dialog: keep the dialog open
     } finally {
