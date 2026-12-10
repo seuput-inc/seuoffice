@@ -10,6 +10,7 @@ import {
   installWebBridge,
   onHostSaveRequest,
   onHostThumbnailRequest,
+  onPrintShortcut,
   registerCollabCapable,
   reportDirty,
   reportError,
@@ -38,6 +39,7 @@ import { SaveEditsTransferStore } from '../main/save-edits-transfer'
 import { recalcResultForRenderer, resolveRecalcRequest } from '../main/workbook-recalc-resolve'
 import { resolveWorkbookSave } from '../main/workbook-save-resolve'
 import { RECALC_TOO_LARGE } from '../shared/recalc-limits'
+import { printOnPage } from './print'
 import type { SheetsRendererHandles } from './collab-join'
 import { WasmSidecarClient, type SidecarOpenResult } from './wasm-sidecar-client'
 
@@ -354,9 +356,19 @@ function saveForHost(ownerId: string): Promise<void> {
   return next
 }
 
-/** Ctrl+S / Cmd+S runs the app's save, as the desktop menu accelerator does */
+/** Ctrl+S / Cmd+S runs the app's save and Ctrl+P / Cmd+P its print, as the desktop menu accelerators do */
+function onMenuShortcuts(callback: (action: MenuAction) => void): () => void {
+  // a page that only shows the workbook prints it too
+  const stopPrint = onPrintShortcut(() => callback('print'))
+  if (!editMode()) return stopPrint
+  const stopSave = onSaveShortcut(callback)
+  return () => {
+    stopPrint()
+    stopSave()
+  }
+}
+
 function onSaveShortcut(callback: (action: MenuAction) => void): () => void {
-  if (!editMode()) return noop
   const onKey = (event: KeyboardEvent): void => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
     if (event.key.toLowerCase() !== 's') return
@@ -452,7 +464,7 @@ const desktopApi: WebDesktopApi = {
     }),
   abortSaveEditsTransfer: async (request) =>
     transfers.discard(request.transferId, request.sessionId),
-  onMenuAction: onSaveShortcut,
+  onMenuAction: onMenuShortcuts,
   onCloseSaveRequest: (callback) => {
     closeSave = callback
     return () => {
@@ -495,7 +507,9 @@ const desktopApi: WebDesktopApi = {
   writeWorkbookRecovery: unsupported('sheets.recovery'),
   exportPdf: unsupported('sheets.export'),
   exportCsv: unsupported('sheets.export'),
-  printWorkbook: unsupported('sheets.print'),
+  // the browser's print dialog: no printer list, so the job always goes through the dialog
+  printWorkbook: (request) => printOnPage(request.html),
+  listPrinters: async () => [],
   // a web query is fetched by main through its SSRF gate: the page lists none, so Refresh query stays hidden
   listWorkbookConnections: async () => ({ connections: [] }),
   refreshWorkbookConnection: unsupported('sheets.queryRefresh'),

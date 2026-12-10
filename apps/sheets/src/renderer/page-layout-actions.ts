@@ -6,6 +6,7 @@
  * page-layout view), everything lands in the saved file.
  */
 import { workbookMediaDataUrl } from './workbook-media'
+import { PRINT_BLOCKED_ERROR } from '../shared/desktop-api'
 import type { PrinterInfo, WorkbookExportPdfRequest } from '../shared/desktop-api'
 import type { FWorksheet } from '@univerjs/sheets/facade'
 import type { RedactionIndex } from './ai/redact'
@@ -574,6 +575,8 @@ export function createPrintPreviewHost(ctx: PageLayoutContext): PrintPreviewHost
         collate: output.collate,
       })
       if (result.ok) return t('appPrintSent')
+      // the dialog stays open with the reason: printing works from the page in its own window
+      if (result.error === PRINT_BLOCKED_ERROR) throw new PrintError(t('appPrintBlocked'))
       return result.error === undefined ? t('appPrintCanceled') : t('appPrintFailed')
     },
     async exportPdf(job, pages) {

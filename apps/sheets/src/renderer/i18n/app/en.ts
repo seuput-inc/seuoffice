@@ -544,6 +544,8 @@ export const en = {
   appPrintSent: 'Sent to the printer.',
   appPrintCanceled: 'Printing canceled.',
   appPrintFailed: 'Unable to print.',
+  appPrintBlocked:
+    'This view cannot open the print dialog. Download the document or open it in its own window to print it.',
   appPrintNeedsFullLoad:
     'Printing needs the whole workbook loaded — please wait for loading to finish.',
   appPrintWorkbookTooLarge:
