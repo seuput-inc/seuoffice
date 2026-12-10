@@ -35,3 +35,15 @@ export {
 export { joinPageCollab, type PageCollab } from './collab-page'
 export { presenceLabel, type PresenceMark } from './presence'
 export { createAiStreamBridge, hostOffersAi, webAiSettings, type AiStreamBridge } from './ai-relay'
+export {
+  PRINT_DIALOG_TIMEOUT_MS,
+  PRINT_START_TIMEOUT_MS,
+  PrintBlockedError,
+  onPrintShortcut,
+  printHtmlDocument,
+  printPage,
+  waitForPrintDialog,
+  withLeadingStyle,
+  type PrintTarget,
+  type PrintWaitOptions,
+} from './print'
