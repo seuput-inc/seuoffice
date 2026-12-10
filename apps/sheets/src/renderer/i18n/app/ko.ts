@@ -569,6 +569,8 @@ export const ko = {
   appPrintSent: '프린터로 전송했습니다.',
   appPrintCanceled: '인쇄가 취소되었습니다.',
   appPrintFailed: '인쇄할 수 없습니다.',
+  appPrintBlocked:
+    '이 화면에서는 인쇄 창을 열 수 없습니다. 문서를 내려받거나 새 창에서 열어 인쇄해 주세요.',
   appPrintNeedsFullLoad:
     '인쇄하려면 워크북이 완전히 로드되어야 합니다. 로드가 끝날 때까지 기다려 주세요.',
   appPrintWorkbookTooLarge:

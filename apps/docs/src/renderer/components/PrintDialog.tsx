@@ -11,6 +11,7 @@
  * preview source, so what the dialog shows is exactly what prints.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { PRINT_BLOCKED_ERROR } from '../../shared/ipc'
 import type { PrintDuplex, PrintPaper, PrinterInfo } from '../../shared/ipc'
 import { useI18n } from '../i18n/locale'
 import { parsePrintRange } from '../print-range'
@@ -172,7 +173,8 @@ export function PrintDialog({
         onClose()
         return
       }
-      if (r.error) setStatus(t('appPrintFailed', { error: r.error }))
+      if (r.error === PRINT_BLOCKED_ERROR) setStatus(t('appPrintBlocked'))
+      else if (r.error) setStatus(t('appPrintFailed', { error: r.error }))
       // not ok without an error = canceled in the system dialog: keep the dialog open
     } finally {
       clearPrintZoom()

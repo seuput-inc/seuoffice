@@ -103,6 +103,8 @@ export const ko = {
   appPrintPageCount: '총 {n}페이지',
   appPrintRendering: '미리 보기 생성 중…',
   appPrintFailed: '인쇄 실패: {error}',
+  appPrintBlocked:
+    '이 화면에서는 인쇄 창을 열 수 없습니다. 문서를 내려받거나 새 창에서 열어 인쇄해 주세요.',
   appPrintPrevPage: '이전 페이지',
   appPrintNextPage: '다음 페이지',
   appPrintPrinter: '프린터',
