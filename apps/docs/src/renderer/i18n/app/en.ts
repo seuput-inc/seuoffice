@@ -94,6 +94,8 @@ export const en = {
   appPrintPageCount: '{n} pages',
   appPrintRendering: 'Generating preview…',
   appPrintFailed: 'Print failed: {error}',
+  appPrintBlocked:
+    'This view cannot open the print dialog. Download the document or open it in its own window to print it.',
   appPrintPrevPage: 'Previous page',
   appPrintNextPage: 'Next page',
   appPrintPrinter: 'Printer',
