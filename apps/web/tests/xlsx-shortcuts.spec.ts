@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { expect, test, type FrameLocator, type Page } from '@playwright/test'
 import { strFromU8, unzipSync } from 'fflate'
+import { select } from './xlsx-grid'
 
 const fixture = fileURLToPath(
   new URL('../../sheets/fixtures/generated/compatibility-edit.xlsx', import.meta.url),
@@ -46,15 +47,6 @@ async function open(page: Page) {
   const frame = page.frameLocator('#viewer iframe')
   await expect(frame.locator('footer.status-bar')).toContainText('모두 로드', { timeout: 30_000 })
   return frame
-}
-
-async function select(frame: FrameLocator, address: string) {
-  const box = frame.locator('input.univer-appearance-none').first()
-  await expect(box).not.toHaveValue('')
-  await box.fill(address.toLowerCase())
-  await box.press('Enter')
-  await box.blur()
-  await expect(frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')).toBeFocused()
 }
 
 // Observe focus, selection and cell contents without moving the caret.

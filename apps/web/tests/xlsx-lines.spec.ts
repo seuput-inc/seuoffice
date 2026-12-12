@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { expect, test, type FrameLocator, type Page } from '@playwright/test'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
+import { select } from './xlsx-grid'
 
 const sheetPath = 'xl/worksheets/sheet1.xml'
 
@@ -41,13 +42,6 @@ async function open(page: Page, buffer = fixture()) {
   const frame = page.frameLocator('#viewer iframe')
   await expect(frame.locator('footer.status-bar')).toContainText('모두 로드', { timeout: 30_000 })
   return frame
-}
-
-async function select(frame: FrameLocator, address: string) {
-  const box = frame.locator('input.univer-appearance-none').first()
-  await box.fill(address)
-  await box.press('Enter')
-  await box.blur()
 }
 
 // Inspect the workbook through the same readout as the selection tool.

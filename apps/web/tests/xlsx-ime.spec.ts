@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { expect, test, type FrameLocator, type Page } from '@playwright/test'
+import { select } from './xlsx-grid'
 
 const fixture = new URL('../../sheets/fixtures/generated/compatibility-edit.xlsx', import.meta.url)
 
@@ -24,15 +25,6 @@ function editors(frame: FrameLocator) {
         window as unknown as { __seuofficeDebug: { editorText(): string[] } }
       ).__seuofficeDebug.editorText(),
     )
-}
-
-async function select(frame: FrameLocator, address: string) {
-  const box = frame.locator('input.univer-appearance-none').first()
-  await expect(box).not.toHaveValue('')
-  await box.fill(address.toLowerCase())
-  await box.press('Enter')
-  await box.blur()
-  await expect(frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')).toBeFocused()
 }
 
 for (const throughFormulaBar of [false, true]) {
