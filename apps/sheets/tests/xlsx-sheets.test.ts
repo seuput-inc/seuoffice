@@ -482,6 +482,45 @@ describe('sheet remove save', () => {
 })
 
 describe('sheet duplicate save', () => {
+  it('copies an Excel-filtered sheet with its criteria and filtered rows intact', async () => {
+    const zip = await JSZip.loadAsync(await buildSheetsFixture())
+    const workbook = await zip.file('xl/workbook.xml')!.async('text')
+    const filterName =
+      '<definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Data!$A$1:$B$3</definedName>'
+    zip.file('xl/workbook.xml', workbook.replace('</definedNames>', filterName + '</definedNames>'))
+    const worksheet =
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<sheetPr><tabColor rgb="FF445566"/></sheetPr>' +
+      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" state="frozen"/></sheetView></sheetViews>' +
+      '<cols><col min="1" max="1" width="17" customWidth="1"/></cols>' +
+      '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Score</t></is></c></row>' +
+      '<row r="2" ht="32" customHeight="1"><c r="A2" s="1"><v>5</v></c><c r="B2"><f>A2*2</f><v>10</v></c></row>' +
+      '<row r="3" hidden="1"><c r="A3"><v>2</v></c></row></sheetData>' +
+      '<autoFilter ref="A1:B3"><filterColumn colId="0"><filters><filter val="5"/></filters></filterColumn></autoFilter>' +
+      '<mergeCells count="1"><mergeCell ref="C2:D2"/></mergeCells>' +
+      '<conditionalFormatting sqref="A2:A3"><cfRule type="expression" priority="1"><formula>A2&gt;4</formula></cfRule></conditionalFormatting>' +
+      '<dataValidations count="1"><dataValidation type="whole" sqref="A2:A3"><formula1>0</formula1><formula2>10</formula2></dataValidation></dataValidations></worksheet>'
+    zip.file('xl/worksheets/sheet1.xml', worksheet)
+    const mutation = await applyCellEditsToXlsx(
+      await zip.generateAsync({ type: 'nodebuffer' }),
+      [],
+      [],
+      [],
+      {
+        renames: [],
+        additions: [{ name: 'Data (2)', sourceSheetName: 'Data' }],
+        removals: [],
+        order: ['Data (2)', 'Data', 'Other', 'My Sheet'],
+      },
+    )
+    assertOnlyTouchedEntriesChanged(mutation)
+    expect(await entryText(mutation.buffer, 'xl/worksheets/sheet1.xml')).toBe(worksheet)
+    expect(await entryText(mutation.buffer, 'xl/worksheets/sheet4.xml')).toBe(worksheet)
+    expect(await entryText(mutation.buffer, 'xl/workbook.xml')).toContain(
+      filterName.replace('localSheetId="0"', 'localSheetId="1"'),
+    )
+  })
+
   it('seeds the new part from the source and applies edits on top', async () => {
     const mutation = await applyCellEditsToXlsx(
       await buildSheetsFixture(),
