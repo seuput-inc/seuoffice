@@ -1290,27 +1290,36 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
         ctx.setMessage(t('appSelectCellFirst'))
         return
       }
+      const rows = command === 'insert-row-here' || command === 'delete-row-here'
+      const count = rows ? active.getHeight() : active.getWidth()
+      // A whole column spans every row (and vice versa). Avoid deleting the
+      // entire grid or duplicating its dimensions on an opposite-axis click.
+      if (count >= (rows ? worksheet.getMaxRows() : worksheet.getMaxColumns())) {
+        ctx.setMessage(t('appSelectCellFirst'))
+        return
+      }
       if (ctx.lazyWorkbookRef.current) {
         const sheetId = worksheet.getSheetId()
         const row = active.getRow() + 1
         const column = columnLabel(active.getColumn())
         const op: WorkbookOperation =
           command === 'insert-row-here'
-            ? { op: 'insert_rows', sheetId, row, count: 1 }
+            ? { op: 'insert_rows', sheetId, row, count }
             : command === 'delete-row-here'
-              ? { op: 'delete_rows', sheetId, row, count: 1 }
+              ? { op: 'delete_rows', sheetId, row, count }
               : command === 'insert-col-here'
-                ? { op: 'insert_cols', sheetId, column, count: 1 }
-                : { op: 'delete_cols', sheetId, column, count: 1 }
+                ? { op: 'insert_cols', sheetId, column, count }
+                : { op: 'delete_cols', sheetId, column, count }
         void ctx.runOps([op], null)
         return
       }
       try {
         // BeforeCommandExecute gating decides whether the workbook allows it.
-        if (command === 'insert-row-here') worksheet.insertRowsBefore(active.getRow(), 1)
-        else if (command === 'delete-row-here') worksheet.deleteRows(active.getRow(), 1)
-        else if (command === 'insert-col-here') worksheet.insertColumnsBefore(active.getColumn(), 1)
-        else worksheet.deleteColumns(active.getColumn(), 1)
+        if (command === 'insert-row-here') worksheet.insertRowsBefore(active.getRow(), count)
+        else if (command === 'delete-row-here') worksheet.deleteRows(active.getRow(), count)
+        else if (command === 'insert-col-here')
+          worksheet.insertColumnsBefore(active.getColumn(), count)
+        else worksheet.deleteColumns(active.getColumn(), count)
       } catch {
         // A canceled structural command already surfaced its own message.
       }

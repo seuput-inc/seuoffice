@@ -366,6 +366,7 @@ import type {
   WorkbookVisualObject,
 } from '../shared/desktop-api'
 import type { StructuralJournalOp } from './edit-journal'
+import { recordLineEdit } from './line-edits'
 import {
   AUTO_FILL_COMMAND,
   AXIS_ATTR_MUTATIONS,
@@ -3867,12 +3868,7 @@ export function App({
               ops.pop()
             }
           }
-          recordStructuralOp(
-            state.editJournal,
-            structuralSheetId,
-            structuralOp,
-            structuralSheetName,
-          )
+          recordLineEdit(state.editJournal, structuralSheetId, structuralOp, structuralSheetName)
           if (structuralOp.kind === 'move-rows') {
             const outline = sheetOutline(state, structuralSheetId)
             moveOutlineEntries(
