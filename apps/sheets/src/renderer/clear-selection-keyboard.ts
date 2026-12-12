@@ -48,6 +48,7 @@ export function isClearSelectionHotkey(
 
 export interface ClearSelectionKeyEvent {
   readonly key: string
+  readonly keyCode?: number
   readonly metaKey: boolean
   readonly ctrlKey: boolean
   readonly altKey: boolean
@@ -63,7 +64,7 @@ export function shouldInterceptClearSelection(
 ): boolean {
   if (!isClearSelectionHotkey(event)) return false
   if (event.defaultPrevented) return false
-  if (event.isComposing) return false
+  if (event.isComposing || event.keyCode === 229) return false
   if (isCellEditing) return false
   return isGridKeyTarget(event.target)
 }

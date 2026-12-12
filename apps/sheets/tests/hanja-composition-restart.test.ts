@@ -382,6 +382,25 @@ describe.each([DOCS_NORMAL_EDITOR_UNIT_ID_KEY, DOCS_FORMULA_BAR_EDITOR_UNIT_ID_K
       expect(editor.text()).toBe('한글')
     })
 
+    it('keeps the committed prefix when a syllable is corrected, canceled and retyped', async () => {
+      const editor = await sheetEditor()
+      await typeLetter(editor, '한', 'KeyS')
+      editor.composition('compositionend', '한')
+      await typeLetter(editor, '글', 'KeyF')
+      editor.keydown({ key: 'Backspace', code: 'Backspace', keyCode: 8, isComposing: true })
+      editor.composition('compositionupdate', '그')
+      await editor.settle()
+      expect(editor.text()).toBe('한그')
+      editor.keydown({ key: 'Escape', code: 'Escape', keyCode: 229 })
+      editor.composition('compositionend', '')
+      await editor.settle()
+      expect(editor.text()).toBe('한')
+      await typeLetter(editor, '글', 'KeyF')
+      editor.composition('compositionend', '글')
+      await editor.settle()
+      expect(editor.text()).toBe('한글')
+    })
+
     it('keeps the browser composing range alive across updates and handles one commit', async () => {
       const editor = await sheetEditor()
       await typeLetter(editor, 'ㅎ', 'KeyG')
@@ -400,7 +419,7 @@ describe.each([DOCS_NORMAL_EDITOR_UNIT_ID_KEY, DOCS_FORMULA_BAR_EDITOR_UNIT_ID_K
       expect(editor.input.textContent).toBe('')
     })
 
-    it('isolates composing Enter and Tab from spreadsheet shortcuts until the next key', async () => {
+    it('leaves candidate navigation and correction to the IME until the next key', async () => {
       const editor = await sheetEditor()
       await typeLetter(editor, '한', 'KeyS')
       const keys: string[] = []
@@ -409,12 +428,26 @@ describe.each([DOCS_NORMAL_EDITOR_UNIT_ID_KEY, DOCS_FORMULA_BAR_EDITOR_UNIT_ID_K
       try {
         editor.keydown({ key: 'Enter', code: 'Enter', keyCode: 13, isComposing: true })
         editor.keydown({ key: 'Tab', code: 'Tab', keyCode: 9 })
+        for (const key of [
+          'ArrowUp',
+          'ArrowDown',
+          'ArrowLeft',
+          'ArrowRight',
+          'Escape',
+          'Backspace',
+        ]) {
+          editor.keydown({ key, code: key, keyCode: 229, isComposing: true })
+          editor.keydown({ key: 'Process', code: key, keyCode: 229 })
+        }
         editor.composition('compositionend', '한')
+        editor.keydown({ key: 'Backspace', code: 'Backspace', keyCode: 229 })
         editor.keydown({ key: 'Enter', code: 'Enter', keyCode: 13 })
       } finally {
         window.removeEventListener('keydown', capture, true)
       }
       expect(keys).toEqual(['Enter'])
+      await editor.settle()
+      expect(editor.text()).toBe('한')
     })
   },
 )

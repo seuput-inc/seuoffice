@@ -6,6 +6,19 @@ const ids = new Set([
   `__editor_${DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY}`,
 ])
 
+const candidateKeys = new Set([
+  'Enter',
+  'NumpadEnter',
+  'Tab',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Escape',
+  'Backspace',
+  'Delete',
+])
+
 function isSheetEditor(target: EventTarget | null): target is HTMLElement {
   return target instanceof HTMLElement && ids.has(target.id)
 }
@@ -35,9 +48,9 @@ export function installSheetIme(): () => void {
   const original = proto._eventHandle
   const keydown = (event: KeyboardEvent) => {
     if (!isSheetEditor(event.target)) return
-    if (event.key !== 'Enter' && event.key !== 'Tab') return
-    // Let the browser confirm its candidate. The next ordinary keydown
-    // belongs to the spreadsheet and can commit and move to another cell.
+    if (!candidateKeys.has(event.key) && !candidateKeys.has(event.code)) return
+    // Let the browser edit or confirm the candidate. While the IME owns
+    // the key, the grid must not also move, cancel or erase a selection.
     if (event.isComposing || event.keyCode === 229 || composing.has(event.target))
       event.stopImmediatePropagation()
   }

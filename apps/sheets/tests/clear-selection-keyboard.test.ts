@@ -86,6 +86,11 @@ describe('isClearSelectionHotkey', () => {
 })
 
 describe('shouldInterceptClearSelection', () => {
+  it('does not erase the selection on an IME Backspace before compositionstart', () => {
+    const event = { ...keyEvent('Backspace', []), keyCode: 229 }
+    expect(shouldInterceptClearSelection(event, false)).toBe(false)
+  })
+
   it('intercepts grid-hosted contenteditable (Univer hidden editor)', () => {
     const hosts = ['[contenteditable="true"]', '#univer-container']
     expect(shouldInterceptClearSelection(keyEvent('Backspace', hosts), false)).toBe(true)
