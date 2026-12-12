@@ -219,6 +219,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo deny --config deny.toml --manifest-path apps/sheets/native/xlsx-wasm/Cargo.toml --all-features --locked check licenses bans
 
+      - name: Spreadsheet editing operations (sheet-ops)
+        if: ${{ !cancelled() }}
+        run: cargo deny --config deny.toml --manifest-path apps/sheets/native/sheet-ops/Cargo.toml --all-features --locked check licenses bans
+
       # what ships is the wasm32 build: rhwp's native-only dependencies (ureq,
       # skia) and its test dependencies are not in rhwp_bg.wasm
       - name: rhwp engine (vendor/rhwp-core)
