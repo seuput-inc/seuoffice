@@ -16,6 +16,9 @@ enum Request {
     Table {
         text: String,
     },
+    Html {
+        rows: Vec<Vec<HtmlCell>>,
+    },
     Shift {
         formula: String,
         rows: i32,
@@ -29,6 +32,7 @@ pub(super) fn run(request: Value) -> Result<Value, String> {
         Request::Serialize { rows } => serialize(&rows).into(),
         Request::Parse { text } => parse(&text).into(),
         Request::Table { text } => table(&parse(&text)).into(),
+        Request::Html { rows } => html_rows(rows)?.into(),
         Request::Shift {
             formula,
             rows,
@@ -133,6 +137,45 @@ fn table(rows: &[Vec<String>]) -> String {
     html
 }
 
+// The inert browser DOM decodes entities and supplies text and spans.
+// Compute logical cell positions before transpose or values-only paste.
+#[derive(Deserialize)]
+struct HtmlCell(String, usize, usize);
+
+fn html_rows(rows: Vec<Vec<HtmlCell>>) -> Result<Vec<Vec<String>>, String> {
+    let height = rows.len();
+    let mut grid = Vec::with_capacity(height);
+    let mut occupied_until = Vec::new();
+    for (r, cells) in rows.into_iter().enumerate() {
+        let mut row = Vec::new();
+        for HtmlCell(text, rowspan, colspan) in cells {
+            while occupied_until.get(row.len()).is_some_and(|end| *end > r) {
+                row.push(String::new());
+            }
+            let start = row.len();
+            let end = start.saturating_add(colspan.max(1));
+            // Count the expanded rectangle. A tiny table can claim huge spans.
+            if end > 16_384 || end.saturating_mul(height) > 1_000_000 {
+                return Err("Clipboard table is too large".into());
+            }
+            occupied_until.resize(end.max(occupied_until.len()), 0);
+            let until = if rowspan == 0 {
+                height
+            } else {
+                r.saturating_add(rowspan)
+            };
+            occupied_until[start..end].fill(until);
+            row.push(text.replace("\r\n", "\n").replace('\r', "\n"));
+            row.resize(end, String::new());
+        }
+        grid.push(row);
+    }
+    for row in &mut grid {
+        row.resize(occupied_until.len(), String::new());
+    }
+    Ok(grid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +211,17 @@ mod tests {
             run(json!({"kind":"table","text":text})).unwrap(),
             "<table><tr><td></td><td>a<br>b</td><td>&lt;b&gt;&amp;</td></tr></table>"
         );
+    }
+
+    #[test]
+    fn html_table_preserves_span_positions_and_rejects_excessive_expansion() {
+        let cells = json!([[["a", 2, 1], ["b", 1, 2]], [["c", 1, 1], ["d", 1, 1]]]);
+        assert_eq!(
+            run(json!({"kind":"html","rows":cells})).unwrap(),
+            json!([["a", "b", ""], ["", "c", "d"]])
+        );
+        let too_wide = json!([[["x", 1, 16385]]]);
+        assert!(run(json!({"kind":"html","rows":too_wide})).is_err());
     }
 
     #[test]
