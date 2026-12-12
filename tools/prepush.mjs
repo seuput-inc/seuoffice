@@ -13,8 +13,8 @@
  *   typecheck       each changed workspace and tools/<gate>, by its typecheck script
  *   tests           each changed workspace's vitest run, only the tests that the
  *                   changed files reach (vitest --changed)
- *   crates          cargo fmt --check of crates/, then clippy -D warnings and the
- *                   unit tests of each changed crate
+ *   crates          cargo fmt --check of each changed Rust workspace, then clippy
+ *                   and unit tests of changed members of crates/Cargo.toml
  *   workflows       actionlint on changed workflow files, when it is installed
  *
  * What it does not run: the parity gates, the fault matrices, e2e, the whole
@@ -23,7 +23,7 @@
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, sep } from 'node:path'
 
 const args = process.argv.slice(2)
 let base = 'origin/main'
@@ -117,7 +117,20 @@ for (const dir of ownersOf(['tools'], 'package.json')) {
     check(`typecheck ${dir}`, 'npm', ['--prefix', dir, 'run', 'typecheck'])
 }
 
-const crateFiles = changed.filter((f) => f.startsWith('crates/'))
+// The shell owns a separate workspace and lockfile. Its platform builds,
+// clippy and tests run on the shell runners. Vendored dependencies can still
+// affect every member of the parent workspace.
+const inShell = (file) => file.startsWith('crates/shell/')
+if (changed.some(inShell)) {
+  check('shell format', 'cargo', [
+    'fmt',
+    '--manifest-path',
+    'crates/shell/Cargo.toml',
+    '--',
+    '--check',
+  ])
+}
+const crateFiles = changed.filter((f) => f.startsWith('crates/') && !inShell(f))
 if (crateFiles.length > 0 && existsSync('crates/Cargo.toml')) {
   const manifest = ['--manifest-path', 'crates/Cargo.toml']
   const metadata = spawnSync(
@@ -134,7 +147,7 @@ if (crateFiles.length > 0 && existsSync('crates/Cargo.toml')) {
       ? JSON.parse(metadata.stdout)
           .packages.map((p) => ({
             name: p.name,
-            dir: dirname(p.manifest_path).slice(root.length + 1),
+            dir: relative(root, dirname(p.manifest_path)).split(sep).join('/'),
           }))
           .sort((a, b) => b.dir.length - a.dir.length)
       : []
