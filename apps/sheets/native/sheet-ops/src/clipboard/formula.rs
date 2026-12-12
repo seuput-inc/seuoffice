@@ -159,15 +159,25 @@ pub(crate) fn rewrite(
             let second = rest[end..]
                 .strip_prefix(':')
                 .map(|tail| &tail[..token_end(tail)]);
-            let len = end + second.map_or(0, |s| s.len() + 1);
+            let pair_end = end + second.map_or(0, |s| s.len() + 1);
+            if rest[pair_end..].starts_with('!') {
+                // A sheet qualifier (including a 3D qualifier such as S1:S2).
+                out.push_str(&rest[..pair_end]);
+                rest = &rest[pair_end..];
+                continue;
+            }
             let left = Reference::parse(first);
             let right = second.and_then(Reference::parse);
-            let reference = left.filter(|a| match second {
-                Some(_) => right.is_some_and(|b| {
-                    a.column.is_some() == b.column.is_some() && a.row.is_some() == b.row.is_some()
-                }),
-                None => a.column.is_some() && a.row.is_some(),
+            // Only consume the colon if both endpoints form an A1 range.
+            // INDEX and defined names can supply the other endpoint.
+            let pair = left.zip(right).is_some_and(|(a, b)| {
+                a.column.is_some() == b.column.is_some()
+                    && a.row.is_some() == b.row.is_some()
+                    && !rest[pair_end..].starts_with(['(', '['])
             });
+            let len = if pair { pair_end } else { end };
+            let reference = left.filter(|a| pair || (a.column.is_some() && a.row.is_some()));
+            let right = right.filter(|_| pair);
             let replacement = reference
                 .filter(|_| !rest[len..].starts_with(['!', '(', '[']))
                 .and_then(|a| visit(&formula[..formula.len() - rest.len()], a, right));
@@ -184,6 +194,15 @@ pub(crate) fn rewrite(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translates_the_reference_next_to_a_calculated_range_endpoint() {
+        assert_eq!(
+            shift("=SUM(A1:INDEX(A1:A5,3))+SUM(StartCell:C3)", 1, 2),
+            "=SUM(C2:INDEX(C2:C6,3))+SUM(StartCell:E4)"
+        );
+        assert_eq!(shift("=SUM(S1:S2!A1)", 1, 2), "=SUM(S1:S2!C2)");
+    }
 
     #[test]
     fn handles_axis_ranges_and_grid_limits() {
