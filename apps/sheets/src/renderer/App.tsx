@@ -496,6 +496,7 @@ import {
 } from './data-tools-actions'
 import { installTsvClipboardFix } from './clipboard-tsv'
 import { installFilteredCopyHook } from './filtered-copy'
+import { installMoveReferences } from './move-references'
 import { installSortFormulaRefs } from './sort-formula-refs'
 import { installFilterRangeOutlineSuppression } from './filter-range-outline'
 import { createSheetTabActions } from './sheet-tab-actions'
@@ -3055,6 +3056,7 @@ export function App({
     // see filtered-copy.ts for why the built-in hook is not enough.
     const filteredCopyDisposable = installFilteredCopyHook(runtime)
     // A sort that cuts a shared formula group keeps the rest of the group (sort-formula-refs.ts).
+    const moveReferences = installMoveReferences(runtime)
     const sortFormulaRefsDisposable = installSortFormulaRefs(runtime)
     // Excel-compatible TSV plain text (TRUE/FALSE, quoted newlines).
     const tsvClipboardDisposable = installTsvClipboardFix(runtime)
@@ -4479,6 +4481,7 @@ export function App({
       prefersDark.removeEventListener('change', applyUniverDark)
       dateTextDisposable.dispose()
       filteredCopyDisposable.dispose()
+      moveReferences.dispose()
       sortFormulaRefsDisposable.dispose()
       formulaViewDisposable.dispose()
       formulaTextDisposable.dispose()

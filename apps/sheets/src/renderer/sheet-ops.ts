@@ -22,7 +22,10 @@ function start(): SheetOpsExports {
 }
 
 /** Native sheet operations are synchronous to stay inside the clipboard event. */
-export function sheetOps<T>(operation: 'duplicate' | 'clipboard' | 'rows', request: unknown): T {
+export function sheetOps<T>(
+  operation: 'duplicate' | 'clipboard' | 'rows' | 'move',
+  request: unknown,
+): T {
   const bytes = encoder.encode(JSON.stringify([operation, request]))
   const wasm = (engine ??= start())
   const input = wasm.seu_alloc(bytes.length)
