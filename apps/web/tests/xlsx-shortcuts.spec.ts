@@ -54,7 +54,7 @@ function read(frame: FrameLocator, address = 'A1') {
   return frame.locator('body').evaluate((_, address) => {
     type Workbook = {
       isCellEditing(): boolean
-      getActiveRange(): { getA1Notation(): string; getWidth(): number; getHeight(): number }
+      getActiveRange(): { getA1Notation(): string; getWidth(): number; getHeight(): number } | null
       getActiveSheet(): { getRange(address: string): { getValue(): unknown } }
     }
     const { univerAPI } = (
@@ -63,12 +63,14 @@ function read(frame: FrameLocator, address = 'A1') {
       }
     ).__seuofficeDebug
     const book = univerAPI.getActiveWorkbook()
+    // Navigation briefly clears the old selection before publishing the new one.
+    // Leave the expected address and dimensions to expect.poll.
     const range = book.getActiveRange()
     return {
       editing: book.isCellEditing(),
-      range: range.getA1Notation(),
-      width: range.getWidth(),
-      height: range.getHeight(),
+      range: range?.getA1Notation() ?? '',
+      width: range?.getWidth() ?? 0,
+      height: range?.getHeight() ?? 0,
       value: book.getActiveSheet().getRange(address).getValue() ?? null,
     }
   }, address)
