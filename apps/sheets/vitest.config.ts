@@ -1,3 +1,4 @@
+import { sheetOpsWasm } from './scripts/sheet-ops-vite'
 import { defaultServerConditions } from 'vite'
 import { defineConfig } from 'vitest/config'
 import {
@@ -8,7 +9,7 @@ import {
 
 export default defineConfig({
   // the engine behind @seuoffice/file-parse: the mains start it from a ?asset path
-  plugins: [engineWasmAsset()],
+  plugins: [engineWasmAsset(), sheetOpsWasm()],
   // @seuoffice/collab ships TypeScript source under this export condition
   ssr: { resolve: { conditions: ['seuoffice-source', ...defaultServerConditions] } },
   test: {
