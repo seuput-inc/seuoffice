@@ -2661,6 +2661,12 @@ function Ribbon({
     ] as const
     return (
       <div className="ribbon" data-ribbon-body="">
+        <RibbonGroup label={t('dlgSheetInsertWorksheet')}>
+          <div className="row-stack">
+            {rowBtn(t('dlgSheetAdd'), '⊞', 'insert-sheet')}
+            {rowBtn(t('dlgSheetDuplicate'), '⧉', 'duplicate-sheet')}
+          </div>
+        </RibbonGroup>
         <RibbonGroup label={t('appGroupTables')}>
           {bigBtn(t('appPivotTable'), t('appFromSelection'), '⊞', 'pivot-open')}
           {bigBtn(t('appEditPivotTable'), t('appChangeFields'), '⊞', 'pivot-edit')}

@@ -528,6 +528,13 @@ export function recordSheetDuplicate(
   if (sourceOps && sourceOps.length > 0) {
     journal.structuralOps.set(sheetId, [...sourceOps])
   }
+  // The pending layout is immutable between journal writes. A later
+  // freeze change replaces only the source entry.
+  const layout = journal.pageSetup.get(sourceSheetId)
+  if (layout) journal.pageSetup.set(sheetId, layout)
+  for (const dirty of [journal.cfDirty, journal.dvDirty, journal.filterDirty, journal.noteDirty]) {
+    if (dirty.has(sourceSheetId)) dirty.add(sheetId)
+  }
   const sourceTabColor = journal.sheets.tabColor.get(sourceSheetId)
   if (sourceTabColor !== undefined) journal.sheets.tabColor.set(sheetId, sourceTabColor)
 }

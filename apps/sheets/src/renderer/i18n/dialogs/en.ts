@@ -502,6 +502,8 @@ export const en = {
   dlgProtAllowScenarios: 'Edit scenarios',
   dlgSheetTabInsert: 'Insert…',
   dlgSheetTabRename: 'Rename',
+  dlgSheetAdd: 'Insert Sheet',
+  dlgSheetDuplicate: 'Duplicate Sheet',
   dlgSheetTabMoveCopy: 'Move or Copy…',
   dlgSheetTabProtect: 'Protect Sheet…',
   dlgSheetTabUnprotect: 'Unprotect Sheet…',

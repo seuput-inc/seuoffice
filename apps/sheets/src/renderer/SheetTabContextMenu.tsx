@@ -232,6 +232,14 @@ export function SheetTabContextMenu({
             { disabled: locked },
           )}
           {item(
+            t('dlgSheetDuplicate'),
+            () => {
+              close()
+              void actions.moveOrCopy(targets, undefined, true).then(() => setGroup([]))
+            },
+            { disabled: locked || targets.length === 0 },
+          )}
+          {item(
             t('dlgSheetTabMoveCopy'),
             () => {
               close()
