@@ -36,6 +36,9 @@ describe('invertedFillType', () => {
 
 it('fills on the first drag before the deferred UI controllers start and undoes it', async () => {
   const runtime = bootWorkbook()
+  // The app installs its hooks before the canvas has registered its services.
+  const hook = installCtrlDragFill(runtime)
+  const canvas = document.body.appendChild(document.createElement('canvas'))
   // The headless workbook supplies the commands. Stand in for the canvas
   // services with just a selection and the handle's release event.
   const injector = runtime.univer.__getInjector() as unknown as { add(provider: unknown[]): void }
@@ -56,14 +59,16 @@ it('fills on the first drag before the deferred UI controllers start and undoes 
     { useValue: { registerSkeletonChangingMutations: () => ({ dispose() {} }) } },
   ])
   injector.add([AutoFillUIController])
-  const hook = installCtrlDragFill(runtime)
   try {
     const range = runtime.univerAPI.getActiveWorkbook()!.getActiveSheet().getRange('A1:A3')
+    canvas.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }))
+    canvas.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }))
     selectionFilled$.next({ ...control.model, endRow: 2 })
     await expect.poll(() => range.getValues()).toEqual([[10], [10], [10]])
     await runtime.univerAPI.undo()
     expect(range.getValues()).toEqual([[10], [20], [null]])
   } finally {
+    canvas.remove()
     hook.dispose()
     runtime.univer.dispose()
   }
