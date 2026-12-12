@@ -53,7 +53,7 @@ struct Request {
     formulas: Vec<(bool, String)>,
 }
 
-fn applies(prefix: &str, local: bool, name: &str, quoted: &str) -> bool {
+pub(super) fn applies(prefix: &str, local: bool, name: &str, quoted: &str) -> bool {
     let Some(prefix) = prefix.strip_suffix('!') else {
         return local;
     };

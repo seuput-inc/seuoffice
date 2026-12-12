@@ -2,6 +2,7 @@
 
 pub(crate) mod clipboard;
 mod duplicate;
+mod moves;
 mod rows;
 
 use serde_json::Value;
@@ -12,6 +13,7 @@ fn dispatch(bytes: &[u8]) -> Result<Value, String> {
         serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     match operation.as_str() {
         "duplicate" => duplicate::run(request),
+        "move" => moves::run(request),
         "rows" => rows::run(request),
         "clipboard" => clipboard::run(request),
         _ => Err(format!("Unknown sheet operation {operation}")),
