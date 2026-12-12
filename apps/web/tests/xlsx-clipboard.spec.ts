@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { expect, test, type FrameLocator, type Page } from '@playwright/test'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
+import { select } from './xlsx-grid'
 
 function fixture() {
   const parts = unzipSync(
@@ -66,15 +67,6 @@ function read(frame: FrameLocator, address: string) {
       merged: cell.isMerged(),
     }
   }, address)
-}
-
-async function select(frame: FrameLocator, address: string) {
-  const box = frame.locator('input.univer-appearance-none').first()
-  await expect(box).not.toHaveValue('')
-  await box.fill(address.toLowerCase())
-  await box.press('Enter')
-  await box.blur()
-  await expect(frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')).toBeFocused()
 }
 
 async function copy(
@@ -154,6 +146,7 @@ test('ribbon paste special and context menu respect the requested part of a cell
   const grid = boxes.reduce((a, b) => (b && b.height > (a?.height ?? 0) ? b : a))!
   const menu = frame.getByText('선택하여 붙여넣기…', { exact: true })
   await expect(async () => {
+    await page.mouse.click(grid.x + 400, grid.y + 160)
     await page.mouse.click(grid.x + 400, grid.y + 160, { button: 'right' })
     await expect(menu).toBeVisible({ timeout: 2000 })
   }).toPass({ timeout: 10000 })
