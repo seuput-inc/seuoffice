@@ -34,6 +34,8 @@ import {
 } from '@univerjs/docs-ui'
 import { IRenderManagerService, SHEET_VIEWPORT_KEY } from '@univerjs/engine-render'
 import { SheetSkeletonManagerService } from '@univerjs/preset-sheets-core'
+import { IClipboardInterfaceService } from '@univerjs/ui'
+import { pasteFromRibbon } from './clipboard-tsv'
 import { columnLabel, formatAddress } from '@seuoffice/xlsx-gateway/domain/cell-address'
 import type { WorkbookOperation } from '@seuoffice/xlsx-gateway/domain/workbook-dsl'
 import type { ApplyOutcome } from '@seuoffice/xlsx-gateway/domain/workbook.types'
@@ -499,6 +501,20 @@ export function handleRibbonCommand(ctx: RibbonCommandContext, command: string):
       )
     }
     return
+  }
+  if (command === 'paste') {
+    const injector = runtime.univer.__getInjector()
+    const clipboard = injector.get(IClipboardInterfaceService)
+    if (
+      clipboard.supportClipboard &&
+      !injector.get(IContextService).getContextValue(EDITOR_ACTIVATED)
+    ) {
+      void pasteFromRibbon(
+        () => clipboard.read(),
+        (id, params) => runtime.univerAPI.executeCommand(id, params),
+      ).catch(() => ctx.setMessage(t('appCommandFailed')))
+      return
+    }
   }
   // Read-only-safe commands work on imported workbooks too.
   const directCommand = DIRECT_UNIVER_COMMANDS[command]
