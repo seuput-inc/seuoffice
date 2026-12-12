@@ -13,15 +13,17 @@ import {
   extractPureTextFromCell,
   type ICellData,
 } from '@univerjs/core'
+import { LexerTreeBuilder } from '@univerjs/engine-formula'
 import { ISheetClipboardService } from '@univerjs/preset-sheets-core'
+import { IClipboardInterfaceService } from '@univerjs/ui'
 
+import { sheetOps } from './sheet-ops'
 import type { UniverRuntime } from './univer-state'
 
 type ClipboardCell = ICellData & { displayV?: string }
 
-/// One TSV field: booleans as TRUE/FALSE, newlines normalized to \n, and
-/// CSV-style quoting when the text carries tabs/newlines/quotes.
-export function clipboardField(cell: ClipboardCell | null | undefined): string {
+/// Extract the grid's formatted cell text before passing it to the codec.
+export function clipboardCellText(cell: ClipboardCell | null | undefined): string {
   if (!cell) return ''
   if (
     cell.t === CellValueType.BOOLEAN &&
@@ -29,19 +31,26 @@ export function clipboardField(cell: ClipboardCell | null | undefined): string {
   ) {
     return ''
   }
-  const text =
-    cell.t === CellValueType.BOOLEAN
-      ? Number(cell.v) === 0
-        ? 'FALSE'
-        : 'TRUE'
-      : (cell.displayV ??
+  return cell.t === CellValueType.BOOLEAN
+    ? Number(cell.v) === 0
+      ? 'FALSE'
+      : 'TRUE'
+    : (cell.displayV ??
         // extractPureTextFromCell strips \r line breaks — keep string values
         // verbatim so embedded newlines survive to be quoted below
         (typeof cell.v === 'string' ? cell.v : extractPureTextFromCell(cell)))
-  // Only normalize line endings: trailing newlines are significant cell
-  // content and must survive (quoted) instead of being stripped.
-  const normalized = text.replace(/\r\n|\r/g, '\n')
-  return /[\t\n"]/.test(normalized) ? `"${normalized.replace(/"/g, '""')}"` : normalized
+}
+
+export function serializeClipboardRows(rows: readonly (readonly string[])[]): string {
+  return sheetOps<string>('clipboard', { kind: 'serialize', rows })
+}
+
+export function clipboardField(cell: ClipboardCell | null | undefined): string {
+  return serializeClipboardRows([[clipboardCellText(cell)]])
+}
+
+export function relocateClipboardFormula(formula: string, rows: number, columns: number): string {
+  return sheetOps<string>('clipboard', { kind: 'shift', formula, rows, columns })
 }
 
 /// The whole plain-text clipboard slice: fields per (row, column) of the
@@ -51,9 +60,9 @@ export function plainTextFromCells(
   columns: readonly number[],
   cellAt: (row: number, column: number) => ClipboardCell | null | undefined,
 ): string {
-  return rows
-    .map((row) => columns.map((column) => clipboardField(cellAt(row, column))).join('\t'))
-    .join('\n')
+  return serializeClipboardRows(
+    rows.map((row) => columns.map((column) => clipboardCellText(cellAt(row, column)))),
+  )
 }
 
 interface CopyContent {
@@ -137,10 +146,92 @@ function discreteBounds(content: CopyContent | null | undefined): CellBounds | n
   const cols = content?.discreteRange.cols
   if (!rows?.length || !cols?.length) return null
   return {
-    startRow: Math.min(...rows),
-    endRow: Math.max(...rows),
-    startColumn: Math.min(...cols),
-    endColumn: Math.max(...cols),
+    // The discrete range is ordered. Spreading a whole column into min/max
+    // can exceed the JS engine's argument limit before the copy completes.
+    startRow: rows[0]!,
+    endRow: rows[rows.length - 1]!,
+    startColumn: cols[0]!,
+    endColumn: cols[cols.length - 1]!,
+  }
+}
+
+// Keyboard and toolbar paste enter the grid through different methods.
+// Convert TSV to a table before either path splits fields or treats the
+// entire text as a single cell. Existing HTML keeps its styles and copy id.
+export interface ClipboardPaste {
+  legacyPaste(html?: string, text?: string, files?: File[]): Promise<boolean>
+  _pastePlainText(text: string, pasteType: string): Promise<boolean>
+  _pasteHTML(html: string, pasteType: string): Promise<boolean>
+  _pasteUSM(
+    data: unknown,
+    target: unknown,
+    pasteType: string,
+    source?: { copyType: string },
+  ): boolean
+}
+
+function tableForPaste(text: string): string | undefined {
+  return /[\r\n\t]|^"/.test(text)
+    ? sheetOps<string>('clipboard', { kind: 'table', text })
+    : undefined
+}
+
+export function installClipboardPaste(
+  service: ClipboardPaste,
+  lexer: Pick<LexerTreeBuilder, 'moveFormulaRefOffset'>,
+  system: Pick<IClipboardInterfaceService, 'read'>,
+): { dispose(): void } {
+  const { legacyPaste, _pastePlainText, _pasteUSM } = service
+  service.legacyPaste = (html, text, files) =>
+    legacyPaste.call(
+      service,
+      html || (!files?.length && text ? tableForPaste(text) : undefined),
+      text,
+      files,
+    )
+  service._pastePlainText = (text, pasteType) => {
+    const table = tableForPaste(text)
+    return table
+      ? service._pasteHTML(table, pasteType)
+      : _pastePlainText.call(service, text, pasteType)
+  }
+  // The grid builds clipboard mutations synchronously. Use the same offset
+  // rule as Paste Special while it resolves shared and tiled formulas.
+  service._pasteUSM = (data, target, pasteType, source) => {
+    if (source?.copyType !== 'COPY') return _pasteUSM.call(service, data, target, pasteType, source)
+    const move = lexer.moveFormulaRefOffset
+    lexer.moveFormulaRefOffset = (formula, dx, dy, ignoreAbsolute) =>
+      ignoreAbsolute
+        ? move.call(lexer, formula, dx, dy, ignoreAbsolute)
+        : relocateClipboardFormula(formula, dy, dx)
+    try {
+      return _pasteUSM.call(service, data, target, pasteType, source)
+    } finally {
+      lexer.moveFormulaRefOffset = move
+    }
+  }
+  // The browser can expose the clipboard API while rejecting its promise
+  // in an embedded frame. An empty read lets the grid use its guarded copy
+  // cache, just as it does on browsers without the API.
+  const read = system.read
+  // The injected reader is lazy. Its proxy caches a bound method on the
+  // first read, so a normal assignment would only change the backing object.
+  const readOrCache = async () => {
+    try {
+      return await read.call(system)
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'NotAllowedError') return []
+      throw error
+    }
+  }
+  Object.defineProperty(system, 'read', { value: readOrCache, configurable: true, writable: true })
+  return {
+    dispose() {
+      service.legacyPaste = legacyPaste
+      service._pastePlainText = _pastePlainText
+      service._pasteUSM = _pasteUSM
+      Object.defineProperty(system, 'read', { value: read, configurable: true, writable: true })
+    },
   }
 }
 
@@ -155,6 +246,11 @@ export function installTsvClipboardFix(runtime: UniverRuntime): { dispose(): voi
       options?: { copyHookType?: string },
     ): CopyContent | null | undefined
   }
+  const paste = installClipboardPaste(
+    clipboardService as unknown as ClipboardPaste,
+    injector.get(LexerTreeBuilder),
+    injector.get(IClipboardInterfaceService),
+  )
   const original = clipboardService.generateCopyContent.bind(clipboardService)
   clipboardService.generateCopyContent = (workbookId, worksheetId, range, options) => {
     // Special copies (formula-only) keep Univer's plain text.
@@ -196,6 +292,7 @@ export function installTsvClipboardFix(runtime: UniverRuntime): { dispose(): voi
   }
   return {
     dispose: () => {
+      paste.dispose()
       clipboardService.generateCopyContent = original
     },
   }

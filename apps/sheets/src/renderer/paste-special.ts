@@ -27,7 +27,6 @@ import {
   type Workbook,
   type Worksheet,
 } from '@univerjs/core'
-import { LexerTreeBuilder } from '@univerjs/engine-formula'
 import {
   InsertColCommand,
   InsertRowCommand,
@@ -38,6 +37,8 @@ import {
 import { COPY_TYPE, ISheetClipboardService } from '@univerjs/sheets-ui'
 
 import { formatAddress } from '@seuoffice/xlsx-gateway/domain/cell-address'
+import { relocateClipboardFormula } from './clipboard-tsv'
+import { sheetOps } from './sheet-ops'
 import type { RedactionIndex } from './ai/redact'
 import { isWithheldCopy } from './redact-clipboard'
 import { pasteSourceHoldsHidden } from './redact-move-guard'
@@ -445,36 +446,7 @@ export function buildPasteGrid(
 
 /// Clipboard plain text → grid; quoted fields follow the TSV writer's rules.
 export function parseClipboardText(text: string): string[][] {
-  const normalized = text.replace(/\r\n|\r/g, '\n').replace(/\n$/, '')
-  const rows: string[][] = []
-  let row: string[] = []
-  let field = ''
-  let quoted = false
-  for (let i = 0; i < normalized.length; i++) {
-    const ch = normalized[i]!
-    if (quoted) {
-      if (ch === '"') {
-        if (normalized[i + 1] === '"') {
-          field += '"'
-          i++
-        } else quoted = false
-      } else field += ch
-      continue
-    }
-    if (ch === '"' && field === '') quoted = true
-    else if (ch === '\t') {
-      row.push(field)
-      field = ''
-    } else if (ch === '\n') {
-      row.push(field)
-      rows.push(row)
-      row = []
-      field = ''
-    } else field += ch
-  }
-  row.push(field)
-  rows.push(row)
-  return rows
+  return sheetOps<string[][]>('clipboard', { kind: 'parse', text })
 }
 
 export function textCell(text: string): SourceCell {
@@ -598,8 +570,8 @@ export async function applyPasteSpecial(
   if (source.kind === 'none') return { ok: false, reason: 'nothing' }
   if (!needsOwnLayer(options) || (source.kind === 'internal' && source.cut)) {
     const id = UNIVER_DELEGATE[options.type] ?? UNIVER_DELEGATE.all!
-    await runtime.univerAPI.executeCommand(id)
-    return { ok: true }
+    const applied = await runtime.univerAPI.executeCommand(id)
+    return applied ? { ok: true } : { ok: false, reason: 'nothing' }
   }
   const injector = runtime.univer.__getInjector()
   const fWorkbook = runtime.univerAPI.getActiveWorkbook()
@@ -622,9 +594,6 @@ export async function applyPasteSpecial(
     )
   }
   if (!grid) return { ok: false, reason: 'nothing' }
-  const lexer = injector.get(LexerTreeBuilder)
-  const relocate: RelocateFormula = (formula, rowDelta, columnDelta) =>
-    lexer.moveFormulaRefOffset(formula, columnDelta, rowDelta)
   const startRow = selection.getRow()
   const startColumn = selection.getColumn()
   const built = buildPasteGrid(
@@ -637,7 +606,7 @@ export async function applyPasteSpecial(
       columns: selection.getWidth(),
       cellAt: (row, column) => targetSheet.getCell(row, column),
     },
-    relocate,
+    relocateClipboardFormula,
     linkSheetName,
   )
   if (built.rows === 0) return { ok: false, reason: 'nothing' }
