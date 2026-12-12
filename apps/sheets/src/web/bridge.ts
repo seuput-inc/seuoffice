@@ -38,6 +38,7 @@ import {
 import { SaveEditsTransferStore } from '../main/save-edits-transfer'
 import { recalcResultForRenderer, resolveRecalcRequest } from '../main/workbook-recalc-resolve'
 import { resolveWorkbookSave } from '../main/workbook-save-resolve'
+import { shortcutKey } from '../shared/shortcut-key'
 import { RECALC_TOO_LARGE } from '../shared/recalc-limits'
 import { printOnPage } from './print'
 import type { SheetsRendererHandles } from './collab-join'
@@ -371,7 +372,7 @@ function onMenuShortcuts(callback: (action: MenuAction) => void): () => void {
 function onSaveShortcut(callback: (action: MenuAction) => void): () => void {
   const onKey = (event: KeyboardEvent): void => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
-    if (event.key.toLowerCase() !== 's') return
+    if (event.defaultPrevented || event.isComposing || shortcutKey(event) !== 's') return
     event.preventDefault()
     if (collab)
       void collab

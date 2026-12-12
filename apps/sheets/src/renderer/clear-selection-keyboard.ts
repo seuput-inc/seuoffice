@@ -15,6 +15,7 @@
 
 const NATIVE_FIELD_SELECTOR = 'input, textarea, select'
 const CONTENT_EDITABLE_SELECTOR = '[contenteditable="true"]'
+const TAB_SELECTOR = '[data-u-comp="slide-tab-item"]'
 const SHEET_CONTAINER_SELECTOR = '#univer-container'
 export const SKIP_HOST_SELECTOR = [
   '[data-u-comp="formula-bar"]',
@@ -31,7 +32,7 @@ export const SKIP_HOST_SELECTOR = [
   '[data-u-comp="gallery"]',
   // sheet-tab rename: a contenteditable span INSIDE the sheet container —
   // swallowing Backspace/Delete there made tab names uncorrectable (r161)
-  '[data-u-comp="slide-tab-item"]',
+  TAB_SELECTOR,
   '.shape-editable',
   '.chart-editor',
   '.dialog-backdrop',
@@ -104,14 +105,22 @@ export function isFormulaBarKeyTarget(target: ClearSelectionKeyEvent['target']):
  * (registered before Univer exists, the same race clear-selection wins) and
  * routed to the app's 'redo-or-repeat' command instead.
  */
-export function shouldInterceptRedoRepeat(
+export function captureHistoryShortcut(
   event: ClearSelectionKeyEvent & { readonly code: string },
   isCellEditing: boolean,
   modalOpen: boolean,
-): boolean {
-  if (event.code !== 'KeyY') return false
-  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return false
-  if (event.defaultPrevented || event.isComposing) return false
-  if (modalOpen || isCellEditing) return false
-  return isGridKeyTarget(event.target)
+): 'redo-or-repeat' | 'undo' | 'redo' | null {
+  if (event.code !== 'KeyY' && event.code !== 'KeyZ') return null
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return null
+  if (event.defaultPrevented || event.isComposing || modalOpen || isCellEditing) return null
+  // A tab can keep keyboard focus after a sheet operation. Its name
+  // editor still owns text history, and the grid owns its normal Ctrl+Z.
+  const { target } = event
+  const tab =
+    hasClosest(target) &&
+    target.closest(TAB_SELECTOR) &&
+    !target.closest(CONTENT_EDITABLE_SELECTOR) &&
+    !target.closest(NATIVE_FIELD_SELECTOR)
+  if (event.code === 'KeyZ') return tab ? (event.shiftKey ? 'redo' : 'undo') : null
+  return !event.shiftKey && (tab || isGridKeyTarget(target)) ? 'redo-or-repeat' : null
 }
