@@ -116,7 +116,9 @@ test('add, rename, move, tint, hide, reveal and remove sheets with a last-sheet 
   await expect(tabs(frame)).toHaveText(['Data'])
   const bytes = await save(page)
   const zip = unzipSync(bytes)
-  expect(strFromU8(zip['xl/workbook.xml']!)).toMatch(/<sheet [^>]*name="Budget"[^>]*state="hidden"/)
+  expect(strFromU8(zip['xl/workbook.xml']!)).toMatch(
+    /<sheet (?=[^>]*name="Budget")[^>]*state="hidden"/,
+  )
   expect(strFromU8(zip['xl/worksheets/sheet2.xml']!)).toContain('tabColor')
   await open(page, bytes)
   await rightClick('Data')

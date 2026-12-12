@@ -1,5 +1,5 @@
 /// Univer glue for the sheet-tab context menu. Every structural change goes
-/// through the stock sheet commands so the mutation listener in App journals
+/// through registered sheet commands so the mutation listener in App journals
 /// it (insert/remove/order/hidden/tab-color) exactly like the ribbon paths.
 import { IConfirmService } from '@univerjs/core'
 
@@ -53,6 +53,7 @@ export function createSheetTabActions(deps: {
     try {
       return Boolean(await runtime.univerAPI.executeCommand(id, params))
     } catch {
+      deps.notify(t('appCommandFailed'))
       return false
     }
   }
