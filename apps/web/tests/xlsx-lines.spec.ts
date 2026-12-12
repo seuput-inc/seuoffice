@@ -4,14 +4,21 @@ import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 
 const sheetPath = 'xl/worksheets/sheet1.xml'
 
-// Fixed 18pt rows and 12-character columns in Calibri 11 give the pointer
+// Fixed 18pt rows and 10.5-character columns in Calibri 11 give the pointer
 // tests a 24 by 84 CSS pixel grid, with a 46 by 20 pixel header.
 function fixture(): Buffer {
   const source = new URL('../../sheets/fixtures/generated/compatibility-edit.xlsx', import.meta.url)
   const parts = unzipSync(readFileSync(source))
+  const styles = 'xl/styles.xml'
+  parts[styles] = strToU8(
+    strFromU8(parts[styles]!).replace(
+      '<font/>',
+      '<font><sz val="11"/><name val="Calibri"/></font>',
+    ),
+  )
   parts[sheetPath] =
     strToU8(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-    <sheetFormatPr defaultRowHeight="18" customHeight="1" defaultColWidth="12"/>
+    <sheetFormatPr defaultRowHeight="18" customHeight="1" defaultColWidth="10.5"/>
     <sheetData>
       <row r="1"><c r="A1"><v>32</v></c><c r="B1"><v>7</v></c></row>
       <row r="2"><c r="A2"><v>4</v></c><c r="B2"><v>8</v></c></row>
@@ -79,6 +86,8 @@ test('ribbon line edits shift the selected span and formula once through history
   await select(frame, 'A2:A3')
   await frame.getByRole('button', { name: '행 삽입', exact: true }).click()
   await expect.poll(() => values(frame, 'A4:A5')).toEqual([[4], [23]])
+  const { x, y } = await grid(frame)
+  await page.mouse.click(x + 80, y + 32)
   await page.keyboard.press('ControlOrMeta+z')
   await expect.poll(() => values(frame, 'A2:A3')).toEqual([[4], [23]])
   await page.keyboard.press('ControlOrMeta+Shift+z')
