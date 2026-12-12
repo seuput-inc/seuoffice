@@ -528,7 +528,9 @@ export function installBridges(): void {
     createWebBridge<DesktopApi>('desktopApi', desktopApi as Partial<DesktopApi>),
   )
   installWebBridge('nativeSpell', createWebBridge('nativeSpell', {}))
-  installWebBridge('__seuofficeDebugHooks', createWebBridge('__seuofficeDebugHooks', {}))
+  // Match the desktop preload's explicit opt-in for built-app browser tests.
+  if ((window as unknown as Record<string, unknown>).__seuofficeDebugHooks !== true)
+    installWebBridge('__seuofficeDebugHooks', createWebBridge('__seuofficeDebugHooks', {}))
   // aiNamingApi stays absent: suggestFileName reads a missing one as "no shell" and offers no name
   if (editMode()) onHostSaveRequest(saveForHost)
   // Prewarm the WASM worker immediately so fetch + WebAssembly.instantiateStreaming overlaps
