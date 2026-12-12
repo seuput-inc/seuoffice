@@ -5,6 +5,7 @@ import {
   clipboardField,
   generateWithCapturedMatrix,
   installClipboardPaste,
+  pasteFromRibbon,
   type ClipboardPaste,
   plainTextFromCells,
 } from '../src/renderer/clipboard-tsv'
@@ -128,6 +129,42 @@ describe('copy matrix reuse', () => {
 })
 
 describe('clipboard interop through WASM', () => {
+  it('routes a ribbon table through the guarded grid paste even when the button has focus', async () => {
+    const html = '<table data-gx-withheld="1"><tr><td>html</td><td>other</td></tr></table>'
+    const item = {
+      types: ['text/plain', 'text/html', 'image/png'],
+      getType: async (mime: string) => new Blob([mime === 'text/html' ? html : 'fallback']),
+    }
+    const { service, pasted } = setup()
+    await pasteFromRibbon(
+      async () => [item],
+      async (_id, params) => service.legacyPaste(params?.htmlContent, params?.textContent),
+    )
+    expect(pasted).toEqual([html])
+  })
+
+  it('keeps the boundaries of a plain-text ribbon paste containing a multiline cell', async () => {
+    const { service, pasted } = setup()
+    await pasteFromRibbon(
+      async () => [{ types: ['text/plain'], getType: async () => new Blob(['"one\ntwo"\tother']) }],
+      async (_id, params) => service.legacyPaste(params?.htmlContent, params?.textContent),
+    )
+    expect(pasted).toEqual(['<table><tr><td>one<br>two</td><td>other</td></tr></table>'])
+  })
+
+  it('keeps picture-only pastes and denied reads on the native clipboard path', async () => {
+    const commands: string[] = []
+    const execute = async (id: string) => {
+      commands.push(id)
+    }
+    await pasteFromRibbon(
+      async () => [{ types: ['image/png'], getType: async () => new Blob() }],
+      execute,
+    )
+    await pasteFromRibbon(async () => [], execute)
+    expect(commands).toEqual(['univer.command.paste', 'univer.command.paste'])
+  })
+
   function setup() {
     const pasted: string[] = []
     const lexer = {

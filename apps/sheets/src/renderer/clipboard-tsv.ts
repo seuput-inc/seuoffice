@@ -16,6 +16,7 @@ import {
 import { LexerTreeBuilder } from '@univerjs/engine-formula'
 import { ISheetClipboardService } from '@univerjs/preset-sheets-core'
 import { IClipboardInterfaceService } from '@univerjs/ui'
+import { clipboardPictureIsRendering } from '@seuoffice/ui/clipboard-picture'
 
 import { sheetOps } from './sheet-ops'
 import type { UniverRuntime } from './univer-state'
@@ -174,6 +175,36 @@ function tableForPaste(text: string): string | undefined {
   return /[\r\n\t]|^"/.test(text)
     ? sheetOps<string>('clipboard', { kind: 'table', text })
     : undefined
+}
+
+// A click puts DOM focus on the button. Paste cells through the same sheet
+// command as Ctrl+V, preserving the original HTML's copy id and withheld mark.
+// Leave pictures and the guarded cache fallback to the native paste command.
+export async function pasteFromRibbon(
+  read: () => Promise<readonly Pick<ClipboardItem, 'types' | 'getType'>[]>,
+  execute: (
+    id: string,
+    params?: { htmlContent?: string; textContent?: string },
+  ) => Promise<unknown>,
+): Promise<void> {
+  const [item] = await read()
+  if (item) {
+    const slice = async (mime: string) =>
+      item.types.includes(mime) ? (await item.getType(mime)).text() : ''
+    const htmlContent = await slice('text/html')
+    if (clipboardPictureIsRendering(htmlContent, '')) {
+      await execute('sheet.command.paste-by-short-key', { htmlContent })
+      return
+    }
+    if (!htmlContent) {
+      const textContent = await slice('text/plain')
+      if (clipboardPictureIsRendering('', textContent)) {
+        await execute('sheet.command.paste-by-short-key', { textContent })
+        return
+      }
+    }
+  }
+  await execute('univer.command.paste')
 }
 
 export function installClipboardPaste(

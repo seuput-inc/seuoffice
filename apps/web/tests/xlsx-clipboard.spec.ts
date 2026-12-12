@@ -183,9 +183,11 @@ test('TSV quoting, HTML cell boundaries and ribbon paste survive XLSX export', a
     ]),
   )
   await frame.locator('button[data-tip^="붙여넣기 "]').first().click()
+  await expect.poll(() => read(frame, 'A9')).toMatchObject({ value: 'html' })
   await expect.poll(() => read(frame, 'B9')).toMatchObject({ value: 'other' })
   frame = await open(page, await save(page))
   await expect.poll(() => read(frame, 'C6')).toMatchObject({ value: 'say "hi"' })
   await expect.poll(() => read(frame, 'A7')).toMatchObject({ value: '<literal>' })
+  await expect.poll(() => read(frame, 'A9')).toMatchObject({ value: 'html' })
   await expect.poll(() => read(frame, 'B9')).toMatchObject({ value: 'other' })
 })
