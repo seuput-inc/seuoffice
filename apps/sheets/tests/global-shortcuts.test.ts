@@ -65,6 +65,14 @@ describe('isModalOpen', () => {
 })
 
 describe('resolveGlobalShortcut routing', () => {
+  it('opens Replace on Mac Command+H only when the grid owns the key', () => {
+    const event = keyEvent('KeyH', meta)
+    expect(resolveGlobalShortcut(event, MAC)).toEqual(cmd('replace'))
+    expect(resolveGlobalShortcut(event, { ...MAC, cellEditing: true })).toBeNull()
+    expect(resolveGlobalShortcut(event, { ...MAC, gridTarget: false })).toBeNull()
+    expect(resolveGlobalShortcut(event, GRID)).toBeNull()
+  })
+
   it('maps Excel chords onto ribbon commands with Ctrl or Cmd', () => {
     const cases: Array<[GlobalShortcutKeyEvent, GlobalShortcutGuards, GlobalShortcutAction]> = [
       [keyEvent('Digit1', ctrl), GRID, FORMAT_CELLS],

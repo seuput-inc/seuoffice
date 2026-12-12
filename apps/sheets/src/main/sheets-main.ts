@@ -347,6 +347,7 @@ const tMain = createI18n({
       'Reason: {reason}\n\nChoose "Copy reason" and paste it into Send feedback to help us find the cause.',
     btnCopyReason: 'Copy reason',
     btnCloseDialog: 'Close',
+    menuHideApp: 'Hide {name}',
     menuFile: 'File',
     menuOpenWorkbook: 'Open Workbook…',
     menuSave: 'Save',
@@ -442,6 +443,7 @@ const tMain = createI18n({
       '까닭: {reason}\n\n"까닭 복사"를 누른 뒤 의견 보내기에 붙여 넣어 주시면 원인을 찾는 데 도움이 됩니다.',
     btnCopyReason: '까닭 복사',
     btnCloseDialog: '닫기',
+    menuHideApp: '{name} 가리기',
     menuFile: '파일',
     menuOpenWorkbook: '통합 문서 열기…',
     menuSave: '저장',
@@ -5035,6 +5037,15 @@ function installApplicationMenu(): void {
     appLabel: app.name,
     extra: [settingsMenuItem(labels)],
   })
+  // The native Hide role takes Cmd+H before the sheet can open Replace.
+  // Keep Hide clickable in the macOS app menu without the implicit shortcut.
+  if (Array.isArray(appMenu?.submenu)) {
+    appMenu.submenu = appMenu.submenu.map((item) =>
+      item.role === 'hide'
+        ? { label: tm('menuHideApp', { name: app.name }), click: () => app.hide() }
+        : item,
+    )
+  }
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
       ...(appMenu ? [appMenu] : []),
