@@ -25,6 +25,14 @@ function transfer(items: TransferItemLike[], data: Record<string, string> = {}):
 }
 
 describe('pickTransferImage', () => {
+  it('pastes a web spreadsheet range as cells even when a bitmap accompanies the table', () => {
+    const data = transfer([stringItem('text/plain'), stringItem('text/html'), imageItem()], {
+      'text/plain': 'a\tb',
+      'text/html':
+        '<google-sheets-html-origin><table><tr><td>a</td><td>b</td></tr></table></google-sheets-html-origin>',
+    })
+    expect(pickTransferImage(data, 'paste')).toBeNull()
+  })
   it('takes a bare screenshot', () => {
     const file = pickTransferImage(transfer([imageItem()]))
     expect(file?.type).toBe('image/png')

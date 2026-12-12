@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest'
 import {
   clipboardField,
   generateWithCapturedMatrix,
+  installClipboardPaste,
+  type ClipboardPaste,
   plainTextFromCells,
 } from '../src/renderer/clipboard-tsv'
 
@@ -122,5 +124,66 @@ describe('copy matrix reuse', () => {
       ),
     ).toThrow('boom')
     expect(Object.prototype.hasOwnProperty.call(sheet, 'getMatrixWithMergedCells')).toBe(false)
+  })
+})
+
+describe('clipboard interop through WASM', () => {
+  function setup() {
+    const pasted: string[] = []
+    const lexer = {
+      moveFormulaRefOffset: (formula: string, _dx: number, _dy: number) => formula,
+    }
+    const service: ClipboardPaste = {
+      async legacyPaste(html, text) {
+        pasted.push(html || text || '')
+        return true
+      },
+      async _pastePlainText(text) {
+        pasted.push(text)
+        return true
+      },
+      async _pasteHTML(html) {
+        pasted.push(html)
+        return true
+      },
+      _pasteUSM() {
+        pasted.push(lexer.moveFormulaRefOffset('=B3+$C$4+E$6+$F7', 3, 5))
+        return true
+      },
+    }
+    // Lazy clipboard services cache the bound reader on first access.
+    const denied = async (): Promise<ClipboardItem[]> => {
+      throw new DOMException('Denied by embedded frame', 'NotAllowedError')
+    }
+    const system = new Proxy({ read: denied }, { set: () => true })
+    const disposable = installClipboardPaste(service, lexer, system)
+    return { service, system, disposable, pasted }
+  }
+
+  it('pastes multiline and literal HTML fields identically from a keyboard or toolbar', async () => {
+    const { service, pasted } = setup()
+    const text = '"one\ntwo"\t"say ""hi"""\t<a>'
+    await service.legacyPaste('', text)
+    await service._pastePlainText(text, 'default-paste')
+    expect(pasted[0]).toBe(
+      '<table><tr><td>one<br>two</td><td>say "hi"</td><td>&lt;a&gt;</td></tr></table>',
+    )
+    expect(pasted[1]).toBe(pasted[0])
+    await service.legacyPaste('<table data-copy-id="id1"></table>', text)
+    expect(pasted[2]).toBe('<table data-copy-id="id1"></table>')
+  })
+
+  it('translates only the copy, then restores the reference handling for cut', () => {
+    const { service, pasted } = setup()
+    service._pasteUSM({}, {}, 'default-paste', { copyType: 'COPY' })
+    service._pasteUSM({}, {}, 'default-paste', { copyType: 'CUT' })
+    expect(pasted).toEqual(['=E8+$C$4+H$6+$F12', '=B3+$C$4+E$6+$F7'])
+  })
+
+  it('lets the grid try the internal cache when an embedded clipboard read is denied', async () => {
+    const { system, disposable } = setup()
+    await expect(system.read()).resolves.toEqual([])
+    disposable.dispose()
+    await expect(system.read()).rejects.toMatchObject({ name: 'NotAllowedError' })
   })
 })

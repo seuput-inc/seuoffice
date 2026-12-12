@@ -4475,7 +4475,6 @@ export function App({
       dateTextDisposable.dispose()
       filteredCopyDisposable.dispose()
       sortFormulaRefsDisposable.dispose()
-      tsvClipboardDisposable.dispose()
       formulaViewDisposable.dispose()
       formulaTextDisposable.dispose()
       formulaBarAutosizeDisposable.dispose()
@@ -4514,6 +4513,7 @@ export function App({
       nullResultDisposable.dispose()
       copyMaterializeDisposable.dispose()
       copyPictureDisposable.dispose()
+      tsvClipboardDisposable.dispose()
       statusBarFileStatsDisposable.dispose()
       statusBarStatsFilterRef.current?.dispose()
       statusBarStatsFilterRef.current = null
