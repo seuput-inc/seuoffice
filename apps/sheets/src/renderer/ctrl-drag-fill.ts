@@ -20,6 +20,7 @@ import {
   IAutoFillService,
   type IAutoFillLocation,
 } from '@univerjs/sheets'
+import { AutoFillUIController } from '@univerjs/sheets-ui'
 
 import type { UniverRuntime } from './univer-state'
 
@@ -52,6 +53,9 @@ export function installCtrlDragFill(runtime: UniverRuntime): { dispose(): void }
   window.addEventListener('pointerdown', onPointerDown, true)
   window.addEventListener('pointerup', onPointerUp, true)
   const injector = runtime.univer.__getInjector()
+  // Univer shows the handle at Rendered but normally starts listening to
+  // its drags at Steady, seconds after a small file is already editable.
+  injector.get(AutoFillUIController)
   const hook = injector.get(IAutoFillService).addHook({
     id: 'seuoffice.ctrl-drag-fill',
     type: AUTO_FILL_HOOK_TYPE.APPEND,
