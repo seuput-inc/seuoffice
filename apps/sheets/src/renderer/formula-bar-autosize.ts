@@ -3,7 +3,8 @@
  * Univer scrolls the editor canvas internally; only the fold arrow or the
  * bottom resize handle should move the grid below it.
  */
-import { DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY } from '@univerjs/core'
+import { DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY, DOCS_NORMAL_EDITOR_UNIT_ID_KEY } from '@univerjs/core'
+import { IEditorService } from '@univerjs/docs-ui'
 import { IRenderManagerService } from '@univerjs/engine-render'
 import { IEditorBridgeService } from '@univerjs/sheets-ui'
 
@@ -24,6 +25,36 @@ export function installFormulaBarAutosize(runtime: UniverRuntime): { dispose(): 
   let expanded = false
   let height: number | null = null
   let drag: { pointerId: number; startY: number; startHeight: number; scale: number } | null = null
+
+  // Opening the cell editor retries grid focus for two animation frames.
+  // A quick formula-bar click can finish before either retry runs.
+  let focusFrame = 0
+  const trackFormulaClick = (event: PointerEvent) => {
+    cancelAnimationFrame(focusFrame)
+    const target = event.target
+    if (
+      event.button !== 0 ||
+      !(target instanceof HTMLCanvasElement) ||
+      !observedBar?.contains(target)
+    )
+      return
+    let retries = 2
+    const restoreFocus = () => {
+      if (!target.isConnected || !bridge.isVisible().visible) return
+      if (document.activeElement?.id === `__editor_${DOCS_NORMAL_EDITOR_UNIT_ID_KEY}`) {
+        const editors = injector.get(IEditorService)
+        editors.focus(DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY)
+        // The service can still consider the formula editor focused after
+        // the grid takes DOM focus directly.
+        if (document.activeElement?.id === `__editor_${DOCS_NORMAL_EDITOR_UNIT_ID_KEY}`) {
+          editors.getEditor(DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY)?.focus()
+        }
+      }
+      if (retries-- > 0) focusFrame = requestAnimationFrame(restoreFocus)
+    }
+    focusFrame = requestAnimationFrame(restoreFocus)
+  }
+  document.addEventListener('pointerdown', trackFormulaClick, true)
 
   const maxHeight = () => {
     const available = document.getElementById('univer-container')?.clientHeight ?? 0
@@ -146,6 +177,8 @@ export function installFormulaBarAutosize(runtime: UniverRuntime): { dispose(): 
 
   return {
     dispose() {
+      document.removeEventListener('pointerdown', trackFormulaClick, true)
+      cancelAnimationFrame(focusFrame)
       stopDrag()
       editCellSub.unsubscribe()
       mountObserver.disconnect()
