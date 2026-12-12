@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { expect, test, type FrameLocator, type Page } from '@playwright/test'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
-import { select } from './xlsx-grid'
+import { grid, select } from './xlsx-grid'
 
 const sheetPath = 'xl/worksheets/sheet1.xml'
 
@@ -64,16 +64,6 @@ async function save(page: Page) {
   await page.locator('#save').click()
   const bytes = readFileSync((await (await event).path())!)
   return { bytes, xml: strFromU8(unzipSync(bytes)[sheetPath]!) }
-}
-
-async function grid(frame: FrameLocator) {
-  const canvases = await frame.locator('#univer-container canvas').all()
-  const boxes = await Promise.all(canvases.map((canvas) => canvas.boundingBox()))
-  const box = boxes.find(
-    (candidate) => candidate && candidate.width > 500 && candidate.height > 300,
-  )
-  if (!box) throw new Error('no sheet canvas')
-  return box
 }
 
 test('ribbon line edits shift the selected span and formula once through history and save', async ({
