@@ -46,33 +46,54 @@ for (const throughFormulaBar of [false, true]) {
     const ime = await page.context().newCDPSession(page)
     let committed = ''
     try {
+      const compose = async (text: string) => {
+        await ime.send('Input.imeSetComposition', {
+          text,
+          selectionStart: text.length,
+          selectionEnd: text.length,
+        })
+        await expect.poll(() => editors(frame)).toEqual([committed + text, committed + text])
+      }
       for (const syllable of [
         ['ㅎ', '하', '한'],
         ['ㄱ', '그', '글'],
       ]) {
-        for (const text of syllable) {
-          await ime.send('Input.imeSetComposition', {
-            text,
-            selectionStart: text.length,
-            selectionEnd: text.length,
-          })
-          await expect.poll(() => editors(frame)).toEqual([committed + text, committed + text])
-        }
-        // The IME consumes this key. It must not also navigate the grid.
+        for (const text of syllable) await compose(text)
+        // Candidate navigation, correction and confirmation are consumed by
+        // the IME. Chromium reports either the named key or Process (229).
         await frame.locator('[data-u-comp="editor"]:focus').evaluate((element, key) => {
-          element.dispatchEvent(
-            new KeyboardEvent('keydown', {
-              key,
-              code: key,
-              keyCode: key === 'Tab' ? 9 : 13,
-              isComposing: true,
-              bubbles: true,
-              cancelable: true,
-            }),
-          )
+          for (const [code, keyCode] of [
+            ['ArrowLeft', 37],
+            ['ArrowUp', 38],
+            ['ArrowRight', 39],
+            ['ArrowDown', 40],
+            ['Backspace', 8],
+            ['Escape', 27],
+            [key, key === 'Tab' ? 9 : 13],
+          ] as const) {
+            for (const isComposing of [true, false]) {
+              const event = new KeyboardEvent('keydown', {
+                key: isComposing ? code : 'Process',
+                code,
+                keyCode: isComposing ? keyCode : 229,
+                isComposing,
+                bubbles: true,
+                cancelable: true,
+              })
+              if (!element.dispatchEvent(event)) throw new Error('IME key canceled: ' + code)
+            }
+          }
         }, key)
         await expect(frame.locator('input.univer-appearance-none').first()).toHaveValue('D4')
         const text = syllable[2]!
+        await expect.poll(() => editors(frame)).toEqual([committed + text, committed + text])
+        if (committed) {
+          // The IME removes the last consonant, discards the unfinished
+          // syllable and starts again without disturbing the first one.
+          await compose('그')
+          await compose('')
+          for (const part of syllable) await compose(part)
+        }
         await ime.send('Input.insertText', { text })
         committed += text
         await expect.poll(() => editors(frame)).toEqual([committed, committed])
