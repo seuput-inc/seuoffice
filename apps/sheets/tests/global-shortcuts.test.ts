@@ -115,6 +115,31 @@ describe('resolveGlobalShortcut routing', () => {
     }
   })
 
+  it('recovers unhandled fill, clipboard and undo chords without intercepting native paste', () => {
+    for (const [code, command] of [
+      ['KeyD', 'fill-down'],
+      ['KeyR', 'fill-right'],
+      ['KeyC', 'copy'],
+      ['KeyX', 'cut'],
+      ['KeyZ', 'undo'],
+    ] as const) {
+      for (const mod of [ctrl, meta]) {
+        const event = keyEvent(code, mod)
+        expect(resolveGlobalShortcut(event, GRID), code).toEqual(cmd(command))
+        expect(resolveGlobalShortcut(event, EDITING)).toBeNull()
+        expect(resolveGlobalShortcut(event, TEXT_FIELD)).toBeNull()
+        expect(resolveGlobalShortcut(event, BEHIND_MODAL)).toBeNull()
+        expect(resolveGlobalShortcut({ ...event, defaultPrevented: true }, GRID)).toBeNull()
+      }
+    }
+    expect(resolveGlobalShortcut(keyEvent('KeyV', meta), MAC)).toBeNull()
+  })
+
+  it('does not open a shortcut or apply a change during active composition', () => {
+    const event = { ...keyEvent('KeyZ', ctrlShift), isComposing: true }
+    expect(resolveGlobalShortcut(event, GRID)).toBeNull()
+  })
+
   it('requires the exact modifier set', () => {
     // Ctrl+Shift+1 is Excel's number-format chord (excel-format-shortcuts): pick an unbound one
     expect(resolveGlobalShortcut(keyEvent('KeyG', ctrlShift), GRID)).toBeNull()
