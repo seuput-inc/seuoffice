@@ -67,3 +67,47 @@ it('surfaces a command exception instead of leaving the tab menu silent', async 
   expect(messages).toHaveLength(1)
   expect(actions.listSheets()).toHaveLength(1)
 })
+
+it('replays the entire add, rename, reorder, tab color and hide history', async () => {
+  const runtime = bootWorkbook()
+  installSheetDuplication(runtime)
+  const actions = createSheetTabActions({
+    univerRef: { current: runtime },
+    lazyWorkbookRef: { current: null },
+    notify: (message) => {
+      throw new Error(message)
+    },
+  })
+  const initial = actions.listSheets()
+  const states = [initial]
+  await actions.insertBefore('sheet-1')
+  const id = actions.activeSheetId()!
+  expect(id).not.toBe('sheet-1')
+  states.push(actions.listSheets())
+  await runtime.univerAPI.executeCommand('sheet.command.set-worksheet-name', {
+    subUnitId: id,
+    name: 'Budget',
+  })
+  expect(actions.listSheets()[0]?.name).toBe('Budget')
+  states.push(actions.listSheets())
+  await actions.moveOrCopy([id], null, false)
+  expect(actions.listSheets()[1]?.name).toBe('Budget')
+  states.push(actions.listSheets())
+  await actions.setTabColor([id], '#336699')
+  expect(actions.listSheets()[1]?.tabColor).toBe('#336699')
+  states.push(actions.listSheets())
+  await actions.hide([id])
+  expect(actions.listSheets()[1]?.hidden).toBe(true)
+  states.push(actions.listSheets())
+  await actions.show([id])
+  expect(actions.listSheets()[1]?.hidden).toBe(false)
+  states.push(actions.listSheets())
+  for (const before of states.slice(0, -1).reverse()) {
+    await runtime.univerAPI.undo()
+    expect(actions.listSheets()).toEqual(before)
+  }
+  for (const after of states.slice(1)) {
+    await runtime.univerAPI.redo()
+    expect(actions.listSheets()).toEqual(after)
+  }
+})
