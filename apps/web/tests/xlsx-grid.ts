@@ -11,3 +11,13 @@ export async function select(frame: FrameLocator, address: string) {
   await box.blur()
   await expect(frame.locator('[id="__editor___INTERNAL_EDITOR__DOCS_NORMAL"]')).toBeFocused()
 }
+
+export async function grid(frame: FrameLocator) {
+  const canvases = await frame.locator('#univer-container canvas').all()
+  const boxes = await Promise.all(canvases.map((canvas) => canvas.boundingBox()))
+  const box = boxes.find(
+    (candidate) => candidate && candidate.width > 500 && candidate.height > 300,
+  )
+  if (!box) throw new Error('no sheet canvas')
+  return box
+}

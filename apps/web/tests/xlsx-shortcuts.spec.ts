@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { expect, test, type FrameLocator, type Page } from '@playwright/test'
 import { strFromU8, unzipSync } from 'fflate'
-import { select } from './xlsx-grid'
+import { grid, select } from './xlsx-grid'
 
 const fixture = fileURLToPath(
   new URL('../../sheets/fixtures/generated/compatibility-edit.xlsx', import.meta.url),
@@ -15,10 +15,15 @@ test.beforeEach(async ({ page }) => {
     // layout-dependent fields differ on a Korean keyboard outside composition.
     const letters: Record<string, string> = {
       KeyA: 'ㅁ',
+      KeyB: 'ㅠ',
       KeyC: 'ㅊ',
       KeyD: 'ㅇ',
+      KeyF: 'ㄹ',
+      KeyH: 'ㅗ',
+      KeyI: 'ㅑ',
       KeyR: 'ㄱ',
       KeyS: 'ㄴ',
+      KeyU: 'ㅕ',
       KeyV: 'ㅍ',
       KeyX: 'ㅌ',
       KeyY: 'ㅛ',
@@ -55,7 +60,9 @@ function read(frame: FrameLocator, address = 'A1') {
     type Workbook = {
       isCellEditing(): boolean
       getActiveRange(): { getA1Notation(): string; getWidth(): number; getHeight(): number } | null
-      getActiveSheet(): { getRange(address: string): { getValue(): unknown } }
+      getActiveSheet(): {
+        getRange(address: string): { getValue(): unknown; getCellStyleData(): unknown }
+      }
     }
     const { univerAPI } = (
       window as unknown as {
@@ -66,12 +73,14 @@ function read(frame: FrameLocator, address = 'A1') {
     // Navigation briefly clears the old selection before publishing the new one.
     // Leave the expected address and dimensions to expect.poll.
     const range = book.getActiveRange()
+    const cell = book.getActiveSheet().getRange(address)
     return {
       editing: book.isCellEditing(),
       range: range?.getA1Notation() ?? '',
       width: range?.getWidth() ?? 0,
       height: range?.getHeight() ?? 0,
-      value: book.getActiveSheet().getRange(address).getValue() ?? null,
+      value: cell.getValue() ?? null,
+      style: cell.getCellStyleData(),
     }
   }, address)
 }
@@ -85,6 +94,8 @@ test('Excel navigation and selection stay in the grid', async ({ page }) => {
     ['ControlOrMeta+Home', 'A1'],
     ['Tab', 'B1'],
     ['Shift+Tab', 'A1'],
+    ['Enter', 'A2'],
+    ['Shift+Enter', 'A1'],
     ['ArrowRight', 'B1'],
     ['Home', 'A1'],
     ['ControlOrMeta+ArrowRight', 'C1'],
@@ -106,6 +117,44 @@ test('Excel navigation and selection stay in the grid', async ({ page }) => {
   await expect.poll(async () => (await read(frame)).width).toBeGreaterThan(3)
   expect((await read(frame)).height).toBeGreaterThan(5)
 })
+
+for (const modifier of ['Control', 'Meta']) {
+  test(`Korean ${modifier} shortcuts format cells and open Find and Replace`, async ({ page }) => {
+    // Exercise both platform branches in Chromium. The shell and Univer
+    // respectively use platform and appVersion to choose Mac key bindings.
+    await page.addInitScript((mac) => {
+      Object.defineProperties(navigator, {
+        platform: { value: mac ? 'MacIntel' : 'Win32' },
+        appVersion: { value: mac ? '5.0 (Macintosh)' : '5.0 (Windows)' },
+      })
+    }, modifier === 'Meta')
+    const frame = await open(page)
+    const { x, y } = await grid(frame)
+    await page.mouse.click(x + 300, y + 150)
+    await select(frame, 'D4')
+    for (const [letter, style] of [
+      ['b', { bl: 1 }],
+      ['i', { bl: 1, it: 1 }],
+      ['u', { bl: 1, it: 1, ul: { s: 1 } }],
+    ] as const) {
+      await page.keyboard.press(modifier + '+' + letter)
+      await expect.poll(async () => (await read(frame, 'D4')).style).toMatchObject(style)
+    }
+    const panel = frame.locator('.find-replace-panel')
+    for (const [letter, count] of [
+      ['f', 1],
+      ['h', 2],
+    ] as const) {
+      await page.mouse.click(x + 300, y + 150)
+      await page.keyboard.press(modifier + '+' + letter)
+      await expect(panel).toBeVisible()
+      const fields = panel.locator('.fr-grid input:not([type="checkbox"])')
+      await expect(fields).toHaveCount(count)
+      await fields.first().press('Escape')
+      await expect(panel).toBeHidden()
+    }
+  })
+}
 
 test('F2 edits existing text, Escape cancels, Alt+Enter wraps a line and Korean Ctrl+S saves', async ({
   page,
