@@ -498,6 +498,21 @@ function internalSource(
   }
 }
 
+// Read the clipboard as inert DOM only. The same data is never mounted in
+// the live document. Rust interprets the spans for the dialog's cell grid.
+function clipboardTable(html: string): string[][] | null {
+  const template = document.createElement('template')
+  template.innerHTML = html
+  const table = template.content.querySelector('table')
+  if (!table) return null
+  for (const br of table.querySelectorAll('br')) br.replaceWith('\n')
+  for (const extra of table.querySelectorAll('script, style')) extra.remove()
+  const rows = Array.from(table.rows, (row) =>
+    Array.from(row.cells, (cell) => [cell.textContent ?? '', cell.rowSpan, cell.colSpan]),
+  )
+  return sheetOps<string[][]>('clipboard', { kind: 'html', rows })
+}
+
 /// The copy the dialog will paste: Univer's cache when the clipboard still
 /// carries its copy id, the clipboard text when another app wrote it, else
 /// the last in-app copy (the Clipboard API may be unreadable or hold only
@@ -520,8 +535,14 @@ export async function readPasteSpecialSource(runtime: UniverRuntime): Promise<Pa
   const copyId = /data-copy-id="([^\s"]+)"/.exec(html)?.[1] ?? null
   const internal = internalSource(cache, copyId)
   if (internal) return internal
-  if (text.trim() !== '') {
-    const rows = parseClipboardText(text)
+  let rows: string[][] | null
+  try {
+    rows = text ? parseClipboardText(text) : html ? clipboardTable(html) : null
+  } catch {
+    // Refuse oversized tables without substituting a stale copy.
+    return { kind: 'none' }
+  }
+  if (rows?.length) {
     // A copy from another tab or window of the app: its copy id is not in
     // this editor's cache, but its mark still says what it holds.
     return isWithheldCopy(html) ? { kind: 'text', rows, withheld: true } : { kind: 'text', rows }
