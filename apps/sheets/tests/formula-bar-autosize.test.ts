@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY } from '@univerjs/core'
+import { DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY, DOCS_NORMAL_EDITOR_UNIT_ID_KEY } from '@univerjs/core'
+import { IEditorService } from '@univerjs/docs-ui'
 import { IRenderManagerService } from '@univerjs/engine-render'
 import { IEditorBridgeService } from '@univerjs/sheets-ui'
 import { BehaviorSubject } from 'rxjs'
@@ -36,6 +37,13 @@ function setup(mounted = true) {
   bar.getBoundingClientRect = () => ({ height: bar.offsetHeight * 2 }) as DOMRect
   if (mounted) workbench.appendChild(bar)
   const selection = new BehaviorSubject<unknown>(null)
+  const bridge = { currentEditCellState$: selection, isVisible: () => ({ visible: true }) }
+  const editor = {
+    focus: (id: string) => document.getElementById(`__editor_${id}`)?.focus(),
+    getEditor: (id: string) => ({
+      focus: () => document.getElementById(`__editor_${id}`)?.focus(),
+    }),
+  }
   const viewport = { viewportScrollY: 0, scrollToViewportPos: vi.fn() }
   const renderManager = {
     getRenderById: vi.fn(() => ({
@@ -47,7 +55,8 @@ function setup(mounted = true) {
     univer: {
       __getInjector: () => ({
         get: (key: unknown) => {
-          if (key === IEditorBridgeService) return { currentEditCellState$: selection }
+          if (key === IEditorBridgeService) return bridge
+          if (key === IEditorService) return editor
           if (key === IRenderManagerService) return renderManager
           throw new Error('Unexpected dependency')
         },
@@ -66,6 +75,32 @@ function pointer(target: EventTarget, type: string, y: number, pointerId = 1) {
 }
 
 describe('formula bar height and scrolling', () => {
+  it('keeps a fast formula click focused through the cell editor startup frames', async () => {
+    const { canvas, workbench } = setup()
+    const input = (id: string) => {
+      const field = document.createElement('input')
+      field.id = `__editor_${id}`
+      workbench.appendChild(field)
+      return field
+    }
+    const formula = input(DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY)
+    const cell = input(DOCS_NORMAL_EDITOR_UNIT_ID_KEY)
+    const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    pointer(canvas, 'pointerdown', 12)
+    formula.focus()
+    pointer(canvas, 'pointerup', 12)
+    for (let i = 0; i < 2; i++) {
+      await frame()
+      cell.focus()
+    }
+    await frame()
+    expect(document.activeElement).toBe(formula)
+    pointer(canvas, 'pointerdown', 12)
+    pointer(workbench, 'pointerdown', 80)
+    cell.focus()
+    await frame()
+    expect(document.activeElement).toBe(cell)
+  })
   it('keeps its height when selecting long text, including after a manual resize', () => {
     const { bar, selection, grip } = setup()
     selection.next({ text: 'line\n'.repeat(100) })
