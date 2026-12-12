@@ -44,10 +44,18 @@ fn check_scoped_names(workbook: &str, name: &str) -> Result<(), String> {
         .filter(|sheet| sheet.attribute("name").is_some())
         .position(|sheet| sheet.attribute("name") == Some(name))
         .ok_or_else(|| format!("Sheet \"{name}\" was not found in the workbook."))?;
-    if is_match(
-        workbook,
-        &format!(r#"<definedName\b[^>]*?\blocalSheetId="{index}""#),
-    )? {
+    // Excel's filter name repeats the range already copied with autoFilter.
+    // Other local names could change how formulas on the copy resolve.
+    if xml::root_elements(workbook, "definedName")?
+        .iter()
+        .any(|defined| {
+            defined
+                .attribute("localSheetId")
+                .and_then(|id| id.parse::<usize>().ok())
+                == Some(index)
+                && defined.attribute("name") != Some("_xlnm._FilterDatabase")
+        })
+    {
         return Err(format!(
             "Sheet \"{name}\" has sheet-scoped defined names — duplicating it is not supported yet."
         ));
@@ -167,6 +175,44 @@ pub(super) fn allocate(
 mod tests {
     use super::super::package::MemSource;
     use super::*;
+    #[test]
+    fn copies_auto_filter_criteria_with_a_filter_database_name() {
+        let sheet = r#"<worksheet><sheetData/><autoFilter ref="A1:B8"><filterColumn colId="0"><filters><filter val="Open"/></filters></filterColumn></autoFilter></worksheet>"#;
+        let mut source = MemSource::new([
+            (
+                "xl/workbook.xml",
+                r#"<workbook><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Data!$A$1:$B$8</definedName></definedNames></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ]);
+        let mut pkg = PackageEditor::new(&mut source);
+        let mut state = PlannerState::new(&mut pkg).unwrap();
+        allocate(
+            &mut pkg,
+            &mut state,
+            &serde_json::json!({"sheetPlan":{"additions":[{"name":"Data (2)","sourceSheetName":"Data"}]}}),
+            &mut HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            pkg.read_text("xl/worksheets/sheet2.xml").unwrap().as_str(),
+            sheet
+        );
+    }
+    #[test]
+    fn other_scoped_names_still_block_only_their_own_sheet() {
+        let workbook = r#"<workbook><sheets><sheet name="Data"/><sheet name="Other"/></sheets>
+            <definedNames>
+                <definedName localSheetId="0" name="_xlnm._FilterDatabase">Data!$A$1:$B$8</definedName>
+                <definedName localSheetId='0' name='Total'>Data!$B$8</definedName>
+            </definedNames></workbook>"#;
+        assert!(check_scoped_names(workbook, "Data").is_err());
+        check_scoped_names(workbook, "Other").unwrap();
+    }
     #[test]
     fn refuses_to_clone_relationships_that_cannot_be_shared() {
         let input = r#"<Relationships><Relationship Id="rId1" Type="http://x/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
