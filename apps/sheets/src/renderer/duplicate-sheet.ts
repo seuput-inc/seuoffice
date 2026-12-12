@@ -1,5 +1,6 @@
 import {
   ICommandService,
+  IConfigService,
   IUndoRedoService,
   IUniverInstanceService,
   sequenceExecute,
@@ -12,6 +13,7 @@ import {
   InsertSheetUndoMutationFactory,
   RemoveSheetMutation,
   SheetInterceptorService,
+  SHEETS_PLUGIN_CONFIG_KEY,
   type ICopySheetCommandParams,
 } from '@univerjs/sheets'
 import { sheetOps } from './sheet-ops'
@@ -28,7 +30,17 @@ interface CopyParams extends ICopySheetCommandParams {
  * one history entry. A separate move would leave a copy behind after undo.
  */
 export function installSheetDuplication(runtime: UniverRuntime): void {
-  const commands = runtime.univer.__getInjector().get(ICommandService)
+  const injector = runtime.univer.__getInjector()
+  // Univer clears the entire workbook's undo history on removing a sheet
+  // with 6000 populated rows. Keep a snapshot of the resident data instead.
+  injector
+    .get(IConfigService)
+    .setConfig(
+      SHEETS_PLUGIN_CONFIG_KEY,
+      { largeSheetOperation: { largeSheetCellCountThreshold: Number.MAX_SAFE_INTEGER } },
+      { merge: true },
+    )
+  const commands = injector.get(ICommandService)
   commands.unregisterCommand(CopySheetCommand.id)
   commands.registerCommand({
     ...CopySheetCommand,
