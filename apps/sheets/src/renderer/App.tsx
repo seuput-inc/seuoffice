@@ -145,6 +145,9 @@ import {
 
 import {
   CellValueType,
+  DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY,
+  DOCS_NORMAL_EDITOR_UNIT_ID_KEY,
+  type DocumentDataModel,
   getNumfmtParseValueFilter,
   BooleanNumber,
   InterceptorEffectEnum,
@@ -565,6 +568,7 @@ import { installCopyAnimationIdle } from './copy-animation-idle'
 import { installNumberAsTextAlertSeverity } from './number-as-text-alert'
 import { installFormulaStreamHold } from './formula-stream-hold'
 import { installRichTextBidiFix } from './rich-text-bidi-fix'
+import { installSheetIme } from './sheet-ime'
 import { installHanjaCompositionRestart } from './hanja-composition-restart'
 import { installRtlTextDirectionFix } from './rtl-text-fix'
 import { installRtlGridMirror } from './rtl-grid-mirror'
@@ -2835,6 +2839,7 @@ export function App({
         (!document.documentElement.hasAttribute('data-theme') && prefersDark.matches)
       )
     }
+    const disposeSheetIme = installSheetIme()
     const runtime = createUniver({
       // green selection/highlight instead of Univer's default blue
       theme: greenTheme,
@@ -4477,6 +4482,7 @@ export function App({
       sortFormulaRefsDisposable.dispose()
       formulaViewDisposable.dispose()
       formulaTextDisposable.dispose()
+      disposeSheetIme()
       formulaBarAutosizeDisposable.dispose()
       fxButtonDisposable.dispose()
       pickRelayDisposable.dispose()
@@ -6006,6 +6012,15 @@ export function App({
       ;(window as unknown as Record<string, unknown>).__seuofficeDebug = {
         univerAPI: univerRef.current?.univerAPI,
         findReplaceService: univerRef.current?.univer.__getInjector().get(IFindReplaceService),
+        editorText: () => {
+          const instances = univerRef.current?.univer.__getInjector().get(IUniverInstanceService)
+          return [DOCS_NORMAL_EDITOR_UNIT_ID_KEY, DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY].map((id) =>
+            instances
+              ?.getUnit<DocumentDataModel>(id, UniverInstanceType.UNIVER_DOC)
+              ?.getBody()
+              ?.dataStream.replace(/\r?\n$/, ''),
+          )
+        },
         // ground truth for typing-into-the-adopted-spare failures: the
         // shortcut gate is these context bits plus the focused unit, and a
         // null focusedUnit is exactly the state where character keys die
