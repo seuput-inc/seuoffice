@@ -30,7 +30,11 @@ export interface SheetTabActions {
   /// Resolves true only when the user confirmed and the sheets were removed.
   remove(ids: readonly string[]): Promise<boolean>
   rename(id: string): void
-  moveOrCopy(ids: readonly string[], beforeId: string | null, copy: boolean): Promise<void>
+  moveOrCopy(
+    ids: readonly string[],
+    beforeId: string | null | undefined,
+    copy: boolean,
+  ): Promise<void>
   setTabColor(ids: readonly string[], hex: string | null): Promise<void>
   hide(ids: readonly string[]): Promise<void>
   show(ids: readonly string[]): Promise<void>
@@ -129,19 +133,14 @@ export function createSheetTabActions(deps: {
     },
     async moveOrCopy(ids, beforeId, copy) {
       if (!copy) {
-        await reorder(ids, beforeId)
+        await reorder(ids, beforeId ?? null)
         return
       }
-      const clones: string[] = []
-      for (const id of ids) {
-        const before = new Set(orderIds())
-        await run(COPY_SHEET, { subUnitId: id })
-        const clone = orderIds().find((sheetId) => !before.has(sheetId))
-        if (clone) clones.push(clone)
+      const unitId = workbook()?.getId()
+      if (!unitId) return
+      for (const subUnitId of ids) {
+        await run(COPY_SHEET, { unitId, subUnitId, beforeId })
       }
-      if (clones.length === 0) return
-      await reorder(clones, beforeId)
-      await activate(clones[clones.length - 1]!)
     },
     async setTabColor(ids, hex) {
       for (const id of ids) await run(SET_TAB_COLOR, { subUnitId: id, value: hex ?? '' })

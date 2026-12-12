@@ -498,6 +498,7 @@ import { createSheetTabActions } from './sheet-tab-actions'
 import { whenGridTakesInput } from './grid-ready'
 import { installVeryHiddenSheetGuard } from './very-hidden-sheets'
 import { installStructureLockedSheetGuard } from './structure-locked-sheets'
+import { installSheetDuplication } from './duplicate-sheet'
 import { installNewSheetNaming } from './new-sheet-name'
 import { installFormulaBarAutosize } from './formula-bar-autosize'
 import {
@@ -789,10 +790,6 @@ import { handleSheetsControl, type ControlRequest } from './control'
 
 /** the web embed opened the page only to read: Univer shows no editing menu and no add-sheet button */
 const WEB_VIEW = webViewMode()
-
-// Source sheet id of an in-flight copy-sheet command; the next insert-sheet
-// mutation is that copy and must journal as a duplicate, not a blank add.
-let pendingCopySource: string | undefined
 
 /// Plain text of a rich-text cell: neither the raw model nor the view model
 /// materializes a v for those — the text lives in the p document. The
@@ -2915,6 +2912,7 @@ export function App({
     // Sheet2, Sheet3 after Sheet1 whatever the UI language (issue #389)
     installNewSheetNaming(runtime)
     loadSnapshotIntoUniver(runtime, initialSnapshot, 'new-workbook', 'Untitled')
+    installSheetDuplication(runtime)
     univerRef.current = runtime
     // The hidden spare can have a canvas/editor before Univer finishes booting.
     // Expose its lifecycle readiness only to explicitly enabled e2e drivers.
@@ -3434,12 +3432,6 @@ export function App({
         // options; they are derived state, never user edits.
         const options = event.options as { fromFormula?: boolean } | undefined
         if (options?.fromFormula) return
-        // The copy finished (or failed); a stale source must not claim a
-        // later, unrelated insert-sheet.
-        if (event.id === COPY_SHEET_COMMAND) {
-          pendingCopySource = undefined
-          return
-        }
         const rowColumn = ROW_COLUMN_MUTATIONS[event.id]
         const merge = MERGE_MUTATIONS[event.id]
         const axisAttr = AXIS_ATTR_MUTATIONS[event.id]
@@ -3487,6 +3479,7 @@ export function App({
               ranges?: IRange[]
               order?: Record<number, number>
               name?: string
+              copySourceId?: string
               sheet?: { id?: string; name?: string }
             }
           | undefined
@@ -3495,15 +3488,18 @@ export function App({
           if (event.id === 'sheet.mutation.insert-sheet') {
             const { id, name } = params.sheet ?? {}
             if (typeof id === 'string' && typeof name === 'string') {
-              if (pendingCopySource !== undefined) {
-                recordSheetDuplicate(state.editJournal, id, name, pendingCopySource)
-                threadStore.copySheet(pendingCopySource, id)
+              const sourceId = params.copySourceId
+              if (sourceId !== undefined) {
+                const origin = state.filterOrigins.get(sourceId)
+                if (origin) state.filterOrigins.set(id, origin)
+                recordSheetDuplicate(state.editJournal, id, name, sourceId)
+                threadStore.copySheet(sourceId, id)
                 if (
-                  lazySheetMeta(state, pendingCopySource) &&
+                  lazySheetMeta(state, sourceId) &&
                   !(state.formulaMode && state.flags.preloadComplete)
                 ) {
-                  state.streamAliases.set(id, pendingCopySource)
-                  const resident = state.loadedRanges.get(pendingCopySource)
+                  state.streamAliases.set(id, sourceId)
+                  const resident = state.loadedRanges.get(sourceId)
                   if (resident) state.loadedRanges.set(id, resident)
                   // The copy becomes active before this handler ran; its
                   // first viewport load found no meta and bailed.
@@ -3513,7 +3509,6 @@ export function App({
                     if (copy) void loadVisibleRange(runtime, lazyWorkbookRef, copy, setMessage)
                   }, 0)
                 }
-                pendingCopySource = undefined
               } else {
                 recordSheetInsert(state.editJournal, id, name)
               }
@@ -4344,7 +4339,6 @@ export function App({
             setMessage(t('appDuplicateScopedNames'))
             return
           }
-          if (subUnitId !== undefined) pendingCopySource = subUnitId
           return
         }
         if (BLOCKED_COMMAND_PATTERN.test(event.id)) {
@@ -5520,6 +5514,11 @@ export function App({
 
   function handleRibbonCommand(command: string): void {
     if (!ribbonCommandAllowed(lazyWorkbookRef.current?.file.readOnly === true, command)) return
+    if (command === 'duplicate-sheet') {
+      const id = sheetTabActions.activeSheetId()
+      if (id) void sheetTabActions.moveOrCopy([id], undefined, true)
+      return
+    }
     if (command.startsWith('query-refresh:')) {
       void refreshQueryConnection(command.slice('query-refresh:'.length))
       return
