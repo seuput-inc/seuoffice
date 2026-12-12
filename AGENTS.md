@@ -27,6 +27,15 @@ seuoffice는 웹과 PC(Windows, Mac)에서 문서를 보고 고치고 AI로 편�
 - 내부 이름은 `@seuoffice/*` 패키지, `SEUOFFICE_*` 환경 변수, `seuoffice` 명령, `~/.seuoffice`다(결정 0024). 사용자 컴퓨터에 이미 있는 옛 이름(`~/.ieumoffice`, `GENOFFICE_*` 환경 변수, `ieumoffice` 명령, 저장 문서의 옛 XML 네임스페이스와 표지)은 계속 읽는다. 그 호환 코드는 `old-names*` 파일에 모여 있고, 지우려면 결정으로 남긴다. 다른 가지에서 main을 받은 뒤에는 `node tools/rename-internal/codemod.mjs --apply && npm install && npm run format`으로 이름을 맞춘다. 설치된 앱의 정체(앱 이름, userData 폴더, 키체인 항목, ProgId, 업데이트 피드)는 결정 0013·0019 그대로다.
 - 엑셀 엔진(`apps/sheets/native/*`)의 웹 분기는 `#[cfg(target_os = "wasi")]`로만 두고 데스크톱 동작은 바꾸지 않는다.
 
+## 구현 언어 원칙 (Rust-first)
+
+새 기능과 리팩터링은 결정 0025·0026의 방향에 따라 **최초 구현부터 Rust/WASM 우선**을 지킨다.
+
+- **이중 작업 금지**: 핵심 엔진·파서·변환기를 TypeScript로 먼저 구현한 뒤 추후 Rust로 이관하는 이중 작업을 금지한다.
+- **최초 구현부터 Rust(또는 Rust→WASM) 필수 대상**: 문서 포맷 파싱·직렬화(OOXML/DOCX/XLSX/PPTX/PDF/HWP/ZIP 등), 수식·레이아웃·렌더링·변환 코어, 대용량 연산·검색·인덱싱, 협업 서버·백엔드 런타임, 개발·빌드·검사 CLI 등 비-UI 핵심 로직.
+- **TypeScript 담당 범위**: 브라우저 UI(캔버스·DOM 인터랙션, 툴바·패널, 반응형 레이아웃), 얇은 JS↔WASM·호스트 어댑터, 기존 외부 JS 전용 브라우저 API 바인딩.
+- **PR 리뷰·검수 체크**: 신규 비-UI 코어 로직이 불필요하게 TypeScript로 작성되지 않았는지 PR 리뷰 시 확인한다.
+
 ## 커밋
 
 - 영어 Conventional Commits: `type(scope): summary`. type은 feat, fix, test, docs, chore, refactor, perf, ci, build. scope는 앱·패키지 이름(`docs`, `sheets`, `slides`, `pdf`, `hwp`, `web`, `embed`, `web-platform`).
