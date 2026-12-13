@@ -29,6 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: guard
     env:
+      OFFICE_EDIT_TESTS: 'office-debug-.*\.spec\.ts'
       SHEET_EDIT_TESTS: 'xlsx-(clipboard|ime|lines|sheet-tabs|shortcuts)\.spec\.ts'
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +48,15 @@ jobs:
       - run: npm run typecheck -w @seuoffice/web-platform -w @seuoffice/embed -w @seuoffice/collab -w @seuoffice/web
       - run: npm run test -w @seuoffice/web-platform -w @seuoffice/embed -w @seuoffice/collab
       - run: npm run build -w @seuoffice/web
+      - name: Document editing and Korean composition in Chromium
+        run: npm run test -w @seuoffice/web -- --grep "$OFFICE_EDIT_TESTS"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: office-debug
+          path: apps/web/test-results/**/office-debug-*.png
+          if-no-files-found: ignore
+          retention-days: 7
       # Publish the editing screenshots before the rest of the browser suite.
       - name: Spreadsheet editing in Chromium
         run: npm run test -w @seuoffice/web -- --grep "$SHEET_EDIT_TESTS"
@@ -57,7 +67,7 @@ jobs:
           path: apps/web/test-results/**/sheet-basic-ops-*.png
           if-no-files-found: ignore
           retention-days: 7
-      - run: npm run test -w @seuoffice/web -- --grep-invert "$SHEET_EDIT_TESTS"
+      - run: npm run test -w @seuoffice/web -- --grep-invert "$SHEET_EDIT_TESTS|$OFFICE_EDIT_TESTS"
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
