@@ -160,6 +160,7 @@ test('DOCX ribbon and last-cell Tab insert formatted rows and columns', async ({
   await frame.locator('.layout-menu button', { hasText: '행 삭제' }).click()
   await expect(rows).toHaveCount(1)
   await columns.last().click()
+  await layout.click()
   await action('삭제').click()
   await frame.locator('.layout-menu button', { hasText: '열 삭제' }).click()
   await expect(columns).toHaveText(['가', '나'])
