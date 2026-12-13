@@ -65,6 +65,21 @@ describe('isModalOpen', () => {
 })
 
 describe('resolveGlobalShortcut routing', () => {
+  it('opens Find and Replace when the sheet owns unhandled Korean layout shortcuts', () => {
+    for (const [code, command] of [
+      ['KeyF', 'find'],
+      ['KeyH', 'replace'],
+    ] as const) {
+      const event = keyEvent(code, ctrl)
+      expect(resolveGlobalShortcut(event, GRID)).toEqual(cmd(command))
+      expect(resolveGlobalShortcut(keyEvent(code, meta), MAC)).toEqual(cmd(command))
+      expect(resolveGlobalShortcut({ ...event, defaultPrevented: true }, GRID)).toBeNull()
+      expect(resolveGlobalShortcut({ ...event, isComposing: true }, GRID)).toBeNull()
+      expect(resolveGlobalShortcut(event, TEXT_FIELD)).toBeNull()
+      expect(resolveGlobalShortcut(event, EDITING)).toBeNull()
+    }
+  })
+
   it('opens Replace on Mac Command+H only when the grid owns the key', () => {
     const event = keyEvent('KeyH', meta)
     expect(resolveGlobalShortcut(event, MAC)).toEqual(cmd('replace'))
