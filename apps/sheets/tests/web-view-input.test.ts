@@ -103,6 +103,16 @@ describe('view mode', () => {
       'Meta+c:67',
       'Ctrl+Shift+ArrowRight:39',
     ])
+    for (const [key, code] of [
+      ['ㅁ', 'KeyA'],
+      ['ㅊ', 'KeyC'],
+      ['ㄹ', 'KeyF'],
+    ] as const) {
+      expect(press({ key, code, ctrlKey: true }).defaultPrevented).toBe(true)
+      expect(document.activeElement).toBe(cell)
+    }
+    expect(handed.slice(-3)).toEqual(['Ctrl+ㅁ:65', 'Ctrl+ㅊ:67', 'Ctrl+ㄹ:70'])
+    expect(press({ key: 'ㅇ', code: 'KeyD', metaKey: true }).defaultPrevented).toBe(true)
     for (const init of [{ key: 'x' }, { key: 'v', ctrlKey: true }, { key: 'c', altKey: true }]) {
       press(init)
       expect(document.activeElement, init.key).toBe(document.body)

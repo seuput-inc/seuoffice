@@ -707,9 +707,9 @@ pub(crate) fn read_defined_names(
     let mut reader = Reader::from_str(&xml);
     let mut names = Vec::new();
     let mut print_names: HashMap<usize, SheetPrintNames> = HashMap::new();
-    // Sheets with ANY localSheetId-scoped definedName, including hidden and
-    // _xlnm.* built-ins the editor never models — the save's duplicate guard
-    // matches the raw attribute, so the host's early gate must too.
+    // Block copies with sheet-local names the save cannot represent.
+    // Excel also declares a redundant _FilterDatabase name for autoFilter.
+    // The copied worksheet itself carries that range and all criteria.
     let mut scoped_sheets: HashSet<usize> = HashSet::new();
     struct Pending {
         name: String,
@@ -750,7 +750,9 @@ pub(crate) fn read_defined_names(
             }
             Event::End(element) if element.local_name().as_ref() == b"definedName" => {
                 if let Some(defined) = current.take() {
-                    if let Some(sheet_index) = defined.sheet_index {
+                    if let Some(sheet_index) = defined.sheet_index
+                        && defined.name != "_xlnm._FilterDatabase"
+                    {
                         scoped_sheets.insert(sheet_index);
                     }
                     if defined.formula.is_empty() {

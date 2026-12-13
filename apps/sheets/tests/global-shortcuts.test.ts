@@ -65,6 +65,29 @@ describe('isModalOpen', () => {
 })
 
 describe('resolveGlobalShortcut routing', () => {
+  it('opens Find and Replace when the sheet owns unhandled Korean layout shortcuts', () => {
+    for (const [code, command] of [
+      ['KeyF', 'find'],
+      ['KeyH', 'replace'],
+    ] as const) {
+      const event = keyEvent(code, ctrl)
+      expect(resolveGlobalShortcut(event, GRID)).toEqual(cmd(command))
+      expect(resolveGlobalShortcut(keyEvent(code, meta), MAC)).toEqual(cmd(command))
+      expect(resolveGlobalShortcut({ ...event, defaultPrevented: true }, GRID)).toBeNull()
+      expect(resolveGlobalShortcut({ ...event, isComposing: true }, GRID)).toBeNull()
+      expect(resolveGlobalShortcut(event, TEXT_FIELD)).toBeNull()
+      expect(resolveGlobalShortcut(event, EDITING)).toBeNull()
+    }
+  })
+
+  it('opens Replace on Mac Command+H only when the grid owns the key', () => {
+    const event = keyEvent('KeyH', meta)
+    expect(resolveGlobalShortcut(event, MAC)).toEqual(cmd('replace'))
+    expect(resolveGlobalShortcut(event, { ...MAC, cellEditing: true })).toBeNull()
+    expect(resolveGlobalShortcut(event, { ...MAC, gridTarget: false })).toBeNull()
+    expect(resolveGlobalShortcut(event, GRID)).toBeNull()
+  })
+
   it('maps Excel chords onto ribbon commands with Ctrl or Cmd', () => {
     const cases: Array<[GlobalShortcutKeyEvent, GlobalShortcutGuards, GlobalShortcutAction]> = [
       [keyEvent('Digit1', ctrl), GRID, FORMAT_CELLS],
@@ -113,6 +136,31 @@ describe('resolveGlobalShortcut routing', () => {
     for (const [event, guards, action] of cases) {
       expect(resolveGlobalShortcut(event, guards), event.code).toEqual(action)
     }
+  })
+
+  it('recovers unhandled fill, clipboard and undo chords without intercepting native paste', () => {
+    for (const [code, command] of [
+      ['KeyD', 'fill-down'],
+      ['KeyR', 'fill-right'],
+      ['KeyC', 'copy'],
+      ['KeyX', 'cut'],
+      ['KeyZ', 'undo'],
+    ] as const) {
+      for (const mod of [ctrl, meta]) {
+        const event = keyEvent(code, mod)
+        expect(resolveGlobalShortcut(event, GRID), code).toEqual(cmd(command))
+        expect(resolveGlobalShortcut(event, EDITING)).toBeNull()
+        expect(resolveGlobalShortcut(event, TEXT_FIELD)).toBeNull()
+        expect(resolveGlobalShortcut(event, BEHIND_MODAL)).toBeNull()
+        expect(resolveGlobalShortcut({ ...event, defaultPrevented: true }, GRID)).toBeNull()
+      }
+    }
+    expect(resolveGlobalShortcut(keyEvent('KeyV', meta), MAC)).toBeNull()
+  })
+
+  it('does not open a shortcut or apply a change during active composition', () => {
+    const event = { ...keyEvent('KeyZ', ctrlShift), isComposing: true }
+    expect(resolveGlobalShortcut(event, GRID)).toBeNull()
   })
 
   it('requires the exact modifier set', () => {

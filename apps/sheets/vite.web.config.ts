@@ -1,3 +1,4 @@
+import { sheetOpsWasm } from './scripts/sheet-ops-vite'
 import { resolve } from 'node:path'
 import react from '@vitejs/plugin-react'
 import {
@@ -12,7 +13,7 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   root: resolve(__dirname, 'src/web'),
   base: './',
-  plugins: [react(), ...seuofficeWebPlugins()],
+  plugins: [react(), sheetOpsWasm(), ...seuofficeWebPlugins()],
   resolve: { alias: seuofficeWebAliases() },
   define: { 'process.env.NODE_ENV': JSON.stringify('production') },
   build: {

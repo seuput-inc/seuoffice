@@ -367,12 +367,21 @@ describe('the person typing at the grid while an AI apply is paused in an async 
       cancelable: true,
     })
     element.dispatchEvent(save)
+    const koreanSave = new KeyboardEvent('keydown', {
+      key: 'ㄴ',
+      code: 'KeyS',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    element.dispatchEvent(koreanSave)
     releaseLock()
     element.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true }))
 
     expect(panelKeys).toEqual(['keydown'])
     expect(save.defaultPrevented).toBe(false)
-    expect(seen).toEqual(['keydown', 'keydown'])
+    expect(koreanSave.defaultPrevented).toBe(false)
+    expect(seen).toEqual(['keydown', 'keydown', 'keydown'])
     element.remove()
     panel.remove()
   })

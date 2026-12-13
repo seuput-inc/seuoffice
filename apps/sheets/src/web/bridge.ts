@@ -38,6 +38,7 @@ import {
 import { SaveEditsTransferStore } from '../main/save-edits-transfer'
 import { recalcResultForRenderer, resolveRecalcRequest } from '../main/workbook-recalc-resolve'
 import { resolveWorkbookSave } from '../main/workbook-save-resolve'
+import { shortcutKey } from '../shared/shortcut-key'
 import { RECALC_TOO_LARGE } from '../shared/recalc-limits'
 import { printOnPage } from './print'
 import type { SheetsRendererHandles } from './collab-join'
@@ -371,7 +372,7 @@ function onMenuShortcuts(callback: (action: MenuAction) => void): () => void {
 function onSaveShortcut(callback: (action: MenuAction) => void): () => void {
   const onKey = (event: KeyboardEvent): void => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
-    if (event.key.toLowerCase() !== 's') return
+    if (event.defaultPrevented || event.isComposing || shortcutKey(event) !== 's') return
     event.preventDefault()
     if (collab)
       void collab
@@ -527,7 +528,9 @@ export function installBridges(): void {
     createWebBridge<DesktopApi>('desktopApi', desktopApi as Partial<DesktopApi>),
   )
   installWebBridge('nativeSpell', createWebBridge('nativeSpell', {}))
-  installWebBridge('__seuofficeDebugHooks', createWebBridge('__seuofficeDebugHooks', {}))
+  // Match the desktop preload's explicit opt-in for built-app browser tests.
+  if ((window as unknown as Record<string, unknown>).__seuofficeDebugHooks !== true)
+    installWebBridge('__seuofficeDebugHooks', createWebBridge('__seuofficeDebugHooks', {}))
   // aiNamingApi stays absent: suggestFileName reads a missing one as "no shell" and offers no name
   if (editMode()) onHostSaveRequest(saveForHost)
   // Prewarm the WASM worker immediately so fetch + WebAssembly.instantiateStreaming overlaps
