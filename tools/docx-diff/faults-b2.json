@@ -74,7 +74,7 @@
       "name": "porter: parseDocx reports bodyInnerEnd as a byte offset, not a UTF-16 one",
       "group": "model",
       "file": "crates/docx-engine/src/parse/entry.rs",
-      "old": "internal.insert(\"bodyInnerEnd\".to_owned(), at(scan.inner_end));",
+      "old": "internal.insert(\"bodyInnerEnd\".to_owned(), num(at_num(scan.inner_end).0));",
       "new": "internal.insert(\"bodyInnerEnd\".to_owned(), num(scan.inner_end as f64));"
     },
     {
