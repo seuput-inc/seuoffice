@@ -3,6 +3,7 @@ import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import type { ShapeRenderNode } from '@seuoffice/pptx-render'
 import { TextEditOverlay } from '../src/renderer/TextEditOverlay'
+import { FindReplaceDialog } from '../src/renderer/components/FindReplaceDialog'
 
 const node = {
   type: 'text',
@@ -98,4 +99,52 @@ describe('Ctrl+Enter in the text edit overlay', () => {
     expect(ev.defaultPrevented).toBe(true)
     expect(onCommit).toHaveBeenCalledTimes(1)
   })
+})
+
+describe('IME in shape text and table cells', () => {
+  it('leaves cancellation, confirmation and navigation to the active composition', () => {
+    const onCommit = vi.fn()
+    const onTabNav = vi.fn()
+    const onNextPlaceholder = vi.fn()
+    const editor = mount({ onCommit, onTabNav, onNextPlaceholder })
+    editor.textContent = '한'
+    editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    press(editor, { key: 'Escape', isComposing: true })
+    press(editor, { key: 'Tab' })
+    press(editor, { key: 'Enter', ctrlKey: true, isComposing: true })
+    press(editor, { key: 'Enter', shiftKey: true, isComposing: true })
+    editor.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '한' }))
+    press(editor, { key: 'Escape', keyCode: 229 })
+    expect(editor.textContent).toBe('한')
+    expect(onTabNav).not.toHaveBeenCalled()
+    expect(onNextPlaceholder).not.toHaveBeenCalled()
+    expect(onCommit).not.toHaveBeenCalled()
+    press(editor, { key: 'Tab' })
+    expect(onTabNav).toHaveBeenCalledOnce()
+  })
+})
+
+it('ignores composition confirmation and cancellation in the Find panel', () => {
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  roots.push({ root, container })
+  const onClose = vi.fn()
+  act(() =>
+    root.render(
+      createElement(FindReplaceDialog, {
+        slides: [],
+        onNavigate: vi.fn(),
+        onReplaced: vi.fn(),
+        onClose,
+      }),
+    ),
+  )
+  const input = container.querySelector('input')!
+  press(input, { key: 'Enter', isComposing: true })
+  press(input, { key: 'Escape', keyCode: 229 })
+  expect(container.querySelector('.find-panel-status')?.textContent).toBe('')
+  expect(onClose).not.toHaveBeenCalled()
+  press(input, { key: 'Escape' })
+  expect(onClose).toHaveBeenCalledOnce()
 })

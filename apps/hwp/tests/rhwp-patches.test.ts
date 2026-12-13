@@ -861,6 +861,7 @@ describe('the studio source the build fetched', () => {
     'src/command/commands/table.ts',
     'src/command/shortcut-map.ts',
     'src/ui/dialog.ts',
+    'src/ui/find-dialog.ts',
     'src/ui/table-cell-props-dialog.ts',
     'src/ui/toolbar.ts',
     'src/command/dispatcher.ts',

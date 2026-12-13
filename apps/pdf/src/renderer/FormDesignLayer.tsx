@@ -1,3 +1,4 @@
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import { useEffect, useRef, useState } from 'react'
 import type {
   MouseEvent as ReactMouseEvent,
@@ -620,6 +621,7 @@ export function FormFieldProps({
       onPointerDown={stop}
       onClick={stop}
       onKeyDown={(e) => {
+        if (isImeKey(e)) return
         if (e.key === 'Escape') (e.target as HTMLElement).blur()
         stop(e)
       }}
@@ -634,7 +636,7 @@ export function FormFieldProps({
               spellCheck={false}
               onChange={(e) => setExportValue(e.target.value)}
               onBlur={commitExportValue}
-              onKeyDown={(e) => e.key === 'Enter' && commitExportValue()}
+              onKeyDown={(e) => !isImeKey(e) && e.key === 'Enter' && commitExportValue()}
             />
           </label>
           <span className="pdf-formdesign-hint">{labels.radioGroupHint}</span>

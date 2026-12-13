@@ -1,3 +1,4 @@
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import { useMemo, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import type { Lang } from '@seuoffice/i18n'
@@ -206,6 +207,7 @@ function NoteCard({
                   autoFocus
                   onChange={(e) => onEditChange(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeKey(e)) return
                     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                       if (editingText.trim()) onEditSubmit(item)
                     } else if (e.key === 'Escape') {
@@ -242,6 +244,7 @@ function NoteCard({
             placeholder={t('noteReplyPlaceholder')}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeKey(e)) return
               if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit()
               else if (e.key === 'Escape') {
                 e.stopPropagation()
@@ -310,6 +313,7 @@ function NoteDraftCard({
           autoFocus
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
+            if (isImeKey(e)) return
             if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit()
             else if (e.key === 'Escape') {
               e.stopPropagation()

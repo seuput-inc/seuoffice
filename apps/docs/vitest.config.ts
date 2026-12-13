@@ -98,6 +98,7 @@ export default defineConfig({
       // before the package alias below, which would otherwise swallow the subpath
       '@seuoffice/i18n/old-names-env': local('../../packages/i18n/src/old-names-env.ts'),
       '@seuoffice/i18n': local('../../packages/i18n/src/index.ts'),
+      '@seuoffice/ui/keyboard': local('../../packages/ui/src/keyboard.ts'),
       '@seuoffice/ui/template-fonts': local('../../packages/ui/src/template-fonts.ts'),
       '@seuoffice/ui/ai-subscription-login-window': local(
         '../../packages/ui/src/ai-subscription-login-window.ts',

@@ -1,3 +1,5 @@
+import { pageTools } from './page-tools'
+import { isImeKey, shortcutKey } from '@seuoffice/ui/keyboard'
 import {
   Fragment,
   useCallback,
@@ -727,6 +729,7 @@ function RangeModal({
         autoFocus
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
+          if (isImeKey(e)) return
           if (e.key === 'Enter') onConfirm()
           else if (e.key === 'Escape') onCancel()
         }}
@@ -2791,7 +2794,7 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
-      if (status !== 'ready') return
+      if (status !== 'ready' || isImeKey(event)) return
       const action = presentationKeyOf(event, presenting)
       if (!action) return
       event.preventDefault()
@@ -4150,6 +4153,7 @@ export default function App() {
   // Selection-bar shortcuts, only while the bar is up (judged by KeyboardEvent.code)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (isImeKey(e)) return
       const verdict = selectionBarKey(e, { visible: selPopup !== null, readOnly })
       if (!verdict) return
       e.preventDefault()
@@ -8340,10 +8344,11 @@ export default function App() {
   // lands in the file at once, like Import pages.
 
   /** How many pages the clipboard held when the thumbnail menu last opened */
+  const { pageClipboard, fileActions } = pageTools(webEmbedded(), !!window.seuCollab)
   const [copiedPageCount, setCopiedPageCount] = useState(0)
   const thumbMenuOpen = thumbMenu != null
   useEffect(() => {
-    if (!thumbMenuOpen) return
+    if (!thumbMenuOpen || !pageClipboard) return
     let live = true
     void window.pdfApi.copiedPageCount?.().then((n) => {
       if (live) setCopiedPageCount(n)
@@ -8351,7 +8356,7 @@ export default function App() {
     return () => {
       live = false
     }
-  }, [thumbMenuOpen])
+  }, [thumbMenuOpen, pageClipboard])
 
   const pageClipboardRefusal = (): string | null =>
     readOnly
@@ -9443,7 +9448,7 @@ export default function App() {
   // Shortcuts: ⌘S/⌘F/⌘P/⌘±/⌘0 + page navigation (only ⌘ combos kept while an input control is focused)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (redactionRequestInFlightRef.current) return
+      if (redactionRequestInFlightRef.current || e.defaultPrevented || isImeKey(e)) return
       const target = e.target as HTMLElement | null
       const inEditable =
         !!target &&
@@ -9451,9 +9456,9 @@ export default function App() {
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable)
-      if (!shouldHandleDocumentUndo(e.target, e.key, e.metaKey || e.ctrlKey)) return
       if (e.metaKey || e.ctrlKey) {
-        const k = e.key.toLowerCase()
+        const k = shortcutKey(e)
+        if (!shouldHandleDocumentUndo(e.target, k, true)) return
         if (ribbonTab === 'formDesign' && !formDesignPreview && !inEditable) {
           if (k === 'c' && selectedFormFieldIds.length > 0) {
             e.preventDefault()
@@ -9480,6 +9485,7 @@ export default function App() {
           }
         }
         if (
+          pageClipboard &&
           !inEditable &&
           !e.shiftKey &&
           !e.altKey &&
@@ -9506,9 +9512,9 @@ export default function App() {
         if (k === 's') {
           e.preventDefault()
           void save()
-        } else if (k === 'z') {
+        } else if (k === 'z' || (k === 'y' && !e.shiftKey && !e.altKey)) {
           e.preventDefault()
-          if (e.shiftKey) redo()
+          if (k === 'y' || e.shiftKey) redo()
           else undo()
         } else if (k === 'f') {
           e.preventDefault()
@@ -9986,7 +9992,7 @@ export default function App() {
             className="tb-page-input"
             value={pageInput}
             onChange={(e) => setPageInput(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && commitPageInput()}
+            onKeyDown={(e) => !isImeKey(e) && e.key === 'Enter' && commitPageInput()}
             onBlur={commitPageInput}
           />
           <span className="tb-page-total">{t('pageOf', { total: pageCount })}</span>
@@ -11042,13 +11048,13 @@ export default function App() {
                     () => deletePages(ribbonPages),
                     noCur || ribbonPages.length >= pageCount,
                   ],
-                  ['ext', <IconExtract />, t('extractPage'), openExtractDlg, noCur],
+                  ['ext', <IconExtract />, t('extractPage'), openExtractDlg, noCur || !fileActions],
                   [
                     'ins',
                     <IconInsertPdf />,
                     t('insertPdf'),
                     () => void insertPdf(curOrigIdx),
-                    readOnly,
+                    readOnly || !fileActions,
                   ],
                   [
                     'red',
@@ -11057,7 +11063,7 @@ export default function App() {
                     </Icon>,
                     t('reduce'),
                     () => void reduceFileSize(),
-                    status !== 'ready' || readOnly,
+                    status !== 'ready' || readOnly || webEmbedded(),
                     t('reduceHint'),
                   ],
                   [
@@ -11075,7 +11081,13 @@ export default function App() {
                     noDoc,
                     t('batesHint'),
                   ],
-                  ['rep', <IconReplacePages />, t('replacePages'), openReplaceDlg, noCur],
+                  [
+                    'rep',
+                    <IconReplacePages />,
+                    t('replacePages'),
+                    openReplaceDlg,
+                    noCur || !fileActions,
+                  ],
                 ],
                 [
                   [
@@ -11083,17 +11095,41 @@ export default function App() {
                     <IconCropPages />,
                     t('cropPages'),
                     () => void openPageCrop(curOrigIdx),
-                    noCur,
+                    noCur || !fileActions || isBlankPage(curOrigIdx),
                   ],
-                  ['siz', <IconPageSize />, t('pageSize'), () => setPageSizeDlg(true), noDoc],
+                  [
+                    'siz',
+                    <IconPageSize />,
+                    t('pageSize'),
+                    () => setPageSizeDlg(true),
+                    noDoc || !fileActions,
+                  ],
                 ],
               ]
               const tail: Array<readonly [string, ReactNode, string, () => void, boolean]> = [
                 ['rev', <IconReverse />, t('reversePages'), reversePages, onePage],
-                ['spl', <IconSplitPdf />, t('splitPdf'), openSplitDlg, onePage],
-                ['mrg', <IconMergePdf />, t('mergePdf'), () => void mergePdf(), readOnly],
-                ['mpg', <IconMergePages />, t('mergePages'), openMergePagesDlg, onePage],
-                ['spg', <IconSplitPages />, t('splitPages'), () => setSplitPagesDlg(true), noDoc],
+                ['spl', <IconSplitPdf />, t('splitPdf'), openSplitDlg, onePage || !fileActions],
+                [
+                  'mrg',
+                  <IconMergePdf />,
+                  t('mergePdf'),
+                  () => void mergePdf(),
+                  readOnly || !fileActions,
+                ],
+                [
+                  'mpg',
+                  <IconMergePages />,
+                  t('mergePages'),
+                  openMergePagesDlg,
+                  onePage || !fileActions,
+                ],
+                [
+                  'spg',
+                  <IconSplitPages />,
+                  t('splitPages'),
+                  () => setSplitPagesDlg(true),
+                  noDoc || !fileActions,
+                ],
               ]
               return (
                 <>
@@ -11127,7 +11163,7 @@ export default function App() {
                     <div className="rb-drop-wrap" ref={pdfToolsWrapRef}>
                       <button
                         className={`rb-big${pdfToolsOpen ? ' active' : ''}`}
-                        disabled={pageCount === 0 || readOnly || !filePath}
+                        disabled={pageCount === 0 || readOnly || !filePath || !fileActions}
                         data-tip={t('pdfToolsMenuHint')}
                         onClick={() => setPdfToolsOpen((v) => !v)}
                       >
@@ -12590,6 +12626,7 @@ export default function App() {
                                             if (g) g.scrollLeft = e.currentTarget.scrollLeft
                                           }}
                                           onKeyDown={(e) => {
+                                            if (isImeKey(e)) return
                                             if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                                               e.preventDefault()
                                               commitTextDraft()
@@ -13082,6 +13119,7 @@ export default function App() {
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeKey(e)) return
                     if (e.key === 'Enter') searchStep(e.shiftKey ? -1 : 1)
                     else if (e.key === 'Escape') closeSearch()
                   }}
@@ -13629,6 +13667,7 @@ export default function App() {
                         : t('deletePage')}
                     </button>
                     <button
+                      disabled={!fileActions}
                       onClick={() => {
                         setThumbMenu(null)
                         void extractPages(menuPages)
@@ -13640,7 +13679,7 @@ export default function App() {
                     </button>
                     <div className="thumb-menu-sep" />
                     <button
-                      disabled={readOnly || menuPages.length >= pageCount}
+                      disabled={!pageClipboard || readOnly || menuPages.length >= pageCount}
                       onClick={() => {
                         setThumbMenu(null)
                         void copyPages(menuPages, true)
@@ -13650,6 +13689,7 @@ export default function App() {
                       <span className="thumb-menu-key">{platformShortcuts('⌘X')}</span>
                     </button>
                     <button
+                      disabled={!pageClipboard}
                       onClick={() => {
                         setThumbMenu(null)
                         void copyPages(menuPages)
@@ -13661,7 +13701,7 @@ export default function App() {
                   </>
                 )}
                 <button
-                  disabled={readOnly || copiedPageCount === 0}
+                  disabled={!pageClipboard || readOnly || copiedPageCount === 0}
                   onClick={() => {
                     setThumbMenu(null)
                     // after the last of the pages the menu covers; in a gap, after the page above
@@ -13673,6 +13713,7 @@ export default function App() {
                 </button>
                 <div className="thumb-menu-sep" />
                 <button
+                  disabled={!fileActions}
                   onClick={() => {
                     setThumbMenu(null)
                     void insertPdf(menuInsertAfter)
@@ -14114,6 +14155,7 @@ export default function App() {
                       setPrintInvalid(false)
                     }}
                     onKeyDown={(e) => {
+                      if (isImeKey(e)) return
                       if (e.key === 'Enter') confirmPrint()
                       else if (e.key === 'Escape') setPrintDlg(false)
                     }}
@@ -14177,6 +14219,7 @@ export default function App() {
                       setMergeCountInvalid(false)
                     }}
                     onKeyDown={(e) => {
+                      if (isImeKey(e)) return
                       if (e.key === 'Enter') confirmMergePages()
                       else if (e.key === 'Escape') setMergePagesDlg(false)
                     }}
