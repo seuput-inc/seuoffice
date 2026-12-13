@@ -10,7 +10,7 @@ use jscompat::{JsObject, JsonValue, slice_utf16};
 use main_core::node_fs::{namespaced, node_error};
 use main_core::packages::i18n::Lang;
 use main_core::shell::recent_files::StatInfo;
-use shell_contract::{IpcError, IpcValue};
+use shell_contract::{BytesKind, IpcError, IpcValue};
 
 use crate::value::{IntoIpc, as_bytes, as_str, obj, thrown};
 
@@ -192,7 +192,8 @@ pub struct AttachState {
     pub pasted_pruned: bool,
 }
 
-/// JavaScript `Number(v)`.
+/// JavaScript `Number(v)`. An array or a `Uint8Array` is the number its
+/// `String(v)` spells: `Number([])` is 0, `Number([2])` is 2.
 pub fn js_number(v: &IpcValue) -> f64 {
     match v {
         IpcValue::Number(n) => *n,
@@ -200,7 +201,37 @@ pub fn js_number(v: &IpcValue) -> f64 {
         IpcValue::Bool(b) => f64::from(u8::from(*b)),
         IpcValue::String(s) => jscompat::to_number(s),
         IpcValue::Date(ms) => *ms,
-        _ => f64::NAN,
+        IpcValue::Array(_) | IpcValue::Bytes(BytesKind::Uint8Array, _) => {
+            jscompat::to_number(&js_string_of_element(v))
+        }
+        IpcValue::Undefined | IpcValue::Bytes(BytesKind::ArrayBuffer, _) | IpcValue::Object(_) => {
+            f64::NAN
+        }
+    }
+}
+
+/// `String(v)` of a value as `Array.prototype.join` spells it (null and
+/// undefined are empty); a date's spelling is never a number, so a stand-in
+/// does for it.
+fn js_string_of_element(v: &IpcValue) -> String {
+    match v {
+        IpcValue::Undefined | IpcValue::Null => String::new(),
+        IpcValue::Bool(b) => b.to_string(),
+        IpcValue::Number(n) => jscompat::number_to_string(*n),
+        IpcValue::String(s) => s.clone(),
+        IpcValue::Date(_) => "Invalid Date".to_owned(),
+        IpcValue::Array(items) => items
+            .iter()
+            .map(js_string_of_element)
+            .collect::<Vec<_>>()
+            .join(","),
+        IpcValue::Bytes(BytesKind::Uint8Array, bytes) => bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        IpcValue::Bytes(BytesKind::ArrayBuffer, _) => "[object ArrayBuffer]".to_owned(),
+        IpcValue::Object(_) => "[object Object]".to_owned(),
     }
 }
 
@@ -427,4 +458,40 @@ pub fn read_image_file(
         ("mimeType", mime.into_ipc()),
         ("base64", jscompat::base64(&bytes).into_ipc()),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(x: f64) -> IpcValue {
+        IpcValue::Number(x)
+    }
+
+    fn s(text: &str) -> IpcValue {
+        IpcValue::String(text.to_owned())
+    }
+
+    #[test]
+    fn js_number_reads_an_array_as_the_number_its_string_spells() {
+        assert_eq!(js_number(&IpcValue::Array(vec![])), 0.0);
+        assert_eq!(js_number(&IpcValue::Array(vec![n(2.0)])), 2.0);
+        assert_eq!(js_number(&IpcValue::Array(vec![s(" 3 ")])), 3.0);
+        assert_eq!(js_number(&IpcValue::Array(vec![IpcValue::Null])), 0.0);
+        assert_eq!(
+            js_number(&IpcValue::Array(vec![IpcValue::Array(vec![n(4.0)])])),
+            4.0
+        );
+        assert!(js_number(&IpcValue::Array(vec![n(1.0), n(2.0)])).is_nan());
+        assert!(js_number(&IpcValue::Array(vec![IpcValue::Bool(true)])).is_nan());
+        // `String([-0])` is "0"
+        assert!(js_number(&IpcValue::Array(vec![n(-0.0)])).is_sign_positive());
+        assert_eq!(
+            js_number(&IpcValue::Bytes(BytesKind::Uint8Array, vec![7])),
+            7.0
+        );
+        assert!(js_number(&IpcValue::Bytes(BytesKind::ArrayBuffer, vec![7])).is_nan());
+        assert!(js_number(&IpcValue::Object(Vec::new())).is_nan());
+        assert!(js_number(&IpcValue::Undefined).is_nan());
+    }
 }
