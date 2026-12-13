@@ -830,10 +830,15 @@ jobs:
       - uses: ./.github/actions/fetch-cargo
         with:
           manifest: apps/sheets/native/sheet-ops/Cargo.toml
-      - run: node tools/build-rhwp-core.mjs --source-only
 
-      - name: Build the web bundle
-        run: npm run build -w @seuoffice/web
+      # Only prepack needs the patched sources for licence notices. Fetch
+      # them alongside the web build and require both processes to succeed.
+      - name: Build the web bundle and prepare notice sources
+        run: |
+          node tools/build-rhwp-core.mjs --source-only &
+          sources=$!
+          npm run build -w @seuoffice/web
+          wait "$sources"
 
       # The web prepack generates the notices for the WASM shipped inside the renderer.
       - name: Pack
