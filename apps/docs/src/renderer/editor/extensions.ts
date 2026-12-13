@@ -1,3 +1,5 @@
+import { isImeKey, shortcutKey } from '@seuoffice/ui/keyboard'
+import { insertRowsOrColumns } from './table-ops'
 import { ScriptFonts } from './script-fonts'
 import { canvasScaleOf } from './canvas-scale'
 import {
@@ -43,7 +45,6 @@ import { installProseMirrorPerf } from './prosemirror-perf'
 import type { EditorView } from '@tiptap/pm/view'
 import {
   CellSelection,
-  addRowAfter,
   columnResizing,
   columnResizingPluginKey,
   deleteTable,
@@ -3657,7 +3658,8 @@ export const NativeTableSupport = Extension.create({
         if (goToNextCell(1)(this.editor.state, view.dispatch)) return true
         // last cell: Word appends a row and moves into its first cell
         if (!isInTable(this.editor.state)) return false
-        if (!addRowAfter(this.editor.state, view.dispatch)) return false
+        if (!insertRowsOrColumns(1, 'below', Infinity)(this.editor.state, view.dispatch))
+          return false
         return goToNextCell(1)(this.editor.state, view.dispatch)
       },
       'Shift-Tab': () => goToNextCell(-1)(this.editor.state, this.editor.view.dispatch),
@@ -7508,6 +7510,55 @@ export const TextboxListRenumber = Extension.create({
   },
 })
 
+// ProseMirror tracks compositionstart/end itself, but the first or last
+// keydown may be marked as composing while the view still reports false.
+const EditorInputKeys = Extension.create({
+  name: 'editorInputKeys',
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        props: {
+          // Skip editor keymaps without canceling the browser's IME default.
+          handleDOMEvents: {
+            keydown: (_view, event) => {
+              if (isImeKey(event)) return true
+              // Let the window open Replace, Font or Find without the Mac
+              // keymap deleting the selection (Ctrl+H/D) or moving it (Ctrl+F).
+              if (!event.ctrlKey || event.altKey || event.shiftKey) return false
+              const key = shortcutKey(event)
+              return key === 'h' || key === 'd' || key === 'f'
+            },
+          },
+          handleKeyDown: (view, event) => {
+            if (!view.editable || !(event.ctrlKey || event.metaKey) || event.altKey) return false
+            // The keymap's fallback uses the legacy keyCode, which can be
+            // zero or 229. Keep native copy, cut and paste on clipboard events.
+            const key = shortcutKey(event)
+            if (key === event.key || (event.shiftKey && key !== 'z')) return false
+            const commands = this.editor.commands
+            switch (key) {
+              case 'a':
+                return commands.selectAll()
+              case 'b':
+                return commands.toggleMark('bold')
+              case 'i':
+                return commands.toggleMark('italic')
+              case 'u':
+                return commands.toggleMark('underline')
+              case 'z':
+                return event.shiftKey ? commands.redo() : commands.undo()
+              case 'y':
+                return commands.redo()
+              default:
+                return false
+            }
+          },
+        },
+      }),
+    ]
+  },
+})
+
 /** shared with the main editor: same mark names, so ribbon commands route 1:1 */
 export const textboxSubExtensions = [
   Node.create({ name: 'doc', topNode: true, content: 'block+' }),
@@ -7544,6 +7595,7 @@ export const textboxSubExtensions = [
   DelMark,
   TextboxListRenumber,
   UndoRedo,
+  EditorInputKeys,
 ]
 
 // ---- find & replace highlighting ----
@@ -7642,6 +7694,7 @@ export const editorExtensions = [
   InsMark,
   DelMark,
   UndoRedo,
+  EditorInputKeys,
   MultiSelect,
   SearchHighlightExtension,
   FormattingMarksExtension,
