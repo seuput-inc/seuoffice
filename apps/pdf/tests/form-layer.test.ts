@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -203,4 +205,33 @@ describe('widgetsFromAnnotations', () => {
     expect(html).not.toContain('disabled=""')
     expect(html).not.toContain('>Click to sign</button>')
   })
+})
+
+it('allows text selection outside form controls while fields still receive clicks', () => {
+  const style = document.createElement('style')
+  style.textContent = readFileSync(join(__dirname, '../src/renderer/styles.css'), 'utf8')
+  document.head.append(style)
+  const host = document.createElement('div')
+  document.body.append(host)
+  try {
+    const widgets = widgetsFromAnnotations([
+      { subtype: 'Widget', fieldType: 'Tx', fieldName: 'name', rect },
+    ])
+    host.innerHTML = renderToStaticMarkup(
+      createElement(FormLayer, {
+        widgets,
+        geom: { pw: 612, ph: 792, rot: 0 },
+        scale: 1,
+        edits: new Map(),
+        signatureLabel: 'Sign',
+        onEdit: () => {},
+      }),
+    )
+    const input = host.querySelector('input')!
+    expect(getComputedStyle(input.parentElement!).pointerEvents).toBe('none')
+    expect(getComputedStyle(input).pointerEvents).toBe('auto')
+  } finally {
+    host.remove()
+    style.remove()
+  }
 })
