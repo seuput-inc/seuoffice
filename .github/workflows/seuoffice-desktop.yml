@@ -21,6 +21,8 @@ name: seuoffice desktop release
 # `release` set:
 #   gh workflow run "seuoffice desktop release" --ref main -f release=true
 #   gh workflow run "seuoffice desktop release" --ref main -f release=true -f shell=tauri -f candidate_run=<id> -f g6_run=<id>
+# For just the four web packages add -f web_only=true. Complete the
+# Electron release later by dispatching the same workflow on its tag.
 # Electron releases build the next version (the highest v* tag plus one patch, or
 # apps/shell/package.json when that is higher) and publish it as a GitHub
 # PRE-RELEASE once the CI and seuoffice workflows passed on the same commit.
@@ -52,6 +54,10 @@ on:
     inputs:
       release:
         description: Publish the next version as a pre-release (main only)
+        type: boolean
+        default: false
+      web_only:
+        description: Build only web packages (use release=true on main to publish)
         type: boolean
         default: false
       shell:
@@ -98,6 +104,9 @@ permissions:
   contents: read
 
 env:
+  CARGO_NET_RETRY: '6'
+  NPM_CONFIG_PREFER_OFFLINE: 'true'
+  NPM_CONFIG_AUDIT: 'false'
   BRIDGE_PROFILE: ${{ inputs.migration_seam && 'migration-seam' || 'release' }}
   QA_SUFFIX: ${{ inputs.migration_seam && '-migration-seam' || '' }}
   PACKAGING_CONFIG: ${{ inputs.migration_seam && 'electron-builder.migration-seam.cjs' || 'electron-builder.seuoffice.cjs' }}
@@ -127,6 +136,7 @@ jobs:
           NEXT_VERSION: ${{ inputs.next_version }}
           BRIDGE_VERSION: ${{ inputs.bridge_version }}
           RELEASE: ${{ inputs.release }}
+          WEB_ONLY: ${{ inputs.web_only }}
           MIGRATION_SEAM: ${{ inputs.migration_seam }}
           SHELL_CHOICE: ${{ inputs.shell }}
           CANDIDATE_RUN: ${{ inputs.candidate_run }}
@@ -137,6 +147,10 @@ jobs:
           publish=false
           bridge=false
           shell=${SHELL_CHOICE:-electron}
+          if [[ "$WEB_ONLY" = true && ( "$shell" != electron || -n "$BRIDGE_VERSION$CANDIDATE_VERSION$NEXT_VERSION" || "$GITHUB_REF_TYPE" = tag ) ]]; then
+            echo "::error::web_only requires a branch dispatch without desktop or migration options"
+            exit 1
+          fi
           if [[ "$shell" != electron && "$shell" != tauri ]]; then
             echo "::error::shell must be electron or tauri, got $shell"
             exit 1
@@ -210,12 +224,14 @@ jobs:
             echo "::error::candidate_run and g6_run are only valid with shell=tauri and release=true"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "bridge=$bridge" >> "$GITHUB_OUTPUT"
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "shell=$shell" >> "$GITHUB_OUTPUT"
-          echo "candidate_run=$CANDIDATE_RUN" >> "$GITHUB_OUTPUT"
-          echo "g6_run=$G6_RUN" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "bridge=$bridge"
+            echo "publish=$publish"
+            echo "shell=$shell"
+            echo "candidate_run=$CANDIDATE_RUN"
+            echo "g6_run=$G6_RUN"
+          } >> "$GITHUB_OUTPUT"
           echo "version $version, publish $publish, shell $shell"
 
       - name: Check bridge signing and receipt validation before packaging
@@ -266,9 +282,16 @@ jobs:
       next_version: ${{ inputs.next_version || '' }}
     secrets: inherit
 
-  windows:
-    if: needs.version.outputs.shell != 'tauri'
+  engine:
     needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/office-wasm
+
+  windows:
+    if: needs.version.outputs.shell != 'tauri' && !inputs.web_only
+    needs: [version, engine]
     runs-on: windows-latest
     timeout-minutes: 120
     permissions:
@@ -307,6 +330,16 @@ jobs:
           workspaces: |
             apps/sheets/native/xlsx-engine
             crates
+
+      - uses: ./.github/actions/fetch-cargo
+        with:
+          manifest: apps/sheets/native/xlsx-engine/Cargo.toml
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+      # The licence generator resolves the patched Rust sources on each OS.
+      - run: node tools/build-rhwp-core.mjs --source-only
 
       - name: Cache electron binaries
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -350,7 +383,7 @@ jobs:
       # build:all builds the sheets module, which builds the xlsx sidecar for
       # this host (target/release/xlsx-sidecar.exe)
       - name: Build apps
-        run: npm run build:all
+        run: npm run build:apps
         # the Google Drive client goes into the shell build; without it the
         # build ships without Drive
         env:
@@ -528,8 +561,8 @@ jobs:
           retention-days: 14
 
   mac:
-    if: needs.version.outputs.shell != 'tauri'
-    needs: version
+    if: needs.version.outputs.shell != 'tauri' && !inputs.web_only
+    needs: [version, engine]
     # an Apple Silicon runner: the release Mac package is arm64 only
     runs-on: macos-latest
     timeout-minutes: 120
@@ -563,6 +596,16 @@ jobs:
             apps/sheets/native/xlsx-engine
             crates
 
+      - uses: ./.github/actions/fetch-cargo
+        with:
+          manifest: apps/sheets/native/xlsx-engine/Cargo.toml
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+      # The licence generator resolves the patched Rust sources on each OS.
+      - run: node tools/build-rhwp-core.mjs --source-only
+
       - name: Cache electron binaries
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -594,7 +637,7 @@ jobs:
       # build:all builds the sheets module, which builds the xlsx sidecar for
       # this arm64 host (target/release/xlsx-sidecar, where the mac config reads it)
       - name: Build apps
-        run: npm run build:all
+        run: npm run build:apps
         env:
           SEUOFFICE_GOOGLE_CLIENT_ID: ${{ secrets.SEUOFFICE_GOOGLE_CLIENT_ID || secrets.GENOFFICE_GOOGLE_CLIENT_ID }}
           SEUOFFICE_GOOGLE_CLIENT_SECRET: ${{ secrets.SEUOFFICE_GOOGLE_CLIENT_SECRET || secrets.GENOFFICE_GOOGLE_CLIENT_SECRET }}
@@ -732,7 +775,7 @@ jobs:
   # instead of an npm registry. A host installs them by URL.
   web:
     if: needs.version.outputs.bridge != 'true'
-    needs: version
+    needs: [version, engine]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -763,9 +806,18 @@ jobs:
           npm pkg set "version=$VERSION" -w @seuoffice/embed -w @seuoffice/collab -w @seuoffice/web -w @seuoffice/history-renderer
           npm pkg set "dependencies.@seuoffice/collab=$VERSION" -w @seuoffice/history-renderer
 
-      # the docx engine of every module is crates/office-wasm
-      - name: Build the engine wasm
-        run: npm run build:wasm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+        with:
+          shared-key: xlsx-wasip1
+          workspaces: apps/sheets/native/xlsx-wasm
+      - uses: ./.github/actions/fetch-cargo
+        with:
+          manifest: apps/sheets/native/xlsx-wasm/Cargo.toml
+      - run: node tools/build-rhwp-core.mjs --source-only
 
       - name: Build the web bundle
         run: npm run build -w @seuoffice/web
@@ -797,7 +849,7 @@ jobs:
           retention-days: 14
 
   release:
-    # the one job that writes: a pre-release carrying both platforms, once CI passed
+    # Web-only dispatches use the same publication checks and never touch feeds.
     needs: [version, windows, mac, rust_bundle, web]
     if: >-
       always() &&
@@ -808,6 +860,7 @@ jobs:
       !inputs.migration_seam &&
       needs.web.result == 'success' &&
       (
+        (inputs.web_only && needs.version.outputs.shell == 'electron' && needs.windows.result == 'skipped' && needs.mac.result == 'skipped') ||
         (needs.version.outputs.shell == 'tauri' && needs.rust_bundle.result == 'skipped') ||
         (needs.version.outputs.shell != 'tauri' && needs.windows.result == 'success' && needs.mac.result == 'success')
       )
@@ -818,6 +871,7 @@ jobs:
       actions: read
       contents: write
     env:
+      WEB_ONLY: ${{ inputs.web_only }}
       TAG: v${{ needs.version.outputs.version }}
       GH_TOKEN: ${{ github.token }}
       # Publish the bridge where existing Electron installs look for it.
@@ -891,6 +945,10 @@ jobs:
           cat notes.md
           {
             echo "### $TAG"
+            if [ "$WEB_ONLY" = true ]; then
+              echo "웹 묶음 네 개만 게시합니다. 설치 파일을 붙이기 전에는 안정 판으로 올리지 마세요."
+              exit 0
+            fi
             echo
             echo "셸: $([ "$RELEASE_SHELL" = "tauri" ] && echo "Tauri 2 (Rust)" || echo "Electron")"
             if [ "$RELEASE_SHELL" = "tauri" ]; then
@@ -939,7 +997,9 @@ jobs:
           fi
           version=${TAG#v}
           mkdir -p dist
-          if [ "$RELEASE_SHELL" = "tauri" ]; then
+          if [ "$WEB_ONLY" = true ]; then
+            echo "Publishing web packages only"
+          elif [ "$RELEASE_SHELL" = "tauri" ]; then
             node scripts/verify-tauri-g6-candidate.mjs \
               --repo "$GH_REPO" \
               --version "$version" \
@@ -957,39 +1017,43 @@ jobs:
             echo "::error::refusing a build-only bridge or loopback QA artifact"
             exit 1
           fi
-          for feed in latest.yml stable.yml latest-mac.yml stable-mac.yml; do
-            built=$(sed -n 's/^version: *//p' "dist/$feed" | tr -d "'\"\r")
-            [ "$built" = "$version" ] || { echo "::error::$feed says $built, but the tag is $TAG"; exit 1; }
-          done
           files=(
-            "dist/SeuOffice-Setup-$version.exe"
-            "dist/SeuOffice-Setup-$version.exe.blockmap"
-            "dist/SeuOffice-Setup-$version-stable.exe"
-            "dist/SeuOffice-Setup-$version-stable.exe.blockmap"
-            "dist/latest.yml"
-            "dist/stable.yml"
-            "dist/SeuOffice-$version-arm64.dmg"
-            "dist/SeuOffice-$version-arm64-stable.dmg"
-            "dist/SeuOffice-$version-arm64-mac.zip"
-            "dist/SeuOffice-$version-arm64-mac.zip.blockmap"
-            "dist/SeuOffice-$version-arm64-mac-stable.zip"
-            "dist/SeuOffice-$version-arm64-mac-stable.zip.blockmap"
-            "dist/latest-mac.yml"
-            "dist/stable-mac.yml"
             "dist/seuoffice-embed-$version.tgz"
             "dist/seuoffice-collab-$version.tgz"
             "dist/seuoffice-web-$version.tgz"
             "dist/seuoffice-history-renderer-$version.tgz"
           )
+          if [ "$WEB_ONLY" != true ]; then
+            for feed in latest.yml stable.yml latest-mac.yml stable-mac.yml; do
+              built=$(sed -n 's/^version: *//p' "dist/$feed" | tr -d "'\"\r")
+              [ "$built" = "$version" ] || { echo "::error::$feed says $built, but the tag is $TAG"; exit 1; }
+            done
+            files+=(
+              "dist/SeuOffice-Setup-$version.exe"
+              "dist/SeuOffice-Setup-$version.exe.blockmap"
+              "dist/SeuOffice-Setup-$version-stable.exe"
+              "dist/SeuOffice-Setup-$version-stable.exe.blockmap"
+              "dist/latest.yml"
+              "dist/stable.yml"
+              "dist/SeuOffice-$version-arm64.dmg"
+              "dist/SeuOffice-$version-arm64-stable.dmg"
+              "dist/SeuOffice-$version-arm64-mac.zip"
+              "dist/SeuOffice-$version-arm64-mac.zip.blockmap"
+              "dist/SeuOffice-$version-arm64-mac-stable.zip"
+              "dist/SeuOffice-$version-arm64-mac-stable.zip.blockmap"
+              "dist/latest-mac.yml"
+              "dist/stable-mac.yml"
+            )
+            # Version-less copies of the stable-channel installers: the README download
+            # buttons point at releases/latest/download/<name>, which follows the release
+            # promoted to the stable channel.
+            cp "dist/SeuOffice-Setup-$version-stable.exe" dist/SeuOffice-windows-x64.exe
+            cp "dist/SeuOffice-$version-arm64-stable.dmg" dist/SeuOffice-mac-arm64.dmg
+            files+=(dist/SeuOffice-windows-x64.exe dist/SeuOffice-mac-arm64.dmg)
+          fi
           for file in "${files[@]}"; do
             test -f "$file" || { echo "::error::missing: $file"; exit 1; }
           done
-          # Version-less copies of the stable-channel installers: the README download
-          # buttons point at releases/latest/download/<name>, which follows the release
-          # promoted to the stable channel.
-          cp "dist/SeuOffice-Setup-$version-stable.exe" dist/SeuOffice-windows-x64.exe
-          cp "dist/SeuOffice-$version-arm64-stable.dmg" dist/SeuOffice-mac-arm64.dmg
-          files+=(dist/SeuOffice-windows-x64.exe dist/SeuOffice-mac-arm64.dmg)
           # an existing release keeps its pre-release and latest state
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber
@@ -1024,7 +1088,7 @@ jobs:
       # Only the release goes (never the tag): scripts/release-prune.sh keeps Latest, the newest
       # stable and pre-releases and .github/release-keep.json. Never runs after a failed publish.
       - name: Checkout prune script and keep list
-        if: success()
+        if: success() && !inputs.web_only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: |
@@ -1032,7 +1096,7 @@ jobs:
             .github/release-keep.json
           sparse-checkout-cone-mode: false
       - name: Prune old releases
-        if: success()
+        if: success() && !inputs.web_only
         env:
           PRESERVE_OLD_RELEASES: ${{ inputs.preserve_old_releases }}
         run: |
