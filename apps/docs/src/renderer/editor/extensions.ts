@@ -7520,8 +7520,15 @@ const EditorInputKeys = Extension.create({
         props: {
           // Skip editor keymaps without canceling the browser's IME default.
           handleDOMEvents: {
-            keydown: (_view, event) => {
+            keydown: (view, event) => {
               if (isImeKey(event)) return true
+              // Chromium can deliver the next key before selectionchange.
+              // Let ProseMirror read the native range before a command edits
+              // the previous selection. Its forceFlush only handles timers.
+              if (view.editable && !view.composing) {
+                const { domObserver } = view as unknown as { domObserver: { flush(): void } }
+                domObserver.flush()
+              }
               // Let the window open Replace, Font or Find without the Mac
               // keymap deleting the selection (Ctrl+H/D) or moving it (Ctrl+F).
               if (!event.ctrlKey || event.altKey || event.shiftKey) return false

@@ -8,7 +8,10 @@ const paragraph = (text: string) => ({
 })
 
 let editor: Editor
-afterEach(() => editor.destroy())
+afterEach(() => {
+  editor.view.dom.remove()
+  editor.destroy()
+})
 
 function open(place: 'paragraph' | 'cell') {
   const content =
@@ -129,3 +132,26 @@ it.each([
     }
   },
 )
+
+it('formats a native backward selection before selectionchange fires', () => {
+  open('cell')
+  const { dom } = editor.view
+  document.body.append(dom)
+  editor.commands.setTextSelection(6)
+  editor.view.focus()
+  const text = editor.view.domAtPos(5).node
+  document.getSelection()!.setBaseAndExtent(text, 2, text, 0)
+  expect(press('ㅠ', { code: 'KeyB', ctrlKey: true })).toBe(true)
+  expect(dom.querySelector('td strong')?.textContent).toBe('한글')
+})
+
+it('splits at the native caret after select all before selectionchange fires', () => {
+  open('paragraph')
+  const { dom } = editor.view
+  document.body.append(dom)
+  editor.view.focus()
+  expect(press('ㅁ', { code: 'KeyA', ctrlKey: true })).toBe(true)
+  document.getSelection()!.collapse(editor.view.domAtPos(2).node, 2)
+  expect(press('Enter', { code: 'Enter' })).toBe(true)
+  expect(Array.from(dom.querySelectorAll('p'), (p) => p.textContent)).toEqual(['한글', ''])
+})
