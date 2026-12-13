@@ -486,3 +486,28 @@ describe('web slide edits: move and resize a shape', () => {
     expect(session().transformPreview).toBeFalsy()
   })
 })
+
+it('routes Korean-layout save to the web menu only outside composition', () => {
+  const target = new EventTarget()
+  vi.stubGlobal('window', target)
+  const save = vi.fn()
+  const detach = api.onMenuCommand(save)
+  try {
+    const press = (isComposing: boolean) => {
+      const e = Object.assign(new Event('keydown', { cancelable: true }), {
+        key: 'ㄴ',
+        code: 'KeyS',
+        metaKey: true,
+        isComposing,
+      })
+      target.dispatchEvent(e)
+      return e.defaultPrevented
+    }
+    expect(press(true)).toBe(false)
+    expect(press(false)).toBe(true)
+    expect(save).toHaveBeenCalledExactlyOnceWith('save')
+  } finally {
+    detach()
+    vi.unstubAllGlobals()
+  }
+})

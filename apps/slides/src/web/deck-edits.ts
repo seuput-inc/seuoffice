@@ -5,6 +5,7 @@
 // (bridge.ts tells the person they need the desktop app).
 // AI runs are held for review as on the desktop (decision 0012): main/ai-proposal.ts begins,
 // holds, accepts and rejects them against this deck; this file keeps the page's revisions in step.
+import { isImeKey, shortcutKey } from '@seuoffice/ui/keyboard'
 import { commitSaved, getSections, savePptx } from '@seuoffice/pptx-engine'
 import { runTxn, type TxnRequest, type TxnResult } from '@seuoffice/pptx-ops'
 import {
@@ -641,7 +642,14 @@ export const deckEdits: Partial<SlidesApi> = {
   // to own Ctrl/Cmd+S and Ctrl/Cmd+P
   onMenuCommand: (handler) => {
     const onKey = (e: KeyboardEvent): void => {
-      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 's') return
+      if (
+        !(e.ctrlKey || e.metaKey) ||
+        e.shiftKey ||
+        e.altKey ||
+        isImeKey(e) ||
+        shortcutKey(e) !== 's'
+      )
+        return
       e.preventDefault()
       handler('save')
     }

@@ -4,6 +4,8 @@
  * The handler reads the latest App state through ActionCtx, so App attaches it
  * once with an empty dependency list.
  */
+import { flushSync } from 'react-dom'
+import { isImeKey, shortcutKey } from '@seuoffice/ui/keyboard'
 import { deleteSelectedVertex } from './edit-points-actions'
 import type { FontSizeStep } from '@seuoffice/pptx-ops/font-size'
 import type { ActionCtx, EditingState } from './action-context'
@@ -45,6 +47,13 @@ const TOGGLE_KEYS: Record<string, 'bold' | 'italic' | 'underline'> = {
   u: 'underline',
 }
 
+const TEXT_COMMANDS: Record<string, string> = {
+  ...TOGGLE_KEYS,
+  a: 'selectAll',
+  z: 'undo',
+  y: 'redo',
+}
+
 /** ⌘]/⌘[ = ±1 pt; ⇧⌘> / ⇧⌘< = next/previous ladder rung (key is layout-resolved, so '.'/',' cover keyboards where Shift yields no '>'/'<') */
 function fontSizeStepFor(e: KeyboardEvent): FontSizeStep | null {
   if (!e.shiftKey) {
@@ -65,13 +74,27 @@ export function slideRailHasFocus(): boolean {
 /**
  * How a key pressed on a lone selected text shape opens the edit session (PowerPoint):
  * a printable character replaces the whole text, Enter leaves the caret after it, F2
- * selects all of it. IME start key is 'Process' with length>1 and naturally excluded.
+ * selects all of it. An IME starts with the whole text selected, so the browser
+ * replaces it with the composition instead of inserting the first jamo twice.
  */
-function editEntry(e: KeyboardEvent, ctx: ActionCtx): Partial<EditingState> | null {
-  if (e.metaKey || e.ctrlKey || e.altKey) return null
+function editEntry(
+  e: KeyboardEvent,
+  ctx: ActionCtx,
+  startIme: boolean,
+): Partial<EditingState> | null {
+  if (
+    e.metaKey ||
+    e.ctrlKey ||
+    e.altKey ||
+    e.defaultPrevented ||
+    ctx.masterItems ||
+    ctx.viewMode === 'reading'
+  )
+    return null
+  if (startIme) return { selectAll: true }
   if (e.key.length === 1) return { replaceWith: e.key }
   if (e.key !== 'Enter' && e.key !== 'F2') return null
-  if (e.shiftKey || e.defaultPrevented || ctx.masterItems || ctx.viewMode === 'reading') return null
+  if (e.shiftKey) return null
   return e.key === 'F2' ? { selectAll: true } : {}
 }
 
@@ -91,6 +114,14 @@ export function handleGlobalKeydown(
 ): void {
   if (ctx.slideShow || ctx.presenter) return // In show/presenter view: navigation keys are handled by those views
   const mod = e.metaKey || e.ctrlKey
+  const startIme =
+    !mod &&
+    !e.altKey &&
+    !e.isComposing &&
+    (e.key === 'Process' || e.keyCode === 229) &&
+    /^Key[A-Z]$/.test(e.code)
+  if (isImeKey(e) && !startIme) return
+  const lower = shortcutKey(e)
   const inField = inTextField()
   const { editing, selectedIds, slide } = ctx
   // F5 show from start / ⇧F5 from current slide
@@ -122,8 +153,7 @@ export function handleGlobalKeydown(
   if (
     mod &&
     !e.altKey &&
-    ((!mac && !e.shiftKey && (e.key === 'm' || e.key === 'M')) ||
-      (mac && e.metaKey && e.shiftKey && (e.key === 'n' || e.key === 'N')))
+    ((!mac && !e.shiftKey && lower === 'm') || (mac && e.metaKey && e.shiftKey && lower === 'n'))
   ) {
     if (e.defaultPrevented || ctx.viewMode === 'reading' || ctx.masterItems || ctx.cropTarget)
       return
@@ -133,14 +163,29 @@ export function handleGlobalKeydown(
       .then(() => slideActions.addSlide(ctx))
     return
   }
+  // Some layouts do not trigger Chromium's native text commands. Keep the
+  // changes on the editor's own undo stack and let the browser own clipboard access.
+  if (
+    mod &&
+    !e.altKey &&
+    !e.defaultPrevented &&
+    lower !== e.key.toLowerCase() &&
+    inEditorOverlay()
+  ) {
+    const command = e.shiftKey ? (lower === 'z' ? 'redo' : undefined) : TEXT_COMMANDS[lower]
+    if (command) {
+      if (document.execCommand(command)) e.preventDefault()
+      return
+    }
+  }
   // Undo/redo (menu accelerators normally intercept; fallback for shell/menuless scenarios)
-  if (mod && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
+  if (mod && !e.altKey && lower === 'z') {
     if (editing || (inField && !shouldRouteHistoryToDeck(e.target as HTMLElement))) return
     e.preventDefault()
     void (e.shiftKey ? ctx.redo() : ctx.undo())
     return
   }
-  if (mod && !e.altKey && (e.key === 'y' || e.key === 'Y')) {
+  if (mod && !e.altKey && lower === 'y') {
     if (editing || (inField && !shouldRouteHistoryToDeck(e.target as HTMLElement))) return
     e.preventDefault()
     void ctx.redo()
@@ -162,21 +207,24 @@ export function handleGlobalKeydown(
     return
   }
   // ⌘F find/replace
-  if (mod && !e.altKey && (e.key === 'f' || e.key === 'F')) {
-    if (editing) return
+  if (mod && !e.altKey && !e.shiftKey && (lower === 'f' || lower === 'h')) {
     e.preventDefault()
-    ctx.setFindOpen(true)
+    const existing = document.querySelector<HTMLInputElement>('.find-panel input')
+    if (existing) {
+      existing.focus()
+      existing.select()
+    } else ctx.setFindOpen(true)
     return
   }
   // ⌘K: annotate the selection with an AI edit
-  if (mod && !e.altKey && !e.shiftKey && (e.key === 'k' || e.key === 'K')) {
+  if (mod && !e.altKey && !e.shiftKey && lower === 'k') {
     if (editing || inField || selectedIds.length === 0) return
     e.preventDefault()
     ctx.openAskPopover()
     return
   }
   // ⌘P print
-  if (mod && !e.altKey && !e.shiftKey && (e.key === 'p' || e.key === 'P')) {
+  if (mod && !e.altKey && !e.shiftKey && lower === 'p') {
     if (editing || inField) return
     e.preventDefault()
     ctx.setPrintDlgOpen(true)
@@ -196,7 +244,6 @@ export function handleGlobalKeydown(
   ) {
     const inEditor = !!(editing || ctx.editingCell) && inEditorOverlay()
     if (inEditor || (!inField && selectedIds.length > 0)) {
-      const lower = e.key.toLowerCase()
       const align = e.shiftKey ? undefined : ALIGN_KEYS[lower]
       if (align) {
         e.preventDefault()
@@ -236,7 +283,7 @@ export function handleGlobalKeydown(
   if (editing || inField) return
   // ⌘C/⌘X with text dragged in plain DOM (e.g. AI panel, focus on body): let the
   // native copy run instead of hijacking it for the slide/element clipboard
-  if (mod && !e.altKey && !e.shiftKey && ['c', 'C', 'x', 'X'].includes(e.key)) {
+  if (mod && !e.altKey && !e.shiftKey && (lower === 'c' || lower === 'x')) {
     const sel = window.getSelection()
     if (sel && !sel.isCollapsed) return
   }
@@ -274,7 +321,7 @@ export function handleGlobalKeydown(
     return
   }
   // Element clipboard (text editing uses the native clipboard, not intercepted)
-  if (mod && !e.altKey && (e.key === 'v' || e.key === 'V')) {
+  if (mod && !e.altKey && lower === 'v') {
     if (e.shiftKey) {
       // ⌘⇧V: paste format
       e.preventDefault()
@@ -300,16 +347,21 @@ export function handleGlobalKeydown(
   }
   // Typing / Enter / F2 directly on a selected text shape enters editing
   if (selectedIds.length === 1 && document.activeElement === document.body) {
-    const entry = editEntry(e, ctx)
+    const entry = editEntry(e, ctx, startIme)
     const ctx0 = entry && ctx.findNodeCtx(selectedIds[0]!)
     const n0 = ctx0?.node
     if (entry && n0 && isEditableText(n0)) {
-      e.preventDefault()
-      ctx.setEditing({
+      const next = {
         sourceId: n0.sourceId,
         ...entry,
         ...(ctx0.groupId ? { groupId: ctx0.groupId } : {}),
-      })
+      }
+      // The IME needs a focused contentEditable before this key's default action.
+      if (startIme) flushSync(() => ctx.setEditing(next))
+      else {
+        e.preventDefault()
+        ctx.setEditing(next)
+      }
       return
     }
   }
@@ -336,7 +388,7 @@ export function handleGlobalKeydown(
   }
   // ⌘A: every slide with the rail/sorter focused (PowerPoint), otherwise every
   // element on the page (excluding decoration layer/placeholder chips/full-page backgrounds)
-  if (mod && !e.altKey && (e.key === 'a' || e.key === 'A')) {
+  if (mod && !e.altKey && lower === 'a') {
     e.preventDefault()
     if (slideRailHasFocus() && ctx.slides.length > 0) {
       ctx.setSelectedSlides(rangeSelection(0, ctx.slides.length - 1))
@@ -413,19 +465,19 @@ export function handleGlobalKeydown(
       return
     }
     // ⌘D duplicates the selected slides, as the thumbnail menu's Duplicate Slide (PowerPoint)
-    if (mod && !e.altKey && !e.shiftKey && (e.key === 'd' || e.key === 'D')) {
+    if (mod && !e.altKey && !e.shiftKey && lower === 'd') {
       e.preventDefault()
       if (!ctx.masterItems) void slideActions.duplicateSlides(ctx, ctx.selectedSlides)
-    } else if (mod && !e.altKey && !e.shiftKey && (e.key === 'c' || e.key === 'C')) {
+    } else if (mod && !e.altKey && !e.shiftKey && lower === 'c') {
       e.preventDefault()
       void clipboardActions.copySlides(ctx, ctx.selectedSlides)
-    } else if (mod && !e.altKey && !e.shiftKey && (e.key === 'x' || e.key === 'X')) {
+    } else if (mod && !e.altKey && !e.shiftKey && lower === 'x') {
       e.preventDefault()
       void slideActions.cutSlides(ctx, ctx.selectedSlides)
     }
     return
   }
-  if (mod && !e.altKey && (e.key === 'c' || e.key === 'C')) {
+  if (mod && !e.altKey && lower === 'c') {
     if (e.shiftKey) {
       // ⌘⇧C: copy format
       e.preventDefault()
@@ -436,19 +488,19 @@ export function handleGlobalKeydown(
     void clipboardActions.copySelected(ctx)
     return
   }
-  if (mod && !e.altKey && (e.key === 'x' || e.key === 'X')) {
+  if (mod && !e.altKey && lower === 'x') {
     e.preventDefault()
     void clipboardActions.cutSelected(ctx)
     return
   }
   // ⌘D duplicate in place
-  if (mod && !e.altKey && (e.key === 'd' || e.key === 'D')) {
+  if (mod && !e.altKey && lower === 'd') {
     e.preventDefault()
     void clipboardActions.duplicateSelected(ctx, selectedIds)
     return
   }
   // ⌘G group / ⌘⇧G ungroup
-  if (mod && !e.altKey && (e.key === 'g' || e.key === 'G')) {
+  if (mod && !e.altKey && lower === 'g') {
     e.preventDefault()
     if (e.shiftKey) void arrangeActions.ungroupSelected(ctx)
     else void arrangeActions.groupSelected(ctx)

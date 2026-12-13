@@ -4,6 +4,7 @@
  * through the main-process model layer (in-run matching, byte-faithful patches), and on success
  * changed slides refresh.
  */
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import React, { useEffect, useRef, useState } from 'react'
 import { useI18n } from '../i18n/locale'
 import type { SlideUpdate } from '../../shared/ipc'
@@ -139,7 +140,7 @@ export function FindReplaceDialog({
   }
 
   return (
-    <div className="find-panel" onKeyDown={(e) => e.key === 'Escape' && onClose()}>
+    <div className="find-panel" onKeyDown={(e) => !isImeKey(e) && e.key === 'Escape' && onClose()}>
       <div className="find-panel-head">
         <span>{t('paneFrTitle')}</span>
         <button
@@ -162,7 +163,7 @@ export function FindReplaceDialog({
             setCursor(-1)
             setStatus('')
           }}
-          onKeyDown={(e) => e.key === 'Enter' && findNext()}
+          onKeyDown={(e) => !isImeKey(e) && e.key === 'Enter' && findNext()}
         />
       </div>
       <div className="find-panel-row">

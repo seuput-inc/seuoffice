@@ -10,6 +10,7 @@
  * The lock follows the main process: it is on from the moment an AI run is begun until the
  * run is held (`aiRunActive` on the history notice), in every window attached to the deck.
  */
+import { isImeKey, shortcutKey } from '@seuoffice/ui/keyboard'
 import { showToast } from './components/toast-bus'
 import { t } from './i18n/locale'
 
@@ -53,7 +54,8 @@ function isSaveShortcut(e: Event): boolean {
     e instanceof KeyboardEvent &&
     (e.metaKey || e.ctrlKey) &&
     !e.altKey &&
-    e.key.toLowerCase() === 's'
+    !isImeKey(e) &&
+    shortcutKey(e) === 's'
   )
 }
 
