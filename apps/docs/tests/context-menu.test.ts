@@ -80,6 +80,68 @@ Object.assign(window, { desktop: { onLanguageChanged: () => () => undefined } })
 setModuleLang('en')
 
 describe('EditorContextMenu', () => {
+  it.each(['Insert Below', 'Insert Right', 'Tab'])(
+    'keeps neighboring table formatting on %s',
+    (action) => {
+      const cell = (text: string) => ({
+        type: 'docTableCell',
+        attrs: { fill: 'FFDDAA', colwidth: [100] },
+        content: [{ type: 'docParagraph', content: [{ type: 'text', text }] }],
+      })
+      const editor = new Editor({
+        element: document.createElement('div'),
+        extensions: editorExtensions,
+        content: {
+          type: 'doc',
+          content: [
+            {
+              type: 'docTable',
+              attrs: { colWidthsPct: [50, 50] },
+              content: [
+                {
+                  type: 'docTableRow',
+                  attrs: { heightTwips: 500 },
+                  content: [cell('A'), cell('B')],
+                },
+              ],
+            },
+          ],
+        },
+      })
+      editor.commands.setTextSelection(9)
+      const { container, unmount } = render(createElement(EditorContextMenu, menuProps(editor)))
+      try {
+        if (action === 'Tab') {
+          editor.view.dom.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }),
+          )
+        } else {
+          const item = (label: string) =>
+            [...container.querySelectorAll<HTMLButtonElement>('.ctx-item')].find(
+              (button) => button.querySelector('.ctx-label')?.textContent === label,
+            )!
+          act(() => {
+            item('Insert').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+          })
+          act(() => item(action).click())
+        }
+        const table = editor.state.doc.child(0)
+        const row = action === 'Insert Right' ? table.child(0) : table.child(1)
+        const inserted = row.lastChild!
+        expect(inserted.textContent).toBe('')
+        expect(inserted.attrs.fill).toBe('FFDDAA')
+        expect(row.attrs.heightTwips).toBe(500)
+        if (action === 'Insert Right') expect(table.attrs.colWidthsPct).toHaveLength(3)
+        editor.commands.undo()
+        expect(editor.state.doc.child(0).childCount).toBe(1)
+        expect(editor.state.doc.child(0).child(0).childCount).toBe(2)
+      } finally {
+        unmount()
+        editor.destroy()
+      }
+    },
+  )
+
   it('disables selection-dependent items when nothing is selected', () => {
     const editor = createEditor()
     const { container, unmount } = render(createElement(EditorContextMenu, menuProps(editor)))

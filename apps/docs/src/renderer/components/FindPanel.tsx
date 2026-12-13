@@ -1,3 +1,4 @@
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Editor } from '@tiptap/core'
 import { TextSelection } from '@tiptap/pm/state'
@@ -518,6 +519,7 @@ export function FindPanel({
                 scheduleRefresh(e.target.value)
               }}
               onKeyDown={(e) => {
+                if (isImeKey(e)) return
                 if (e.key === 'Enter') step(e.shiftKey ? -1 : 1)
                 if (e.key === 'Escape') close()
               }}
@@ -583,6 +585,7 @@ export function FindPanel({
                 value={replacement}
                 onChange={(e) => setReplacement(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isImeKey(e)) return
                   if (e.key === 'Enter') replaceOne()
                   if (e.key === 'Escape') close()
                 }}
@@ -668,6 +671,7 @@ export function FindPanel({
                   setGotoMiss(false)
                 }}
                 onKeyDown={(e) => {
+                  if (isImeKey(e)) return
                   if (e.key === 'Enter') runGoTo(1, true)
                   if (e.key === 'Escape') close()
                 }}
@@ -691,6 +695,7 @@ export function FindPanel({
                   setGotoMiss(false)
                 }}
                 onKeyDown={(e) => {
+                  if (isImeKey(e)) return
                   if (e.key === 'Enter') runGoTo(e.shiftKey ? -1 : 1, true)
                   if (e.key === 'Escape') close()
                 }}

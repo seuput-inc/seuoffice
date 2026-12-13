@@ -9,17 +9,7 @@ import type {
 import type { ChainedCommands, Editor } from '@tiptap/core'
 import { NodeSelection, type Command } from '@tiptap/pm/state'
 import type { Mark, Node as PMNode } from '@tiptap/pm/model'
-import {
-  addColumnAfter,
-  addColumnBefore,
-  addRowAfter,
-  addRowBefore,
-  deleteRow,
-  deleteTable,
-  mergeCells,
-  selectedRect,
-  setCellAttr,
-} from '@tiptap/pm/tables'
+import { deleteRow, deleteTable, mergeCells, selectedRect, setCellAttr } from '@tiptap/pm/tables'
 import type {
   Block,
   CustomNumberingLevel,
@@ -85,6 +75,7 @@ import type { RibbonFormatState } from './ribbon-format-state'
 import { distributeSelectedColumns, setSelectedColumnWidth } from '../editor/table-sizing'
 import {
   deleteTableColumn,
+  insertRowsOrColumns,
   distributeRowsEvenly,
   enterSelectedTable,
   inTableOrSelected,
@@ -3128,19 +3119,35 @@ function RibbonInner({
                 </div>
                 <div className="table-tool-col table-tool-col-three">
                   <div className="table-tool-grid table-tool-grid-four">
-                    <button onClick={() => runTableCommand(addRowBefore)}>
+                    <button
+                      onClick={() =>
+                        runTableCommand(insertRowsOrColumns(1, 'above', sectionContentWidthPx))
+                      }
+                    >
                       <IconRowInsertAbove />
                       {t('ribbonInsertAbove')}
                     </button>
-                    <button onClick={() => runTableCommand(addRowAfter)}>
+                    <button
+                      onClick={() =>
+                        runTableCommand(insertRowsOrColumns(1, 'below', sectionContentWidthPx))
+                      }
+                    >
                       <IconRowInsertBelow />
                       {t('ribbonInsertBelow')}
                     </button>
-                    <button onClick={() => runTableCommand(addColumnBefore)}>
+                    <button
+                      onClick={() =>
+                        runTableCommand(insertRowsOrColumns(1, 'left', sectionContentWidthPx))
+                      }
+                    >
                       <IconColInsertLeft />
                       {t('ribbonInsertLeft')}
                     </button>
-                    <button onClick={() => runTableCommand(addColumnAfter)}>
+                    <button
+                      onClick={() =>
+                        runTableCommand(insertRowsOrColumns(1, 'right', sectionContentWidthPx))
+                      }
+                    >
                       <IconColInsertRight />
                       {t('ribbonInsertRight')}
                     </button>

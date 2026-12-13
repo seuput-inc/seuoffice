@@ -322,6 +322,7 @@ import {
   textHasCjk,
   takeSettledMetricFaces,
 } from './line-metrics'
+import { isImeKey, shortcutKey } from '@seuoffice/ui/keyboard'
 import { handleSaveKey } from './save-key'
 import { saveUntilPersisted } from './save-until-persisted'
 import { SPELLCHECK_KEY, spellcheckEnabled } from './spellcheck-pref'
@@ -6550,13 +6551,16 @@ export function App() {
       return !!(el as HTMLElement).closest('.ProseMirror, td[contenteditable]')
     }
     const handler = (e: KeyboardEvent) => {
+      if (isImeKey(e)) return
+      const key = shortcutKey(e)
+      const plainCommand = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey
       const canEdit = !!editor?.isEditable && focusInEditor()
       handleSaveKey(e, window.desktop, (saveAs) => void save(saveAs))
-      if ((e.metaKey || e.ctrlKey) && e.key === 'o') {
+      if (plainCommand && key === 'o') {
         e.preventDefault()
         void openFile()
       }
-      if ((e.metaKey || e.ctrlKey) && e.key === 'f') {
+      if (plainCommand && key === 'f') {
         e.preventDefault()
         if (doc) {
           // bump even when the panel is already open: focus returns to the find box
@@ -6566,7 +6570,7 @@ export function App() {
       }
       // Word's replace: Ctrl+H everywhere (macOS Cmd+H is the system hide role,
       // which never reaches the renderer, so this branch is Ctrl+H there too)
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === 'h') {
+      if (plainCommand && key === 'h') {
         e.preventDefault()
         if (doc) {
           setShowFind(true)
@@ -6586,7 +6590,7 @@ export function App() {
         setFindFocusGoTo((n) => n + 1)
       }
       // Word dialog shortcuts: Font ⌘D / Paragraph ⌥⌘M / Hyperlink ⌘K
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === 'd' && doc && canEdit) {
+      if (plainCommand && key === 'd' && doc && canEdit) {
         e.preventDefault()
         openFontDialog('font')
       }
@@ -6594,7 +6598,7 @@ export function App() {
         e.preventDefault()
         setShowParaDialog(true)
       }
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === 'k' && doc && canEdit) {
+      if (plainCommand && key === 'k' && doc && canEdit) {
         e.preventDefault()
         setShowLinkModal(true)
       }
@@ -6612,18 +6616,11 @@ export function App() {
         r: 'right',
         j: 'justify',
       }
-      if (
-        (e.metaKey || e.ctrlKey) &&
-        !e.shiftKey &&
-        !e.altKey &&
-        e.key in ALIGN_KEYS &&
-        editor &&
-        canEdit
-      ) {
+      if (plainCommand && key in ALIGN_KEYS && editor && canEdit) {
         e.preventDefault()
         // route into a focused textbox sub-editor, like the ribbon does
         const target = getActiveSubEditor() ?? editor
-        setSelectionAlign(target, ALIGN_KEYS[e.key])
+        setSelectionAlign(target, ALIGN_KEYS[key])
       }
       // Word line-spacing shortcuts ⌘1 / ⌘2 / ⌘5; e.code because shifted-digit
       // layouts (AZERTY) make e.key unreliable

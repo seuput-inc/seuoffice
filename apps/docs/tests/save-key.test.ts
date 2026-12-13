@@ -28,6 +28,15 @@ describe('a desktop host', () => {
     }
   })
 
+  it('saves once from a Korean layout and leaves IME and AltGr input alone', () => {
+    for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+      const init = { key: 'ㄴ', code: 'KeyS', ...modifier }
+      expect(press(desktop, init).save.mock.calls).toEqual([[false]])
+      expect(press(desktop, { ...init, isComposing: true }).save).not.toHaveBeenCalled()
+      expect(press(desktop, { ...init, altKey: true }).save).not.toHaveBeenCalled()
+    }
+  })
+
   it('runs Save As on Ctrl+Shift+S and Cmd+Shift+S', () => {
     for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
       const { event, save } = press(desktop, { key: 'S', shiftKey: true, ...modifier })
