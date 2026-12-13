@@ -20,6 +20,7 @@ vi.mock('../src/renderer/clipboard-actions', () => ({
 }))
 vi.mock('../src/renderer/slide-actions', () => ({
   addSlide: vi.fn(),
+  duplicateSlides: vi.fn(),
   cutSlides: vi.fn(),
   deleteSlides: vi.fn(),
 }))
@@ -1032,6 +1033,36 @@ describe('text formatting shortcuts', () => {
     expect(styleActions.onTextToggle).not.toHaveBeenCalled()
   })
 
+  it('routes non-Latin editing shortcuts to the focused text, leaving clipboard events native', () => {
+    focusEditor()
+    const ctx = makeCtx({ editingCell: { sourceId: 't', row: 0, col: 0 } })
+    const exec = vi.fn(() => true)
+    const previous = Object.getOwnPropertyDescriptor(document, 'execCommand')
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec })
+    try {
+      for (const [key, code, command] of [
+        ['ㅠ', 'KeyB', 'bold'],
+        ['ㅑ', 'KeyI', 'italic'],
+        ['ㅕ', 'KeyU', 'underline'],
+        ['ㅁ', 'KeyA', 'selectAll'],
+        ['ㅋ', 'KeyZ', 'undo'],
+        ['ㅛ', 'KeyY', 'redo'],
+      ] as const) {
+        const e = keydown(key, { code })
+        handleGlobalKeydown(ctx, e)
+        expect(exec).toHaveBeenLastCalledWith(command)
+        expect(e.defaultPrevented).toBe(true)
+      }
+      const paste = keydown('ㅍ', { code: 'KeyV' })
+      handleGlobalKeydown(ctx, paste)
+      expect(paste.defaultPrevented).toBe(false)
+      noFormatCalls()
+    } finally {
+      if (previous) Object.defineProperty(document, 'execCommand', previous)
+      else Reflect.deleteProperty(document, 'execCommand')
+    }
+  })
+
   it('stays out of ordinary inputs, even with shapes selected', () => {
     const input = document.createElement('input')
     document.body.appendChild(input)
@@ -1216,5 +1247,76 @@ describe('repeat and selection pane keys', () => {
     })
     handleGlobalKeydown(ctx, plain('Escape'))
     expect(setAnimPainter).toHaveBeenCalledWith(null)
+  })
+})
+
+describe('Korean layout and IME', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    document.body.innerHTML = ''
+    window.getSelection()?.removeAllRanges()
+  })
+
+  it.each([{ metaKey: true }, { metaKey: false, ctrlKey: true }])(
+    'uses the physical shortcut letters on the canvas and slide rail with %o',
+    (modifier) => {
+      const ctx = makeCtx({
+        selectedIds: ['a'],
+        undo: vi.fn(),
+        redo: vi.fn(),
+        setFindOpen: vi.fn(),
+        slides: [{}, {}],
+      })
+      const press = (key: string, code: string) =>
+        handleGlobalKeydown(ctx, keydown(key, { ...modifier, code }))
+      press('ㅊ', 'KeyC')
+      press('ㅌ', 'KeyX')
+      press('ㅍ', 'KeyV')
+      press('ㅋ', 'KeyZ')
+      press('ㅛ', 'KeyY')
+      press('ㅠ', 'KeyB')
+      press('ㅑ', 'KeyI')
+      press('ㅕ', 'KeyU')
+      press('ㄹ', 'KeyF')
+      press('ㅗ', 'KeyH')
+      expect(clipboardActions.copySelected).toHaveBeenCalledWith(ctx)
+      expect(clipboardActions.cutSelected).toHaveBeenCalledWith(ctx)
+      expect(clipboardActions.pasteClipboard).toHaveBeenCalledWith(ctx)
+      expect(ctx.undo).toHaveBeenCalledOnce()
+      expect(ctx.redo).toHaveBeenCalledOnce()
+      expect(styleActions.onTextToggle).toHaveBeenNthCalledWith(1, ctx, 'bold')
+      expect(styleActions.onTextToggle).toHaveBeenNthCalledWith(2, ctx, 'italic')
+      expect(styleActions.onTextToggle).toHaveBeenNthCalledWith(3, ctx, 'underline')
+      expect(ctx.setFindOpen).toHaveBeenCalledTimes(2)
+      focusRail()
+      ctx.selectedIds = []
+      press('ㅁ', 'KeyA')
+      expect(ctx.setSelectedSlides).toHaveBeenCalledWith([0, 1])
+      press('ㅇ', 'KeyD')
+      expect(slideActions.duplicateSlides).toHaveBeenCalledWith(ctx, [0])
+    },
+  )
+
+  it('does not remove a shape or navigate on composition keys', () => {
+    const ctx = makeCtx({ selectedIds: ['a'], setSelectedIds: vi.fn() })
+    for (const key of ['Tab', 'Backspace', 'Escape']) {
+      const e = keydown(key, { metaKey: false, isComposing: true })
+      handleGlobalKeydown(ctx, e)
+      expect(e.defaultPrevented).toBe(false)
+    }
+    expect(clipboardActions.deleteSelected).not.toHaveBeenCalled()
+    expect(ctx.setSelectedIds).not.toHaveBeenCalled()
+  })
+
+  it('focuses the selected shape before IME input without inserting a standalone jamo', () => {
+    const ctx = makeCtx({
+      selectedIds: ['text'],
+      setEditing: vi.fn(),
+      findNodeCtx: () => ({ node: { sourceId: 'text', type: 'shape' } }),
+    })
+    const e = keydown('Process', { code: 'KeyG', keyCode: 229, metaKey: false })
+    handleGlobalKeydown(ctx, e)
+    expect(e.defaultPrevented).toBe(false)
+    expect(ctx.setEditing).toHaveBeenCalledWith({ sourceId: 'text', selectAll: true })
   })
 })

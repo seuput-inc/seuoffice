@@ -4,6 +4,7 @@
  * ribbon font group (execCommand on the selection). On exit, walk the DOM to extract the
  * paragraph/run structure (each run's format preserved independently) and go through IPC editText.
  */
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import React, { useEffect, useRef } from 'react'
 import type { EditCaret } from './action-context'
 import { formatAutoNum, DEFAULT_INSETS_EMU, emuToPx, isWideChar } from '@seuoffice/pptx-render'
@@ -678,8 +679,10 @@ export function placeCaretAtEnd(div: HTMLElement): Range {
 export function attachFragmentRelease(div: HTMLElement): () => void {
   let composing = false
   const onKeyDown = (ev: KeyboardEvent) => {
-    if (composing || ev.isComposing) return
-    if (ev.key === 'Process' || ev.keyCode === 229) {
+    // Keep these keys native. Otherwise React commits the overlay, moves to
+    // another cell or inserts a break while the IME still owns the text.
+    if (composing || isImeKey(ev)) ev.stopPropagation()
+    if (!composing && !ev.isComposing && (ev.key === 'Process' || ev.keyCode === 229)) {
       releaseFragmentsAtEdit(div)
     }
   }
