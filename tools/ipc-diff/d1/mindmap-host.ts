@@ -9,7 +9,9 @@
  *   `parseFileToText`, `diagramPictureExtOf`, `diagramPictureExtOfName` and its
  *   attachment limits, `@seuoffice/electron-utils`'s `assertFileSaved`,
  *   `.../generate-handoff`'s two functions are replaced for the mind map's main
- *   files (a wrapper module that re-exports the real one);
+ *   files (a wrapper module that re-exports the real one), and the shared
+ *   attachment service (`.../ai-attachments`) is made with that same
+ *   `assertFileSaved` in place of the one it imports itself;
  * - the network sits one level lower: `safe-remote-url` and
  *   `fetch-image-bytes` run for real, over `node:dns/promises`' `lookup` and
  *   undici's `fetch`, `getGlobalDispatcher` and `Agent`, which electron-utils
@@ -303,6 +305,11 @@ const WRAPPERS: Record<string, Record<string, string>> = {
     attachableMaxBytes: `() => ${SELF}.limit('maxBytes', 20 * 1024 * 1024)`,
   },
   '@seuoffice/electron-utils': { assertFileSaved: `(path) => ${SELF}.assertFileSaved(path)` },
+  // the guard the service defaults to is its own import of `./unsaved-files`,
+  // which the package loaded long before the case: it is handed the fake instead
+  '@seuoffice/electron-utils/ai-attachments': {
+    createAiAttachmentService: `(options) => real.createAiAttachmentService({ assertFileSaved: (path) => ${SELF}.assertFileSaved(path), ...options })`,
+  },
   '@seuoffice/electron-utils/generate-handoff': {
     takeGenerateHandoff: `(t, v) => ${SELF}.takeGenerateHandoff(t, v)`,
     reportGenerateRunStarted: `(t, v, p) => ${SELF}.reportGenerateRunStarted(t, v, p)`,

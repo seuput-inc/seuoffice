@@ -8,6 +8,7 @@ use jscompat::node_path::host::{basename, extname};
 use main_core::node_fs::node_error;
 use main_core::packages::electron_utils::dialog_memory::show_open_dialog_with_memory;
 use main_core::packages::electron_utils::fetch_image_bytes::fetch_image_bytes;
+use main_core::packages::i18n::Lang;
 use shell_contract::IpcValue;
 use shell_contract::ipc::Responder;
 use shell_contract::runtime::PathName;
@@ -35,12 +36,16 @@ impl Policy for MindmapPolicy<'_> {
         self.0.attachable_max_bytes(ext) as f64
     }
 
-    fn max_bytes_default(&self) -> f64 {
-        self.0.attachable_max_bytes_default() as f64
-    }
-
     fn image_max_bytes(&self) -> u64 {
         self.0.attachable_image_max_bytes()
+    }
+
+    fn too_large(&self, lang: Lang, ext: &str) -> String {
+        attachments::too_large_for(lang, self.max_bytes(ext))
+    }
+
+    fn image_too_large(&self, lang: Lang) -> String {
+        attachments::image_too_large(lang, self.image_max_bytes() as f64)
     }
 
     fn diagram_picture_ext(&self, path: &str) -> Result<Option<String>, String> {
@@ -113,7 +118,13 @@ fn files_read_checked(
         }
     };
     let stamp = attachments::mtime_stamp(&meta);
-    if let Some(text) = app.0.state.borrow().text_cache.get(&path, &stamp) {
+    let cached = app
+        .0
+        .state
+        .borrow_mut()
+        .text_cache
+        .get_recent(&path, &stamp);
+    if let Some(text) = cached {
         return responder.reply(Ok(attachments::text_page(
             &name, &text, &offset, &max_chars,
         )));
@@ -201,28 +212,23 @@ pub(super) fn routes(app: &MindmapApp) -> Vec<Route> {
                         attachments::prune_pasted_dir(dir, now);
                     }
                 },
-                || {
-                    let mut state = a.0.state.borrow_mut();
-                    state.pasted_seq += 1;
-                    u64::from(state.pasted_seq)
-                },
+                attachments::next_shared_pasted_seq,
             )? {
                 PastedOutcome::Saved(path) => {
                     Ok(attachments::collect_attachments(&policy, lang, [&string(path)]))
                 }
                 PastedOutcome::NotImage => Ok(attachments::rejected(attachments::tm(lang, "errNotImage"))),
                 PastedOutcome::TooLarge => {
-                    Ok(attachments::rejected(attachments::tm(lang, "errImageTooLarge")))
+                    Ok(attachments::rejected(&policy.image_too_large(lang)))
                 }
             }
         },
         later "mindmap:files-read" => |a, _cx, args, responder| files_read(a, args, responder),
         invoke "mindmap:files-read-image" => |a, _cx, args| {
             Ok(attachments::read_image(
+                &MindmapPolicy(&a.0.parse),
                 args.str(0).unwrap_or(""),
                 a.lang(),
-                a.0.parse.attachable_image_max_bytes(),
-                attachments::ext_of,
             ))
         },
         send "mindmap:provisional-title" => |a, cx, args| {

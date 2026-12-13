@@ -225,33 +225,6 @@ fn object(entries: Vec<(&str, IpcValue)>) -> IpcValue {
     )
 }
 
-/// `The "path" argument must be of type string. Received ...` of a Node
-/// `path` function handed something else
-fn invalid_path(value: Option<&IpcValue>) -> IpcError {
-    let received = match value {
-        None | Some(IpcValue::Undefined) => "undefined".to_owned(),
-        Some(IpcValue::Null) => "null".to_owned(),
-        Some(IpcValue::Bool(b)) => format!("type boolean ({b})"),
-        Some(IpcValue::Number(n)) => format!("type number ({})", jscompat::number_to_string(*n)),
-        Some(IpcValue::Array(_)) => "an instance of Array".to_owned(),
-        Some(IpcValue::Date(_)) => "an instance of Date".to_owned(),
-        Some(IpcValue::Bytes(..)) => "an instance of Uint8Array".to_owned(),
-        Some(IpcValue::Object(_)) => "an instance of Object".to_owned(),
-        Some(IpcValue::String(_)) => unreachable!("a string is a path"),
-    };
-    IpcError {
-        name: Some("TypeError [ERR_INVALID_ARG_TYPE]".into()),
-        message: format!("The \"path\" argument must be of type string. Received {received}"),
-    }
-}
-
-fn path_arg(value: Option<&IpcValue>) -> Result<&str, IpcError> {
-    match value {
-        Some(IpcValue::String(path)) => Ok(path),
-        other => Err(invalid_path(other)),
-    }
-}
-
 fn mtime_ms(meta: &fs::Metadata) -> f64 {
     meta.modified()
         .ok()
@@ -264,23 +237,28 @@ fn mtime_ms(meta: &fs::Metadata) -> f64 {
 /// A path, the file's (mtime, size) stamp and its extracted text
 type CachedText = (String, ((u128, u64), String));
 
-/// What the attachment handlers need; cheap to clone into a worker
+/// What the attachment handlers need; cheap to clone into a worker. Picking,
+/// adding and reading are the shared attachment service's
+/// (`@seuoffice/electron-utils/ai-attachments`); a pasted picture is saved by
+/// the editor's own `savePastedImage` ([`PastedImages`]).
 #[derive(Clone)]
 struct Attachments {
     tm: Tm,
     parse: FileParseHost,
     open_files: OpenFilesHost,
-    /// extracted text by path, invalidated by mtime and size; at most 8
+    /// extracted text by path, invalidated by mtime and size; at most 8, the
+    /// one used longest ago dropped first
     cache: Arc<Mutex<Vec<CachedText>>>,
 }
 
 impl Attachments {
-    /// `collectAttachments(paths)`
+    /// `collectAttachments(paths)`: what is no path (not a string, or empty)
+    /// is passed over
     fn collect(&self, paths: &[&str]) -> IpcValue {
         let lang = self.tm.lang.lang();
         let mut accepted = Vec::new();
         let mut rejected = Vec::new();
-        for path in paths {
+        for path in paths.iter().filter(|path| !path.is_empty()) {
             match stat_attachment(path, lang, |p| self.parse.diagram_picture_ext(Path::new(p))) {
                 Ok(meta) => accepted.push(meta),
                 Err(reason) => rejected.push(text(reason)),
@@ -307,11 +285,16 @@ impl Attachments {
             .map_or(0, |d| d.as_nanos());
         let stamp = (modified, meta.len());
         {
-            let cache = self.cache.lock().unwrap();
-            if let Some((_, (cached, body))) = cache.iter().find(|(key, _)| key == path)
-                && *cached == stamp
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(at) = cache
+                .iter()
+                .position(|(key, (cached, _))| key == path && *cached == stamp)
             {
-                return Ok(body.clone());
+                // a hit is the most recent use: the last to be dropped
+                let entry = cache.remove(at);
+                let body = entry.1.1.clone();
+                cache.push(entry);
+                return Ok(body);
             }
         }
         let cap_ext =
@@ -344,18 +327,21 @@ impl Attachments {
 
     /// `files:read`
     fn read(&self, args: &[IpcValue]) -> Result<IpcValue, IpcError> {
-        let path = path_arg(args.first())?;
-        let name = basename(path, None);
-        let ext = self
-            .parse
-            .diagram_picture_ext(Path::new(path))
-            .map_or_else(|| ext_of(&name), str::to_owned);
         let refused = |reason: String| {
             Ok(object(vec![
                 ("ok", IpcValue::Bool(false)),
                 ("error", text(reason)),
             ]))
         };
+        let path = match args.first() {
+            Some(IpcValue::String(path)) if !path.is_empty() => path.as_str(),
+            _ => return refused(self.tm.say("errUnreadable")),
+        };
+        let name = basename(path, None);
+        let ext = self
+            .parse
+            .diagram_picture_ext(Path::new(path))
+            .map_or_else(|| ext_of(&name), str::to_owned);
         if !is_attachable(&ext) {
             return refused(
                 self.tm
@@ -377,9 +363,12 @@ impl Attachments {
         ))
     }
 
-    /// `files:read-image`
+    /// `files:read-image`; a path that is not a string is read as `""`
     fn read_image(&self, args: &[IpcValue]) -> Result<IpcValue, IpcError> {
-        let path = path_arg(args.first())?;
+        let path = match args.first() {
+            Some(IpcValue::String(path)) => path.as_str(),
+            _ => "",
+        };
         let name = basename(path, None);
         let ext = ext_of(&name);
         let fail = |key: &str| {
@@ -388,7 +377,7 @@ impl Attachments {
                 ("error", text(format!("{name}: {}", self.tm.say(key)))),
             ]))
         };
-        let Some(mime) = image_mime(&ext) else {
+        let Some(mime) = image_mime(&ext).filter(|_| !path.is_empty()) else {
             return fail("errNotImage");
         };
         let size = fs::metadata(path).map(|m| m.len());
@@ -808,16 +797,17 @@ pub fn register(registry: &mut dyn Registry, services: &Services) -> Result<(), 
                 Ok(a.collect(&refs))
             },
             invoke "files:add" => |(a, _, _, _, _, _, _, _, _, _), _, args| {
-                let Some(IpcValue::Array(items)) = args.0.first() else {
-                    return Err(IpcError {
-                        name: Some("TypeError".into()),
-                        message: "paths is not iterable".into(),
-                    });
+                // `Array.isArray(paths) ? paths : []`, then what is no path is passed over
+                let paths: Vec<&str> = match args.0.first() {
+                    Some(IpcValue::Array(items)) => items
+                        .iter()
+                        .filter_map(|item| match item {
+                            IpcValue::String(path) => Some(path.as_str()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
                 };
-                let mut paths = Vec::new();
-                for item in items {
-                    paths.push(path_arg(Some(item))?);
-                }
                 Ok(a.collect(&paths))
             },
             invoke "files:read-image" => |(a, _, _, _, _, _, _, _, _, _), _, args| {

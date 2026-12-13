@@ -8,7 +8,10 @@
  * - `@seuoffice/drawio-model`'s `openDiagram`, `@seuoffice/file-parse`'s
  *   `parseFileToText` and `diagramPictureExtOf`, `@seuoffice/electron-utils`'s
  *   `assertFileSaved` and `node:crypto`'s `randomBytes` are replaced for the
- *   diagram's main files (a wrapper module that re-exports the real one);
+ *   diagram's main files (a wrapper module that re-exports the real one), and
+ *   the shared attachment service (`@seuoffice/electron-utils/ai-attachments`)
+ *   is made with that same `assertFileSaved` in place of the one it imports
+ *   itself;
  * - `./diagram-session` is replaced by a module that does nothing;
  * - the hooks the shell sets (`setDiagram*Hook`, the runtime's project
  *   folder functions) log and answer;
@@ -152,6 +155,9 @@ const FAKES: Record<string, string> = {
   '@seuoffice/drawio-model': `openDiagram: (name, bytes) => ${box_}.openDiagram(name, bytes)`,
   '@seuoffice/file-parse': `parseFileToText: (path) => ${box_}.parseFileToText(path), diagramPictureExtOf: (path) => ${box_}.diagramPictureExtOf(path)`,
   '@seuoffice/electron-utils': `assertFileSaved: (path) => ${box_}.assertFileSaved(path)`,
+  // the guard the service defaults to is its own import of `./unsaved-files`,
+  // which the package loaded long before the case: it is handed the fake instead
+  '@seuoffice/electron-utils/ai-attachments': `createAiAttachmentService: (options) => real.createAiAttachmentService({ assertFileSaved: (path) => ${box_}.assertFileSaved(path), ...options })`,
   'node:crypto': `randomBytes: (size) => ${box_}.randomBytes(size), randomUUID: () => ${box_}.randomUUID()`,
 }
 const wrapper = (name: string, real: string): string =>

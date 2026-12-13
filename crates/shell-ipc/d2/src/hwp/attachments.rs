@@ -1,5 +1,7 @@
 //! Chat attachment channels of the Hangul editor (`apps/hwp/src/main/attachments-ipc.ts`),
-//! built on `crate::attachments` (`shell_ipc_common::attachments`).
+//! built on `crate::attachments` (`shell_ipc_common::attachments`). All but
+//! `hwp:files-read-document` are the shared attachment service's
+//! (`@seuoffice/electron-utils/ai-attachments`).
 
 use std::cell::RefCell;
 use std::fs;
@@ -21,9 +23,9 @@ use shell_contract::{Batch, IpcValue};
 use super::{FileDialogs, HwpEngine, HwpEngineHost, HwpShell, HwpShellHost};
 use crate::attachments::{
     AttachState, MAX_BYTES, assert_open_files_saved, attachable_max_bytes, collect_attachments,
-    diagram_picture_ext_of_name, format_text_page, is_attachable, is_image, js_number, last_ext,
-    paste_attachment, path_type_error, pick_dialog_options, picked_paths, read_error,
-    read_image_attachment, stamp_of, tm,
+    diagram_picture_ext_of_name, ext_of, format_text_page, is_attachable, is_image, js_number,
+    last_ext, paste_attachment, path_type_error, pick_dialog_options, picked_paths, read_error,
+    read_image_attachment, shared_pasted_seq, stamp_of, tm,
 };
 use crate::kit::{self, Entry, IntoIpc, obj};
 
@@ -150,19 +152,26 @@ pub(super) fn entries(services: &Services) -> Result<Vec<Entry>, RegisterError> 
             let temp = s.services.paths.path(PathName::Temp);
             let now = s.shell.now_ms();
             let mut state = s.state.borrow_mut();
-            paste_attachment(&mut state, &temp, now, lang, args.get(0), args.get(1), |p| {
-                diagram_picture_ext_of(&*s.engine, p)
-            })
+            paste_attachment(
+                &mut state,
+                &temp,
+                now,
+                lang,
+                args.get(0),
+                args.get(1),
+                shared_pasted_seq,
+                |p| diagram_picture_ext_of(&*s.engine, p),
+            )
         },
         later "hwp:files-read" => |s, cx, args, responder| {
-            let Some(path) = args.str(0) else {
-                return responder.reply(Err(path_type_error(args.get(0))));
+            let lang = lang_of(&*s.shell);
+            let Some(path) = args.str(0).filter(|p| !p.is_empty()) else {
+                return responder.reply(Ok(read_error(tm(lang, "errUnreadable"))));
             };
             let path = path.to_owned();
-            let lang = lang_of(&*s.shell);
             let name = basename(&path, None);
             let ext = diagram_picture_ext_of(&*s.engine, &path)
-                .map_or_else(|| last_ext(&name), str::to_owned);
+                .map_or_else(|| ext_of(&name), str::to_owned);
             if !is_attachable(&ext) {
                 return responder.reply(Ok(read_error(tm_ext(lang, &ext))));
             }
@@ -186,7 +195,8 @@ pub(super) fn entries(services: &Services) -> Result<Vec<Entry>, RegisterError> 
                     Err(e) => return responder.reply(Ok(read_error(node_error(&e, "stat", &path).message))),
                 };
                 let stamp = stamp_of(&stat);
-                if let Some(text) = state.borrow().text_cache.get(&path, &stamp) {
+                let cached = state.borrow_mut().text_cache.get_recent(&path, &stamp);
+                if let Some(text) = cached {
                     return responder.reply(Ok(format_text_page(&name, &text, offset, max_chars)));
                 }
                 let cap_ext = diagram_picture_ext_of_name(&path)
@@ -215,10 +225,7 @@ pub(super) fn entries(services: &Services) -> Result<Vec<Entry>, RegisterError> 
             }));
         },
         invoke "hwp:files-read-image" => |s, _cx, args| {
-            let Some(path) = args.str(0) else {
-                return Err(path_type_error(args.get(0)));
-            };
-            Ok(read_image_attachment(path, lang_of(&*s.shell), true))
+            Ok(read_image_attachment(args.str(0).unwrap_or_default(), lang_of(&*s.shell)))
         },
         later "hwp:files-read-document" => |s, cx, args, responder| {
             let Some(path) = args.str(0) else {
@@ -719,31 +726,37 @@ mod tests {
     }
 
     #[test]
-    fn read_with_a_path_that_is_not_a_string_throws() {
+    fn a_path_that_is_not_a_string_is_no_attachment_and_no_document() {
         let mut rt = rt(json!({}));
         let from = rt.view(1, Surface::Hwp);
-        for channel in [
-            "hwp:files-read",
-            "hwp:files-read-image",
-            "hwp:files-read-document",
-        ] {
-            let err = rt
-                .invoke_now(channel, from, vec![IpcValue::Number(5.0)])
-                .unwrap_err();
+        // the shared attachment service answers what is no path
+        for path in [IpcValue::Number(5.0), IpcValue::Null, s("")] {
             assert_eq!(
-                err.name.as_deref(),
-                Some("TypeError [ERR_INVALID_ARG_TYPE]"),
-                "{channel}"
-            );
-            assert_eq!(
-                err.message,
-                "The \"path\" argument must be of type string. Received type number (5)"
+                rt.invoke_now("hwp:files-read", from, vec![path.clone()])
+                    .unwrap(),
+                read_err("cannot be read")
             );
         }
-        let err = rt.invoke_now("hwp:files-read", from, vec![]).unwrap_err();
+        assert_eq!(
+            rt.invoke_now("hwp:files-read", from, vec![]).unwrap(),
+            read_err("cannot be read")
+        );
+        assert_eq!(
+            rt.invoke_now("hwp:files-read-image", from, vec![IpcValue::Number(5.0)])
+                .unwrap(),
+            read_err(": not a supported image type")
+        );
+        // the editor's own document reader still hands it to `basename`
+        let err = rt
+            .invoke_now("hwp:files-read-document", from, vec![IpcValue::Number(5.0)])
+            .unwrap_err();
+        assert_eq!(
+            err.name.as_deref(),
+            Some("TypeError [ERR_INVALID_ARG_TYPE]")
+        );
         assert_eq!(
             err.message,
-            "The \"path\" argument must be of type string. Received undefined"
+            "The \"path\" argument must be of type string. Received type number (5)"
         );
     }
 

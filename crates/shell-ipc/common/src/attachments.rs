@@ -159,6 +159,53 @@ pub fn tm(lang: Lang, key: &str) -> &'static str {
     }
 }
 
+/// `Math.max(1, Math.round(bytes / 1024 / 1024))`: a size limit as the shared
+/// attachment service (`@seuoffice/electron-utils/ai-attachments`) names it
+pub fn limit_mb(bytes: f64) -> f64 {
+    let mb = jscompat::math_round(bytes / 1024.0 / 1024.0);
+    if mb.is_nan() { mb } else { mb.max(1.0) }
+}
+
+/// The shared attachment service's `tm('errTooLarge', { mb })` for a file
+/// over a limit of `max_bytes`.
+pub fn too_large_for(lang: Lang, max_bytes: f64) -> String {
+    let mb = jscompat::number_to_string(limit_mb(max_bytes));
+    tm(lang, "errTooLarge").replace("{mb}", &mb)
+}
+
+/// The shared attachment service's `tm('errImageTooLarge', { mb: imageMaxMb })`
+/// for a picture over a limit of `image_max_bytes`. [`tm`]'s own
+/// `errImageTooLarge` is the editors' older text, which names 5 MB whatever
+/// the limit.
+pub fn image_too_large(lang: Lang, image_max_bytes: f64) -> String {
+    let template = if lang == Lang::Ko {
+        "이미지가 {mb}MB 제한을 초과했습니다"
+    } else {
+        "image exceeds the {mb}MB limit"
+    };
+    template.replace(
+        "{mb}",
+        &jscompat::number_to_string(limit_mb(image_max_bytes)),
+    )
+}
+
+thread_local! {
+    /// `Symbol.for('seuoffice.ai-attachments-pasted-seq')`: the shared
+    /// attachment service numbers pasted pictures once for the whole process,
+    /// whichever editor took them. The handlers run on the shell's one core
+    /// thread, so the count lives there (and starts over with a new one).
+    static SHARED_PASTED_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `nextPastedImageSeq()` of the shared attachment service
+pub fn next_shared_pasted_seq() -> u64 {
+    SHARED_PASTED_SEQ.with(|seq| {
+        let next = seq.get() + 1;
+        seq.set(next);
+        next
+    })
+}
+
 /// 8-slot insertion-ordered text cache keyed by `(path, mtimeMs:size)`.
 #[derive(Default)]
 pub struct TextCache {
@@ -171,6 +218,19 @@ impl TextCache {
             .iter()
             .find(|(p, s, _)| p == path && s == stamp)
             .map(|(_, _, text)| text.clone())
+    }
+
+    /// [`Self::get`] as the shared attachment service's cache answers: a hit
+    /// becomes the most recent entry, the last to be dropped.
+    pub fn get_recent(&mut self, path: &str, stamp: &str) -> Option<String> {
+        let at = self
+            .entries
+            .iter()
+            .position(|(p, s, _)| p == path && s == stamp)?;
+        let entry = self.entries.remove(at);
+        let text = entry.2.clone();
+        self.entries.push(entry);
+        Some(text)
     }
 
     pub fn put(&mut self, path: &str, stamp: String, text: String) {
@@ -373,13 +433,27 @@ pub fn prune_pasted_images(state: &mut AttachState, dir: &str, now_ms: f64) {
     }
 }
 
-/// Validate and save a pasted image under `<temp_dir>/seuoffice-pasted`.
+/// The editor's own count of pasted pictures (`++pastedImageSeq`)
+pub fn own_pasted_seq(state: &mut AttachState) -> u64 {
+    state.pasted_seq += 1;
+    state.pasted_seq
+}
+
+/// The shared attachment service's count, kept for the whole process
+/// ([`next_shared_pasted_seq`]); `state`'s own is left as it is.
+pub fn shared_pasted_seq(_state: &mut AttachState) -> u64 {
+    next_shared_pasted_seq()
+}
+
+/// Validate and save a pasted image under `<temp_dir>/seuoffice-pasted`,
+/// numbered by `next_seq` ([`own_pasted_seq`] or [`shared_pasted_seq`]).
 pub fn save_pasted_image(
     state: &mut AttachState,
     temp_dir: &Path,
     now_ms: f64,
     data: &IpcValue,
     ext: &IpcValue,
+    next_seq: impl FnOnce(&mut AttachState) -> u64,
 ) -> Result<PastedImage, IpcError> {
     let clean = as_str(ext).map(str::to_lowercase).unwrap_or_default();
     if !is_image(&clean) {
@@ -402,11 +476,8 @@ pub fn save_pasted_image(
         .filter(|c| *c != '-' && *c != ':')
         .collect::<String>()
         .replacen('T', "-", 1);
-    state.pasted_seq += 1;
-    let path = join(&[
-        &dir,
-        &format!("pasted-{stamp}-{}.{clean}", state.pasted_seq),
-    ]);
+    let seq = next_seq(state);
+    let path = join(&[&dir, &format!("pasted-{stamp}-{seq}.{clean}")]);
     fs::write(namespaced(&path), bytes)
         .map_err(|e| thrown(node_error(&e, "open", &path).message))?;
     Ok(PastedImage::Saved(path))
@@ -493,5 +564,39 @@ mod tests {
         assert!(js_number(&IpcValue::Bytes(BytesKind::ArrayBuffer, vec![7])).is_nan());
         assert!(js_number(&IpcValue::Object(Vec::new())).is_nan());
         assert!(js_number(&IpcValue::Undefined).is_nan());
+    }
+
+    #[test]
+    fn a_limit_is_named_in_whole_megabytes_and_never_below_one() {
+        assert_eq!(limit_mb(50.0 * 1024.0 * 1024.0), 50.0);
+        assert_eq!(limit_mb(1.0), 1.0);
+        assert_eq!(limit_mb(2.5 * 1024.0 * 1024.0), 3.0);
+        assert_eq!(
+            image_too_large(Lang::En, 5.0 * 1024.0 * 1024.0),
+            tm(Lang::En, "errImageTooLarge")
+        );
+        assert_eq!(
+            image_too_large(Lang::Ko, 5.0 * 1024.0 * 1024.0),
+            tm(Lang::Ko, "errImageTooLarge")
+        );
+        assert_eq!(
+            image_too_large(Lang::En, 10.0),
+            "image exceeds the 1MB limit"
+        );
+        assert_eq!(too_large_for(Lang::En, 10.0), "exceeds the 1MB limit");
+    }
+
+    #[test]
+    fn a_cache_hit_is_the_last_entry_dropped() {
+        let mut cache = TextCache::default();
+        for i in 0..TEXT_CACHE_SIZE {
+            cache.put(&format!("p{i}"), "s".into(), format!("t{i}"));
+        }
+        assert_eq!(cache.get_recent("p0", "s").as_deref(), Some("t0"));
+        cache.put("p8", "s".into(), "t8".into());
+        // p1 was the one used longest ago, not p0
+        assert_eq!(cache.get("p0", "s").as_deref(), Some("t0"));
+        assert_eq!(cache.get("p1", "s"), None);
+        assert_eq!(cache.get_recent("p0", "other"), None);
     }
 }
