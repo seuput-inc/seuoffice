@@ -7,7 +7,7 @@ name: CI
 # one, and it uses no repository secret.
 
 on:
-  # seuoffice: a Markdown-only change skips this ~100 minute gate; the seuoffice workflow still runs
+  # seuoffice: a Markdown-only change skips this gate; the seuoffice workflow still runs
   push:
     branches: [main]
     paths-ignore: ['**/*.md']
@@ -25,15 +25,55 @@ permissions:
   # the changed-file checks on main read which commit last passed CI
   actions: read
 
+env:
+  NPM_CONFIG_PREFER_OFFLINE: 'true'
+  NPM_CONFIG_AUDIT: 'false'
+  CARGO_NET_RETRY: '6'
+
 jobs:
-  test:
+  engine:
     runs-on: ubuntu-latest
-    # seuoffice: the workspaces' tests run as four shares on four runners at once
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/office-wasm
+
+  sidecar:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+      # Restoring target/ alone still relinks local crates after checkout.
+      - id: compiler
+        run: echo "rust=$(rustc -V | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: binary
+        with:
+          key: sidecar-jammy-x64-${{ steps.compiler.outputs.rust }}-${{ hashFiles('apps/sheets/native/xlsx-engine/**', 'apps/sheets/package.json') }}
+          path: apps/sheets/native/xlsx-engine/target/release/xlsx-sidecar
+      - if: steps.binary.outputs.cache-hit != 'true'
+        uses: ./.github/actions/fetch-cargo
+        with:
+          manifest: apps/sheets/native/xlsx-engine/Cargo.toml
+      - if: steps.binary.outputs.cache-hit != 'true'
+        run: npm run native:build -w @seuoffice/sheets
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: xlsx-sidecar
+          path: apps/sheets/native/xlsx-engine/target/release/xlsx-sidecar
+          if-no-files-found: error
+          retention-days: 3
+
+  test:
+    needs: [engine, sidecar]
+    runs-on: ubuntu-latest
+    # seuoffice: the workspaces' tests run as eleven shares on eleven runners at once
     # (tools/seuoffice-test-shard.mjs); lint and typecheck run on the first only
     strategy:
       fail-fast: false
       matrix:
-        share: [1, 2, 3, 4]
+        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     # seuoffice: 60, not 45; a cold cargo cache (saved only after a green run) pushes the suite past 45
     timeout-minutes: 60
     steps:
@@ -57,12 +97,16 @@ jobs:
           toolchain: stable
           targets: wasm32-wasip1
 
-      - name: Cache cargo (xlsx-sidecar, office-wasm)
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      # The planner assigns native:test to runner nine. A change to
+      # its weights only affects cache efficiency, never test selection.
+      - name: Cache native sheet test dependencies
+        if: matrix.share == 9
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
           workspaces: |
             apps/sheets/native/xlsx-engine
-            crates
+            apps/sheets/native/sheet-ops
+          cache-workspace-crates: true
 
       # electron's postinstall downloads its binary from GitHub Releases on every
       # fresh install; a cache hit skips the download (and its 5xx flakes)
@@ -78,12 +122,18 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # the docx engine is the Rust engine through crates/office-wasm: the tests,
-      # the fixtures and every app build load the wasm file
-      - name: Build the engine wasm
-        run: npm run build:wasm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: xlsx-sidecar
+          path: apps/sheets/native/xlsx-engine/target/release
+      - run: chmod +x apps/sheets/native/xlsx-engine/target/release/xlsx-sidecar
 
       - name: Check dependency licenses
+        if: matrix.share == 1
         run: npm run licenses
 
       # The changed-file checks below compare against one base, chosen by
@@ -92,6 +142,7 @@ jobs:
       # the base is the last commit whose CI passed, so a run started by hand and a
       # push whose run was cancelled still look at everything since then.
       - name: Choose the base of the changed-file checks
+        if: matrix.share == 1
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -103,24 +154,29 @@ jobs:
           echo "FORMAT_BASE_REF=$base" >> "$GITHUB_ENV"
 
       - name: Check formatting
+        if: matrix.share == 1
         run: npm run format:check
 
       - name: Check theme colors
+        if: matrix.share == 1
         run: npm run check:theme-colors
 
       # Inline text-layout decisions (script tests, face predicates, CJK ranges,
       # compat reads) stay in apps/docs/src/renderer/text-layout/, not in the emitters.
       - name: Check inline text-layout rules
+        if: matrix.share == 1
         run: npm run check:inline-rules
 
       # Line-metric numbers (fonts.css size-adjust/overrides, knownLineFactor)
       # must cite the Word measurement they came from.
       - name: Check font-metric provenance
+        if: matrix.share == 1
         run: npm run check:font-metrics-provenance
 
       # skills/*/SKILL.md ship to users' agent directories; a body change
       # without a metadata.version bump would never be offered as an update.
       - name: Check skill versions
+        if: matrix.share == 1
         run: npm run check:skill-version
 
       # Whole-tree, not changed-files: every language of the manual
@@ -128,11 +184,13 @@ jobs:
       # falls behind is exactly what no reviewer sees, and it is invisible in a
       # diff — the change that causes it looks like an ordinary translation.
       - name: Check manual language coverage
+        if: matrix.share == 1
         run: npm run check:help-langs
 
       # Keep tracked code comments and contributor-facing documentation
       # English-only; functional CJK strings and AI prompt examples are allowed.
       - name: Check comments/docs are English-only
+        if: matrix.share == 1
         run: npm run check:english-comments
 
       - name: Lint
@@ -150,6 +208,7 @@ jobs:
       # tests/helpers/build-docx.ts); a diff here means the generator and the
       # committed fixtures have drifted apart.
       - name: Check committed fixtures match the generator
+        if: matrix.share == 1
         run: git diff --exit-code -- fixtures/generated
 
       # pptx-engine's OOXML schema gate validates saved decks with xmllint
@@ -157,25 +216,16 @@ jobs:
       - name: Install xmllint
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxml2-utils
 
-      # `sheet apply`'s dependent-cache audit lives in the Rust xlsx-sidecar, and
-      # the CLI suite skips its sidecar-backed tests (`it.skipIf(!sidecar)`) when
-      # the binary is missing. Only the sheets package's test script builds it,
-      # and the root `test` script runs @seuoffice/cli before @seuoffice/sheets —
-      # so build the sidecar up front or CI's pass proves nothing about the
-      # audit. The cargo cache above holds the target dir, so this is cheap.
-      - name: Build xlsx-sidecar (the CLI audit tests run against it)
-        run: |
-          npm run native:build -w @seuoffice/sheets
-          # the sidecar-gated CLI tests read the generated compatibility fixture
-          # (gitignored, normally produced by the sheets gate below)
-          npm run fixtures -w @seuoffice/sheets
+      # CLI audit tests need both the executable and the compatibility fixtures.
+      - run: npm run fixtures -w @seuoffice/sheets
 
       - name: Test
-        run: node tools/seuoffice-test-shard.mjs ${{ matrix.share }} 4
+        run: node tools/seuoffice-test-shard.mjs ${{ matrix.share }} 11 --prebuilt
 
       # Preservation gate: a no-op-adjacent edit through the OOXML gateway must
       # leave every untouched package entry byte-identical (fails closed otherwise).
       - name: Sheets compatibility gate
+        if: matrix.share == 1
         run: |
           npm run fixtures -w @seuoffice/sheets
           npm run compat -w @seuoffice/sheets
@@ -202,7 +252,13 @@ jobs:
         with:
           toolchain: stable
 
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: deny
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-linux-x64-0.20.2
       - name: Install cargo-deny
+        if: steps.deny.outputs.cache-hit != 'true'
         # pinned: 0.20 takes --config before the subcommand, not after `check`
         run: cargo install cargo-deny --locked --version 0.20.2
 
@@ -243,11 +299,9 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo deny --config crates/deny.toml --manifest-path crates/shell/Cargo.toml check licenses bans
 
-  # seuoffice: the apps are built once here and the six e2e shards unpack the
-  # result. Each shard used to build them itself: 4.6 to 6.2 minutes, six times
-  # (run 43461768892), on runners the organisation has few of. A build that
-  # fails now stops here instead of failing six times.
+  # All Electron shards use the same Linux build and fixtures.
   e2e-build:
+    needs: [engine, sidecar]
     # the runner image of the shards: the sidecar links against its glibc
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -262,18 +316,27 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch, 2026-07
+      # The sheets renderer builds sheet-ops separately from the office engine.
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
           toolchain: stable
           targets: wasm32-wasip1
-
-      - name: Cache cargo (xlsx-sidecar, office-wasm)
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
-          workspaces: |
-            apps/sheets/native/xlsx-engine
-            crates
+          workspaces: apps/sheets/native/sheet-ops
+      - uses: ./.github/actions/fetch-cargo
+        with:
+          manifest: apps/sheets/native/sheet-ops/Cargo.toml
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: xlsx-sidecar
+          path: apps/sheets/native/xlsx-engine/target/release
+      - run: chmod +x apps/sheets/native/xlsx-engine/target/release/xlsx-sidecar
 
       # electron's postinstall downloads its binary from GitHub Releases on every
       # fresh install; a cache hit skips the download (and its 5xx flakes)
@@ -290,7 +353,26 @@ jobs:
         run: npm ci
 
       - name: Build apps
-        run: npm run build:all
+        # Run independent app builds in pairs. Fail closed if the root build
+        # gains a command that is not a workspace build.
+        run: |
+          node -e '
+            const scripts = require("./package.json").scripts
+            for (const command of scripts["build:apps"].split(" && ")) {
+              const match = /^npm run build -w (@seuoffice\/[a-z0-9-]+)$/.exec(command)
+              if (!match) throw Error(command)
+              console.log(match[1])
+            }
+          ' > "$RUNNER_TEMP/apps"
+          # The child shell expands its workspace argument.
+          # shellcheck disable=SC2016
+          xargs -P2 -n1 bash -ec '
+            if [ "$1" = @seuoffice/sheets ]; then
+              npm run build:app -w "$1"
+            else
+              npm run build -w "$1"
+            fi
+          ' _ < "$RUNNER_TEMP/apps"
 
       - name: Generate sheets fixtures
         run: npm run fixtures -w @seuoffice/sheets
@@ -317,11 +399,11 @@ jobs:
     # 22.04, not -latest: 24.04's AppArmor hardening blocks Electron renderer
     # spawn under xvfb even with --no-sandbox and the userns sysctl lifted
     runs-on: ubuntu-22.04
-    # seuoffice: the Electron suite runs as six Playwright shards on six runners at once
+    # seuoffice: the Electron suite runs as seventeen Playwright shards on seventeen runners at once
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     # A cold font install took 24m in #124; leave room for the full serial
     # Electron suite as well as setup. Individual test timeouts stay unchanged.
     timeout-minutes: 60
@@ -400,12 +482,16 @@ jobs:
       # Keep the pinned document font stack unchanged: --with-deps adds fonts
       # that alter the existing pixel baselines. Electron already supplies the
       # required system libraries on this runner.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-electron-${{ hashFiles('package-lock.json') }}
       - name: Install Chromium for layout tests
         run: npx playwright install chromium
 
       - name: Markdown browser tests
-        # seuoffice: on the shard whose Electron share is shortest
-        if: matrix.shard == 4
+        # Shard six has the fewest Electron tests.
+        if: matrix.shard == 6
         run: npx playwright test --config apps/markdown/playwright.config.ts
 
       # Electron needs a display server on Linux runners. DEBUG=pw:browser
@@ -414,7 +500,7 @@ jobs:
       - name: E2E (Electron shell)
         env:
           DEBUG: 'pw:browser'
-        run: xvfb-run --auto-servernum -- npm run test:e2e -- --shard=${{ matrix.shard }}/6
+        run: xvfb-run --auto-servernum -- npm run test:e2e -- --shard=${{ matrix.shard }}/17
 
       - name: Upload E2E artifacts on failure
         if: failure()

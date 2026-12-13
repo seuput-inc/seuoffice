@@ -7,29 +7,29 @@
  *
  *   node tools/seuoffice-test-shard.mjs --plan <count>   print the shares
  *
- * The workspace list is read from the root `test` script, as
- * run-workspace-tests.mjs does, and every workspace lands in exactly one
- * share: the split is checked before anything runs.
+ * With --prebuilt the CI sidecar is already on disk. Split the three
+ * longest Vitest suites, and keep the native sheets suite whole.
+ * Every part of the root test script lands in exactly one share.
  */
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { accessSync, constants, readFileSync } from 'node:fs'
 
 /**
- * Seconds a workspace's tests took on a GitHub runner (CI run 42688054725,
- * 2026-11-10); the split balances on these. A workspace not listed counts as
+ * Approximate workspace test seconds from CI runs 49090730754 and 49101186850.
+ * The split balances on these. A workspace not listed counts as
  * DEFAULT_SECONDS. Stale numbers only unbalance the shares, they never drop a
  * workspace.
  */
 const SECONDS = {
-  '@seuoffice/docs': 297,
-  '@seuoffice/sheets': 207,
-  '@seuoffice/cli': 134,
-  '@seuoffice/slides': 106,
-  '@seuoffice/markdown': 102,
-  '@seuoffice/shell': 79,
-  '@seuoffice/pdf': 70,
-  '@seuoffice/hwp': 64,
-  '@seuoffice/docx-engine': 43,
+  '@seuoffice/docs': 400,
+  '@seuoffice/sheets': 440,
+  '@seuoffice/cli': 210,
+  '@seuoffice/slides': 380,
+  '@seuoffice/markdown': 117,
+  '@seuoffice/shell': 90,
+  '@seuoffice/pdf': 110,
+  '@seuoffice/hwp': 120,
+  '@seuoffice/docx-engine': 75,
   '@seuoffice/mindmap': 33,
   '@seuoffice/pptx-engine': 32,
   '@seuoffice/html': 30,
@@ -39,7 +39,7 @@ const SECONDS = {
 const DEFAULT_SECONDS = 10
 
 /** What the first share's runner does besides tests: lint and typecheck (ci.yml) */
-const FIRST_SHARE_HEAD_START = 330
+const FIRST_SHARE_HEAD_START = 380
 
 /** The workspaces the root `test` script runs, in its order */
 function testWorkspaces() {
@@ -52,24 +52,53 @@ function testWorkspaces() {
   return names
 }
 
-/** Longest first, each into the lightest share so far; a share keeps the root script's order */
-function split(workspaces, count) {
+function testJobs(prebuilt) {
+  return testWorkspaces().flatMap((name) => {
+    const seconds = SECONDS[name] ?? DEFAULT_SECONDS
+    if (!prebuilt || !['@seuoffice/docs', '@seuoffice/slides', '@seuoffice/sheets'].includes(name))
+      return [{ name, script: 'test', seconds }]
+    if (name === '@seuoffice/slides') {
+      // File sharding keeps all collaboration seeds on one runner (504s
+      // in run 49104481372). The complement also runs every unseeded test.
+      const oddSeed = String.raw`\(seed \d*[13579]\)`
+      return [oddSeed, String.raw`^(?![\s\S]*${oddSeed})`].map((pattern) => ({
+        name,
+        script: 'test',
+        pattern,
+        seconds: 320,
+      }))
+    }
+    const sheets = name === '@seuoffice/sheets'
+    const jobs = ['1/2', '2/2'].map((shard) => ({
+      name,
+      script: sheets ? 'test:app' : 'test',
+      seconds: seconds / 2,
+      shard,
+    }))
+    if (sheets) jobs.push({ name, script: 'native:test', seconds: 60 })
+    return jobs
+  })
+}
+
+function label({ name, script, shard, pattern }) {
+  return [name, script, shard, pattern].filter(Boolean).join(' ')
+}
+
+/** Longest first, each into the lightest share so far; keep the root script's order. */
+function split(jobs, count) {
   const loads = Array.from({ length: count }, (_, i) => (i === 0 ? FIRST_SHARE_HEAD_START : 0))
   const shareOf = new Map()
-  const bySeconds = [...workspaces].sort(
-    (a, b) => (SECONDS[b] ?? DEFAULT_SECONDS) - (SECONDS[a] ?? DEFAULT_SECONDS),
-  )
-  for (const name of bySeconds) {
+  for (const job of [...jobs].sort((a, b) => b.seconds - a.seconds)) {
     const lightest = loads.indexOf(Math.min(...loads))
-    shareOf.set(name, lightest)
-    loads[lightest] += SECONDS[name] ?? DEFAULT_SECONDS
+    shareOf.set(job, lightest)
+    loads[lightest] += job.seconds
   }
   const shares = Array.from({ length: count }, (_, i) =>
-    workspaces.filter((name) => shareOf.get(name) === i),
+    jobs.filter((job) => shareOf.get(job) === i),
   )
   const assigned = shares.flat()
-  if (assigned.length !== workspaces.length || new Set(assigned).size !== workspaces.length)
-    throw new Error('the shares do not cover every workspace exactly once')
+  if (assigned.length !== jobs.length || new Set(assigned.map(label)).size !== jobs.length)
+    throw new Error('the shares do not cover every test job exactly once')
   return { shares, loads }
 }
 
@@ -79,20 +108,28 @@ function positiveInt(text, what) {
   return value
 }
 
-const [first, second] = process.argv.slice(2)
+const [first, second, mode] = process.argv.slice(2)
+const prebuilt = mode === '--prebuilt'
 const planOnly = first === '--plan'
 const count = positiveInt(second, 'the share count')
-const { shares, loads } = split(testWorkspaces(), count)
+const { shares, loads } = split(testJobs(prebuilt), count)
 
 if (planOnly) {
-  shares.forEach((share, i) => console.log(`${i + 1}/${count} ~${loads[i]}s  ${share.join(' ')}`))
+  shares.forEach((share, i) =>
+    console.log(`${i + 1}/${count} ~${loads[i]}s  ${share.map(label).join(', ')}`),
+  )
 } else {
   const index = positiveInt(first, 'the share index')
   if (index > count) throw new Error(`share ${index} of ${count} does not exist`)
   const share = shares[index - 1]
-  console.log(`share ${index}/${count}: ${share.length} workspaces\n  ${share.join('\n  ')}`)
-  for (const name of share) {
-    const run = spawnSync('npm', ['run', 'test', '-w', name], {
+  if (prebuilt)
+    accessSync('apps/sheets/native/xlsx-engine/target/release/xlsx-sidecar', constants.X_OK)
+  console.log(`share ${index}/${count}: ${share.length} jobs\n  ${share.map(label).join('\n  ')}`)
+  for (const { name, script, shard, pattern } of share) {
+    const args = ['run', script, '-w', name]
+    if (shard) args.push('--', `--shard=${shard}`)
+    if (pattern) args.push('--', `--testNamePattern=${pattern}`)
+    const run = spawnSync('npm', args, {
       stdio: 'inherit',
       shell: process.platform === 'win32',
     })
