@@ -61,7 +61,9 @@ function testJobs(prebuilt) {
     const jobs = ['1/2', '2/2'].map((shard) => ({
       name,
       script: sheets ? 'test:app' : 'test',
-      seconds: seconds / 2,
+      // The collaboration seeds in one Slides file alone took 504 seconds
+      // in run 49104481372. Give both file shards room if Vitest moves it.
+      seconds: name === '@seuoffice/slides' ? 505 : seconds / 2,
       shard,
     }))
     if (sheets) jobs.push({ name, script: 'native:test', seconds: 60 })
