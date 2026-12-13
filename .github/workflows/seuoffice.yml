@@ -147,8 +147,11 @@ jobs:
           path: apps/web/test-results/**/sheet-basic-ops-*.png
           if-no-files-found: ignore
           retention-days: 7
+      # The shares balance on measured seconds; Playwright's --shard splits by count.
       - if: matrix.shard != 'editing'
-        run: npm run test -w @seuoffice/web -- --grep-invert "$SHEET_EDIT_TESTS|$OFFICE_EDIT_TESTS" --shard=${{ matrix.shard }}/14
+        run: |
+          node tools/seuoffice-web-shard.mjs ${{ matrix.shard }} 14 "$SHEET_EDIT_TESTS|$OFFICE_EDIT_TESTS" > "$RUNNER_TEMP/web-tests.txt"
+          npm run test -w @seuoffice/web -- --grep-invert "$SHEET_EDIT_TESTS|$OFFICE_EDIT_TESTS" --test-list "$RUNNER_TEMP/web-tests.txt"
       - if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
