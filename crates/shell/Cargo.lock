@@ -6764,7 +6764,20 @@ dependencies = [
  "sha1 0.10.7",
  "sha2 0.10.9",
  "shell-contract",
+ "shell-ipc-common",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "shell-ipc-common"
+version = "0.1.0"
+dependencies = [
+ "file-commit",
+ "jscompat",
+ "main-core",
+ "serde",
+ "serde_json",
+ "shell-contract",
 ]
 
 [[package]]
@@ -6778,6 +6791,7 @@ dependencies = [
  "serde_json",
  "shell-contract",
  "shell-ipc-a",
+ "shell-ipc-common",
  "url",
 ]
 
@@ -6791,6 +6805,7 @@ dependencies = [
  "serde_json",
  "shell-contract",
  "shell-ipc-a",
+ "shell-ipc-common",
 ]
 
 [[package]]
@@ -6802,6 +6817,7 @@ dependencies = [
  "main-core",
  "serde_json",
  "shell-contract",
+ "shell-ipc-common",
 ]
 
 [[package]]
@@ -6813,6 +6829,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shell-contract",
+ "shell-ipc-common",
 ]
 
 [[package]]
@@ -6823,6 +6840,7 @@ dependencies = [
  "main-core",
  "serde_json",
  "shell-contract",
+ "shell-ipc-common",
 ]
 
 [[package]]
