@@ -44,14 +44,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+      # Restoring target/ alone still relinks local crates after checkout.
+      - id: compiler
+        run: echo "rust=$(rustc -V | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: binary
         with:
-          workspaces: apps/sheets/native/xlsx-engine
-          cache-workspace-crates: true
-      - uses: ./.github/actions/fetch-cargo
+          key: sidecar-jammy-x64-${{ steps.compiler.outputs.rust }}-${{ hashFiles('apps/sheets/native/xlsx-engine/**', 'apps/sheets/package.json') }}
+          path: apps/sheets/native/xlsx-engine/target/release/xlsx-sidecar
+      - if: steps.binary.outputs.cache-hit != 'true'
+        uses: ./.github/actions/fetch-cargo
         with:
           manifest: apps/sheets/native/xlsx-engine/Cargo.toml
-      - run: npm run native:build -w @seuoffice/sheets
+      - if: steps.binary.outputs.cache-hit != 'true'
+        run: npm run native:build -w @seuoffice/sheets
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: xlsx-sidecar
@@ -62,12 +68,12 @@ jobs:
   test:
     needs: [engine, sidecar]
     runs-on: ubuntu-latest
-    # seuoffice: the workspaces' tests run as eight shares on eight runners at once
+    # seuoffice: the workspaces' tests run as eleven shares on eleven runners at once
     # (tools/seuoffice-test-shard.mjs); lint and typecheck run on the first only
     strategy:
       fail-fast: false
       matrix:
-        share: [1, 2, 3, 4, 5, 6, 7, 8]
+        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     # seuoffice: 60, not 45; a cold cargo cache (saved only after a green run) pushes the suite past 45
     timeout-minutes: 60
     steps:
@@ -91,10 +97,10 @@ jobs:
           toolchain: stable
           targets: wasm32-wasip1
 
-      # The shard planner assigns sheets to the second runner. A change to
+      # The planner assigns native:test to runner nine. A change to
       # its weights only affects cache efficiency, never test selection.
       - name: Cache native sheet test dependencies
-        if: matrix.share == 2
+        if: matrix.share == 9
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
           workspaces: |
@@ -214,7 +220,7 @@ jobs:
       - run: npm run fixtures -w @seuoffice/sheets
 
       - name: Test
-        run: node tools/seuoffice-test-shard.mjs ${{ matrix.share }} 8
+        run: node tools/seuoffice-test-shard.mjs ${{ matrix.share }} 11 --prebuilt
 
       # Preservation gate: a no-op-adjacent edit through the OOXML gateway must
       # leave every untouched package entry byte-identical (fails closed otherwise).
@@ -393,11 +399,11 @@ jobs:
     # 22.04, not -latest: 24.04's AppArmor hardening blocks Electron renderer
     # spawn under xvfb even with --no-sandbox and the userns sysctl lifted
     runs-on: ubuntu-22.04
-    # seuoffice: the Electron suite runs as twelve Playwright shards on twelve runners at once
+    # seuoffice: the Electron suite runs as seventeen Playwright shards on seventeen runners at once
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     # A cold font install took 24m in #124; leave room for the full serial
     # Electron suite as well as setup. Individual test timeouts stay unchanged.
     timeout-minutes: 60
@@ -484,8 +490,8 @@ jobs:
         run: npx playwright install chromium
 
       - name: Markdown browser tests
-        # The fourth shard covers a single visual spec.
-        if: matrix.shard == 4
+        # Shard six has the fewest Electron tests.
+        if: matrix.shard == 6
         run: npx playwright test --config apps/markdown/playwright.config.ts
 
       # Electron needs a display server on Linux runners. DEBUG=pw:browser
@@ -494,7 +500,7 @@ jobs:
       - name: E2E (Electron shell)
         env:
           DEBUG: 'pw:browser'
-        run: xvfb-run --auto-servernum -- npm run test:e2e -- --shard=${{ matrix.shard }}/12
+        run: xvfb-run --auto-servernum -- npm run test:e2e -- --shard=${{ matrix.shard }}/17
 
       - name: Upload E2E artifacts on failure
         if: failure()

@@ -7,12 +7,12 @@
  *
  *   node tools/seuoffice-test-shard.mjs --plan <count>   print the shares
  *
- * The workspace list is read from the root `test` script, as
- * run-workspace-tests.mjs does, and every workspace lands in exactly one
- * share: the split is checked before anything runs.
+ * With --prebuilt the CI sidecar is already on disk. Split the three
+ * longest Vitest suites by file, and keep the native sheets suite whole.
+ * Every part of the root test script lands in exactly one share.
  */
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { accessSync, constants, readFileSync } from 'node:fs'
 
 /**
  * Approximate workspace test seconds from CI runs 49090730754 and 49101186850.
@@ -52,24 +52,42 @@ function testWorkspaces() {
   return names
 }
 
-/** Longest first, each into the lightest share so far; a share keeps the root script's order */
-function split(workspaces, count) {
+function testJobs(prebuilt) {
+  return testWorkspaces().flatMap((name) => {
+    const seconds = SECONDS[name] ?? DEFAULT_SECONDS
+    if (!prebuilt || !['@seuoffice/docs', '@seuoffice/slides', '@seuoffice/sheets'].includes(name))
+      return [{ name, script: 'test', seconds }]
+    const sheets = name === '@seuoffice/sheets'
+    const jobs = ['1/2', '2/2'].map((shard) => ({
+      name,
+      script: sheets ? 'test:app' : 'test',
+      seconds: seconds / 2,
+      shard,
+    }))
+    if (sheets) jobs.push({ name, script: 'native:test', seconds: 60 })
+    return jobs
+  })
+}
+
+function label({ name, script, shard }) {
+  return [name, script, shard].filter(Boolean).join(' ')
+}
+
+/** Longest first, each into the lightest share so far; keep the root script's order. */
+function split(jobs, count) {
   const loads = Array.from({ length: count }, (_, i) => (i === 0 ? FIRST_SHARE_HEAD_START : 0))
   const shareOf = new Map()
-  const bySeconds = [...workspaces].sort(
-    (a, b) => (SECONDS[b] ?? DEFAULT_SECONDS) - (SECONDS[a] ?? DEFAULT_SECONDS),
-  )
-  for (const name of bySeconds) {
+  for (const job of [...jobs].sort((a, b) => b.seconds - a.seconds)) {
     const lightest = loads.indexOf(Math.min(...loads))
-    shareOf.set(name, lightest)
-    loads[lightest] += SECONDS[name] ?? DEFAULT_SECONDS
+    shareOf.set(job, lightest)
+    loads[lightest] += job.seconds
   }
   const shares = Array.from({ length: count }, (_, i) =>
-    workspaces.filter((name) => shareOf.get(name) === i),
+    jobs.filter((job) => shareOf.get(job) === i),
   )
   const assigned = shares.flat()
-  if (assigned.length !== workspaces.length || new Set(assigned).size !== workspaces.length)
-    throw new Error('the shares do not cover every workspace exactly once')
+  if (assigned.length !== jobs.length || new Set(assigned.map(label)).size !== jobs.length)
+    throw new Error('the shares do not cover every test job exactly once')
   return { shares, loads }
 }
 
@@ -79,20 +97,27 @@ function positiveInt(text, what) {
   return value
 }
 
-const [first, second] = process.argv.slice(2)
+const [first, second, mode] = process.argv.slice(2)
+const prebuilt = mode === '--prebuilt'
 const planOnly = first === '--plan'
 const count = positiveInt(second, 'the share count')
-const { shares, loads } = split(testWorkspaces(), count)
+const { shares, loads } = split(testJobs(prebuilt), count)
 
 if (planOnly) {
-  shares.forEach((share, i) => console.log(`${i + 1}/${count} ~${loads[i]}s  ${share.join(' ')}`))
+  shares.forEach((share, i) =>
+    console.log(`${i + 1}/${count} ~${loads[i]}s  ${share.map(label).join(', ')}`),
+  )
 } else {
   const index = positiveInt(first, 'the share index')
   if (index > count) throw new Error(`share ${index} of ${count} does not exist`)
   const share = shares[index - 1]
-  console.log(`share ${index}/${count}: ${share.length} workspaces\n  ${share.join('\n  ')}`)
-  for (const name of share) {
-    const run = spawnSync('npm', ['run', 'test', '-w', name], {
+  if (prebuilt)
+    accessSync('apps/sheets/native/xlsx-engine/target/release/xlsx-sidecar', constants.X_OK)
+  console.log(`share ${index}/${count}: ${share.length} jobs\n  ${share.map(label).join('\n  ')}`)
+  for (const { name, script, shard } of share) {
+    const args = ['run', script, '-w', name]
+    if (shard) args.push('--', `--shard=${shard}`)
+    const run = spawnSync('npm', args, {
       stdio: 'inherit',
       shell: process.platform === 'win32',
     })
