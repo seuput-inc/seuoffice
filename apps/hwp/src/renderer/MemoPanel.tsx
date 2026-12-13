@@ -17,6 +17,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import { isRtlLang, PRODUCT_NAME, type Params } from '@seuoffice/i18n'
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import type { AgentMemo, AgentMemoAnchor } from '../../studio-plugin/agent-plugin.mjs'
 import type { AgentBridge } from './ai/agent-bridge'
 import { useI18n, type StringKey } from './i18n/locale'
@@ -696,7 +697,7 @@ export function MemoPanel({
     const onKey = (event: KeyboardEvent): void => {
       if (event.defaultPrevented) return
       // an unfinished IME composition owns Esc and Enter; do not act on stale text
-      if (event.isComposing) return
+      if (isImeKey(event)) return
       if (event.key === 'Escape') {
         // a save in flight is not abandoned: the document may already be changing
         if (busy) return
@@ -743,7 +744,7 @@ export function MemoPanel({
 
   const onDialogKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
     if (event.defaultPrevented) return
-    if (event.key !== 'Tab') return
+    if (event.key !== 'Tab' || isImeKey(event)) return
     // keep Tab inside the dialog: the editor behind it is locked either way
     const focusable = dialogRef.current?.querySelectorAll<HTMLElement>(
       'textarea, button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',

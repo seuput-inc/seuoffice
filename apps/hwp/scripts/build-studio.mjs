@@ -136,6 +136,7 @@ function stampValue() {
   // Shared runtime sources imported by the in-frame presence adapter.
   hash.update(readFileSync(join(APP, 'src/shared/collab-text.ts')))
   hash.update(readFileSync(require.resolve('@seuoffice/web-platform/presence')))
+  hash.update(readFileSync(require.resolve('@seuoffice/ui/keyboard')))
   hash.update(HANJA_COMMIT)
   // and so is the engine: a rebuilt WASM must reach the studio
   hash.update(readFileSync(join(CORE_DIR, 'rhwp.js')))

@@ -582,6 +582,18 @@ describe('the memo panel screen', () => {
       setValue.call(textarea, 'a new memo')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
+    for (const init of [
+      { key: 'Escape', keyCode: 229 },
+      { key: 'Enter', keyCode: 229, ctrlKey: true },
+      { key: 'Tab', shiftKey: true, isComposing: true },
+    ]) {
+      act(() => {
+        textarea.focus()
+        textarea.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, ...init }))
+      })
+      expect(insertMemo).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(textarea)
+    }
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true }))
     })

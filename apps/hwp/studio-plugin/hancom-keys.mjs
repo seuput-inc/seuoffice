@@ -16,6 +16,7 @@
  * (hancomHooks), and a release that renames one fails the build.
  */
 
+import { shortcutKey } from '@seuoffice/ui/keyboard'
 import { openDocumentInfo } from './document-info.mjs'
 import { convertToHanja } from './hanja.mjs'
 import { autoFillBlock } from './table-auto-fill.mjs'
@@ -198,6 +199,12 @@ export function adaptToHancom(shortcuts) {
     if (at !== -1) shortcuts.splice(at, 1)
   }
   shortcuts.unshift(...ADDED_SHORTCUTS)
+  // The studio matches a definition by key OR code. Put the physical fallbacks
+  // last so a remapped Latin shortcut still takes its own letter first.
+  const fallbacks = shortcuts
+    .filter(([def]) => def.ctrl && !def.code && /^[a-z]$/.test(def.key))
+    .map(([def, id]) => [{ ...def, code: 'Key' + def.key.toUpperCase() }, id])
+  shortcuts.push(...fallbacks)
   return shortcuts
 }
 
@@ -571,9 +578,29 @@ const ARROWS = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight
 
 export function hancomTableObjectKey(ih, e) {
   const cursor = ih?.cursor
-  if (!cursor?.isInTableObjectSelection?.()) return false
-  const dispatcher = ih.dispatcher
+  const dispatcher = ih?.dispatcher
   if (!dispatcher) return false
+  // The studio drops the selection on a non-Latin key before the clipboard event.
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+    const key = shortcutKey(e)
+    if (key === 'c' || key === 'x') {
+      if (!copyObject(ih, dispatcher, key === 'c' ? 'edit:copy' : 'edit:cut')) return false
+      e.preventDefault()
+      return true
+    }
+    if (key === 'v') {
+      if (cursor?.isInPictureObjectSelection?.()) {
+        cursor.moveOutOfSelectedPicture()
+        ih.pictureObjectRenderer?.clear()
+        ih.eventBus.emit('picture-object-selection-changed', false)
+      } else if (cursor?.isInTableObjectSelection?.()) {
+        cursor.moveOutOfSelectedTable()
+        ih.eventBus.emit('table-object-selection-changed', false)
+      } else return false
+      return true
+    }
+  }
+  if (!cursor?.isInTableObjectSelection?.()) return false
   // Hangul's first cell of the selected table: F5 opens a cell block there
   if (e.key === 'F5' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault()

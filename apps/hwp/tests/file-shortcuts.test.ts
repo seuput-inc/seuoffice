@@ -258,11 +258,16 @@ describe('keys that are Hangul table keys where the caret is', () => {
       try {
         const mod =
           platform === 'darwin' ? { meta: true, control: false } : { meta: false, control: true }
-        for (const code of ['KeyC', 'KeyX'] as const) {
+        for (const [code, key, keyCode] of [
+          ['KeyC', 'C', 'C'],
+          ['KeyX', 'X', 'X'],
+          ['KeyC', 'ㅊ', 'C'],
+          ['KeyX', 'Process', 'X'],
+        ] as const) {
           const body = withEditorFrame(false) as FakeContents & Record<string, unknown>
           const clipboard = { copy: vi.fn(), cut: vi.fn(), sendInputEvent: vi.fn() }
           Object.assign(body, clipboard)
-          expect(press(code, mod, body).preventDefault, code).toHaveBeenCalled()
+          expect(press(code, { ...mod, key }, body).preventDefault, code).toHaveBeenCalled()
           await flush()
           if (platform === 'darwin') {
             expect(clipboard[code === 'KeyC' ? 'copy' : 'cut'], code).toHaveBeenCalledTimes(1)
@@ -271,9 +276,12 @@ describe('keys that are Hangul table keys where the caret is', () => {
             expect(clipboard.copy, code).not.toHaveBeenCalled()
             expect(clipboard.cut, code).not.toHaveBeenCalled()
             expect(
-              clipboard.sendInputEvent.mock.calls.map((call) => call[0].type),
+              clipboard.sendInputEvent.mock.calls.map((call) => call[0]),
               code,
-            ).toEqual(['keyDown', 'keyUp'])
+            ).toEqual([
+              { type: 'keyDown', keyCode, modifiers: ['control'] },
+              { type: 'keyUp', keyCode, modifiers: ['control'] },
+            ])
           }
         }
       } finally {

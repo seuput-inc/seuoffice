@@ -948,8 +948,10 @@ function installFileShortcuts(wc: WebContents): void {
         if (input.control) modifiers.push('control')
         if (input.meta) modifiers.push('meta')
         if (input.shift) modifiers.push('shift')
-        wc.sendInputEvent({ type: 'keyDown', keyCode: input.key, modifiers })
-        wc.sendInputEvent({ type: 'keyUp', keyCode: input.key, modifiers })
+        // Electron needs the virtual letter here. The IME can report a jamo or "Process".
+        const keyCode = input.code.slice(3)
+        wc.sendInputEvent({ type: 'keyDown', keyCode, modifiers })
+        wc.sendInputEvent({ type: 'keyUp', keyCode, modifiers })
       })
       return
     }
