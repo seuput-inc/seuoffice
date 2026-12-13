@@ -1,7 +1,9 @@
 //! Whole header/footer parts: the display content of a part and the parts a
 //! document's sections and relationships point at.
 
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
 use jscompat::{JsMap, JsObject, js_regex};
 use ooxml_pkg::Package;
@@ -14,6 +16,7 @@ use super::hf_images::{hf_images, hf_table_media};
 use super::hf_paras::hf_paragraphs;
 use crate::model::{HfImage, HfParagraph, HfPartInfo, PictureWatermarkInfo, SharedStr};
 use crate::package::{RelInfo, Thrown, canonical_part_text, resolve_relationship_target_path};
+use crate::parse::drawings::hf_textbox::HF_TEXT_BOX_SEQ;
 use crate::parse::drawings::host::MediaEnv;
 use crate::parse::text::bridge;
 use crate::resolve::ResolveCtx;
@@ -269,8 +272,54 @@ pub fn read_header_footer_part(
     parse_hf_part_at(zip, &path, kind, resolver, compatibility_mode, media)
 }
 
-/// Cached variant of [`read_header_footer_part`] shared with [`parse_all_hf_parts_cached`]
-/// so each header/footer XML part is parsed at most once per `parseDocx`.
+/// A header/footer part as one `parseDocx` first read it, and how many text
+/// box ids that read took from `hfTextBoxSeq`.
+#[derive(Debug)]
+pub(crate) struct CachedHfPart {
+    part: Option<HfPart>,
+    text_box_ids: u64,
+}
+
+/// The parts one `parseDocx` has read, by path and kind.
+pub(crate) type HfPartCache = HashMap<(String, HfKind), CachedHfPart>;
+
+/// [`parse_hf_part_at`] through the cache of one `parseDocx`. The TypeScript
+/// reads a part again for every reference to it, and each read gives the
+/// part's text boxes new ids from the module counter `hfTextBoxSeq`: a part
+/// whose first read took ids is read again, so the ids and the counter go on
+/// as they do there. A part that took none reads the same every time, and is
+/// read once.
+fn parse_hf_part_cached(
+    zip: &Package,
+    path: String,
+    kind: HfKind,
+    resolver: &Rc<ResolveCtx>,
+    compatibility_mode: f64,
+    media: &MediaEnv<'_>,
+    cache: &mut HfPartCache,
+) -> Result<Option<HfPart>, Thrown> {
+    let key = (path, kind);
+    if let Some(hit) = cache.get(&key) {
+        if hit.text_box_ids == 0 {
+            return Ok(hit.part.clone());
+        }
+        return parse_hf_part_at(zip, &key.0, kind, resolver, compatibility_mode, media);
+    }
+    let before = HF_TEXT_BOX_SEQ.load(Ordering::Relaxed);
+    let part = parse_hf_part_at(zip, &key.0, kind, resolver, compatibility_mode, media)?;
+    let text_box_ids = HF_TEXT_BOX_SEQ.load(Ordering::Relaxed).wrapping_sub(before);
+    cache.insert(
+        key,
+        CachedHfPart {
+            part: part.clone(),
+            text_box_ids,
+        },
+    );
+    Ok(part)
+}
+
+/// Cached variant of [`read_header_footer_part`] shared with [`parse_all_hf_parts_cached`]:
+/// a part is parsed once per `parseDocx` unless its text boxes need new ids.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_header_footer_part_cached(
     zip: &Package,
@@ -282,18 +331,12 @@ pub(crate) fn read_header_footer_part_cached(
     compatibility_mode: f64,
     source_path: &str,
     media: &MediaEnv<'_>,
-    cache: &mut std::collections::HashMap<(String, HfKind), Option<HfPart>>,
+    cache: &mut HfPartCache,
 ) -> Result<Option<HfPart>, Thrown> {
     let Some(path) = resolve_hf_part_path(document_xml, rels, kind, hf_type, source_path) else {
         return Ok(None);
     };
-    let key = (path.clone(), kind);
-    if let Some(hit) = cache.get(&key) {
-        return Ok(hit.clone());
-    }
-    let parsed = parse_hf_part_at(zip, &path, kind, resolver, compatibility_mode, media)?;
-    cache.insert(key, parsed.clone());
-    Ok(parsed)
+    parse_hf_part_cached(zip, path, kind, resolver, compatibility_mode, media, cache)
 }
 
 /// `parseAllHfParts`: all header/footer parts by rId (multi-section documents
@@ -306,7 +349,7 @@ pub fn parse_all_hf_parts(
     source_path: &str,
     media: &MediaEnv<'_>,
 ) -> Result<JsObject<HfPartInfo>, Thrown> {
-    let mut cache = std::collections::HashMap::new();
+    let mut cache = HfPartCache::new();
     parse_all_hf_parts_cached(
         zip,
         rels,
@@ -326,7 +369,7 @@ pub(crate) fn parse_all_hf_parts_cached(
     compatibility_mode: f64,
     source_path: &str,
     media: &MediaEnv<'_>,
-    cache: &mut std::collections::HashMap<(String, HfKind), Option<HfPart>>,
+    cache: &mut HfPartCache,
 ) -> Result<JsObject<HfPartInfo>, Thrown> {
     let mut out: JsObject<HfPartInfo> = JsObject::new();
     for (r_id, rel) in rels.iter() {
@@ -340,14 +383,8 @@ pub(crate) fn parse_all_hf_parts_cached(
         let Some(path) = resolve_relationship_target_path(source_path, &rel.target) else {
             continue;
         };
-        let key = (path.clone(), kind);
-        let parsed = if let Some(hit) = cache.get(&key) {
-            hit.clone()
-        } else {
-            let value = parse_hf_part_at(zip, &path, kind, resolver, compatibility_mode, media)?;
-            cache.insert(key, value.clone());
-            value
-        };
+        let parsed =
+            parse_hf_part_cached(zip, path, kind, resolver, compatibility_mode, media, cache)?;
         let Some(content) = parsed else {
             continue;
         };
