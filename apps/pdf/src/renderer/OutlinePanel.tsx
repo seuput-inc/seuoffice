@@ -1,3 +1,4 @@
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import { useState } from 'react'
 import type { ReactElement } from 'react'
 
@@ -103,6 +104,7 @@ function PendingItem({
             onChange={(e) => setDraft(e.target.value)}
             onBlur={commit}
             onKeyDown={(e) => {
+              if (isImeKey(e)) return
               if (e.key === 'Enter') commit()
               if (e.key === 'Escape') setEditing(false)
             }}
