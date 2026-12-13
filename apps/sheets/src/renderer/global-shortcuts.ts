@@ -80,6 +80,8 @@ const BINDINGS: readonly Binding[] = [
   { code: 'KeyC', chord: { mod: true }, gate: 'sheet', action: command('copy') },
   { code: 'KeyX', chord: { mod: true }, gate: 'sheet', action: command('cut') },
   { code: 'KeyZ', chord: { mod: true }, gate: 'sheet', action: command('undo') },
+  { code: 'KeyF', chord: { mod: true }, gate: 'sheet', action: command('find') },
+  { code: 'KeyH', chord: { ctrlOnly: true }, gate: 'sheet', action: command('replace') },
   // Univer binds Replace to physical Control on Mac. Also accept Command
   // when the OS forwards it to the workbook.
   { code: 'KeyH', chord: { cmdMac: true }, gate: 'sheet', action: command('replace') },

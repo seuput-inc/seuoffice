@@ -145,11 +145,16 @@ for (const modifier of ['Control', 'Meta']) {
       ['f', 1],
       ['h', 2],
     ] as const) {
-      await page.mouse.click(x + 300, y + 150)
+      // A second press on the same cell within 500 ms starts editing.
+      // Focus a different cell so the grid owns each shortcut.
+      await page.mouse.click(x + 300 + count * 84, y + 150)
+      await expect.poll(async () => (await read(frame)).editing).toBe(false)
       await page.keyboard.press(modifier + '+' + letter)
-      await expect(panel).toBeVisible()
+      await expect(panel, modifier + '+' + letter).toBeVisible()
       const fields = panel.locator('.fr-grid input:not([type="checkbox"])')
       await expect(fields).toHaveCount(count)
+      await fields.first().fill('Hello')
+      await expect(panel.locator('.fr-status')).toContainText('1', { timeout: 10_000 })
       await fields.first().press('Escape')
       await expect(panel).toBeHidden()
     }
