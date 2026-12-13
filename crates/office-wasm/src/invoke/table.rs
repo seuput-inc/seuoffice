@@ -245,6 +245,7 @@ pub fn invoke(env: &mut InvokeEnv<'_>, name: &str, args: Args<'_>) -> Out {
         "paraCsFormat" => route(routes::para_cs_format);
         "paraMarkColor" => val(de::generate::props::para_mark_color(rstr(args, 0)?));
         "paraMarkRevisionXml" => raw { let kind: String = req(args, 0)?; let record: Option<String> = opt(args, 1)?; let host = &*env; let failed: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None); let ask = |name: &str, arguments: Value| -> Value { host.callback(name, &arguments).unwrap_or_else(|error| { failed.borrow_mut().get_or_insert(error); Value::Null }) }; let mut mint = || -> String { match ask("mintId", json!([])) { Value::String(id) => id, other => other.to_string(), } }; let xml = de::generate::props::para_mark_revision_xml(&kind, record.as_deref(), &mut mint); if let Some(error) = failed.into_inner() { return Err(error); } put(xml) };
+        "paragraphDiff" => val(de::paragraph_diff::paragraph_diff(&req::<Vec<u32>>(args, 0)?, &req::<Vec<u32>>(args, 1)?));
         "parseAppPropertiesXml" => err(de::doc_properties::parse_app_properties_xml(rstr(args, 0)?));
         "parseChartPartXml" => err(de::chart::parse_chart_part_xml(rstr(args, 0)?, rstr(args, 1)?, opt::<de::theme::ThemeColors>(args, 2)?.as_ref()));
         "parseCorePropertiesXml" => err(de::doc_properties::parse_core_properties_xml(rstr(args, 0)?));

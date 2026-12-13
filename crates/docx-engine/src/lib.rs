@@ -25,6 +25,7 @@ pub mod numbering;
 #[path = "old-names.rs"]
 pub mod old_names;
 pub mod package;
+pub mod paragraph_diff;
 pub mod parse;
 pub mod props;
 pub mod protection;
