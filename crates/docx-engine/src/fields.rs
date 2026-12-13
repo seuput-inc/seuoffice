@@ -111,69 +111,68 @@ fn is_plain_xml_token(s: &str) -> bool {
 }
 
 /// Fast exact equivalent of `<{tag}\b[^>]*\s{name}=(["'])([^"']*)\1` for plain
-/// XML tag and attribute names without regex metacharacters.
+/// XML tag and attribute names without regex metacharacters. Only `[^>]*`
+/// stops at the first `>` after the tag name (or runs to the end of the text
+/// when there is none); the quoted value `[^"']*` may run past it.
 fn tag_attr_plain<'a>(xml: &'a str, tag: &str, name: &str) -> Option<&'a str> {
+    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let tag_bytes = tag.as_bytes();
-    let tag_ends_word = tag_bytes
-        .last()
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    let name_bytes = name.as_bytes();
-    let xml_bytes = xml.as_bytes();
+    let tag_ends_word = tag_bytes.last().is_some_and(|&byte| is_word(byte));
+    let bytes = xml.as_bytes();
     let mut pos = 0;
     while let Some(rel) = xml[pos..].find('<') {
         let start = pos + rel + 1;
         pos = start;
-        if !xml_bytes[start..].starts_with(tag_bytes) {
+        if !bytes[start..].starts_with(tag_bytes) {
             continue;
         }
         let after_tag = start + tag_bytes.len();
-        if tag_ends_word
-            && xml_bytes
-                .get(after_tag)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
+        // `\b`: a word character on exactly one side of the end of the name
+        if bytes.get(after_tag).is_some_and(|&byte| is_word(byte)) == tag_ends_word {
             continue;
         }
-        let gt_rel = xml[after_tag..].find('>')?;
-        let body = &xml[after_tag..after_tag + gt_rel];
-        // Match the greedy `[^>]*\s{name}=(["'])([^"']*)\1` by taking the last
-        // valid match inside this opening tag.
+        let limit = xml[after_tag..]
+            .find('>')
+            .map_or(xml.len(), |at| after_tag + at);
+        // The greedy `[^>]*` takes the last attribute that matches; `name`,
+        // `=` and the quote hold no `>`, so they all lie before `limit`.
         let mut matched: Option<&'a str> = None;
-        let mut scan = 0;
-        while let Some(found) = body[scan..].find(name) {
+        let mut scan = after_tag;
+        while let Some(found) = xml[scan..limit].find(name) {
             let attr_start = scan + found;
             scan = attr_start + 1;
-            let Some(prev) = body[..attr_start].chars().next_back() else {
+            let Some(prev) = xml[after_tag..attr_start].chars().next_back() else {
                 continue;
             };
             if !jscompat::is_js_space(prev) {
                 continue;
             }
-            let eq_at = attr_start + name_bytes.len();
-            let rest = body.as_bytes().get(eq_at..)?;
-            if rest.first() != Some(&b'=') {
+            let eq_at = attr_start + name.len();
+            if bytes.get(eq_at) != Some(&b'=') {
                 continue;
             }
-            let Some(&quote) = rest.get(1).filter(|&&q| q == b'"' || q == b'\'') else {
+            let Some(&quote) = bytes
+                .get(eq_at + 1)
+                .filter(|&&byte| byte == b'"' || byte == b'\'')
+            else {
                 continue;
             };
             let val_start = eq_at + 2;
-            let val_bytes = &body.as_bytes()[val_start..];
-            let mut val_len = 0;
-            while val_len < val_bytes.len()
-                && val_bytes[val_len] != b'"'
-                && val_bytes[val_len] != b'\''
-            {
-                val_len += 1;
-            }
-            if val_bytes.get(val_len) == Some(&quote) {
-                matched = Some(&body[val_start..val_start + val_len]);
+            let Some(val_len) = bytes[val_start..]
+                .iter()
+                .position(|&byte| byte == b'"' || byte == b'\'')
+            else {
+                continue;
+            };
+            if bytes[val_start + val_len] == quote {
+                matched = Some(&xml[val_start..val_start + val_len]);
             }
         }
         if matched.is_some() {
             return matched;
         }
-        pos = after_tag + gt_rel + 1;
+        // a later `<{tag}` before `limit` shares it and has fewer candidates
+        pos = limit;
     }
     None
 }

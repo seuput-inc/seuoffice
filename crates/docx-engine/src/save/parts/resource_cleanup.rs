@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use jscompat::{js_regex, try_js_regex};
+use jscompat::{is_js_space, js_regex, try_js_regex};
 use ooxml_pkg::Package;
 
 use super::rels::{
@@ -120,13 +120,89 @@ fn is_attr_name_char(b: u8) -> bool {
     is_word_byte(b) || b == b'.' || b == b'-'
 }
 
+/// `/^rId[\w.-]*$/i`.
 fn is_rid_value(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 3
-        && bytes[0].eq_ignore_ascii_case(&b'r')
-        && bytes[1].eq_ignore_ascii_case(&b'i')
-        && bytes[2].eq_ignore_ascii_case(&b'd')
+        && bytes[..3].eq_ignore_ascii_case(b"rid")
         && bytes[3..].iter().all(|&b| is_attr_name_char(b))
+}
+
+/// The end of `[A-Za-z_]{rest}*` at `at`, where `rest` tells the later
+/// characters of the name.
+fn attr_name_end(bytes: &[u8], at: usize, rest: impl Fn(u8) -> bool) -> Option<usize> {
+    if !bytes.get(at).is_some_and(|&b| is_attr_name_start(b)) {
+        return None;
+    }
+    Some(at + 1 + bytes[at + 1..].iter().take_while(|&&b| rest(b)).count())
+}
+
+/// `\s*=\s*(?:"([^"]*)"|'([^']*)')` at `at`, with JavaScript's `\s`: the value
+/// and where the match ends. Every part is forced, so there is nothing to
+/// backtrack into.
+fn quoted_value_at(xml: &str, at: usize) -> Option<(&str, usize)> {
+    let rest = xml[at..]
+        .trim_start_matches(is_js_space)
+        .strip_prefix('=')?;
+    let rest = rest.trim_start_matches(is_js_space);
+    let quote = rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let start = xml.len() - rest.len() + 1;
+    let length = xml[start..].find(quote)?;
+    Some((&xml[start..start + length], start + length + 1))
+}
+
+/// The values of `/\b{prefix}:[A-Za-z_][\w.-]*\s*=\s*(?:"([^"]*)"|'([^']*)')/g`,
+/// leftmost first, each search going on where the last match ended.
+fn prefixed_attribute_values<'a>(xml: &'a str, prefix: &str, mut take: impl FnMut(&'a str)) {
+    let bytes = xml.as_bytes();
+    let needle = format!("{prefix}:");
+    let starts_with_word = prefix.as_bytes().first().is_some_and(|&b| is_word_byte(b));
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find(&needle) {
+        let start = pos + rel;
+        // a prefix is an ASCII name: the next search starts one byte on
+        pos = start + 1;
+        // `\b`: a word character on exactly one side of the start of the prefix
+        if (start > 0 && is_word_byte(bytes[start - 1])) == starts_with_word {
+            continue;
+        }
+        let Some(name_end) = attr_name_end(bytes, start + needle.len(), is_attr_name_char) else {
+            continue;
+        };
+        if let Some((value, end)) = quoted_value_at(xml, name_end) {
+            take(value);
+            pos = end;
+        }
+    }
+}
+
+/// The values of `/\s[A-Za-z_][\w.:-]*\s*=\s*(?:"([^"]*)"|'([^']*)')/g`,
+/// leftmost first, each search going on where the last match ended.
+fn spaced_attribute_values<'a>(xml: &'a str, mut take: impl FnMut(&'a str)) {
+    let bytes = xml.as_bytes();
+    let mut pos = 0;
+    while let Some((rel, space)) = xml[pos..].char_indices().find(|&(_, c)| is_js_space(c)) {
+        let name_start = pos + rel + space.len_utf8();
+        pos = name_start;
+        let Some(name_end) =
+            attr_name_end(bytes, name_start, |b| is_attr_name_char(b) || b == b':')
+        else {
+            continue;
+        };
+        if let Some((value, end)) = quoted_value_at(xml, name_end) {
+            take(value);
+            pos = end;
+        }
+    }
+}
+
+/// `decodeXmlEntities`, which leaves a value without `&` as it is.
+fn decoded(value: &str) -> String {
+    if value.contains('&') {
+        decode_xml_entities(value)
+    } else {
+        value.to_owned()
+    }
 }
 
 /// `referencedRelationshipIds`: the relationship ids actually referenced by
@@ -135,6 +211,7 @@ fn is_rid_value(value: &str) -> bool {
 /// gets the conventional "r".
 pub fn referenced_relationship_ids(xml: &str) -> Result<HashSet<String>, String> {
     let mut prefixes: Vec<String> = vec!["r".to_owned()];
+    // both literals are part of any match
     if xml.contains("/relationships") && xml.contains("xmlns:") {
         let namespace = try_js_regex!(
             r#"\bxmlns:([A-Za-z_][\w.-]*)\s*=\s*(?:"([^"]*\/relationships)"|'([^']*\/relationships)')"#,
@@ -147,93 +224,23 @@ pub fn referenced_relationship_ids(xml: &str) -> Result<HashSet<String>, String>
             }
         }
     }
+    // Each expression of the original walks the whole text on its own: a match
+    // of one may lie inside the quoted value of another.
     let mut ids = HashSet::new();
-    let bytes = xml.as_bytes();
-    let len = bytes.len();
-    let mut pos = 0usize;
-    while let Some(rel) = xml[pos..].find('=') {
-        let eq = pos + rel;
-        // Skip optional whitespace after '=' to locate the opening quote.
-        let mut q = eq + 1;
-        while q < len && bytes[q].is_ascii_whitespace() {
-            q += 1;
-        }
-        if q >= len || (bytes[q] != b'"' && bytes[q] != b'\'') {
-            pos = eq + 1;
-            continue;
-        }
-        let quote = bytes[q];
-        let val_start = q + 1;
-        let Some(val_rel) = xml[val_start..].find(quote as char) else {
-            pos = val_start;
-            continue;
-        };
-        let val_end = val_start + val_rel;
-        let raw_val = &xml[val_start..val_end];
-
-        // Walk backward from '=' over optional whitespace, then the attribute name.
-        let mut name_end = eq;
-        while name_end > 0 && bytes[name_end - 1].is_ascii_whitespace() {
-            name_end -= 1;
-        }
-        let mut name_start = name_end;
-        while name_start > 0
-            && (is_attr_name_char(bytes[name_start - 1]) || bytes[name_start - 1] == b':')
-        {
-            name_start -= 1;
-        }
-        if name_start < name_end {
-            let full_name = &xml[name_start..name_end];
-            // 1. Check `<prefix>:<local>` where `<prefix>` is a relationship namespace prefix
-            //    at a word boundary (matches `\b<prefix>:[A-Za-z_][\w.-]*`).
-            let mut matched_prefix = false;
-            if let Some(colon) = full_name.rfind(':') {
-                let local = &full_name[colon + 1..];
-                if !local.is_empty()
-                    && is_attr_name_start(local.as_bytes()[0])
-                    && local.bytes().all(is_attr_name_char)
-                {
-                    let before_colon = &full_name[..colon];
-                    for prefix in &prefixes {
-                        if let Some(rem) = before_colon.strip_suffix(prefix.as_str()) {
-                            let prefix_abs_start = name_start + rem.len();
-                            let word_boundary =
-                                prefix_abs_start == 0 || !is_word_byte(bytes[prefix_abs_start - 1]);
-                            if word_boundary {
-                                matched_prefix = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if matched_prefix {
-                if raw_val.contains('&') {
-                    ids.insert(decode_xml_entities(raw_val));
-                } else {
-                    ids.insert(raw_val.to_owned());
-                }
-            } else if name_start > 0
-                && bytes[name_start - 1].is_ascii_whitespace()
-                && is_attr_name_start(bytes[name_start])
-            {
-                // 2. Legacy VML/Office producers occasionally put a package relationship id
-                //    in a non-r namespace attribute (e.g. o:relid="rId7").
-                let first = raw_val.as_bytes().first().copied();
-                if matches!(first, Some(b'r' | b'R' | b'&')) {
-                    if raw_val.contains('&') {
-                        let decoded = decode_xml_entities(raw_val);
-                        if is_rid_value(&decoded) {
-                            ids.insert(decoded);
-                        }
-                    } else if is_rid_value(raw_val) {
-                        ids.insert(raw_val.to_owned());
-                    }
-                }
-            }
-        }
-        pos = val_end + 1;
+    for prefix in &prefixes {
+        prefixed_attribute_values(xml, prefix, |value| {
+            ids.insert(decoded(value));
+        });
     }
+    // Legacy VML/Office producers occasionally put a package relationship id in
+    // a non-r namespace attribute (for example o:relid): keep any id still
+    // present as an exact XML attribute value.
+    spaced_attribute_values(xml, |value| {
+        let value = decoded(value);
+        if is_rid_value(&value) {
+            ids.insert(value);
+        }
+    });
     Ok(ids)
 }
 
@@ -568,5 +575,46 @@ mod tests {
             assert!(ids.contains(expected), "missing {expected} in {ids:?}");
         }
         assert!(!ids.contains("notAnId"));
+    }
+
+    fn sorted(xml: &str) -> Vec<String> {
+        let mut ids: Vec<String> = referenced_relationship_ids(xml)
+            .unwrap()
+            .into_iter()
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Each expression of the original walks the text on its own, so an
+    /// attribute inside another one's quoted value is still found, and a
+    /// prefixed attribute is taken whatever its value.
+    #[test]
+    fn referenced_relationship_ids_match_each_expression_on_its_own() {
+        // mutation 196 of the parity gate
+        assert_eq!(sorted(r#"<ax="RI='rid6' z="rId" w="xrId1/>"/>"#), ["rId"]);
+        let cases: [(&str, &[&str]); 6] = [
+            (
+                r#"<a r:id="x z='rId2'" o:relid="rId3"/>"#,
+                &["rId3", "x z='rId2'"],
+            ),
+            (r#"<a r:id="rId1 r:id='rId2'"/>"#, &["rId1 r:id='rId2'"]),
+            (
+                r#"<a foo:r:id="rId9" xr:id="rId8" x.r:id="q"/>"#,
+                &["q", "rId8", "rId9"],
+            ),
+            (
+                "<a\u{A0}id=\"rId4\"\u{2028}b='RID5' c = \"rid&#x36;\" d=\"rId7",
+                &["RID5", "rId4", "rid6"],
+            ),
+            (
+                r#"<a r:embed = 'rId1' r:link="rId2"/><b xmlns:q="http://x/relationships" q:id="rId10"/>"#,
+                &["rId1", "rId10", "rId2"],
+            ),
+            (r#"<a  b="rId1" c=d e="rId2"/>"#, &["rId1", "rId2"]),
+        ];
+        for (xml, expected) in cases {
+            assert_eq!(sorted(xml), expected, "{xml}");
+        }
     }
 }
