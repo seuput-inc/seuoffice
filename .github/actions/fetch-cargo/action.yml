@@ -1,0 +1,18 @@
+name: Fetch locked Rust dependencies
+description: Retry registry downloads before starting long builds
+inputs:
+  manifest:
+    description: Cargo manifest path
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        MANIFEST: ${{ inputs.manifest }}
+      run: |
+        for delay in 5 15 30; do
+          if cargo fetch --locked --manifest-path "$MANIFEST"; then exit 0; fi
+          sleep "$delay"
+        done
+        cargo fetch --locked --manifest-path "$MANIFEST"

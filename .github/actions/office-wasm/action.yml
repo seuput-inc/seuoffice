@@ -1,0 +1,47 @@
+name: Build office WASM
+description: Reuse the exact release engine across Linux jobs and workflows
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+      with:
+        toolchain: stable
+        targets: wasm32-wasip1
+    # Use tracked inputs only. Cargo target files and generated sources must
+    # never change the key. There is no fallback to an older engine.
+    - id: inputs
+      shell: bash
+      run: |
+        key=$( { rustc -Vv; git ls-tree HEAD -- crates vendor/rhwp-core tools/build-rhwp-core.mjs .cargo .github/actions/office-wasm; } | sha256sum)
+        echo "key=office-wasm-${key%% *}" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      id: engine
+      with:
+        path: crates/target/wasm32-wasip1/release/office_wasm.wasm
+        key: ${{ steps.inputs.outputs.key }}
+    - if: steps.engine.outputs.cache-hit != 'true'
+      uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+      with:
+        shared-key: office-wasip1
+        workspaces: crates
+    - if: steps.engine.outputs.cache-hit != 'true'
+      shell: bash
+      run: node tools/build-rhwp-core.mjs --source-only
+    - if: steps.engine.outputs.cache-hit != 'true'
+      uses: ./.github/actions/fetch-cargo
+      with:
+        manifest: crates/Cargo.toml
+    - if: steps.engine.outputs.cache-hit != 'true'
+      shell: bash
+      run: npm run build:wasm
+    - if: steps.engine.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: crates/target/wasm32-wasip1/release/office_wasm.wasm
+        key: ${{ steps.inputs.outputs.key }}
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: office-wasm
+        path: crates/target/wasm32-wasip1/release/office_wasm.wasm
+        if-no-files-found: error
+        retention-days: 3
