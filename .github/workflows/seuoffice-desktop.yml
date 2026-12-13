@@ -928,7 +928,8 @@ jobs:
                   break
                 fi
               fi
-              sleep 60
+              # Keep the time from the final green check to upload short.
+              if [ "$WEB_ONLY" = true ]; then sleep 10; else sleep 60; fi
             done
           done
 

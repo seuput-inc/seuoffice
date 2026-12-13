@@ -8,7 +8,7 @@
  *   node tools/seuoffice-test-shard.mjs --plan <count>   print the shares
  *
  * With --prebuilt the CI sidecar is already on disk. Split the three
- * longest Vitest suites by file, and keep the native sheets suite whole.
+ * longest Vitest suites, and keep the native sheets suite whole.
  * Every part of the root test script lands in exactly one share.
  */
 import { spawnSync } from 'node:child_process'
@@ -57,13 +57,22 @@ function testJobs(prebuilt) {
     const seconds = SECONDS[name] ?? DEFAULT_SECONDS
     if (!prebuilt || !['@seuoffice/docs', '@seuoffice/slides', '@seuoffice/sheets'].includes(name))
       return [{ name, script: 'test', seconds }]
+    if (name === '@seuoffice/slides') {
+      // File sharding keeps all collaboration seeds on one runner (504s
+      // in run 49104481372). The complement also runs every unseeded test.
+      const oddSeed = String.raw`\(seed \d*[13579]\)`
+      return [oddSeed, String.raw`^(?![\s\S]*${oddSeed})`].map((pattern) => ({
+        name,
+        script: 'test',
+        pattern,
+        seconds: 320,
+      }))
+    }
     const sheets = name === '@seuoffice/sheets'
     const jobs = ['1/2', '2/2'].map((shard) => ({
       name,
       script: sheets ? 'test:app' : 'test',
-      // The collaboration seeds in one Slides file alone took 504 seconds
-      // in run 49104481372. Give both file shards room if Vitest moves it.
-      seconds: name === '@seuoffice/slides' ? 505 : seconds / 2,
+      seconds: seconds / 2,
       shard,
     }))
     if (sheets) jobs.push({ name, script: 'native:test', seconds: 60 })
@@ -71,8 +80,8 @@ function testJobs(prebuilt) {
   })
 }
 
-function label({ name, script, shard }) {
-  return [name, script, shard].filter(Boolean).join(' ')
+function label({ name, script, shard, pattern }) {
+  return [name, script, shard, pattern].filter(Boolean).join(' ')
 }
 
 /** Longest first, each into the lightest share so far; keep the root script's order. */
@@ -116,9 +125,10 @@ if (planOnly) {
   if (prebuilt)
     accessSync('apps/sheets/native/xlsx-engine/target/release/xlsx-sidecar', constants.X_OK)
   console.log(`share ${index}/${count}: ${share.length} jobs\n  ${share.map(label).join('\n  ')}`)
-  for (const { name, script, shard } of share) {
+  for (const { name, script, shard, pattern } of share) {
     const args = ['run', script, '-w', name]
     if (shard) args.push('--', `--shard=${shard}`)
+    if (pattern) args.push('--', `--testNamePattern=${pattern}`)
     const run = spawnSync('npm', args, {
       stdio: 'inherit',
       shell: process.platform === 'win32',
