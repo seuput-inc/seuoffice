@@ -424,6 +424,13 @@ const PATCHES = {
       `import { adaptToHancom } from '${HANCOM_KEYS_MODULE}';\n` +
       'adaptToHancom(defaultShortcuts);',
   },
+  'studio-find-ime': {
+    file: /[\\/]rhwp-studio[\\/]src[\\/]ui[\\/]find-dialog\.ts$/,
+    // A modeless find dialog captures Escape and Enter even when the document has focus.
+    find: '      if (!this._open) return;\n      const target = e.target as Node | null;',
+    replace:
+      '      if (!this._open || e.isComposing || e.keyCode === 229) return;\n      const target = e.target as Node | null;',
+  },
   'studio-hancom-labels': {
     file: /[\\/]rhwp-studio[\\/]src[\\/]command[\\/]registry\.ts$/,
     edits: [
@@ -1878,6 +1885,7 @@ export const STUDIO_PATCHES = /** @type {const} */ ([
   'studio-nested-table-cut',
   'studio-nested-table-command',
   'studio-hancom-shortcuts',
+  'studio-find-ime',
   'studio-hancom-labels',
   'studio-hancom-commands',
   'studio-hancom-equal-cells',
@@ -2067,6 +2075,8 @@ export const hancomHooks = [
       'isInTextBox(): boolean',
       'isInPictureObjectSelection(): boolean',
       'isInTableObjectSelection(): boolean',
+      'moveOutOfSelectedPicture(): void',
+      'moveOutOfSelectedTable(): void',
       'getPosition(): DocumentPosition',
       'isInCellSelectionMode(): boolean',
       'getCellTableContext()',
@@ -2099,6 +2109,7 @@ export const hancomHooks = [
       'executeOperation(desc: OperationDescriptor): void',
       'updateCellSelection(',
       'private cellSelectionRenderer: CellSelectionRenderer | null',
+      'private pictureObjectRenderer: TableObjectRenderer | null',
       'private updateCaret(skipScroll',
       'clearSelectedCellBlock(',
       'isFormMode(): boolean',

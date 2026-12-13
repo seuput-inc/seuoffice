@@ -691,6 +691,31 @@ describe('the table-object keys (표를 선택한 상태에서)', () => {
     expect(ih.eventBus.emit).toHaveBeenCalledWith('table-object-selection-changed', false)
   })
 
+  it.each([
+    ['ㅊ', 'KeyC', 'edit:copy'],
+    ['ㅌ', 'KeyX', 'edit:cut'],
+  ])('handles %s before losing an object selection', (letter, code, command) => {
+    const ih = inObject([command])
+    const e = key({ key: letter, code, ctrlKey: true })
+    expect(hancomTableObjectKey(ih, e)).toBe(true)
+    expect(e.preventDefault).toHaveBeenCalled()
+    expect(ih.dispatcher.dispatch.mock.calls).toEqual([[command]])
+    const picture = handler([command])
+    Object.assign(picture.cursor, { isInPictureObjectSelection: () => true })
+    expect(hancomTableObjectKey(picture, imeKey(code, { metaKey: true }))).toBe(true)
+    expect(picture.dispatcher.dispatch.mock.calls).toEqual([[command]])
+  })
+
+  it('moves out of the selected object before native paste', () => {
+    const ih = inObject([])
+    const moveOutOfSelectedTable = vi.fn()
+    Object.assign(ih.cursor, { moveOutOfSelectedTable })
+    const paste = key({ key: 'ㅍ', code: 'KeyV', metaKey: true })
+    expect(hancomTableObjectKey(ih, paste)).toBe(true)
+    expect(moveOutOfSelectedTable).toHaveBeenCalledOnce()
+    expect(paste.preventDefault).not.toHaveBeenCalled()
+  })
+
   it('takes nothing outside a table-object selection', () => {
     const ih = handler(['table:delete', 'table:cell-props'])
     const e = key({ key: 'p', code: 'KeyP' })
@@ -1808,6 +1833,27 @@ describe('against the studio source the build fetched', () => {
     expect(match({ key: 'M', code: 'KeyM', ctrlKey: true, shiftKey: true })).toBe(
       'format:align-justify',
     )
+  })
+
+  it.skipIf(!existsSync(map))('matches standard commands on a Korean keyboard', async () => {
+    const { defaultShortcuts, matchShortcut } = await import(/* @vite-ignore */ map)
+    const table = adaptToHancom([...defaultShortcuts])
+    for (const [code, letter, command, shiftKey = false] of [
+      ['KeyA', 'ㅁ', 'edit:select-all'],
+      ['KeyZ', 'ㅋ', 'edit:undo'],
+      ['KeyZ', 'ㅋ', 'edit:redo', true],
+      ['KeyB', 'ㅠ', 'format:bold'],
+      ['KeyI', 'ㅑ', 'format:italic'],
+      ['KeyU', 'ㅕ', 'format:underline'],
+      ['KeyF', 'ㄹ', 'edit:find'],
+      ['KeyH', 'ㅗ', 'edit:find-replace'],
+      ['KeyS', 'ㄴ', 'file:save'],
+    ] as const) {
+      const ctrl = key({ code, key: letter, ctrlKey: true, shiftKey })
+      expect(matchShortcut(ctrl, table, 'other'), code).toBe(command)
+      const cmd = imeKey(code, { metaKey: true, shiftKey })
+      expect(matchShortcut(cmd, table, 'mac'), code).toBe(command)
+    }
   })
 })
 

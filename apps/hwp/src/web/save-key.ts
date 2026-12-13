@@ -5,16 +5,42 @@
  * editor and of the browser's own "save page".
  */
 export function watchSaveKey(onSave: () => void): void {
+  // The studio commits its model in the target's compositionend handler.
+  // A second keydown can follow the IME's Process event for the same press.
+  const composing = new WeakSet<EventTarget>()
+  const pending = new WeakSet<EventTarget>()
+  const onStart = (event: CompositionEvent) => {
+    if (event.target) composing.add(event.target)
+  }
+  const onEnd = (event: CompositionEvent) => {
+    const target = event.target
+    if (!target) return
+    composing.delete(target)
+    if (pending.has(target)) {
+      setTimeout(() => {
+        if (pending.delete(target)) onSave()
+      }, 0)
+    }
+  }
   const onKey = (event: KeyboardEvent): void => {
     if (event.code !== 'KeyS' || event.shiftKey || event.altKey) return
     if (!event.ctrlKey && !event.metaKey) return
     event.preventDefault()
     event.stopImmediatePropagation()
+    if (event.target) {
+      if (event.isComposing || composing.has(event.target)) {
+        pending.add(event.target)
+        return
+      }
+      pending.delete(event.target)
+    }
     onSave()
   }
   const listenIn = (win: Window | null): void => {
     try {
       // a frame's window is a new one after each navigation; the same listener is added once
+      win?.addEventListener('compositionstart', onStart, true)
+      win?.addEventListener('compositionend', onEnd, true)
       win?.addEventListener('keydown', onKey, true)
     } catch {
       // a cross-origin frame: not the editor

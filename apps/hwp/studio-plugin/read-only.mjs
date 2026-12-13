@@ -17,6 +17,8 @@
  * studio frame exists. The desktop app never sets it, and there all three gates stay open.
  */
 
+import { shortcutKey } from '@seuoffice/ui/keyboard'
+
 /** Module specifier the studio-read-only-* patches import; build-studio.mjs aliases it. */
 export const READ_ONLY_MODULE = '@seuoffice/studio-read-only'
 
@@ -97,7 +99,7 @@ export function readingKey(event) {
   if (event.isComposing) return false
   if (READING_KEYS.has(event.key)) return true
   if (event.altKey) return false
-  return (event.ctrlKey || event.metaKey) && READING_CHORDS.has(event.key.toLowerCase())
+  return (event.ctrlKey || event.metaKey) && READING_CHORDS.has(shortcutKey(event))
 }
 
 /** Ctrl or Cmd with C */
@@ -106,7 +108,7 @@ function copyKey(event) {
     !event.isComposing &&
     !event.altKey &&
     (event.ctrlKey || event.metaKey) &&
-    event.key.toLowerCase() === 'c'
+    shortcutKey(event) === 'c'
   )
 }
 
