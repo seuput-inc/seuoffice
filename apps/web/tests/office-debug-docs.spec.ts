@@ -10,6 +10,7 @@ async function open(page: Page, buffer: Buffer) {
     mimeType: 'application/octet-stream',
     buffer,
   })
+  await expect(page.locator('#status')).toContainText('keyboard.docx', { timeout: 30_000 })
   const frame = page.frameLocator('#viewer iframe')
   await expect(frame.locator('.ProseMirror[contenteditable=true]')).toBeVisible({ timeout: 30_000 })
   return frame
@@ -164,7 +165,14 @@ test('DOCX ribbon and last-cell Tab insert formatted rows and columns', async ({
   await action('삭제').click()
   await frame.locator('.layout-menu button', { hasText: '열 삭제' }).click()
   await expect(columns).toHaveText(['가', '나'])
-  await columns.last().click()
+  // Deleting the active column can leave the cursor in the paragraph below
+  // the table. Click the text, not the padding of the resized cell.
+  const last = columns.last().locator('p')
+  await last.click()
+  await expect(layout).toBeVisible()
+  await expect
+    .poll(() => last.evaluate((p) => p.contains(getSelection()?.anchorNode ?? null)))
+    .toBe(true)
   await page.keyboard.press('Tab')
   await expect(rows).toHaveCount(2)
   await expect(rows.last().locator('td').last()).toHaveCSS('background-color', 'rgb(255, 221, 170)')
@@ -178,7 +186,9 @@ test('DOCX selection, native clipboard and paragraph breaks work with Korean key
   const source = await buildDocx({ bodyXml: '<w:p><w:r><w:t>한글</w:t></w:r></w:p>' })
   const frame = await open(page, Buffer.from(source))
   const editor = frame.locator('.ProseMirror')
-  await editor.click()
+  const first = editor.locator('p').first()
+  await expect(first).toHaveText('한글')
+  await first.click()
   // Keep native clipboard actions while exposing the Korean layout to the editor.
   await editor.evaluate((el) => {
     const keys: Record<string, string> = { KeyC: 'ㅊ', KeyX: 'ㅌ', KeyV: 'ㅍ' }
@@ -194,8 +204,23 @@ test('DOCX selection, native clipboard and paragraph breaks work with Korean key
   await chord(editor, 'KeyA', 'ㅁ')
   await page.keyboard.press('ControlOrMeta+c')
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('한글')
-  await page.keyboard.press('ArrowRight')
+  // Collapsing an all-document selection with an arrow depends on its
+  // direction. Start the new paragraph explicitly at the end of the text.
+  await first.click()
+  await page.keyboard.press('End')
+  await expect
+    .poll(() =>
+      first.evaluate((p) => {
+        const selection = getSelection()
+        if (!selection?.isCollapsed || !p.contains(selection.anchorNode)) return ''
+        const range = selection.getRangeAt(0).cloneRange()
+        range.setStart(p, 0)
+        return range.toString()
+      }),
+    )
+    .toBe('한글')
   await page.keyboard.press('Enter')
+  await expect(editor.locator('p')).toHaveText(['한글', ''])
   await page.keyboard.press('ControlOrMeta+v')
   await expect(editor.locator('p')).toHaveText(['한글', '한글'])
   await page.keyboard.press('Shift+Home')
