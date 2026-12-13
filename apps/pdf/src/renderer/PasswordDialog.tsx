@@ -1,3 +1,4 @@
+import { isImeKey } from '@seuoffice/ui/keyboard'
 /**
  * Password prompt dialog shown when opening an encrypted PDF, matching the
  * docs PasswordDialog (protect-dialogs mockup §1/2): top-left
@@ -71,6 +72,7 @@ export function PasswordDialog({
               value={value}
               onChange={(e) => onChange(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKey(e)) return
                 if (e.key === 'Enter' && value) onSubmit()
               }}
             />

@@ -1,3 +1,4 @@
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import { useEffect, useRef, useState, type CSSProperties, type ReactElement } from 'react'
 import { Dropdown } from '@seuoffice/ui'
 import { pdfRectToCss } from './annotations'
@@ -307,6 +308,7 @@ function DateInput({
           if (next.trim() && isValidDateInput(next, format)) commit(next.trim())
         }}
         onKeyDown={(e) => {
+          if (isImeKey(e)) return
           if (e.key === 'Enter') e.currentTarget.blur()
         }}
         onBlur={() => {

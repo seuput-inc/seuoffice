@@ -1,3 +1,4 @@
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import type {
@@ -281,6 +282,7 @@ export function CertSignDialog({
                   value={storePassword}
                   onChange={(e) => setStorePassword(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeKey(e)) return
                     if (e.key === 'Enter') void loadSystem(storePassword || undefined)
                   }}
                 />
@@ -326,6 +328,7 @@ export function CertSignDialog({
                 disabled={!cert || busy}
                 onChange={(e) => setPassword(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isImeKey(e)) return
                   if (e.key === 'Enter') void (signer ? sign() : check())
                 }}
               />

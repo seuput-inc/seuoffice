@@ -1,3 +1,4 @@
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactElement } from 'react'
 import { pdfToView, viewToPdf } from './annotations'
@@ -321,6 +322,7 @@ export function DrawLayer({
   useEffect(() => {
     if (!poly) return
     const onKey = (e: KeyboardEvent) => {
+      if (isImeKey(e)) return
       if (e.key === 'Enter') {
         e.preventDefault()
         commitPolygon(polyRef.current?.vertices ?? [])
