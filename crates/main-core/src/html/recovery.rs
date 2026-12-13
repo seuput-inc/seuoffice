@@ -1,6 +1,7 @@
-//! `apps/html/src/main/recovery.ts`: crash-recovery copies for a text editor.
-//! `apps/markdown/src/main/recovery.ts` is the same file byte for byte, so
-//! `crate::markdown::recovery` re-exports this module: one implementation.
+//! `packages/electron-utils/src/recovery-text.ts`: crash-recovery copies for a
+//! text editor. The HTML and Markdown editors each configure one from it
+//! (`html-main.ts`, `markdown-main.ts`; each kept its own copy of the file
+//! before), so `crate::markdown::recovery` re-exports this module.
 //!
 //! What moved: every judgment of `createTextRecovery`, as a [`TextRecovery`]
 //! the caller owns, one method per function the closure returned (the
