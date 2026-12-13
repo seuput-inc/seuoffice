@@ -496,6 +496,8 @@ export const ko = {
   dlgProtAllowScenarios: '시나리오 편집',
   dlgSheetTabInsert: '삽입…',
   dlgSheetTabRename: '이름 바꾸기',
+  dlgSheetAdd: '시트 추가',
+  dlgSheetDuplicate: '시트 복사',
   dlgSheetTabMoveCopy: '이동/복사…',
   dlgSheetTabProtect: '시트 보호…',
   dlgSheetTabUnprotect: '시트 보호 해제…',

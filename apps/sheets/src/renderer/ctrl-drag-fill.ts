@@ -20,6 +20,7 @@ import {
   IAutoFillService,
   type IAutoFillLocation,
 } from '@univerjs/sheets'
+import { AutoFillUIController } from '@univerjs/sheets-ui'
 
 import type { UniverRuntime } from './univer-state'
 
@@ -42,16 +43,24 @@ export function invertedFillType(
 export function installCtrlDragFill(runtime: UniverRuntime): { dispose(): void } {
   // the fill handle's pointerup dispatches the auto-fill command; a capture
   // listener sees the same event first
+  const injector = runtime.univer.__getInjector()
+  let listening = false
   let modifier = false
-  const onPointerDown = () => {
+  const onPointerDown = (event: PointerEvent) => {
     modifier = false
+    // Univer normally subscribes at Steady, after the handle appears.
+    // The first canvas press has a live selection service and still
+    // precedes the handle's own pointer listeners.
+    if (!listening && event.target instanceof HTMLCanvasElement) {
+      injector.get(AutoFillUIController)
+      listening = true
+    }
   }
   const onPointerUp = (event: PointerEvent) => {
     modifier = event.ctrlKey || event.metaKey
   }
   window.addEventListener('pointerdown', onPointerDown, true)
   window.addEventListener('pointerup', onPointerUp, true)
-  const injector = runtime.univer.__getInjector()
   const hook = injector.get(IAutoFillService).addHook({
     id: 'seuoffice.ctrl-drag-fill',
     type: AUTO_FILL_HOOK_TYPE.APPEND,

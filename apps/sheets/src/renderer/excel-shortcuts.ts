@@ -29,6 +29,7 @@
  */
 import {
   CommandType,
+  Direction,
   EDITOR_ACTIVATED,
   FOCUSING_EDITOR_INPUT_FORMULA,
   FOCUSING_EDITOR_STANDALONE,
@@ -57,6 +58,8 @@ import {
   getSheetCommandTarget,
 } from '@univerjs/sheets'
 import {
+  MoveSelectionCommand,
+  MoveSelectionEnterAndTabCommand,
   SetCellEditVisibleOperation,
   SetRangeBoldCommand,
   SetRangeItalicCommand,
@@ -242,6 +245,49 @@ export function registerExcelShortcuts(
   const injector = runtime.univer.__getInjector()
   const commandService = injector.get(ICommandService)
   const shortcutService = injector.get(IShortcutService)
+
+  // Univer 0.25 uses index -1 as the previous selection at the first
+  // range. It drops the primary cell on a single cell and throws when
+  // wrapping a range. Intervene only at that reverse boundary.
+  const previousCell: ICommand<{ keycode: KeyCode; direction: Direction }> = {
+    id: 'seuoffice.command.previous-cell',
+    type: CommandType.COMMAND,
+    handler: (accessor, params) => {
+      if (!params) return false
+      const target = getSheetCommandTarget(accessor.get(IUniverInstanceService))
+      const selections = accessor.get(SheetsSelectionsService).getCurrentSelections()
+      const first = selections[0]
+      if (!target || !first) return false
+      const { primary, range } = first
+      const commands = accessor.get(ICommandService)
+      if (
+        !primary ||
+        primary.startRow !== range.startRow ||
+        primary.startColumn !== range.startColumn
+      ) {
+        return commands.executeCommand(MoveSelectionEnterAndTabCommand.id, params)
+      }
+      const { worksheet, unitId, subUnitId } = target
+      if (selections.length === 1 && Rectangle.equals(range, primary)) {
+        const horizontal = params.direction === Direction.LEFT
+        const at = horizontal ? range.startColumn : range.startRow
+        if (at <= firstVisible(worksheet, horizontal ? 'column' : 'row', 0)) return false
+        return commands.executeCommand(MoveSelectionCommand.id, { direction: params.direction })
+      }
+      const last = selections[selections.length - 1]!
+      const end = getCellAtRowCol(last.range.endRow, last.range.endColumn, worksheet)
+      return commands.executeCommand(SetSelectionsOperation.id, {
+        unitId,
+        subUnitId,
+        selections: selections.map((selection) => ({
+          ...selection,
+          primary: selection === last ? end : null,
+        })),
+        type: SelectionMoveType.MOVE_END,
+        reveal: true,
+      })
+    },
+  }
 
   const usedEnd = (worksheet: Worksheet): { row: number; column: number } => {
     const matrix = worksheet.getCellMatrix()
@@ -540,6 +586,7 @@ export function registerExcelShortcuts(
   }
 
   for (const command of [
+    previousCell,
     expandRowHome,
     expandSheetHome,
     expandSheetEnd,
@@ -561,6 +608,20 @@ export function registerExcelShortcuts(
   }
 
   const items: IShortcutItem[] = [
+    {
+      id: previousCell.id,
+      priority: 110,
+      binding: KeyCode.TAB | MetaKeys.SHIFT,
+      preconditions: whenSheetEditorFocused,
+      staticParameters: { direction: Direction.LEFT, keycode: KeyCode.TAB },
+    },
+    {
+      id: previousCell.id,
+      priority: 110,
+      binding: KeyCode.ENTER | MetaKeys.SHIFT,
+      preconditions: whenSheetEditorFocused,
+      staticParameters: { direction: Direction.UP, keycode: KeyCode.ENTER },
+    },
     {
       id: ACTIVATE_ADJACENT_SHEET_ID,
       binding: KEY_PAGE_DOWN | MetaKeys.CTRL_COMMAND,

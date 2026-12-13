@@ -897,6 +897,27 @@ describe('sheet lifecycle journal', () => {
     expect(journalSize(journal)).toBe(1)
   })
 
+  it('keeps pending freeze and rule edits on a duplicate through undo and redo', () => {
+    const journal = createEditJournal()
+    recordPageSetup(journal, 'src', { frozenRows: 2, frozenColumns: 1 })
+    recordFilterChange(journal, 'src')
+    journal.cfDirty.add('src')
+    journal.dvDirty.add('src')
+    recordSheetDuplicate(journal, 'dest', 'Data (2)', 'src')
+    recordPageSetup(journal, 'src', { frozenRows: 0 })
+    recordSheetRemove(journal, 'dest')
+    expect(toSavePageSetupStates(journal)).toHaveLength(1)
+    recordSheetInsert(journal, 'dest', 'Data (2)')
+    expect(toSavePageSetupStates(journal)).toContainEqual({
+      sheetId: 'dest',
+      frozenRows: 2,
+      frozenColumns: 1,
+    })
+    for (const dirty of [journal.filterDirty, journal.cfDirty, journal.dvDirty]) {
+      expect(dirty.has('dest')).toBe(true)
+    }
+  })
+
   it('a duplicated sheet renamed later still saves as a duplicate', () => {
     const journal = createEditJournal()
     recordSheetDuplicate(journal, 'u-copy', 'Data (Copy)', 'sheet-1')

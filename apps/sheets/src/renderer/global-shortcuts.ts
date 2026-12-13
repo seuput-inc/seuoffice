@@ -30,6 +30,7 @@ export interface GlobalShortcutKeyEvent {
   readonly altKey: boolean
   readonly shiftKey: boolean
   readonly defaultPrevented: boolean
+  readonly isComposing?: boolean
 }
 
 export interface GlobalShortcutGuards {
@@ -72,6 +73,18 @@ const GO_TO: GlobalShortcutAction = { kind: 'dialog', dialog: 'goTo' }
 const PASTE_SPECIAL = command('paste-special-open')
 
 const BINDINGS: readonly Binding[] = [
+  // Fall back only when Univer did not handle the chord (e.g. after
+  // a ribbon click). Plain paste belongs to the browser's paste event.
+  { code: 'KeyD', chord: { mod: true }, gate: 'sheet', action: command('fill-down') },
+  { code: 'KeyR', chord: { mod: true }, gate: 'sheet', action: command('fill-right') },
+  { code: 'KeyC', chord: { mod: true }, gate: 'sheet', action: command('copy') },
+  { code: 'KeyX', chord: { mod: true }, gate: 'sheet', action: command('cut') },
+  { code: 'KeyZ', chord: { mod: true }, gate: 'sheet', action: command('undo') },
+  { code: 'KeyF', chord: { mod: true }, gate: 'sheet', action: command('find') },
+  { code: 'KeyH', chord: { ctrlOnly: true }, gate: 'sheet', action: command('replace') },
+  // Univer binds Replace to physical Control on Mac. Also accept Command
+  // when the OS forwards it to the workbook.
+  { code: 'KeyH', chord: { cmdMac: true }, gate: 'sheet', action: command('replace') },
   { code: 'Digit1', chord: { mod: true }, gate: 'grid', action: FORMAT_CELLS },
   { code: 'KeyG', chord: { mod: true }, gate: 'grid', action: GO_TO },
   { code: 'F5', chord: {}, gate: 'grid', action: GO_TO },
@@ -218,7 +231,7 @@ export function resolveGlobalShortcut(
   event: GlobalShortcutKeyEvent,
   guards: GlobalShortcutGuards,
 ): GlobalShortcutAction | null {
-  if (guards.modalOpen || event.defaultPrevented) return null
+  if (guards.modalOpen || event.defaultPrevented || event.isComposing) return null
   for (const binding of BINDINGS) {
     if (binding.code !== event.code || !chordMatches(event, binding.chord, guards.isMac)) continue
     return gateOpen(binding.gate, guards) ? binding.action : null

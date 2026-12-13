@@ -5,6 +5,7 @@
  * would otherwise insert a drawing this app never journals or saves, so the
  * window-capture listener claims image-only transfers before it runs.
  */
+import { clipboardPictureIsRendering } from '@seuoffice/ui/clipboard-picture'
 import { isGridKeyTarget } from './clear-selection-keyboard'
 import { isRangeCopyHtml } from './copy-picture'
 
@@ -62,9 +63,15 @@ export function htmlIsFromExcel(html: string): boolean {
 /// the engine pastes the file of every transfer that carries one, so the app
 /// claims it too — otherwise the picture lands in the engine's drawing model,
 /// where nothing saves it, and it is gone after the next save.
-export function pickTransferImage(data: TransferLike): File | null {
+export function pickTransferImage(
+  data: TransferLike,
+  kind: 'paste' | 'drop' = 'drop',
+): File | null {
   if (!transferHasImage(data)) return null
   const html = data.getData('text/html')
+  // The keyboard paste adapter strips rendering files from any table.
+  // The drop handler has no such adapter, so it still claims the bitmap.
+  if (kind === 'paste' && clipboardPictureIsRendering(html, data.getData('text/plain'))) return null
   // A range copied in this editor carries a picture of its cells next to its
   // own table markup (copy-picture.ts), which has no Excel marker. The engine
   // gets that transfer without the file and pastes the cells, so the picture
@@ -131,7 +138,7 @@ export function installPictureTransfer(
   const onPaste = (event: ClipboardEvent): void => {
     if (event.defaultPrevented || !event.clipboardData) return
     if (host.isCellEditing() || !isGridKeyTarget(event.target)) return
-    const file = pickTransferImage(event.clipboardData)
+    const file = pickTransferImage(event.clipboardData, 'paste')
     if (!file) return
     event.preventDefault()
     event.stopImmediatePropagation()

@@ -93,8 +93,9 @@ import {
   isFormulaBarKeyTarget,
   isGridKeyTarget,
   shouldInterceptClearSelection,
-  shouldInterceptRedoRepeat,
+  captureHistoryShortcut,
 } from './clear-selection-keyboard'
+import { normalizeGridShortcut } from '../shared/shortcut-key'
 import {
   accountingStyle,
   COMMA_STYLE,
@@ -924,7 +925,7 @@ export function ExcelShell({
     // Table + gating live in global-shortcuts.ts; text fields (AI chat,
     // dialogs, Univer's find/replace and formula bar) never trigger these.
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (openingWorkbookRef.current) return
+      if (openingWorkbookRef.current || event.isComposing) return
       const action = resolveGlobalShortcut(event, {
         isMac: IS_MAC,
         modalOpen: isModalOpen(),
@@ -961,14 +962,20 @@ export function ExcelShell({
   // mounted once: re-binding after Univer starts would lose capture order.
   useEffect(() => {
     const onKeyDownCapture = (event: KeyboardEvent): void => {
-      if (openingWorkbookRef.current) return
-      if (shouldInterceptRedoRepeat(event, onIsCellEditingRef.current(), isModalOpen())) {
+      if (openingWorkbookRef.current || event.defaultPrevented || event.isComposing) return
+      const editing = onIsCellEditingRef.current()
+      const modal = isModalOpen()
+      const history = captureHistoryShortcut(event, editing, modal)
+      if (history) {
         event.preventDefault()
         event.stopImmediatePropagation()
-        dispatchCommandRef.current('redo-or-repeat')
+        dispatchCommandRef.current(history)
         return
       }
-      if (!shouldInterceptClearSelection(event, onIsCellEditingRef.current())) return
+      if (modal || editing) return
+      if ((event.ctrlKey || event.metaKey) && isGridKeyTarget(event.target))
+        normalizeGridShortcut(event)
+      if (!shouldInterceptClearSelection(event, editing)) return
       event.preventDefault()
       event.stopImmediatePropagation()
       onCommandRef.current('clear-contents')
@@ -2661,6 +2668,12 @@ function Ribbon({
     ] as const
     return (
       <div className="ribbon" data-ribbon-body="">
+        <RibbonGroup label={t('dlgSheetInsertWorksheet')}>
+          <div className="row-stack">
+            {rowBtn(t('dlgSheetAdd'), '⊞', 'insert-sheet')}
+            {rowBtn(t('dlgSheetDuplicate'), '⧉', 'duplicate-sheet')}
+          </div>
+        </RibbonGroup>
         <RibbonGroup label={t('appGroupTables')}>
           {bigBtn(t('appPivotTable'), t('appFromSelection'), '⊞', 'pivot-open')}
           {bigBtn(t('appEditPivotTable'), t('appChangeFields'), '⊞', 'pivot-edit')}

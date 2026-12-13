@@ -4,6 +4,9 @@ import { describe, expect, it } from 'vitest'
 import {
   clipboardField,
   generateWithCapturedMatrix,
+  installClipboardPaste,
+  pasteFromRibbon,
+  type ClipboardPaste,
   plainTextFromCells,
 } from '../src/renderer/clipboard-tsv'
 
@@ -122,5 +125,102 @@ describe('copy matrix reuse', () => {
       ),
     ).toThrow('boom')
     expect(Object.prototype.hasOwnProperty.call(sheet, 'getMatrixWithMergedCells')).toBe(false)
+  })
+})
+
+describe('clipboard interop through WASM', () => {
+  it('routes a ribbon table through the guarded grid paste even when the button has focus', async () => {
+    const html = '<table data-gx-withheld="1"><tr><td>html</td><td>other</td></tr></table>'
+    const item = {
+      types: ['text/plain', 'text/html', 'image/png'],
+      getType: async (mime: string) => new Blob([mime === 'text/html' ? html : 'fallback']),
+    }
+    const { service, pasted } = setup()
+    await pasteFromRibbon(
+      async () => [item],
+      async (_id, params) => service.legacyPaste(params?.htmlContent, params?.textContent),
+    )
+    expect(pasted).toEqual([html])
+  })
+
+  it('keeps the boundaries of a plain-text ribbon paste containing a multiline cell', async () => {
+    const { service, pasted } = setup()
+    await pasteFromRibbon(
+      async () => [{ types: ['text/plain'], getType: async () => new Blob(['"one\ntwo"\tother']) }],
+      async (_id, params) => service.legacyPaste(params?.htmlContent, params?.textContent),
+    )
+    expect(pasted).toEqual(['<table><tr><td>one<br>two</td><td>other</td></tr></table>'])
+  })
+
+  it('keeps picture-only pastes and denied reads on the native clipboard path', async () => {
+    const commands: string[] = []
+    const execute = async (id: string) => {
+      commands.push(id)
+    }
+    await pasteFromRibbon(
+      async () => [{ types: ['image/png'], getType: async () => new Blob() }],
+      execute,
+    )
+    await pasteFromRibbon(async () => [], execute)
+    expect(commands).toEqual(['univer.command.paste', 'univer.command.paste'])
+  })
+
+  function setup() {
+    const pasted: string[] = []
+    const lexer = {
+      moveFormulaRefOffset: (formula: string, _dx: number, _dy: number) => formula,
+    }
+    const service: ClipboardPaste = {
+      async legacyPaste(html, text) {
+        pasted.push(html || text || '')
+        return true
+      },
+      async _pastePlainText(text) {
+        pasted.push(text)
+        return true
+      },
+      async _pasteHTML(html) {
+        pasted.push(html)
+        return true
+      },
+      _pasteUSM() {
+        pasted.push(lexer.moveFormulaRefOffset('=B3+$C$4+E$6+$F7', 3, 5))
+        return true
+      },
+    }
+    // Lazy clipboard services cache the bound reader on first access.
+    const denied = async (): Promise<ClipboardItem[]> => {
+      throw new DOMException('Denied by embedded frame', 'NotAllowedError')
+    }
+    const system = new Proxy({ read: denied }, { set: () => true })
+    const disposable = installClipboardPaste(service, lexer, system)
+    return { service, system, disposable, pasted }
+  }
+
+  it('pastes multiline and literal HTML fields identically from a keyboard or toolbar', async () => {
+    const { service, pasted } = setup()
+    const text = '"one\ntwo"\t"say ""hi"""\t<a>'
+    await service.legacyPaste('', text)
+    await service._pastePlainText(text, 'default-paste')
+    expect(pasted[0]).toBe(
+      '<table><tr><td>one<br>two</td><td>say "hi"</td><td>&lt;a&gt;</td></tr></table>',
+    )
+    expect(pasted[1]).toBe(pasted[0])
+    await service.legacyPaste('<table data-copy-id="id1"></table>', text)
+    expect(pasted[2]).toBe('<table data-copy-id="id1"></table>')
+  })
+
+  it('translates only the copy, then restores the reference handling for cut', () => {
+    const { service, pasted } = setup()
+    service._pasteUSM({}, {}, 'default-paste', { copyType: 'COPY' })
+    service._pasteUSM({}, {}, 'default-paste', { copyType: 'CUT' })
+    expect(pasted).toEqual(['=E8+$C$4+H$6+$F12', '=B3+$C$4+E$6+$F7'])
+  })
+
+  it('lets the grid try the internal cache when an embedded clipboard read is denied', async () => {
+    const { system, disposable } = setup()
+    await expect(system.read()).resolves.toEqual([])
+    disposable.dispose()
+    await expect(system.read()).rejects.toMatchObject({ name: 'NotAllowedError' })
   })
 })

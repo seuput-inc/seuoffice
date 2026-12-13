@@ -1470,6 +1470,24 @@ fn empty_shared_string_value_keeps_sheet_readable() {
 }
 
 #[test]
+fn automatic_filter_name_alone_does_not_block_sheet_duplication() {
+    let (_dir, path) = open_fixture(&[(
+        "xl/workbook.xml",
+        r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheets><sheet name="Data" sheetId="1"/><sheet name="Other" sheetId="2"/></sheets>
+<definedNames>
+<definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Data!$A$1:$B$5</definedName>
+<definedName name="_xlnm._FilterDatabase" localSheetId="1" hidden="1">Other!$A$1:$B$5</definedName>
+<definedName name="Local" localSheetId="1" hidden="1">Other!$B$2</definedName>
+</definedNames></workbook>"#,
+    )]);
+    let mut archive = ZipArchive::new(File::open(path).unwrap()).unwrap();
+    let (_, _, blocked) = read_defined_names(&mut archive).unwrap();
+    assert!(!blocked.contains(&0));
+    assert!(blocked.contains(&1));
+}
+
+#[test]
 fn reads_saved_print_settings_and_print_names() {
     let (_dir, path) = open_fixture(&[
         (

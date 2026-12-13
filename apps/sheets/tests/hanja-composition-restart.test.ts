@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import {
+  DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY,
+  DOCS_NORMAL_EDITOR_UNIT_ID_KEY,
   LifecycleService,
   LifecycleStages,
   LocaleType,
@@ -12,6 +14,7 @@ import { DocSelectionRenderService, UniverDocsUIPlugin } from '@univerjs/docs-ui
 import { IRenderManagerService, UniverRenderEnginePlugin } from '@univerjs/engine-render'
 import { UniverUIPlugin } from '@univerjs/ui'
 import { beforeAll, describe, expect, it } from 'vitest'
+import { installSheetIme } from '../src/renderer/sheet-ime'
 
 import {
   HanjaRestartTracker,
@@ -65,6 +68,7 @@ let univer: Univer
 let editorCount = 0
 
 beforeAll(async () => {
+  const dispose = installSheetIme()
   stubBrowser()
   const container = document.createElement('div')
   document.body.appendChild(container)
@@ -82,6 +86,7 @@ beforeAll(async () => {
   const lifecycle = univer.__getInjector().get(LifecycleService)
   for (let i = 0; i < 300 && lifecycle.stage < LifecycleStages.Rendered; i++) await wait(10)
   expect(lifecycle.stage).toBeGreaterThanOrEqual(LifecycleStages.Rendered)
+  return dispose
 }, 60_000)
 
 function wait(ms: number): Promise<void> {
@@ -117,6 +122,8 @@ async function newEditor() {
     input.dispatchEvent(event)
   }
   return {
+    selection: render.with(DocSelectionRenderService),
+    input,
     composition,
     keydown,
     /** the IME commands run asynchronously; let them land as between real key presses */
@@ -303,3 +310,144 @@ describe('coverCommittedText', () => {
     expect(coverCommittedText(selection, 'ㅁ', 'ㅁ\r\n')).toBe(selection)
   })
 })
+
+describe.each([DOCS_NORMAL_EDITOR_UNIT_ID_KEY, DOCS_FORMULA_BAR_EDITOR_UNIT_ID_KEY])(
+  'Korean text in %s',
+  (unitId) => {
+    async function sheetEditor() {
+      const editor = await newEditor()
+      editor.input.id = `__editor_${unitId}`
+      return editor
+    }
+
+    it('keeps the first syllable when the cell opens on the first update', async () => {
+      const editor = await sheetEditor()
+      editor.selection.removeAllRanges()
+      const open = editor.selection.onInputBefore$.subscribe(() => {
+        if (!editor.selection.getActiveTextRange())
+          editor.selection.addDocRanges([{ startOffset: 0, endOffset: 0 }])
+      })
+      editor.composition('compositionstart')
+      editor.composition('compositionupdate', '한')
+      await editor.settle()
+      editor.composition('compositionend', '한')
+      await editor.settle()
+      open.unsubscribe()
+      expect(editor.text()).toBe('한')
+    })
+
+    it('opens the editor when a composition only reports its final text', async () => {
+      const editor = await sheetEditor()
+      let opened = false
+      const open = editor.selection.onInputBefore$.subscribe(() => {
+        opened = true
+      })
+      editor.composition('compositionstart')
+      editor.composition('compositionend', '한')
+      await editor.settle()
+      open.unsubscribe()
+      expect(opened).toBe(true)
+      expect(editor.text()).toBe('한')
+    })
+
+    it('ignores a canceled empty composition before the first syllable', async () => {
+      const editor = await sheetEditor()
+      let opened = false
+      const open = editor.selection.onInputBefore$.subscribe(() => {
+        opened = true
+      })
+      editor.composition('compositionstart')
+      editor.composition('compositionupdate')
+      editor.composition('compositionend')
+      await editor.settle()
+      open.unsubscribe()
+      expect(opened).toBe(false)
+      await typeLetter(editor, '한', 'KeyS')
+      editor.composition('compositionend', '한')
+      await editor.settle()
+      expect(editor.text()).toBe('한')
+    })
+
+    it('applies a final syllable and the next initial in a single input turn', async () => {
+      const editor = await sheetEditor()
+      await typeLetter(editor, 'ㅎ', 'KeyG')
+      editor.composition('compositionupdate', '한')
+      editor.composition('compositionend', '한')
+      editor.composition('compositionstart')
+      editor.composition('compositionupdate', 'ㄱ')
+      await editor.settle()
+      editor.composition('compositionupdate', '글')
+      editor.composition('compositionend', '글')
+      await editor.settle()
+      expect(editor.text()).toBe('한글')
+    })
+
+    it('keeps the committed prefix when a syllable is corrected, canceled and retyped', async () => {
+      const editor = await sheetEditor()
+      await typeLetter(editor, '한', 'KeyS')
+      editor.composition('compositionend', '한')
+      await typeLetter(editor, '글', 'KeyF')
+      editor.keydown({ key: 'Backspace', code: 'Backspace', keyCode: 8, isComposing: true })
+      editor.composition('compositionupdate', '그')
+      await editor.settle()
+      expect(editor.text()).toBe('한그')
+      editor.keydown({ key: 'Escape', code: 'Escape', keyCode: 229 })
+      editor.composition('compositionend', '')
+      await editor.settle()
+      expect(editor.text()).toBe('한')
+      await typeLetter(editor, '글', 'KeyF')
+      editor.composition('compositionend', '글')
+      await editor.settle()
+      expect(editor.text()).toBe('한글')
+    })
+
+    it('keeps the browser composing range alive across updates and handles one commit', async () => {
+      const editor = await sheetEditor()
+      await typeLetter(editor, 'ㅎ', 'KeyG')
+      editor.input.textContent = 'ㅎ'
+      editor.composition('compositionupdate', '하')
+      await editor.settle()
+      expect(editor.input.textContent).toBe('ㅎ')
+      editor.input.textContent = '하'
+      editor.composition('compositionend', '하')
+      editor.input.textContent = '하'
+      editor.input.dispatchEvent(
+        new InputEvent('input', { inputType: 'insertFromComposition', data: '하', bubbles: true }),
+      )
+      await editor.settle()
+      expect(editor.text()).toBe('하')
+      expect(editor.input.textContent).toBe('')
+    })
+
+    it('leaves candidate navigation and correction to the IME until the next key', async () => {
+      const editor = await sheetEditor()
+      await typeLetter(editor, '한', 'KeyS')
+      const keys: string[] = []
+      const capture = (event: KeyboardEvent) => keys.push(event.key)
+      window.addEventListener('keydown', capture, true)
+      try {
+        editor.keydown({ key: 'Enter', code: 'Enter', keyCode: 13, isComposing: true })
+        editor.keydown({ key: 'Tab', code: 'Tab', keyCode: 9 })
+        for (const key of [
+          'ArrowUp',
+          'ArrowDown',
+          'ArrowLeft',
+          'ArrowRight',
+          'Escape',
+          'Backspace',
+        ]) {
+          editor.keydown({ key, code: key, keyCode: 229, isComposing: true })
+          editor.keydown({ key: 'Process', code: key, keyCode: 229 })
+        }
+        editor.composition('compositionend', '한')
+        editor.keydown({ key: 'Backspace', code: 'Backspace', keyCode: 229 })
+        editor.keydown({ key: 'Enter', code: 'Enter', keyCode: 13 })
+      } finally {
+        window.removeEventListener('keydown', capture, true)
+      }
+      expect(keys).toEqual(['Enter'])
+      await editor.settle()
+      expect(editor.text()).toBe('한')
+    })
+  },
+)

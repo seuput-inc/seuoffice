@@ -11,6 +11,7 @@
  */
 import { CommandType } from '@univerjs/core'
 
+import { shortcutKey } from '../../shared/shortcut-key'
 import { t } from '../i18n/locale'
 import { showToast } from '../toast-bus'
 import { aiRunLock, journalSuppression, type UniverRuntime } from '../univer-state'
@@ -100,7 +101,8 @@ function isSaveShortcut(e: Event): boolean {
     e instanceof KeyboardEvent &&
     (e.metaKey || e.ctrlKey) &&
     !e.altKey &&
-    e.key.toLowerCase() === 's'
+    !e.isComposing &&
+    shortcutKey(e) === 's'
   )
 }
 

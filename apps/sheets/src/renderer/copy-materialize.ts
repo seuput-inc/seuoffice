@@ -16,7 +16,7 @@ import { ISheetClipboardService } from '@univerjs/sheets-ui'
 
 import { formatAddress } from '@seuoffice/xlsx-gateway/domain/cell-address'
 import { FULL_LOAD_MAX_CELLS } from './app-constants'
-import { clipboardField } from './clipboard-tsv'
+import { clipboardCellText, serializeClipboardRows } from './clipboard-tsv'
 import { t } from './i18n/locale'
 import { numfmtLocale } from './i18n/numfmt-locale'
 import { ensureLazyRangeLoaded, readCopySourceDirect, type RawCopyCell } from './univer-sync'
@@ -35,7 +35,7 @@ type CopyOutcome = 'grid' | 'done' | 'refused'
 
 /// TSV text for a directly read cell: number formats apply like the grid
 /// would show them; rich text collapsed to its plain run text upstream.
-export function directCopyField(cell: RawCopyCell | undefined): string {
+function directCopyText(cell: RawCopyCell | undefined): string {
   if (!cell || cell.v === null || cell.v === undefined) return ''
   const pattern = (cell.s as { n?: { pattern?: string } } | null)?.n?.pattern
   if (typeof cell.v === 'number' && pattern && pattern !== 'General') {
@@ -43,16 +43,20 @@ export function directCopyField(cell: RawCopyCell | undefined): string {
       throws: false,
       locale: numfmtLocale(),
     })
-    if (typeof text === 'string') return clipboardField({ v: text, t: CellValueType.STRING })
+    if (typeof text === 'string') return clipboardCellText({ v: text, t: CellValueType.STRING })
   }
-  return clipboardField({
+  return clipboardCellText({
     v: cell.v,
     t: cell.t === CellValueType.BOOLEAN ? CellValueType.BOOLEAN : undefined,
   })
 }
 
+export function directCopyField(cell: RawCopyCell | undefined): string {
+  return serializeClipboardRows([[directCopyText(cell)]])
+}
+
 export function directCopyPlainText(rows: readonly (readonly RawCopyCell[])[]): string {
-  return rows.map((row) => row.map((cell) => directCopyField(cell)).join('\t')).join('\n')
+  return serializeClipboardRows(rows.map((row) => row.map(directCopyText)))
 }
 
 async function materializeSelection(

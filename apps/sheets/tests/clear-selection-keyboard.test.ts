@@ -5,7 +5,7 @@ import {
   isFormulaBarKeyTarget,
   isGridKeyTarget,
   shouldInterceptClearSelection,
-  shouldInterceptRedoRepeat,
+  captureHistoryShortcut,
   SKIP_HOST_SELECTOR,
   type ClearSelectionKeyEvent,
 } from '../src/renderer/clear-selection-keyboard'
@@ -86,6 +86,11 @@ describe('isClearSelectionHotkey', () => {
 })
 
 describe('shouldInterceptClearSelection', () => {
+  it('does not erase the selection on an IME Backspace before compositionstart', () => {
+    const event = { ...keyEvent('Backspace', []), keyCode: 229 }
+    expect(shouldInterceptClearSelection(event, false)).toBe(false)
+  })
+
   it('intercepts grid-hosted contenteditable (Univer hidden editor)', () => {
     const hosts = ['[contenteditable="true"]', '#univer-container']
     expect(shouldInterceptClearSelection(keyEvent('Backspace', hosts), false)).toBe(true)
@@ -192,30 +197,57 @@ describe('isFormulaBarKeyTarget', () => {
   })
 })
 
-describe('shouldInterceptRedoRepeat', () => {
+describe('captureHistoryShortcut', () => {
   const yEvent = (extra: Partial<ClearSelectionKeyEvent> = {}, hosts: readonly string[] = []) => ({
     ...keyEvent('y', hosts, { ctrlKey: true, ...extra }),
     code: 'KeyY',
   })
 
   it('claims Ctrl/Cmd+Y on the grid', () => {
-    expect(shouldInterceptRedoRepeat(yEvent(), false, false)).toBe(true)
-    expect(shouldInterceptRedoRepeat(yEvent({ ctrlKey: false, metaKey: true }), false, false)).toBe(
-      true,
+    expect(captureHistoryShortcut(yEvent(), false, false)).toBe('redo-or-repeat')
+    expect(captureHistoryShortcut(yEvent({ ctrlKey: false, metaKey: true }), false, false)).toBe(
+      'redo-or-repeat',
     )
   })
 
+  it('allows redo from a focused tab but leaves its name editor alone', () => {
+    const tab = '[data-u-comp="slide-tab-item"]'
+    expect(captureHistoryShortcut(yEvent({}, [tab]), false, false)).toBe('redo-or-repeat')
+    expect(
+      captureHistoryShortcut(yEvent({}, [tab, '[contenteditable="true"]']), false, false),
+    ).toBeNull()
+  })
+
+  it('routes Cmd+Z and Cmd+Shift+Z from a tab only outside rename mode', () => {
+    const event = {
+      ...yEvent({ metaKey: true, ctrlKey: false }, ['[data-u-comp="slide-tab-item"]']),
+      key: 'ㅋ',
+      code: 'KeyZ',
+    }
+    expect(captureHistoryShortcut(event, false, false)).toBe('undo')
+    expect(captureHistoryShortcut({ ...event, shiftKey: true }, false, false)).toBe('redo')
+    expect(
+      captureHistoryShortcut(
+        {
+          ...event,
+          target: keyEvent('ㅋ', ['[data-u-comp="slide-tab-item"]', '[contenteditable="true"]'])
+            .target,
+        },
+        false,
+        false,
+      ),
+    ).toBeNull()
+  })
+
   it('leaves other chords, editing, modals and text fields alone', () => {
-    expect(shouldInterceptRedoRepeat({ ...yEvent(), code: 'KeyZ' }, false, false)).toBe(false)
-    expect(shouldInterceptRedoRepeat(yEvent({ shiftKey: true }), false, false)).toBe(false)
-    expect(shouldInterceptRedoRepeat(yEvent({ altKey: true }), false, false)).toBe(false)
-    expect(shouldInterceptRedoRepeat(yEvent({ ctrlKey: false }), false, false)).toBe(false)
-    expect(shouldInterceptRedoRepeat(yEvent({ defaultPrevented: true }), false, false)).toBe(false)
-    expect(shouldInterceptRedoRepeat(yEvent({ isComposing: true }), false, false)).toBe(false)
-    expect(shouldInterceptRedoRepeat(yEvent(), true, false)).toBe(false)
-    expect(shouldInterceptRedoRepeat(yEvent(), false, true)).toBe(false)
-    expect(shouldInterceptRedoRepeat(yEvent({}, ['input, textarea, select']), false, false)).toBe(
-      false,
-    )
+    expect(captureHistoryShortcut({ ...yEvent(), code: 'KeyZ' }, false, false)).toBeNull()
+    expect(captureHistoryShortcut(yEvent({ shiftKey: true }), false, false)).toBeNull()
+    expect(captureHistoryShortcut(yEvent({ altKey: true }), false, false)).toBeNull()
+    expect(captureHistoryShortcut(yEvent({ ctrlKey: false }), false, false)).toBeNull()
+    expect(captureHistoryShortcut(yEvent({ defaultPrevented: true }), false, false)).toBeNull()
+    expect(captureHistoryShortcut(yEvent({ isComposing: true }), false, false)).toBeNull()
+    expect(captureHistoryShortcut(yEvent(), true, false)).toBeNull()
+    expect(captureHistoryShortcut(yEvent(), false, true)).toBeNull()
+    expect(captureHistoryShortcut(yEvent({}, ['input, textarea, select']), false, false)).toBeNull()
   })
 })

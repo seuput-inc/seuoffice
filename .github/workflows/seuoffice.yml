@@ -28,6 +28,8 @@ jobs:
   web:
     runs-on: ubuntu-latest
     needs: guard
+    env:
+      SHEET_EDIT_TESTS: 'xlsx-(clipboard|ime|lines|sheet-tabs|shortcuts)\.spec\.ts'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -45,7 +47,17 @@ jobs:
       - run: npm run typecheck -w @seuoffice/web-platform -w @seuoffice/embed -w @seuoffice/collab -w @seuoffice/web
       - run: npm run test -w @seuoffice/web-platform -w @seuoffice/embed -w @seuoffice/collab
       - run: npm run build -w @seuoffice/web
-      - run: npm run test -w @seuoffice/web
+      # Publish the editing screenshots before the rest of the browser suite.
+      - name: Spreadsheet editing in Chromium
+        run: npm run test -w @seuoffice/web -- --grep "$SHEET_EDIT_TESTS"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheet-basic-ops
+          path: apps/web/test-results/**/sheet-basic-ops-*.png
+          if-no-files-found: ignore
+          retention-days: 7
+      - run: npm run test -w @seuoffice/web -- --grep-invert "$SHEET_EDIT_TESTS"
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

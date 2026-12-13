@@ -280,7 +280,15 @@ export function sanitizeClonedWorksheetXml(worksheetXml: string): string {
 export function assertNoSheetScopedDefinedNames(workbookXml: string, sourceName: string): void {
   const index = parseSheetElements(workbookXml).findIndex((sheet) => sheet.name === sourceName)
   if (index < 0) throw new SheetEditError(`Sheet "${sourceName}" was not found in the workbook.`)
-  if (new RegExp(`<definedName\\b[^>]*?\\blocalSheetId="${index}"`).test(workbookXml)) {
+  // Excel stores the filter range twice. All criteria and the range already
+  // live in the cloned worksheet's autoFilter, as for a new in-app filter.
+  if (
+    rootNamespaceElements(workbookXml, 'definedName').some(
+      ({ attributes }) =>
+        Number(attributes.get('localSheetId')) === index &&
+        attributes.get('name') !== '_xlnm._FilterDatabase',
+    )
+  ) {
     throw new SheetEditError(
       `Sheet "${sourceName}" has sheet-scoped defined names — duplicating it is ` +
         'not supported yet.',

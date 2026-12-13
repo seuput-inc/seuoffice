@@ -17,6 +17,7 @@
  * reading key there (a move, select all, copy, find) goes to the cell editor's block, with focus.
  */
 import { DOCS_NORMAL_EDITOR_UNIT_ID_KEY } from '@univerjs/core'
+import { shortcutKey, shortcutKeyCode } from '../shared/shortcut-key'
 
 const EDIT_KEYS = new Set(['Enter', 'F2', 'Delete', 'Backspace'])
 const EDIT_CHORDS = new Set(['v', 'x', 'z', 'y', 'd', 'r', 'b', 'i', 'u', 'k', 'e', ';', ':'])
@@ -29,7 +30,7 @@ const inTextField = (target: EventTarget | null): boolean =>
 
 function startsEdit(event: KeyboardEvent): boolean {
   if (event.isComposing) return true
-  if (event.ctrlKey || event.metaKey) return EDIT_CHORDS.has(event.key.toLowerCase())
+  if (event.ctrlKey || event.metaKey) return EDIT_CHORDS.has(shortcutKey(event))
   return event.key.length === 1 || EDIT_KEYS.has(event.key)
 }
 
@@ -54,7 +55,7 @@ function readingKey(event: KeyboardEvent): boolean {
   if (event.isComposing) return false
   if (READING_KEYS.has(event.key)) return true
   if (event.altKey) return false
-  return (event.ctrlKey || event.metaKey) && READING_CHORDS.has(event.key.toLowerCase())
+  return (event.ctrlKey || event.metaKey) && READING_CHORDS.has(shortcutKey(event))
 }
 
 /**
@@ -82,7 +83,7 @@ function handReadingKeysToGrid(): void {
         cancelable: true,
       })
       // Univer finds its shortcuts by the legacy key code, which a made event does not carry
-      Object.defineProperty(handed, 'keyCode', { value: event.keyCode })
+      Object.defineProperty(handed, 'keyCode', { value: shortcutKeyCode(event) })
       event.stopImmediatePropagation()
       editor.dispatchEvent(handed)
       if (handed.defaultPrevented) event.preventDefault()

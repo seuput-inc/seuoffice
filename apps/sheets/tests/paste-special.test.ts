@@ -249,6 +249,12 @@ describe('buildPasteGrid', () => {
 })
 
 describe('clipboard text source', () => {
+  it('keeps opening quotes literal when the field has no closing quote', () => {
+    expect(parseClipboardText('"3 inches\tleft\n2\tright')).toEqual([
+      ['"3 inches', 'left'],
+      ['2', 'right'],
+    ])
+  })
   it('parses TSV with quoted fields and types the cells', () => {
     expect(parseClipboardText('a\tb\r\n"x\ty"\t"say ""hi"""\n')).toEqual([
       ['a', 'b'],
