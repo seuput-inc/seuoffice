@@ -3,7 +3,8 @@
  * channels (`apps/hwp/src/main/hwp-main.ts`, `recovery.ts`), configured as
  * the shell's entry configures them (`configureHwpRuntime`,
  * `setHwpFileSavedHook`). The libraries the Rust side puts behind
- * `HwpEngine` (tracked-changes.ts, file-parse's rhwp readers) and the crypto
+ * `HwpEngine` (the container read and tracked-changes.ts that save-fixes.ts's
+ * `prepareOpenedHwp` opens a file with, file-parse's rhwp readers) and the crypto
  * UUIDs of the recovery store are fake modules under `hwp/`, answering from
  * the case's `hosts.d2.hwp` as the Rust fakes do; the runtime callbacks log
  * as `HwpShell`'s fake does.
@@ -27,8 +28,13 @@ type Recovery = typeof RecoveryModule
 
 swap([
   {
+    specifier: '@seuoffice/compound-file',
+    from: '/apps/hwp/src/main/',
+    fake: here('compound-file.ts'),
+  },
+  {
     specifier: './tracked-changes',
-    from: '/apps/hwp/src/main/hwp-main.ts',
+    from: '/apps/hwp/src/main/save-fixes.ts',
     fake: here('tracked-changes.ts'),
   },
   {
