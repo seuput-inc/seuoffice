@@ -10,6 +10,16 @@ import {
   type ReadUrlSuccess,
 } from '../src/read-url'
 
+// The SSRF guard resolves every hostname through node:dns/promises before a
+// hop is requested. The tests answer each name with one public address, so a
+// result never depends on the machine's resolver: a runner may resolve a
+// GitHub host to an address the guard refuses, or have no DNS at all. Names
+// the guard refuses before any lookup (localhost, *.internal) stay refused.
+vi.mock('node:dns/promises', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:dns/promises')>()),
+  lookup: vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+}))
+
 type FetchImpl = typeof fetch
 
 /** The app's settings file, with or without a read_url GitHub token. */
