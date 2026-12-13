@@ -674,11 +674,9 @@ button {
   position: absolute;
   inset: 0;
   z-index: 2;
-}
-[data-pdf-collab] .pdf-form-layer {
   pointer-events: none;
 }
-[data-pdf-collab] .pdf-form-layer > :not(.pdf-form-date-native, .pdf-form-date-error) {
+.pdf-form-layer > :not(.pdf-form-date-native, .pdf-form-date-error) {
   pointer-events: auto;
 }
 .pdf-form-view-selection {

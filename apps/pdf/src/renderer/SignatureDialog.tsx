@@ -1,3 +1,4 @@
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent, PointerEvent as ReactPointerEvent, ReactElement } from 'react'
 import { cssRgb } from './DrawLayer'
@@ -425,7 +426,7 @@ export function SignatureDialog({
               placeholder={t('signTypePlaceholder')}
               autoFocus
               onChange={(e) => setTyped(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && confirm()}
+              onKeyDown={(e) => !isImeKey(e) && e.key === 'Enter' && confirm()}
             />
             <div className="pdf-sign-fontgrid">
               {SIGN_FONTS.map((f, i) => (

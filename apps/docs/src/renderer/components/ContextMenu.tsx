@@ -2,16 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Editor } from '@tiptap/core'
 import type { Command } from '@tiptap/pm/state'
 import { NodeSelection, TextSelection } from '@tiptap/pm/state'
-import {
-  addColumnAfter,
-  addColumnBefore,
-  addRowAfter,
-  addRowBefore,
-  deleteRow,
-  deleteTable,
-  mergeCells,
-  splitCell,
-} from '@tiptap/pm/tables'
+import { deleteRow, deleteTable, mergeCells, splitCell } from '@tiptap/pm/tables'
 import { platformShortcuts } from '@seuoffice/i18n'
 import { redactTextBetween, type RedactableNode } from '../ai/redact-view'
 import type { TextboxDisplay } from '@seuoffice/docx-engine'
@@ -32,6 +23,7 @@ import { setTableAutoFit } from '../editor/table-properties'
 import { distributeSelectedColumns } from '../editor/table-sizing'
 import {
   deleteTableColumn,
+  insertRowsOrColumns,
   distributeRowsEvenly,
   inTableOrSelected,
   selectTablePart,
@@ -495,10 +487,10 @@ export function EditorContextMenu({
               <div className="ctx-submenu">
                 {(
                   [
-                    ['ribbonInsertAbove', addRowBefore],
-                    ['ribbonInsertBelow', addRowAfter],
-                    ['ribbonInsertLeft', addColumnBefore],
-                    ['ribbonInsertRight', addColumnAfter],
+                    ['ribbonInsertAbove', insertRowsOrColumns(1, 'above', sectionContentWidthPx)],
+                    ['ribbonInsertBelow', insertRowsOrColumns(1, 'below', sectionContentWidthPx)],
+                    ['ribbonInsertLeft', insertRowsOrColumns(1, 'left', sectionContentWidthPx)],
+                    ['ribbonInsertRight', insertRowsOrColumns(1, 'right', sectionContentWidthPx)],
                   ] as Array<[StringKey, Command]>
                 ).map(([labelKey, command]) => (
                   <button

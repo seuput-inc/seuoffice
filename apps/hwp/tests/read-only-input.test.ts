@@ -176,6 +176,18 @@ describe('the key field of a read-only studio', () => {
     expect(commands).toEqual(['copy'])
   })
 
+  it('hands Korean select and find to the studio and copies once on either target', () => {
+    const { surface, field, keys, commands } = studio()
+    key(surface, { key: 'ㅁ', code: 'KeyA', ctrlKey: true })
+    key(surface, { key: 'ㅊ', code: 'KeyC', metaKey: true })
+    key(field, { key: 'ㅊ', code: 'KeyC', ctrlKey: true })
+    key(surface, { key: 'ㄹ', code: 'KeyF', metaKey: true })
+    key(surface, { key: 'ㅊ', code: 'KeyC', ctrlKey: true, altKey: true })
+    key(surface, { key: 'ㅊ', code: 'KeyC' })
+    expect(keys).toEqual(['Ctrl+ㅁ', 'Meta+ㅊ', 'Ctrl+ㅊ', 'Meta+ㄹ'])
+    expect(commands).toEqual(['copy', 'copy'])
+  })
+
   it('leaves alone the keys that edit, and the keys of the controls around the page', () => {
     const { field, keys, pageKeys } = studio()
     const button = document.createElement('button')

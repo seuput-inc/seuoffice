@@ -117,6 +117,37 @@ describe('FindPanel', () => {
     editor.destroy()
   })
 
+  it('leaves composing Enter and Escape to the IME in Replace', () => {
+    const editor = createEditor('원문')
+    const onClose = vi.fn()
+    const { container, unmount } = render(
+      createElement(FindPanel, { editor, onClose, focusReplaceNonce: 1 }),
+    )
+    try {
+      const [input, replace] = container.querySelectorAll<HTMLInputElement>('.find-input')
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      act(() => {
+        setter.call(input, '원문')
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        setter.call(replace, '한글')
+        replace.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      const press = (key: string, init: KeyboardEventInit) =>
+        act(() => {
+          replace.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key, ...init }))
+        })
+      press('Enter', { isComposing: true })
+      press('Escape', { keyCode: 229 })
+      expect(editor.state.doc.textContent).toBe('원문')
+      expect(onClose).not.toHaveBeenCalled()
+      press('Enter', {})
+      expect(editor.state.doc.textContent).toBe('한글')
+    } finally {
+      unmount()
+      editor.destroy()
+    }
+  })
+
   it('debounces the scan while typing', () => {
     vi.useFakeTimers()
     const editor = createEditor('hello world')

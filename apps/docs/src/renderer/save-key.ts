@@ -1,3 +1,4 @@
+import { isImeKey, shortcutKey } from '@seuoffice/ui/keyboard'
 import type { DesktopApi } from '../shared/ipc'
 
 /**
@@ -12,7 +13,13 @@ export function handleSaveKey(
   host: Pick<DesktopApi, 'pickSaveAsPath'>,
   save: (saveAs: boolean) => void,
 ): void {
-  if (!(event.metaKey || event.ctrlKey) || String(event.key).toLowerCase() !== 's') return
+  if (
+    !(event.metaKey || event.ctrlKey) ||
+    event.altKey ||
+    isImeKey(event) ||
+    shortcutKey(event) !== 's'
+  )
+    return
   if (event.shiftKey && typeof host.pickSaveAsPath !== 'function') return
   event.preventDefault()
   save(event.shiftKey)

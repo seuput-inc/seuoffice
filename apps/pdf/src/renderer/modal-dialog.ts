@@ -1,3 +1,4 @@
+import { isImeKey } from '@seuoffice/ui/keyboard'
 import { useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 
@@ -17,7 +18,7 @@ export function useModalDialog(
   useEffect(() => {
     if (!escape) return
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !isImeKey(event)) {
         event.preventDefault()
         onCancel()
       }
