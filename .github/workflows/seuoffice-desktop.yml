@@ -97,7 +97,7 @@ on:
 # Every publishing run (release runs and v* tags) shares one queue, so two runs
 # never pick or write the same version at once; a build-only run keeps its ref's.
 concurrency:
-  group: ${{ (github.event_name == 'push' || inputs.release) && 'seuoffice-desktop-publish' || format('seuoffice-desktop-{0}', github.ref) }}
+  group: ${{ (github.ref_type == 'tag' || inputs.release) && 'seuoffice-desktop-publish' || format('seuoffice-desktop-{0}', github.ref) }}
   cancel-in-progress: false
 
 permissions:
@@ -329,11 +329,15 @@ jobs:
         with:
           workspaces: |
             apps/sheets/native/xlsx-engine
+            apps/sheets/native/sheet-ops
             crates
 
       - uses: ./.github/actions/fetch-cargo
         with:
           manifest: apps/sheets/native/xlsx-engine/Cargo.toml
+      - uses: ./.github/actions/fetch-cargo
+        with:
+          manifest: apps/sheets/native/sheet-ops/Cargo.toml
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: office-wasm
@@ -380,7 +384,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: node -e "const fs=require('fs'),f='apps/shell/package.json',p=JSON.parse(fs.readFileSync(f,'utf8'));p.version=process.env.VERSION;fs.writeFileSync(f,JSON.stringify(p,null,2)+'\n')"
 
-      # build:all builds the sheets module, which builds the xlsx sidecar for
+      # build:apps builds the sheets module, which builds the xlsx sidecar for
       # this host (target/release/xlsx-sidecar.exe)
       - name: Build apps
         run: npm run build:apps
@@ -594,11 +598,15 @@ jobs:
         with:
           workspaces: |
             apps/sheets/native/xlsx-engine
+            apps/sheets/native/sheet-ops
             crates
 
       - uses: ./.github/actions/fetch-cargo
         with:
           manifest: apps/sheets/native/xlsx-engine/Cargo.toml
+      - uses: ./.github/actions/fetch-cargo
+        with:
+          manifest: apps/sheets/native/sheet-ops/Cargo.toml
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: office-wasm
@@ -634,7 +642,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: node -e "const fs=require('fs'),f='apps/shell/package.json',p=JSON.parse(fs.readFileSync(f,'utf8'));p.version=process.env.VERSION;fs.writeFileSync(f,JSON.stringify(p,null,2)+'\n')"
 
-      # build:all builds the sheets module, which builds the xlsx sidecar for
+      # build:apps builds the sheets module, which builds the xlsx sidecar for
       # this arm64 host (target/release/xlsx-sidecar, where the mac config reads it)
       - name: Build apps
         run: npm run build:apps
@@ -813,10 +821,15 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
           shared-key: xlsx-wasip1
-          workspaces: apps/sheets/native/xlsx-wasm
+          workspaces: |
+            apps/sheets/native/xlsx-wasm
+            apps/sheets/native/sheet-ops
       - uses: ./.github/actions/fetch-cargo
         with:
           manifest: apps/sheets/native/xlsx-wasm/Cargo.toml
+      - uses: ./.github/actions/fetch-cargo
+        with:
+          manifest: apps/sheets/native/sheet-ops/Cargo.toml
       - run: node tools/build-rhwp-core.mjs --source-only
 
       - name: Build the web bundle

@@ -89,15 +89,18 @@ jobs:
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch, 2026-07
         with:
           toolchain: stable
+          targets: wasm32-wasip1
 
+      # The shard planner assigns sheets to the second runner. A change to
+      # its weights only affects cache efficiency, never test selection.
       - name: Cache native sheet test dependencies
+        if: matrix.share == 2
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
           workspaces: |
             apps/sheets/native/xlsx-engine
             apps/sheets/native/sheet-ops
           cache-workspace-crates: true
-          save-if: ${{ matrix.share == 3 }}
 
       # electron's postinstall downloads its binary from GitHub Releases on every
       # fresh install; a cache hit skips the download (and its 5xx flakes)
@@ -306,6 +309,18 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: package-lock.json
+
+      # The sheets renderer builds sheet-ops separately from the office engine.
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+        with:
+          workspaces: apps/sheets/native/sheet-ops
+      - uses: ./.github/actions/fetch-cargo
+        with:
+          manifest: apps/sheets/native/sheet-ops/Cargo.toml
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:

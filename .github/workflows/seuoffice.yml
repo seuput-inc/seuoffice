@@ -73,12 +73,19 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
           shared-key: xlsx-wasip1
-          workspaces: apps/sheets/native/xlsx-wasm
+          workspaces: |
+            apps/sheets/native/xlsx-wasm
+            apps/sheets/native/sheet-ops
       - uses: ./.github/actions/fetch-cargo
         with:
           manifest: apps/sheets/native/xlsx-wasm/Cargo.toml
+      - uses: ./.github/actions/fetch-cargo
+        with:
+          manifest: apps/sheets/native/sheet-ops/Cargo.toml
       - run: npm run build -w @seuoffice/web
-      - run: tar --zstd -cf "$RUNNER_TEMP/web.tar.zst" apps/web/dist
+      # The HWP form tests read a pinned fixture via git show in the sparse
+      # studio checkout. Keep that repository alongside the static preview.
+      - run: tar --zstd -cf "$RUNNER_TEMP/web.tar.zst" apps/web/dist apps/hwp/node_modules/.cache/rhwp-studio/*/.git
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: web-dist
@@ -93,7 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, editing]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, editing]
     env:
       OFFICE_EDIT_TESTS: 'office-debug-.*\.spec\.ts'
       SHEET_EDIT_TESTS: 'xlsx-(clipboard|ime|lines|sheet-tabs|shortcuts)\.spec\.ts'
@@ -129,7 +136,7 @@ jobs:
           path: apps/web/test-results/**/office-debug-*.png
           if-no-files-found: ignore
           retention-days: 7
-      # Publish the editing screenshots before the rest of the browser suite.
+      # Upload each set before the next Playwright run clears its output.
       - name: Spreadsheet editing in Chromium
         if: matrix.shard == 'editing'
         run: npm run test -w @seuoffice/web -- --grep "$SHEET_EDIT_TESTS"
@@ -141,7 +148,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - if: matrix.shard != 'editing'
-        run: npm run test -w @seuoffice/web -- --grep-invert "$SHEET_EDIT_TESTS|$OFFICE_EDIT_TESTS" --shard=${{ matrix.shard }}/10
+        run: npm run test -w @seuoffice/web -- --grep-invert "$SHEET_EDIT_TESTS|$OFFICE_EDIT_TESTS" --shard=${{ matrix.shard }}/14
       - if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:

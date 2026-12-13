@@ -15,21 +15,21 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 
 /**
- * Seconds a workspace's tests took on a GitHub runner (CI run 42688054725,
- * 2026-11-10); the split balances on these. A workspace not listed counts as
+ * Approximate workspace test seconds from CI runs 49090730754 and 49101186850.
+ * The split balances on these. A workspace not listed counts as
  * DEFAULT_SECONDS. Stale numbers only unbalance the shares, they never drop a
  * workspace.
  */
 const SECONDS = {
-  '@seuoffice/docs': 297,
-  '@seuoffice/sheets': 207,
-  '@seuoffice/cli': 134,
-  '@seuoffice/slides': 106,
-  '@seuoffice/markdown': 102,
-  '@seuoffice/shell': 79,
-  '@seuoffice/pdf': 70,
-  '@seuoffice/hwp': 64,
-  '@seuoffice/docx-engine': 43,
+  '@seuoffice/docs': 400,
+  '@seuoffice/sheets': 440,
+  '@seuoffice/cli': 210,
+  '@seuoffice/slides': 380,
+  '@seuoffice/markdown': 117,
+  '@seuoffice/shell': 90,
+  '@seuoffice/pdf': 110,
+  '@seuoffice/hwp': 120,
+  '@seuoffice/docx-engine': 75,
   '@seuoffice/mindmap': 33,
   '@seuoffice/pptx-engine': 32,
   '@seuoffice/html': 30,
@@ -39,7 +39,7 @@ const SECONDS = {
 const DEFAULT_SECONDS = 10
 
 /** What the first share's runner does besides tests: lint and typecheck (ci.yml) */
-const FIRST_SHARE_HEAD_START = 330
+const FIRST_SHARE_HEAD_START = 380
 
 /** The workspaces the root `test` script runs, in its order */
 function testWorkspaces() {
