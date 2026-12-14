@@ -347,9 +347,15 @@ pub(super) fn rels_path(path: &str) -> String {
         None => format!("_rels/{path}.rels"),
     }
 }
+/// Removes the relationship `id` and the whitespace after it, as the
+/// gateway's `removeRelationshipById` (`…/>\s*`) does.
 pub(super) fn remove_rel_by_id(xml: &str, id: &str) -> Result<String, String> {
     Ok(match parse_rels(xml)?.into_iter().find(|r| r.id == id) {
-        Some(r) => splice(xml, r.start, r.end, ""),
+        Some(r) => {
+            let rest = &xml[r.end..];
+            let end = r.end + rest.len() - rest.trim_start_matches(jscompat::is_js_space).len();
+            splice(xml, r.start, end, "")
+        }
         None => xml.to_owned(),
     })
 }
@@ -766,6 +772,15 @@ pub(super) fn append_to_root(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_removed_relationship_takes_its_trailing_whitespace() {
+        let xml = "<Relationships>\n  <Relationship Id=\"rId1\" Type=\"t\" Target=\"a\"/>\n  <Relationship Id=\"rId2\" Type=\"t\" Target=\"b\"/>\n</Relationships>";
+        assert_eq!(
+            remove_rel_by_id(xml, "rId1").unwrap(),
+            "<Relationships>\n  <Relationship Id=\"rId2\" Type=\"t\" Target=\"b\"/>\n</Relationships>"
+        );
+    }
+
     use super::*;
     #[test]
     fn ignores_comments_and_handles_greater_than_in_attribute() {

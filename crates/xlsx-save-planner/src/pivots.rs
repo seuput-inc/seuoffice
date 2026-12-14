@@ -15,7 +15,9 @@ mod relayout;
 mod table;
 mod validation;
 
-pub(super) use super::xml::escape as escape_attribute;
+/// The escape of the parts a new pivot writes: `'` stays a character, as the
+/// TypeScript gateway wrote it.
+pub(super) use super::xml::escape_quot as escape_attribute;
 
 pub(super) fn allocate_part_path(
     pkg: &mut PackageEditor<'_>,
@@ -217,7 +219,7 @@ pub(super) fn build_cache_definition(
             Some(items) if !items.is_empty() => {
                 let children: String = items
                     .iter()
-                    .map(|i| format!("<s v=\"{}\"/>", escape(i)))
+                    .map(|i| format!("<s v=\"{}\"/>", escape_attribute(i)))
                     .collect();
                 format!(
                     "<sharedItems count=\"{}\">{children}</sharedItems>",
@@ -228,19 +230,19 @@ pub(super) fn build_cache_definition(
         };
         body.push_str(&format!(
             "<cacheField name=\"{}\" numFmtId=\"0\">{items}</cacheField>",
-            escape(field.name)
+            escape_attribute(field.name)
         ));
     }
     for field in calculated {
         body.push_str(&format!(
             "<cacheField name=\"{}\" formula=\"{}\" databaseField=\"0\" numFmtId=\"0\"/>",
-            escape(field.name),
-            escape(field.formula)
+            escape_attribute(field.name),
+            escape_attribute(field.formula)
         ));
     }
     format!(
         "{XML_DECL}<pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"{REL_NS}\" r:id=\"{records_id}\" refreshedBy=\"seuoffice\" createdVersion=\"8\" refreshedVersion=\"8\" minRefreshableVersion=\"3\" recordCount=\"{record_count}\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{source_ref}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{}\">{body}</cacheFields></pivotCacheDefinition>",
-        escape(source_sheet),
+        escape_attribute(source_sheet),
         fields.len() + calculated.len()
     )
 }
@@ -294,10 +296,10 @@ pub(super) fn build_pivot_filters(filters: &[PivotFilter<'_>]) -> String {
                     (
                         *field,
                         k,
-                        format!(" stringValue1=\"{}\"", escape(value)),
+                        format!(" stringValue1=\"{}\"", escape_attribute(value)),
                         format!(
                             "<customFilters><customFilter val=\"{}\"/></customFilters>",
-                            escape(&wc)
+                            escape_attribute(&wc)
                         ),
                     )
                 }
@@ -903,6 +905,24 @@ mod tests {
             lookup("[Content_Types].xml")
                 .contains(r#"PartName="/xl/pivotCache/pivotCacheRecords1.xml""#)
         );
+    }
+
+    #[test]
+    fn a_calculated_field_keeps_quoted_field_names_unescaped() {
+        // the TypeScript gateway escaped attribute values of the parts it adds
+        // without &apos;, and readers compare the formula text
+        let xml = super::build_cache_definition(
+            "rId1",
+            "A1:B2",
+            "Data",
+            &[],
+            &[super::CalculatedCacheField {
+                name: "Profit",
+                formula: "('Revenue'-'Cost')",
+            }],
+            0,
+        );
+        assert!(xml.contains(r#"formula="('Revenue'-'Cost')""#), "{xml}");
     }
 
     #[test]

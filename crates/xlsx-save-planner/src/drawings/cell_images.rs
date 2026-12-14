@@ -344,6 +344,7 @@ pub(super) fn apply(
     let original_rels = pkg.read_text(workbook_rels)?;
     const MS_REL: &str = "http://schemas.microsoft.com/office/";
     const MS_CT: &str = "application/vnd.ms-excel.";
+    let mut overrides = Vec::with_capacity(4);
     for (kind, target, path, content) in [
         (
             format!("{REL_NS}/sheetMetadata"),
@@ -374,7 +375,12 @@ pub(super) fn apply(
             append_relationship(pkg, workbook_rels, &kind, target, false)?;
             touched.insert(workbook_rels.into());
         }
-        pkg.ensure_override(path, &content, touched)?;
+        overrides.push((path, content));
+    }
+    // the content types in the gateway's order: metadata, structure, values, relationships
+    for index in [0, 3, 2, 1] {
+        let (path, content) = &overrides[index];
+        pkg.ensure_override(path, content, touched)?;
     }
     for (index, image) in additions.iter().enumerate() {
         let path = state.path_for(
@@ -410,5 +416,36 @@ mod tests {
         assert!(sheet.find("r=\"C2\"").unwrap() < sheet.find("r=\"D2\"").unwrap());
         let sheet = patch_cell(&sheet, 0, 26, 9).unwrap();
         assert!(sheet.find("r=\"AA1\"").unwrap() < sheet.find("r=\"B2\"").unwrap());
+    }
+    #[test]
+    fn a_cell_image_registers_its_rich_data_types_in_the_gateways_order() {
+        let mut source = crate::package::MemSource::new([
+            ("[Content_Types].xml", "<Types></Types>"),
+            (
+                "xl/workbook.xml",
+                "<workbook xmlns:r=\"r\"><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>",
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                "<worksheet><sheetData/></worksheet>",
+            ),
+        ]);
+        let request = serde_json::json!({ "cellImageAdditions": [
+            { "sheetName": "S", "row": 0, "column": 0, "mediaType": "image/png", "base64": "AAAA" }
+        ] });
+        let plan = crate::plan(&mut source, &request).unwrap();
+        let (_, types) = plan
+            .replaced
+            .iter()
+            .find(|(path, _)| path == "[Content_Types].xml")
+            .unwrap();
+        let at = |part: &str| types.find(part).unwrap();
+        assert!(at("/xl/metadata.xml") < at("/xl/richData/rdrichvaluestructure.xml"));
+        assert!(at("/xl/richData/rdrichvaluestructure.xml") < at("/xl/richData/rdrichvalue.xml"));
+        assert!(at("/xl/richData/rdrichvalue.xml") < at("/xl/richData/richValueRel.xml"));
     }
 }
