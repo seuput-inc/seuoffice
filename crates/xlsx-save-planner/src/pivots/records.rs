@@ -104,7 +104,6 @@ pub(super) fn source_rows(
 }
 
 fn date_parts(value: &SourceValue) -> Result<Option<(i32, u32)>, String> {
-    use chrono::{Datelike, TimeZone};
     match value {
         SourceValue::Number(v) if v.is_finite() && *v >= 0.0 && *v <= 2_958_465.0 => {
             let serial = v.floor();
@@ -142,10 +141,7 @@ fn date_parts(value: &SourceValue) -> Result<Option<(i32, u32)>, String> {
                 .try_test(value)
                 .map_err(|e| e.to_string())?;
             if zoned {
-                Ok(chrono::Local
-                    .timestamp_millis_opt(ms as i64)
-                    .single()
-                    .map(|d| (d.year(), d.month())))
+                Ok(crate::local_time::year_month(ms))
             } else {
                 Ok(jscompat::utc_date_parts(ms).map(|(y, m, _)| (y as i32, m as u32 + 1)))
             }

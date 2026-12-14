@@ -2053,6 +2053,7 @@ dependencies = [
  "serde_json",
  "seu-host",
  "sha2 0.10.9",
+ "xlsx-save-planner",
  "zip",
 ]
 

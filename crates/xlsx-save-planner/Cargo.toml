@@ -12,5 +12,9 @@ serde_json.workspace = true
 file-parse = { workspace = true, features = ["xlsx"] }
 xlsx-shared-formula.workspace = true
 percent-encoding = "2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 base64 = "0.22"
+
+# the operating system's time zone, for a native build; the wasm build has its host answer
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

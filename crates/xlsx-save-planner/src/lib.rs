@@ -14,6 +14,7 @@ mod filters;
 mod formulas;
 mod guards;
 mod hyperlinks;
+mod local_time;
 mod normalize;
 mod notes;
 mod package;
@@ -36,6 +37,7 @@ mod theme;
 mod validation;
 mod xml;
 
+pub use local_time::{LocalMonth, with_local_month};
 pub use normalize::normalize_ooxml_part_prefix;
 pub use package::{EntrySource, MutationPlan};
 pub use state::resolve_rel_target;
@@ -157,42 +159,75 @@ pub fn plan(
     source: &mut dyn EntrySource,
     request: &serde_json::Value,
 ) -> Result<MutationPlan, String> {
-    guards::validate(request)?;
+    plan_staged(source, request).map_err(|error| error.message)
+}
+
+/// Why a plan failed: the message, and the stage of the save that refused.
+/// The JavaScript binding throws the error class of that stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanError {
+    /// `cells`, `structure`, `charts`, `tables`, ...: the stages of [`plan`].
+    pub stage: &'static str,
+    pub message: String,
+}
+
+fn at(stage: &'static str) -> impl FnOnce(String) -> PlanError {
+    move |message| PlanError { stage, message }
+}
+
+/// [`plan`], telling which stage refused.
+pub fn plan_staged(
+    source: &mut dyn EntrySource,
+    request: &serde_json::Value,
+) -> Result<MutationPlan, PlanError> {
+    guards::validate(request).map_err(at("guards"))?;
     let mut pkg = PackageEditor::new(source);
     let mut touched = std::collections::HashSet::new();
-    let mut state = state::PlannerState::new(&mut pkg)?;
-    sheet_allocate::allocate(&mut pkg, &mut state, request, &mut touched)?;
-    state.load_referenced_sheets(&mut pkg, request)?;
-    pivots::apply_refresh_phase(&mut pkg, &mut state, request, &mut touched)?;
+    let mut state = state::PlannerState::new(&mut pkg).map_err(at("workbook"))?;
+    sheet_allocate::allocate(&mut pkg, &mut state, request, &mut touched).map_err(at("sheets"))?;
+    state
+        .load_referenced_sheets(&mut pkg, request)
+        .map_err(at("worksheets"))?;
+    pivots::apply_refresh_phase(&mut pkg, &mut state, request, &mut touched)
+        .map_err(at("pivotRefresh"))?;
 
-    let mut stylesheet = stylesheet_for_save(&mut pkg, request, &mut touched)?;
+    let mut stylesheet =
+        stylesheet_for_save(&mut pkg, request, &mut touched).map_err(at("styles"))?;
     let pending = structure::apply(
         &mut pkg,
         &mut state,
         request,
         stylesheet.as_mut(),
         &mut touched,
-    )?;
-    let dynamic_cm = dynamic_array_metadata(&mut pkg, request, &mut touched)?;
-    let redactions = redaction::prepare(&mut pkg, &mut touched, request, &state.workbook_original)?;
-    cells::apply_cell_edits(&mut state, request, stylesheet.as_mut(), dynamic_cm)?;
-    structure::sync_tables(&mut pkg, &mut state, pending, &mut touched)?;
-    hyperlinks::apply(&mut pkg, &mut state, request, &mut touched)?;
-    conditional_format::apply(&mut state, request, stylesheet.as_mut())?;
-    validation::apply(&mut state, request)?;
-    protection::sheets(&mut state, request)?;
-    tab_color::apply(&mut state, request)?;
-    protection::ranges(&mut state, request)?;
-    page_setup::worksheets(&mut state, request)?;
-    state.flush_worksheets(&mut pkg, &mut touched)?;
+    )
+    .map_err(at("structure"))?;
+    let dynamic_cm =
+        dynamic_array_metadata(&mut pkg, request, &mut touched).map_err(at("cells"))?;
+    let redactions = redaction::prepare(&mut pkg, &mut touched, request, &state.workbook_original)
+        .map_err(at("redaction"))?;
+    cells::apply_cell_edits(&mut state, request, stylesheet.as_mut(), dynamic_cm)
+        .map_err(at("cells"))?;
+    structure::sync_tables(&mut pkg, &mut state, pending, &mut touched).map_err(at("structure"))?;
+    hyperlinks::apply(&mut pkg, &mut state, request, &mut touched).map_err(at("hyperlinks"))?;
+    conditional_format::apply(&mut state, request, stylesheet.as_mut())
+        .map_err(at("conditionalFormats"))?;
+    validation::apply(&mut state, request).map_err(at("validations"))?;
+    protection::sheets(&mut state, request).map_err(at("sheetProtection"))?;
+    tab_color::apply(&mut state, request).map_err(at("tabColors"))?;
+    protection::ranges(&mut state, request).map_err(at("sheetProtection"))?;
+    page_setup::worksheets(&mut state, request).map_err(at("pageSetup"))?;
+    state
+        .flush_worksheets(&mut pkg, &mut touched)
+        .map_err(at("worksheets"))?;
     if let Some(stylesheet) = stylesheet.filter(|stylesheet| stylesheet.changed()) {
-        pkg.write("xl/styles.xml", stylesheet.serialize())?;
+        pkg.write("xl/styles.xml", stylesheet.serialize())
+            .map_err(at("styles"))?;
         touched.insert("xl/styles.xml".into());
     }
 
-    charts::apply(&mut pkg, &mut state, request, &mut touched)?;
-    drawings::apply(&mut pkg, &mut state, request, &mut touched)?;
-    notes::apply(&mut pkg, &mut state, request, &mut touched)?;
+    charts::apply(&mut pkg, &mut state, request, &mut touched).map_err(at("charts"))?;
+    drawings::apply(&mut pkg, &mut state, request, &mut touched).map_err(at("drawings"))?;
+    notes::apply(&mut pkg, &mut state, request, &mut touched).map_err(at("notes"))?;
     let refresh_paths: Vec<String> = request
         .get("pivotCacheRefreshPaths")
         .and_then(serde_json::Value::as_array)
@@ -201,23 +236,30 @@ pub fn plan(
         .map(|path| {
             path.as_str()
                 .map(str::to_owned)
-                .ok_or("Invalid pivot cache path.")
+                .ok_or_else(|| "Invalid pivot cache path.".to_owned())
         })
-        .collect::<Result<_, _>>()?;
-    pivots::refresh_caches(&mut pkg, &refresh_paths, &mut touched)?;
-    tables::apply(&mut pkg, &mut state, request, &mut touched)?;
-    filters::apply(&mut pkg, &mut state, request, &mut touched)?;
-    sparkline::apply(&mut pkg, &mut state, request, &mut touched)?;
-    calculation::remove_stale_chain(&mut pkg, request, &mut touched)?;
+        .collect::<Result<_, _>>()
+        .map_err(at("pivotRefresh"))?;
+    pivots::refresh_caches(&mut pkg, &refresh_paths, &mut touched).map_err(at("pivotRefresh"))?;
+    tables::apply(&mut pkg, &mut state, request, &mut touched).map_err(at("tables"))?;
+    filters::apply(&mut pkg, &mut state, request, &mut touched).map_err(at("filters"))?;
+    sparkline::apply(&mut pkg, &mut state, request, &mut touched).map_err(at("sparklines"))?;
+    calculation::remove_stale_chain(&mut pkg, request, &mut touched).map_err(at("calculation"))?;
     if let Some(sheet_plan) = request.get("sheetPlan").filter(|value| !value.is_null()) {
-        sheets::apply_sheet_plan(&mut pkg, &mut state, sheet_plan, &mut touched)?;
+        sheets::apply_sheet_plan(&mut pkg, &mut state, sheet_plan, &mut touched)
+            .map_err(at("sheets"))?;
     }
-    apply_workbook_properties(&mut pkg, &mut state, request, &mut touched)?;
-    page_setup::print_names(&mut state, request)?;
-    pivots::apply_additions_phase(&mut pkg, &mut state, request, &mut touched)?;
-    slicers::apply_slicer_phase(&mut pkg, &mut state, request, &mut touched)?;
-    finish_workbook(&mut pkg, &mut state, redactions.as_deref(), &mut touched)?;
-    external_links::apply(&mut pkg, &mut state, request, &mut touched)?;
+    apply_workbook_properties(&mut pkg, &mut state, request, &mut touched)
+        .map_err(at("workbook"))?;
+    page_setup::print_names(&mut state, request).map_err(at("pageSetup"))?;
+    pivots::apply_additions_phase(&mut pkg, &mut state, request, &mut touched)
+        .map_err(at("pivotAdditions"))?;
+    slicers::apply_slicer_phase(&mut pkg, &mut state, request, &mut touched)
+        .map_err(at("slicers"))?;
+    finish_workbook(&mut pkg, &mut state, redactions.as_deref(), &mut touched)
+        .map_err(at("redaction"))?;
+    external_links::apply(&mut pkg, &mut state, request, &mut touched)
+        .map_err(at("externalLinks"))?;
     Ok(pkg.into_plan(touched))
 }
 
