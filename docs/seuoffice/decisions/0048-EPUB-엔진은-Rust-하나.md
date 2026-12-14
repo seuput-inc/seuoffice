@@ -1,4 +1,4 @@
-# 0046 EPUB 엔진은 Rust 하나로 두고 TypeScript는 wasm 바인딩만 둔다
+# 0048 EPUB 엔진은 Rust 하나로 두고 TypeScript는 wasm 바인딩만 둔다
 
 - 날짜 2026-12-15
 - 상태 확정
@@ -10,7 +10,7 @@
 ## 결정
 
 - `@seuoffice/epub-engine`는 `office-wasm`의 `epub.*` 함수를 부르는 얇은 바인딩이다. 공개 이름과 형은 그대로 두고 `EpubBook.close()` 하나를 더한다. 규칙은 모두 `crates/epub-engine`에 있다.
-- 연 책은 wasm 메모리의 핸들 표에 남는다. 책 객체는 핸들만 들고, `close()`가 놓는다. 놓지 않은 책은 `FinalizationRegistry`가 놓는다. 놓은 핸들은 오류로 답하고 다른 책으로 답하지 않는다. 놓은 책이나 `openEpub`이 열지 않은 책을 `saveEpub`에 넘기면 `not-opened`로 거절하고, 번역 단위·목차 함수는 던진다. `apps/epub`의 책 세션은 저장 뒤 옛 책과 세션을 버릴 때의 책을 놓고, CLI는 단위를 읽은 뒤 `try/finally`로 놓는다.
+- 연 책은 wasm 메모리의 핸들 표에 남는다. 엔진 하나에 동시에 64권까지 열 수 있다. 표가 가득 차거나 핸들 번호를 모두 쓰면 열기 요청에 오류를 돌려주고, 닫은 책의 번호는 다시 쓰지 않는다. 책 객체는 핸들만 들고, `close()`가 놓는다. 놓지 않은 책은 `FinalizationRegistry`가 놓는다. 놓은 핸들은 오류로 답하고 다른 책으로 답하지 않는다. 놓은 책이나 `openEpub`이 열지 않은 책을 `saveEpub`에 넘기면 `not-opened`로 거절하고, 번역 단위·목차 함수는 던진다. `apps/epub`의 책 세션은 저장 뒤 옛 책과 세션을 버릴 때의 책을 놓고, CLI는 단위를 읽은 뒤 `try/finally`로 놓는다.
 - `parse5`는 호스트 단계(`@seuoffice/epub-engine/host-steps`의 `EPUB_HOST_STEPS`)로만 남는다. XML이 아닌 쪽의 HTML 나무, 문자 참조 한 개의 글, XML이 아닌 장의 글 나무다. 옛 TypeScript의 줄을 그대로 옮겼고 `@seuoffice/file-parse`도 같은 단계를 넘겨 쓴다. `jszip`과 `saxes`는 제품 코드에서 부르지 않는다. `jszip`은 시험 책을 만드는 개발 의존성으로만 남는다.
 - 엔진 시작은 다른 바인딩과 같다. 화면은 첫 호출 전에 `initEpubEngine(engineUrl)`을 기다리고(`apps/epub/src/renderer/engine-init.ts`), Node는 `node` 내보내기 조건이 시작한다. Electron 메인과 CLI는 원래 공용 엔진을 시작한다.
 - 모델 호출 반복은 비동기라 TypeScript에 남는다. 요청을 만들고 답을 읽어 검사하는 일은 Rust가 한다(`buildEpubTranslationRequest`, `readTranslationAnswer`).
