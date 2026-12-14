@@ -115,9 +115,14 @@ export async function planWorkbookSave(
     }
   }
 
+  // One read at a time, as the TypeScript planner read: a source may extract
+  // every entry into one shared slot (the web engine's /save).
+  const fetchAll = async (queries: readonly Fetched[]): Promise<void> => {
+    for (const query of queries) await fetch(query)
+  }
   const present = new Set(paths)
-  await Promise.all(
-    ALWAYS_READ.filter((path) => present.has(path)).map((path) => fetch({ op: 'read', path })),
+  await fetchAll(
+    ALWAYS_READ.filter((path) => present.has(path)).map((path) => ({ op: 'read', path })),
   )
   const shortDatePattern = getSystemShortDate()
   for (;;) {
@@ -139,7 +144,7 @@ export async function planWorkbookSave(
     if (fresh.length === 0) {
       throw new Error('xlsx save planner: the engine asked again for what it was given')
     }
-    await Promise.all(fresh.map(fetch))
+    await fetchAll(fresh)
   }
 }
 
