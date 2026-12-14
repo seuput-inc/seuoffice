@@ -75,6 +75,8 @@ describe('turned text runs', () => {
     })
     const table = page.blocks.find((b): b is TableBlock => b.kind === 'table')
     expect(table).toBeDefined()
+    // Untrimmed grids keep the full ink width of both outer strokes.
+    expect(table!.box).toMatchObject({ x0: 71.5, x1: 400.5 })
     const cellText = table!.rows
       .flat()
       .flatMap((c) => c.blocks)

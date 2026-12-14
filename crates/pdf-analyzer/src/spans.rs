@@ -4,7 +4,7 @@ use super::ir::{Direction, PdfChar, Span};
 use super::script::{Script, east_asian, rtl};
 use super::words::Word;
 
-pub(super) fn bold(c: &PdfChar) -> bool {
+pub fn bold(c: &PdfChar) -> bool {
     c.font_weight >= 600.0
         || jscompat::js_regex!(r"bold|black|heavy|semibold|demibold|\bdemi\b", "i")
             .test(&c.font_family)
@@ -100,7 +100,7 @@ fn flush(open: &mut Option<Open<'_>>, out: &mut Vec<Span>) {
     }
     out.push(s);
 }
-pub(super) fn build_spans(words: &[Word]) -> Vec<Span> {
+pub fn build_spans(words: &[Word]) -> Vec<Span> {
     let mut result = Vec::new();
     let mut open: Option<Open<'_>> = None;
     let mut previous: Option<&PdfChar> = None;

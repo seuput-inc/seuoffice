@@ -61,6 +61,7 @@ mod tests {
             bounds: Rect::new(0.0, y0, 20.0, y1),
             mime: "image/png".into(),
             float: float.then(|| FloatPlacement {
+                x_offset_pt: 0.,
                 wrap: "behind".into(),
             }),
             ..Default::default()

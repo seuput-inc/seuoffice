@@ -1,13 +1,6 @@
 //! PDFium bitmap extraction and image-coordinate transformations.
 use crate::host::d2::pdf::pdfium_session::{PdfiumError, PdfiumSession, fpdf, ptr};
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
-
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct Rgba {
-    pub pixels: Vec<u8>,
-    pub width: usize,
-    pub height: usize,
-}
+pub(super) use pdf_analyzer::bitmap::{Rgba, encode_png};
 pub(super) fn bitmap_to_rgba(
     s: &mut PdfiumSession,
     bitmap: u64,
@@ -84,15 +77,6 @@ pub(super) fn bitmap_to_rgba(
         width,
         height,
     }))
-}
-pub(super) fn encode_png(bitmap: &Rgba) -> Result<Vec<u8>, String> {
-    let width = u32::try_from(bitmap.width).map_err(|_| "PNG width overflow")?;
-    let height = u32::try_from(bitmap.height).map_err(|_| "PNG height overflow")?;
-    let mut out = Vec::new();
-    PngEncoder::new(&mut out)
-        .write_image(&bitmap.pixels, width, height, ExtendedColorType::Rgba8)
-        .map_err(|e| e.to_string())?;
-    Ok(out)
 }
 pub(super) fn rotate(bitmap: Rgba, turns: i32) -> Rgba {
     let t = turns.rem_euclid(4);

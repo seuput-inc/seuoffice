@@ -172,6 +172,22 @@ describe('block pass: page-sized group/run bounds', () => {
 })
 
 describe('analyzePage: extracted page → analyze sanity', () => {
+  it('shares the original picture bytes and the block across both page views', () => {
+    const raw = extractedPage([], 792)
+    const data = new Uint8Array([0, 127, 128, 255])
+    raw.images.push({
+      box: { x0: 100, y0: 300, x1: 200, y1: 450 },
+      mime: 'image/png',
+      pixelWidth: 200,
+      pixelHeight: 300,
+      data,
+    })
+    const page = analyzePage(raw)
+    const picture = page.blocks.find((b) => b.kind === 'image')
+    expect(picture?.data).toBe(data)
+    expect(page.sections?.[0]?.columns[0]?.blocks[0]).toBe(picture)
+  })
+
   it('keeps small-page results identical', () => {
     const chars = [
       ...mkText('The quick brown fox', 72, { y: 700 }).chars,

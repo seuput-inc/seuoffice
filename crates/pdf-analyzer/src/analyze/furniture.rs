@@ -6,7 +6,7 @@ use super::super::{
 };
 use std::collections::{HashMap, HashSet};
 
-pub(super) struct FurnitureResult {
+pub struct FurnitureResult {
     pub drop_indices: Vec<HashSet<usize>>,
     pub dropped_lines: usize,
     pub hf: Vec<FurnitureHf>,
@@ -246,7 +246,7 @@ fn remove(result: &mut FurnitureResult, line: &BandLine) {
     result.drop_indices[line.page].extend(line.indices.iter().copied());
     result.dropped_lines += 1;
 }
-pub(super) fn detect_furniture(pages: &[ExtractedPage], keep_unemitted: bool) -> FurnitureResult {
+pub fn detect_furniture(pages: &[ExtractedPage], keep_unemitted: bool) -> FurnitureResult {
     let mut result = FurnitureResult {
         drop_indices: pages.iter().map(|_| HashSet::new()).collect(),
         dropped_lines: 0,

@@ -3,7 +3,7 @@ use super::geometry::median;
 use super::ir::PdfChar;
 use std::collections::HashMap;
 
-pub(super) fn calibrate_font_sizes(chars: &mut [PdfChar]) {
+pub fn calibrate_font_sizes(chars: &mut [PdfChar]) {
     let key = |c: &PdfChar| format!("{}|{:.1}", c.font_family, c.font_size);
     let mut groups: HashMap<String, Vec<f64>> = HashMap::new();
     for c in chars.iter() {
@@ -43,7 +43,7 @@ fn ligature(ia: usize, ib: usize, a: &PdfChar, b: &PdfChar) -> bool {
         && (a.bounds.y0 - b.bounds.y0).abs() <= 0.05
         && (a.bounds.y1 - b.bounds.y1).abs() <= 0.05
 }
-pub(super) fn dedupe_double_drawn(chars: &mut Vec<PdfChar>) {
+pub fn dedupe_double_drawn(chars: &mut Vec<PdfChar>) {
     let mut codes: HashMap<u32, Vec<usize>> = HashMap::new();
     for (i, c) in chars.iter().enumerate() {
         if !c.is_generated && !jscompat::trim(&c.text).is_empty() {
@@ -121,7 +121,7 @@ pub(super) fn dedupe_double_drawn(chars: &mut Vec<PdfChar>) {
         keep
     });
 }
-pub(super) fn normalize_regional_fonts(chars: &mut [PdfChar]) {
+pub fn normalize_regional_fonts(chars: &mut [PdfChar]) {
     const SC: &str = "为对说这读们还进关问间门业务经条现发见车书长风华万与从众体单声义写办产乐让论";
     const TC: &str = "為對說這讀們還進關問間門業務經條現發見車書長風華萬與從眾體單聲義寫辦產樂讓論";
     let (mut sc, mut tc) = (0, 0);
@@ -157,7 +157,7 @@ pub(super) fn normalize_regional_fonts(chars: &mut [PdfChar]) {
 fn cjk_neighbor(c: u32) -> bool {
     matches!(c, 0x1100..=0x115f | 0x2e80..=0x9fff | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xff00..=0xff60)
 }
-pub(super) fn normalize_cjk_dashes(chars: &mut [PdfChar]) {
+pub fn normalize_cjk_dashes(chars: &mut [PdfChar]) {
     let mut i = 0;
     while i < chars.len() {
         if chars[i].code != 0x2014 {
@@ -181,7 +181,7 @@ pub(super) fn normalize_cjk_dashes(chars: &mut [PdfChar]) {
     }
 }
 
-pub(super) fn analyze_chars(chars: &[PdfChar]) -> Vec<super::ir::Line> {
+pub fn analyze_chars(chars: &[PdfChar]) -> Vec<super::ir::Line> {
     let normalized = super::rtl::normalize_arabic_forms(chars);
     let clustered = super::lines::cluster_combining_marks(&normalized);
     let mut lines = Vec::new();

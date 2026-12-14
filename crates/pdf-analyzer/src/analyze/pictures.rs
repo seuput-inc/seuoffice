@@ -1,4 +1,5 @@
 //! Encode background panels and empty frames into real transparent PNG images.
+#[cfg(not(target_arch = "wasm32"))]
 use super::super::bitmap::{Rgba, encode_png};
 use super::super::geometry::Rect;
 use super::super::ir::{FloatPlacement, ImageBlock};
@@ -18,6 +19,9 @@ fn image(
     height: usize,
     z: Option<i64>,
 ) -> Result<ImageBlock, String> {
+    #[cfg(target_arch = "wasm32")]
+    let data = pixels;
+    #[cfg(not(target_arch = "wasm32"))]
     let data = encode_png(&Rgba {
         pixels,
         width,
@@ -26,20 +30,18 @@ fn image(
     Ok(ImageBlock {
         bounds,
         data,
+        pixel_width: width,
+        pixel_height: height,
         mime: "image/png".into(),
         float: Some(FloatPlacement {
             wrap: "behind".into(),
+            x_offset_pt: bounds.x0,
         }),
         z,
         ..Default::default()
     })
 }
-pub(super) fn solid(
-    bounds: Rect,
-    color: &str,
-    alpha: u8,
-    z: Option<i64>,
-) -> Result<ImageBlock, String> {
+pub fn solid(bounds: Rect, color: &str, alpha: u8, z: Option<i64>) -> Result<ImageBlock, String> {
     let [r, g, b] = rgb(color);
     image(
         bounds,
@@ -51,7 +53,7 @@ pub(super) fn solid(
         z,
     )
 }
-pub(super) fn frame(bounds: Rect, color: &str, width_pt: f64) -> Result<ImageBlock, String> {
+pub fn frame(bounds: Rect, color: &str, width_pt: f64) -> Result<ImageBlock, String> {
     let x = if bounds.width().is_finite() {
         bounds.width().max(0.0)
     } else {

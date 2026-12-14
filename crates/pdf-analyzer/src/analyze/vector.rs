@@ -92,11 +92,7 @@ fn admit(region: Rect, chars: &[&PdfChar], body: f64) -> bool {
             .count()
             < 3
 }
-pub(in super::super) fn detect_vector_regions(
-    paths: &[RawPath],
-    chars: &[PdfChar],
-    page_rect: Rect,
-) -> Vec<Rect> {
+pub fn detect_vector_regions(paths: &[RawPath], chars: &[PdfChar], page_rect: Rect) -> Vec<Rect> {
     let mut art_boxes = Vec::new();
     let mut all = Vec::new();
     for path in paths {

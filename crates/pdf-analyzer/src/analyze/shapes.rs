@@ -4,7 +4,7 @@ use super::super::{
     ir::{Fill, PageShapes, PdfChar, RawPath, RawSubpath, Stroke},
 };
 
-pub(super) fn rect_of_subpath(sub: &RawSubpath) -> Option<Rect> {
+pub fn rect_of_subpath(sub: &RawSubpath) -> Option<Rect> {
     let mut p: Vec<(f64, f64)> = Vec::new();
     for &v in &sub.points {
         if p.last()
@@ -231,7 +231,7 @@ fn curved(s: &RawSubpath, b: Rect, f: &mut Fill) {
         );
     }
 }
-pub(super) fn normalize_shapes(paths: &[RawPath], rounded_rect_edges: bool) -> PageShapes {
+pub fn normalize_shapes(paths: &[RawPath], rounded_rect_edges: bool) -> PageShapes {
     let mut out = PageShapes::default();
     for (seq, p) in paths.iter().enumerate() {
         let start = out.strokes.len();
@@ -365,15 +365,15 @@ fn rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let n = |i: usize| u8::from_str_radix(std::str::from_utf8(&v[i..i + 2]).ok()?, 16).ok();
     Some((n(0)?, n(2)?, n(4)?))
 }
-pub(super) fn is_near_white(hex: &str) -> bool {
+pub fn is_near_white(hex: &str) -> bool {
     rgb(hex).is_some_and(|(r, g, b)| r >= 247 && g >= 247 && b >= 247)
 }
-pub(super) fn hex_luminance(hex: &str) -> f64 {
+pub fn hex_luminance(hex: &str) -> f64 {
     rgb(hex).map_or(0.0, |(r, g, b)| {
         (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) / 255.0
     })
 }
-pub(super) fn extract_full_bleed_tiles(
+pub fn extract_full_bleed_tiles(
     shapes: &mut PageShapes,
     char_count: usize,
     width: f64,
@@ -434,7 +434,7 @@ pub(super) fn extract_full_bleed_tiles(
     }
     tiles
 }
-pub(super) fn extract_page_background(
+pub fn extract_page_background(
     fills: &mut Vec<Fill>,
     width: f64,
     height: f64,
@@ -453,7 +453,7 @@ pub(super) fn extract_page_background(
     }
     color
 }
-pub(super) fn extract_background_panels(
+pub fn extract_background_panels(
     fills: &mut Vec<Fill>,
     chars: &[Rect],
     width: f64,
@@ -560,7 +560,7 @@ fn qualifies(
         && x1 - x0 >= 0.3 * b.width()
         && (lumas[total / 2] - luma).abs() >= 0.3
 }
-pub(super) fn extract_text_backdrops(
+pub fn extract_text_backdrops(
     fills: &mut Vec<Fill>,
     chars: &[PdfChar],
     grids: &[Rect],

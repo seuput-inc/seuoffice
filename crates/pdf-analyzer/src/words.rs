@@ -5,7 +5,7 @@ use super::lines::space;
 use super::script::no_space;
 
 #[derive(Debug, Clone)]
-pub(super) struct Word {
+pub struct Word {
     pub chars: Vec<PdfChar>,
     pub space_before: bool,
     pub space_advance_pt: Option<f64>,
@@ -13,7 +13,7 @@ pub(super) struct Word {
 fn gap(a: &PdfChar, b: &PdfChar) -> f64 {
     b.loose_box.x0 - a.loose_box.x1
 }
-pub(super) fn space_gap_threshold(font: f64, tracking: f64) -> f64 {
+pub fn space_gap_threshold(font: f64, tracking: f64) -> f64 {
     let base = 0.18 * font;
     if tracking > 0.06 * font {
         base.max(tracking + 0.1 * font)
@@ -21,7 +21,7 @@ pub(super) fn space_gap_threshold(font: f64, tracking: f64) -> f64 {
         base
     }
 }
-pub(super) fn letter_spaced(chars: &[PdfChar]) -> bool {
+pub fn letter_spaced(chars: &[PdfChar]) -> bool {
     let mut sorted: Vec<_> = chars.iter().collect();
     sorted.sort_by(|a, b| {
         a.loose_box
@@ -64,7 +64,7 @@ pub(super) fn letter_spaced(chars: &[PdfChar]) -> bool {
         / gaps.len() as f64
         >= 0.75
 }
-pub(super) fn median_char_gap(chars: &[PdfChar]) -> f64 {
+pub fn median_char_gap(chars: &[PdfChar]) -> f64 {
     let mut gaps = Vec::new();
     for pair in chars.windows(2) {
         let a = &pair[0];
@@ -156,7 +156,7 @@ fn flush(
         space_advance_pt: advance,
     });
 }
-pub(super) fn group_into_words(chars: &[PdfChar], infer: bool) -> Vec<Word> {
+pub fn group_into_words(chars: &[PdfChar], infer: bool) -> Vec<Word> {
     let infer = infer && !letter_spaced(chars);
     let line_gap = median_char_gap(chars);
     let pitch = if infer { tracked_pitch(chars) } else { None };

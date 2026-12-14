@@ -6,21 +6,24 @@ use super::super::{
 use jscompat::TryJsRegex;
 use std::collections::HashMap;
 
-#[derive(Default)]
-pub(super) struct DocMeta {
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocMeta {
     pub producer: Option<String>,
     pub creator: Option<String>,
 }
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct CanvasDocPrior {
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasDocPrior {
     pub slide_producer: bool,
     pub slide_size_share: f64,
     pub median_page_chars: usize,
     pub continuity_share: f64,
     pub points_needed: usize,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PageLayoutClass {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PageLayoutClass {
     Flow,
     Canvas,
     Scan,
@@ -38,21 +41,21 @@ fn producer(meta: &DocMeta) -> String {
         meta.creator.as_deref().unwrap_or("")
     )
 }
-pub(super) fn is_slide_producer(meta: &DocMeta) -> Result<bool, String> {
+pub fn is_slide_producer(meta: &DocMeta) -> Result<bool, String> {
     test(
         r"powerpoint|keynote|google slides|impress|wps\s*演示|wps\s+presentation|beamer",
         "i",
         &producer(meta),
     )
 }
-pub(super) fn is_tex_producer(meta: &DocMeta) -> Result<bool, String> {
+pub fn is_tex_producer(meta: &DocMeta) -> Result<bool, String> {
     test(
         r"pdftex|xetex|luatex|luahbtex|dvips|dvipdfm|latex|miktex|tex\s?live",
         "i",
         &producer(meta),
     )
 }
-pub(super) fn is_beamer_page_size(width: f64, height: f64) -> bool {
+pub fn is_beamer_page_size(width: f64, height: f64) -> bool {
     [
         (128., 96.),
         (160., 90.),
@@ -64,13 +67,13 @@ pub(super) fn is_beamer_page_size(width: f64, height: f64) -> bool {
     .iter()
     .any(|(w, h)| (width - w * 72. / 25.4).abs() <= 1. && (height - h * 72. / 25.4).abs() <= 1.)
 }
-pub(super) fn is_slide_aspect(width: f64, height: f64) -> bool {
+pub fn is_slide_aspect(width: f64, height: f64) -> bool {
     width > height
         && [16. / 9., 4. / 3.]
             .iter()
             .any(|aspect| ((width / height - aspect) / aspect).abs() <= 0.02)
 }
-pub(super) fn is_slide_sized_page(width: f64, height: f64) -> bool {
+pub fn is_slide_sized_page(width: f64, height: f64) -> bool {
     width > height && width >= 576. && is_slide_aspect(width, height)
 }
 fn chars(text: &str) -> usize {
@@ -233,10 +236,7 @@ fn joint_continues(prev: &IrPage, next: &IrPage) -> Result<bool, String> {
     };
     Ok((next_span.font_size - span.font_size).abs() <= 2.)
 }
-pub(super) fn compute_canvas_prior(
-    pages: &[IrPage],
-    meta: &DocMeta,
-) -> Result<CanvasDocPrior, String> {
+pub fn compute_canvas_prior(pages: &[IrPage], meta: &DocMeta) -> Result<CanvasDocPrior, String> {
     let flow: Vec<_> = pages.iter().filter(|p| !p.scanned && !p.degraded).collect();
     let size_share = if flow.is_empty() {
         0.
@@ -285,10 +285,7 @@ pub(super) fn compute_canvas_prior(
         points_needed: needed,
     })
 }
-pub(super) fn classify_page(
-    page: &IrPage,
-    prior: &CanvasDocPrior,
-) -> Result<PageLayoutClass, String> {
+pub fn classify_page(page: &IrPage, prior: &CanvasDocPrior) -> Result<PageLayoutClass, String> {
     if page.scanned || page.degraded {
         return Ok(PageLayoutClass::Scan);
     }
@@ -324,7 +321,7 @@ fn newsletter_shape(page: &IrPage) -> bool {
     let count = page_chars(page);
     (100..=4000).contains(&count) && text_blocks(page).map(|b| b.lines.len()).sum::<usize>() <= 80
 }
-pub(super) fn is_newsletter_strong_page(page: &IrPage) -> bool {
+pub fn is_newsletter_strong_page(page: &IrPage) -> bool {
     if !newsletter_shape(page) || !page.sections.iter().any(|s| s.columns.len() >= 2) {
         return false;
     }
@@ -354,10 +351,7 @@ fn clear_refs(block: &mut TextBlock, markers: &HashMap<String, Option<String>>) 
         }
     }
 }
-pub(super) fn classify_pages(
-    pages: &mut [IrPage],
-    meta: &DocMeta,
-) -> Result<CanvasDocPrior, String> {
+pub fn classify_pages(pages: &mut [IrPage], meta: &DocMeta) -> Result<CanvasDocPrior, String> {
     let prior = compute_canvas_prior(pages, meta)?;
     for page in pages.iter_mut() {
         if classify_page(page, &prior)? == PageLayoutClass::Canvas {

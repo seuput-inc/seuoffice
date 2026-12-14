@@ -1,37 +1,37 @@
 //! Native page analysis for PDF to editable Office conversion.
-mod blocks;
-mod canvas;
-mod cards;
+pub mod blocks;
+pub mod canvas;
+pub mod cards;
 mod columns;
-mod confidence;
+pub mod confidence;
 mod decor;
-mod floats;
+pub mod floats;
 mod footnotes;
-mod form;
+pub mod form;
 mod frames;
-mod furniture;
+pub mod furniture;
 mod layout;
 mod lists;
-mod panels;
-mod pictures;
-mod shapes;
+pub mod panels;
+pub mod pictures;
+pub mod shapes;
 mod spacing;
-mod stream;
+pub mod stream;
 mod styling;
-mod table;
+pub mod table;
 mod toc;
 mod turned;
-mod units;
-pub(super) mod vector;
-mod zones;
+pub mod units;
+pub mod vector;
+pub mod zones;
 
 use super::geometry::{Rect, median};
 use super::ir::{
-    Direction, ExtractedPage, FurnitureHf, IrPage, PageBlock, PageColumn, PageSection,
+    Direction, ExtractedPage, FurnitureHf, IrPage, Line, PageBlock, PageColumn, PageSection,
 };
 use super::{chars, lines, rtl};
 use std::collections::HashSet;
-pub(super) const PAGE_CONFIDENCE_MIN: f64 = confidence::PAGE_CONFIDENCE_MIN;
+pub const PAGE_CONFIDENCE_MIN: f64 = confidence::PAGE_CONFIDENCE_MIN;
 
 fn background(page: &mut IrPage, fill: &super::ir::Fill) -> Result<usize, String> {
     let index = page.background_panels.len();
@@ -75,7 +75,45 @@ fn inside_lattice(img: &super::ir::ImageBlock, tables: &[super::ir::TableBlock])
         .iter()
         .any(|t| t.confidence.is_none() && t.bounds.contains_center(img.bounds))
 }
-fn one_page(
+pub fn build_blocks(chars: &[super::ir::PdfChar]) -> Result<Vec<super::ir::TextBlock>, String> {
+    blocks::group_into_blocks(
+        &chars::analyze_chars(chars),
+        None,
+        blocks::BlockOptions::default(),
+    )
+}
+pub fn cell_alignment(bounds: Rect, lines: &[Line]) -> Option<&'static str> {
+    if lines.is_empty() {
+        return None;
+    }
+    let width = bounds.width();
+    let tolerance = 1.5_f64.max(width * 0.04);
+    let center = bounds.center_x();
+    let mut widest = 0.0_f64;
+    let mut centered = true;
+    let mut righted = true;
+    for line in lines {
+        widest = widest.max(line.bounds.width());
+        if (line.bounds.center_x() - center).abs() >= tolerance {
+            centered = false;
+        }
+        if bounds.x1 - line.bounds.x1 >= tolerance || line.bounds.x0 - bounds.x0 < tolerance {
+            righted = false;
+        }
+    }
+    if width <= widest * 1.15 {
+        None
+    } else if centered {
+        Some("center")
+    } else if righted {
+        Some("right")
+    } else {
+        None
+    }
+}
+
+pub use lists::ListSeq;
+pub fn one_page(
     extracted: &mut ExtractedPage,
     absolute: bool,
     list_seq: &mut lists::ListSeq,
@@ -135,6 +173,7 @@ fn one_page(
     for image in &mut page.decor_images {
         image.float = Some(super::ir::FloatPlacement {
             wrap: "behind".into(),
+            x_offset_pt: image.bounds.x0,
         });
     }
     let noted = footnotes::detect_footnotes(
@@ -191,13 +230,6 @@ fn one_page(
         &grid_boxes,
         extracted.width_pt * extracted.height_pt,
     );
-    let build_blocks = |chars: &[super::ir::PdfChar]| {
-        blocks::group_into_blocks(
-            &chars::analyze_chars(chars),
-            None,
-            blocks::BlockOptions::default(),
-        )
-    };
     let lattice = table::detect_tables(
         &shapes,
         &styled.chars,
@@ -268,6 +300,7 @@ fn one_page(
         for mut img in inline.drain(..) {
             img.float = Some(super::ir::FloatPlacement {
                 wrap: "behind".into(),
+                x_offset_pt: img.bounds.x0,
             });
             floats.push(img);
         }
@@ -283,6 +316,7 @@ fn one_page(
         if inside_lattice(&img, &tables) {
             img.float = Some(super::ir::FloatPlacement {
                 wrap: "behind".into(),
+                x_offset_pt: img.bounds.x0,
             });
             floats.push(img);
         } else {
@@ -516,16 +550,16 @@ fn one_page(
     Ok(page)
 }
 
-pub(super) struct Analyzer {
+pub struct Analyzer {
     absolute_layout: bool,
     list_seq: lists::ListSeq,
 }
 impl Analyzer {
-    pub(super) fn analyze_page(&mut self, page: &mut ExtractedPage) -> Result<IrPage, String> {
+    pub fn analyze_page(&mut self, page: &mut ExtractedPage) -> Result<IrPage, String> {
         one_page(page, self.absolute_layout, &mut self.list_seq)
     }
 }
-pub(super) fn prepare(
+pub fn prepare(
     pages: &mut [ExtractedPage],
     absolute_layout: bool,
     cell_data: bool,
@@ -557,7 +591,7 @@ pub(super) fn prepare(
         dropped,
     )
 }
-pub(super) fn classify_pages(
+pub fn classify_pages(
     pages: &mut [IrPage],
     producer: Option<&str>,
     creator: Option<&str>,

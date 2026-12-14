@@ -1,6 +1,7 @@
 //! Script classification used by spacing, direction and Office font selection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Script {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Script {
     #[default]
     Latin,
     Cjk,
@@ -12,7 +13,7 @@ pub(super) enum Script {
     Common,
 }
 
-pub(super) fn script_of(code: u32) -> Script {
+pub fn script_of(code: u32) -> Script {
     match code {
         0x41..=0x5a
         | 0x61..=0x7a
@@ -43,16 +44,16 @@ pub(super) fn script_of(code: u32) -> Script {
         _ => Script::Common,
     }
 }
-pub(super) fn no_space(script: Script) -> bool {
+pub fn no_space(script: Script) -> bool {
     matches!(script, Script::Cjk | Script::Kana | Script::Thai)
 }
-pub(super) fn rtl(script: Script) -> bool {
+pub fn rtl(script: Script) -> bool {
     matches!(script, Script::Arabic | Script::Hebrew)
 }
-pub(super) fn east_asian(script: Script) -> bool {
+pub fn east_asian(script: Script) -> bool {
     matches!(script, Script::Cjk | Script::Kana | Script::Hangul)
 }
-pub(super) fn combining(code: u32) -> bool {
+pub fn combining(code: u32) -> bool {
     matches!(code, 0x300..=0x36f | 0x483..=0x489 | 0x591..=0x5c7 | 0x610..=0x61a | 0x64b..=0x65f | 0x670 | 0x6d6..=0x6dc | 0x6df..=0x6e4 | 0x6e7..=0x6e8 | 0x6ea..=0x6ed | 0xe31 | 0xe34..=0xe3a | 0xe47..=0xe4e | 0xeb1 | 0xeb4..=0xebc | 0xec8..=0xecd | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x200b..=0x200f | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f)
 }
 

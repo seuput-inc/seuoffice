@@ -23,7 +23,7 @@ fn touches(a: Rect, b: Rect) -> bool {
 }
 
 /// Stroke indices in their original order, grouped by spatial contact.
-pub(super) fn group_strokes(strokes: &[Stroke]) -> Vec<Vec<usize>> {
+pub fn group_strokes(strokes: &[Stroke]) -> Vec<Vec<usize>> {
     let mut parent: Vec<_> = (0..strokes.len()).collect();
     let mut buckets: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
     for (i, stroke) in strokes.iter().enumerate() {
@@ -69,19 +69,23 @@ pub(super) fn group_strokes(strokes: &[Stroke]) -> Vec<Vec<usize>> {
     grouped
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct BoundaryLine {
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct BoundaryLine {
     pub pos: f64,
     pub segments: Vec<(f64, f64)>,
+    #[serde(rename = "virtual")]
     pub virtual_line: bool,
 }
-#[derive(Clone, Debug)]
-pub(super) struct TableGrid {
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableGrid {
+    #[serde(rename = "box")]
     pub bounds: Rect,
     pub xs: Vec<f64>,
     pub ys: Vec<f64>,
     pub h_lines: Vec<BoundaryLine>,
     pub v_lines: Vec<BoundaryLine>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub low_rank: bool,
 }
 
@@ -159,7 +163,7 @@ fn frame(mut lines: Vec<BoundaryLine>, lo: f64, hi: f64, segment: (f64, f64)) ->
     }
     deduped
 }
-pub(super) fn solve_grid(group: &[&Stroke], allow_low_rank: bool) -> Option<TableGrid> {
+pub fn solve_grid(group: &[&Stroke], allow_low_rank: bool) -> Option<TableGrid> {
     let h: Vec<_> = group
         .iter()
         .copied()
@@ -232,9 +236,19 @@ pub(super) fn solve_grid(group: &[&Stroke], allow_low_rank: bool) -> Option<Tabl
     })
 }
 
-use super::shapes::is_near_white as white;
+// Table banding can be nearly white. Only FE and FF in every channel
+// count as paper here, unlike the page background threshold.
+fn white(color: &str) -> bool {
+    color.len() == 6
+        && color
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| pair.eq_ignore_ascii_case(b"FE") || pair.eq_ignore_ascii_case(b"FF"))
+}
 
-pub(super) fn solve_lattice_grids(strokes: &[Stroke]) -> Vec<TableGrid> {
+pub fn solve_lattice_grids(strokes: &[Stroke]) -> Vec<TableGrid> {
     let mut grids = Vec::new();
     for form in [false, true] {
         let subset: Vec<_> = strokes
@@ -254,7 +268,7 @@ pub(super) fn solve_lattice_grids(strokes: &[Stroke]) -> Vec<TableGrid> {
     grids
 }
 
-pub(super) fn solve_page_grids(shapes: &PageShapes) -> Vec<TableGrid> {
+pub fn solve_page_grids(shapes: &PageShapes) -> Vec<TableGrid> {
     let base = solve_lattice_grids(&shapes.strokes);
     let vertical: Vec<_> = shapes
         .strokes
@@ -341,7 +355,7 @@ pub(super) fn solve_page_grids(shapes: &PageShapes) -> Vec<TableGrid> {
     solve_lattice_grids(&all)
 }
 
-pub(super) fn trim_ghost_edge_columns(
+pub fn trim_ghost_edge_columns(
     mut grid: TableGrid,
     chars: &[PdfChar],
     fills: &[Fill],
@@ -388,6 +402,7 @@ pub(super) fn trim_ghost_edge_columns(
         }
         true
     };
+    let original_len = grid.xs.len();
     while grid.xs.len() > 3 {
         let n = grid.xs.len();
         if !is_ghost(
@@ -405,6 +420,9 @@ pub(super) fn trim_ghost_edge_columns(
     {
         grid.xs.remove(0);
         grid.v_lines.remove(0);
+    }
+    if grid.xs.len() == original_len {
+        return grid;
     }
     grid.bounds.x0 = grid.xs[0];
     grid.bounds.x1 = *grid.xs.last().expect("grid has boundaries");
@@ -594,7 +612,7 @@ fn split_run(xs: &[f64], col: usize, span: usize, chars: &[PdfChar]) -> Option<V
     Some(parts)
 }
 
-pub(super) fn detect_cell_v_align(bounds: Rect, chars: &[PdfChar]) -> Option<&'static str> {
+pub fn detect_cell_v_align(bounds: Rect, chars: &[PdfChar]) -> Option<&'static str> {
     let min = min_f64(chars.iter().filter(|c| c.code > 0x20).map(|c| c.bounds.y0));
     let max = max_f64(chars.iter().filter(|c| c.code > 0x20).map(|c| c.bounds.y1));
     if max <= min || bounds.height() <= (max - min) * 1.25 {
@@ -657,7 +675,7 @@ fn border_color(bounds: Rect, strokes: &[Stroke]) -> Option<String> {
     }
 }
 
-pub(super) struct CellLayout {
+pub struct CellLayout {
     pub rows: usize,
     pub cols: usize,
     pub anchor_of: Vec<Vec<(usize, usize)>>,
@@ -668,7 +686,7 @@ fn border_present(line: &BoundaryLine, lo: f64, hi: f64) -> bool {
     line.virtual_line || coverage(line, lo, hi) >= 0.5 * (hi - lo)
 }
 
-pub(super) fn layout_cells(grid: &TableGrid) -> CellLayout {
+pub fn layout_cells(grid: &TableGrid) -> CellLayout {
     let rows = grid.ys.len() - 1;
     let cols = grid.xs.len() - 1;
     let mut anchor_of = vec![vec![(0, 0); cols]; rows];
@@ -716,12 +734,12 @@ pub(super) fn layout_cells(grid: &TableGrid) -> CellLayout {
     }
 }
 
-pub(super) struct DetectedTables {
+pub struct DetectedTables {
     pub tables: Vec<TableBlock>,
     pub remaining_chars: Vec<PdfChar>,
 }
 
-pub(super) fn detect_tables(
+pub fn detect_tables(
     shapes: &PageShapes,
     chars: &[PdfChar],
     page_height: Option<f64>,
