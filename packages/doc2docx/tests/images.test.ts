@@ -1,16 +1,10 @@
+import * as CFB from 'cfb'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { parseDocx } from '@seuoffice/docx-engine'
-import {
-  LegacyDocError,
-  convertLegacyDocToDocx,
-  openLegacyDoc,
-  parseInlineImages,
-  readLegacyDocBody,
-  readLegacyDocLayout,
-} from '../src/index'
+import { convertLegacyDocToDocx } from '../src/index'
 import {
   SYNTHETIC_TEXT_OFFSET,
   buildSyntheticDoc,
@@ -35,16 +29,6 @@ async function zipBytes(docx: Uint8Array, path: string): Promise<Uint8Array | un
   const zip = await JSZip.loadAsync(docx)
   const file = zip.file(path)
   return file ? file.async('uint8array') : undefined
-}
-
-function errorCode(run: () => unknown): string {
-  try {
-    run()
-  } catch (error) {
-    expect(error).toBeInstanceOf(LegacyDocError)
-    return (error as LegacyDocError).code
-  }
-  throw new Error('expected a LegacyDocError')
 }
 
 /** a minimal but structurally valid 1x1 PNG chunk sequence (CRCs are not checked by the reader) */
@@ -90,34 +74,8 @@ function syntheticImageDoc(options: {
 
 describe('image.doc: inline picture reconstruction and writer output', () => {
   const bytes = fixtureBytes('image.doc')
-  const data = openLegacyDoc(bytes).stream('Data')!
+  const data = CFB.find(CFB.read(bytes, { type: 'buffer' }), 'Data')!.content as Uint8Array
   const expectedPng = data.slice(247, 317)
-  const body = readLegacyDocBody(bytes)
-
-  it('reads the 0.5-inch PNG picture paragraph between the two text paragraphs', () => {
-    expect(body.blocks.map((block) => block.type)).toEqual([
-      'paragraph',
-      'image',
-      'paragraph',
-      'paragraph',
-    ])
-    const imageBlock = body.blocks[1]!
-    if (imageBlock.type !== 'image') throw new Error('expected an image block')
-    expect(imageBlock.image).toMatchObject({
-      cp: 13,
-      mediaType: 'image/png',
-      widthTwips: 720,
-      heightTwips: 720,
-    })
-    expect(imageBlock.image.bytes.length).toBe(70)
-    expect([...imageBlock.image.bytes.slice(0, 8)]).toEqual([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-    ])
-    expect([...imageBlock.image.bytes.slice(-8)]).toEqual([
-      0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ])
-    expect(body.warnings).toEqual([])
-  })
 
   it('writes media part, content type default, relationship and the inline drawing', async () => {
     const { docx, warnings } = await convertLegacyDocToDocx(bytes)
@@ -142,19 +100,6 @@ describe('image.doc: inline picture reconstruction and writer output', () => {
 describe('rich.doc: one picture, table still renders, field picture ignored', () => {
   const bytes = fixtureBytes('rich.doc')
 
-  it('extracts only the picture outside the hyperlink field', () => {
-    const body = readLegacyDocBody(bytes)
-    const imageBlocks = body.blocks.filter((block) => block.type === 'image')
-    expect(imageBlocks).toHaveLength(1)
-    if (imageBlocks[0]!.type !== 'image') throw new Error('expected an image block')
-    expect(imageBlocks[0]!.image.cp).toBe(177)
-    expect(imageBlocks[0]!.image.bytes.length).toBe(70)
-    expect(body.blocks.some((block) => block.type === 'table')).toBe(true)
-    expect(body.warnings.some((warning) => warning.includes('images are not converted'))).toBe(
-      false,
-    )
-  })
-
   it('writes one drawing, keeps the stage 3c-2 table and the honest warnings', async () => {
     const { docx, warnings } = await convertLegacyDocToDocx(bytes)
     const xml = (await zipText(docx, 'word/document.xml'))!
@@ -176,11 +121,6 @@ describe('synthetic pictures', () => {
       pictures: [{ cp: 7, fcPic: 0 }],
       data,
     })
-    const body = readLegacyDocBody(docxBytes)
-    const imageBlock = body.blocks.find((block) => block.type === 'image')!
-    if (imageBlock.type !== 'image') throw new Error('expected an image block')
-    expect(imageBlock.image.widthTwips).toBe(960)
-    expect(imageBlock.image.heightTwips).toBe(240)
     const { docx } = await convertLegacyDocToDocx(docxBytes)
     const xml = (await zipText(docx, 'word/document.xml'))!
     expect(xml).toContain('<wp:extent cx="609600" cy="152400"/>')
@@ -198,83 +138,23 @@ describe('synthetic pictures', () => {
       crop: [200, 100, 600, 0],
     })
     const docxBytes = syntheticImageDoc({ text: '\u0001\r', pictures: [{ cp: 0, fcPic: 0 }], data })
-    const body = readLegacyDocBody(docxBytes)
-    const imageBlock = body.blocks.find((block) => block.type === 'image')!
-    if (imageBlock.type !== 'image') throw new Error('expected an image block')
-    expect(imageBlock.image.crop).toEqual({ l: 10000, t: 10000, r: 30000, b: 0 })
-    expect(imageBlock.image.widthTwips).toBe(1200)
-    expect(imageBlock.image.heightTwips).toBe(900)
     const { docx } = await convertLegacyDocToDocx(docxBytes)
     const xml = (await zipText(docx, 'word/document.xml'))!
     expect(xml).toContain('<a:srcRect l="10000" t="10000" r="30000"/><a:stretch>')
-  })
-
-  it('reads the crop of the inline OfficeArt shape and keeps dxaGoal as the display size', () => {
-    const png = minimalPng()
-    const data = encodePicf({
-      payload: png,
-      dxaGoal: 2000,
-      dyaGoal: 1000,
-      mx: 1000,
-      my: 1000,
-      shapeProps: [
-        [0x0100, 0x8000],
-        [0x0102, 0x4000],
-      ],
-    })
-    const docxBytes = syntheticImageDoc({ text: '\u0001\r', pictures: [{ cp: 0, fcPic: 0 }], data })
-    const body = readLegacyDocBody(docxBytes)
-    const imageBlock = body.blocks.find((block) => block.type === 'image')!
-    if (imageBlock.type !== 'image') throw new Error('expected an image block')
-    expect(imageBlock.image.crop).toEqual({ l: 25000, t: 50000, r: 0, b: 0 })
-    expect(imageBlock.image.widthTwips).toBe(2000)
-    expect(imageBlock.image.heightTwips).toBe(1000)
-  })
-
-  it('falls back to xExt/yExt and dxaGoal when mx/my are zero', () => {
-    const png = minimalPng()
-    const data = encodePicf({ payload: png, xExt: 1440, yExt: 720, dxaGoal: 100 })
-    const docxBytes = syntheticImageDoc({ text: '\u0001\r', pictures: [{ cp: 0, fcPic: 0 }], data })
-    const body = readLegacyDocBody(docxBytes)
-    const imageBlock = body.blocks.find((block) => block.type === 'image')!
-    if (imageBlock.type !== 'image') throw new Error('expected an image block')
-    expect(imageBlock.image.widthTwips).toBe(1440)
-    expect(imageBlock.image.heightTwips).toBe(720)
   })
 
   it('extracts a JPEG and writes the jpeg content type default', async () => {
     const jpeg = minimalJpeg()
     const data = encodePicf({ payload: jpeg, xExt: 100, yExt: 100 })
     const docxBytes = syntheticImageDoc({ text: '\u0001\r', pictures: [{ cp: 0, fcPic: 0 }], data })
-    const body = readLegacyDocBody(docxBytes)
-    const imageBlock = body.blocks.find((block) => block.type === 'image')!
-    if (imageBlock.type !== 'image') throw new Error('expected an image block')
-    expect(imageBlock.image.mediaType).toBe('image/jpeg')
     const { docx } = await convertLegacyDocToDocx(docxBytes)
     expect(await zipBytes(docx, 'word/media/image1.jpeg')).toBeDefined()
     const contentTypes = (await zipText(docx, '[Content_Types].xml'))!
     expect(contentTypes).toContain('<Default Extension="jpeg" ContentType="image/jpeg"/>')
   })
 
-  it('falls back to the raw JPEG when a blip-looking header does not decode', () => {
-    // 0xF01E (PNG blip) header claiming 4000 bytes, then the real JPEG payload
-    const fakeBlip = Uint8Array.from([0x00, 0x6e, 0x1e, 0xf0, 0xa0, 0x0f, 0x00, 0x00])
-    const payload = new Uint8Array([...fakeBlip, ...minimalJpeg()])
-    const data = encodePicf({ payload, xExt: 100, yExt: 100 })
-    const docxBytes = syntheticImageDoc({ text: '\u0001\r', pictures: [{ cp: 0, fcPic: 0 }], data })
-    const body = readLegacyDocBody(docxBytes)
-    const imageBlock = body.blocks.find((block) => block.type === 'image')
-    expect(imageBlock?.type).toBe('image')
-    if (imageBlock?.type !== 'image') return
-    expect(imageBlock.image.mediaType).toBe('image/jpeg')
-    expect(body.warnings.some((warning) => warning.includes('omitted'))).toBe(false)
-  })
-
   it('warns instead of failing when the Data stream is missing', async () => {
     const docxBytes = syntheticImageDoc({ text: '\u0001\r', pictures: [{ cp: 0, fcPic: 0 }] })
-    const body = readLegacyDocBody(docxBytes)
-    expect(body.blocks.some((block) => block.type === 'image')).toBe(false)
-    expect(body.warnings.some((warning) => warning.includes('no Data stream'))).toBe(true)
     const { docx, warnings } = await convertLegacyDocToDocx(docxBytes)
     expect((await zipText(docx, 'word/document.xml'))!).not.toContain('<w:drawing>')
     expect(warnings.some((warning) => warning.includes('no Data stream'))).toBe(true)
@@ -284,45 +164,8 @@ describe('synthetic pictures', () => {
     const emf = Uint8Array.from([0x01, 0x00, 0x00, 0x00, 0x6c, 0x00, 0x00, 0x00, 0x00, 0x00])
     const data = encodePicf({ payload: emf, xExt: 100, yExt: 100 })
     const docxBytes = syntheticImageDoc({ text: '\u0001\r', pictures: [{ cp: 0, fcPic: 0 }], data })
-    const body = readLegacyDocBody(docxBytes)
-    expect(body.blocks.some((block) => block.type === 'image')).toBe(false)
-    expect(body.warnings.some((warning) => warning.includes('unsupported format'))).toBe(true)
     const { docx } = await convertLegacyDocToDocx(docxBytes)
     expect((await zipText(docx, 'word/document.xml'))!).not.toContain('<w:drawing>')
-  })
-
-  it('rejects corrupt PICF headers with bad_picture', () => {
-    const png = minimalPng()
-    const tooLong = encodePicf({ payload: png, xExt: 100, yExt: 100, lcb: 10000 })
-    const badSize = syntheticImageDoc({
-      text: '\u0001\r',
-      pictures: [{ cp: 0, fcPic: 0 }],
-      data: tooLong,
-    })
-    expect(errorCode(() => readLegacyDocBody(badSize))).toBe('bad_picture')
-    const badHeader = encodePicf({ payload: png, xExt: 100, yExt: 100, cbHeader: 0 })
-    const badHeaderDoc = syntheticImageDoc({
-      text: '\u0001\r',
-      pictures: [{ cp: 0, fcPic: 0 }],
-      data: badHeader,
-    })
-    expect(errorCode(() => readLegacyDocBody(badHeaderDoc))).toBe('bad_picture')
-    const badOffset = syntheticImageDoc({
-      text: '\u0001\r',
-      pictures: [{ cp: 0, fcPic: 5000 }],
-      data: encodePicf({ payload: png, xExt: 10, yExt: 10 }),
-    })
-    expect(errorCode(() => readLegacyDocBody(badOffset))).toBe('bad_picture')
-  })
-
-  it('ignores picture characters inside field ranges', () => {
-    const png = minimalPng()
-    const data = encodePicf({ payload: png, xExt: 100, yExt: 100 })
-    const text = 'Link: \u0013 HYPERLINK "x"\u0001\u0014result\u0015\r'
-    const cp = text.indexOf('\u0001')
-    const docxBytes = syntheticImageDoc({ text, pictures: [{ cp, fcPic: 0 }], data })
-    const body = readLegacyDocBody(docxBytes)
-    expect(body.blocks.some((block) => block.type === 'image')).toBe(false)
   })
 
   it('writes two pictures with distinct media parts and relationships', async () => {
@@ -340,8 +183,6 @@ describe('synthetic pictures', () => {
       ],
       data,
     })
-    const body = readLegacyDocBody(docxBytes)
-    expect(body.blocks.filter((block) => block.type === 'image')).toHaveLength(2)
     const { docx } = await convertLegacyDocToDocx(docxBytes)
     expect(await zipBytes(docx, 'word/media/image1.png')).toBeDefined()
     expect(await zipBytes(docx, 'word/media/image2.png')).toBeDefined()
@@ -358,13 +199,6 @@ describe('synthetic pictures', () => {
       pictures: [{ cp: 1, fcPic: 0 }],
       data,
     })
-    const body = readLegacyDocBody(docxBytes)
-    expect(body.blocks.some((block) => block.type === 'image')).toBe(false)
-    const paragraph = body.blocks[0]!
-    if (paragraph.type !== 'paragraph') throw new Error('expected a paragraph')
-    expect(paragraph.pictures?.inline?.map((entry) => entry.position)).toEqual(['end'])
-    expect(paragraph.paragraph.runs.map((run) => run.pictureCp ?? run.text)).toEqual(['A', 1, 'B'])
-    expect(body.warnings.some((warning) => warning.includes('omitted'))).toBe(false)
     const { docx } = await convertLegacyDocToDocx(docxBytes)
     const xml = (await zipText(docx, 'word/document.xml'))!
     // the picture stays between its neighbours instead of moving to the paragraph end
@@ -392,28 +226,9 @@ describe('synthetic pictures', () => {
     const xml = (await zipText(docx, 'word/document.xml'))!
     expect(xml).toContain('<a:srcRect t="-2898" r="78000"/>')
   })
-
-  it('shows a negative PICF goal as a hairline instead of its magnitude', () => {
-    const png = minimalPng()
-    const data = encodePicf({ payload: png, dxaGoal: 21600, dyaGoal: -29416, mx: 750, my: 1000 })
-    const docxBytes = syntheticImageDoc({ text: '\u0001\r', pictures: [{ cp: 0, fcPic: 0 }], data })
-    const body = readLegacyDocBody(docxBytes)
-    const imageBlock = body.blocks.find((block) => block.type === 'image')!
-    if (imageBlock.type !== 'image') throw new Error('expected an image block')
-    expect(imageBlock.image.widthTwips).toBe(16200)
-    expect(imageBlock.image.heightTwips).toBe(11)
-  })
 })
 
 describe('image parse API', () => {
-  it('parseInlineImages exposes the Data stream pictures directly', () => {
-    const doc = openLegacyDoc(fixtureBytes('image.doc'))
-    const result = parseInlineImages(doc)
-    expect(result.warnings).toEqual([])
-    expect(result.images).toHaveLength(1)
-    expect(result.images[0]!.cp).toBe(13)
-  })
-
   it('keeps a header story that holds only an EMBED picture and writes it inline', async () => {
     const png = minimalPng()
     const body = 'Body text\r'
@@ -433,11 +248,6 @@ describe('image parse API', () => {
       ],
       dataStream: encodePicf({ payload: png, dxaGoal: 2028, dyaGoal: 1176, mx: 1000, my: 1000 }),
     })
-    const layout = readLegacyDocLayout(bytes)
-    const story = layout.headerFooter[0]!.oddHeader!
-    expect(story.paragraphs).toEqual([''])
-    expect(story.images?.get(0)).toMatchObject([{ position: 'start' }])
-    expect(readLegacyDocBody(bytes).blocks.some((block) => block.type === 'image')).toBe(false)
     const { docx, warnings } = await convertLegacyDocToDocx(bytes)
     expect(warnings).toEqual([])
     const headerXml = (await zipText(docx, 'word/header1.xml'))!
@@ -475,9 +285,6 @@ describe('image parse API', () => {
       ],
       dataStream: encodePicf({ payload: png, xExt: 1440, yExt: 720 }),
     })
-    const block = readLegacyDocBody(bytes).blocks.find((entry) => entry.type === 'image')
-    if (!block || block.type !== 'image') throw new Error('expected an image block')
-    expect(block.paragraph?.formatting.alignment).toBe('center')
     const { docx } = await convertLegacyDocToDocx(bytes)
     const xml = (await zipText(docx, 'word/document.xml'))!
     expect(xml).toMatch(/<w:p><w:pPr><w:jc w:val="center"\/>.*?<\/w:pPr><w:r><w:drawing>/)

@@ -53,6 +53,8 @@ enum Command {
     },
     /// Blob 0: a zip container. Reply blob `i`: the text of entry `i` as UTF-16LE.
     ZipEntries,
+    /// Blob 0: a Word 97-2003 file. Returns DOCX bytes and any import warnings.
+    ConvertLegacyDoc { now_ms: f64 },
     /// Calls the property readers. The reply has one list of outcomes per input.
     Props { inputs: Vec<props::Input> },
     /// Blob 0: a docx. The reply is the package as `loadDocxZip` opens it and
@@ -169,6 +171,9 @@ struct Request {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Reply<'a> {
+    Converted {
+        warnings: Vec<String>,
+    },
     Scan {
         scan: WireScan<'a>,
     },
@@ -829,6 +834,20 @@ fn respond(input: &[u8]) -> Vec<u8> {
                     }
                 }
                 (Command::ScanBody, Some(xml)) => scan(xml),
+                (Command::ConvertLegacyDoc { now_ms }, Some(bytes)) => {
+                    match doc_converter::convert(bytes, now_ms) {
+                        Ok(output) => {
+                            reply_blobs.push(output.docx);
+                            json(&Reply::Converted {
+                                warnings: output.warnings,
+                            })
+                        }
+                        Err(code) => json(&Reply::failure(
+                            code,
+                            format!("Cannot import this .doc file ({code})"),
+                        )),
+                    }
+                }
                 (Command::ZipEntries, Some(container)) => zip_entries(container, &mut reply_blobs),
                 (Command::PptxPackage, Some(container)) => {
                     pptx_package(container, &mut reply_blobs)
@@ -838,6 +857,7 @@ fn respond(input: &[u8]) -> Vec<u8> {
                 }),
                 (
                     Command::ScanBody
+                    | Command::ConvertLegacyDoc { .. }
                     | Command::ZipEntries
                     | Command::Package
                     | Command::ModelRoundTrip { .. }
@@ -946,6 +966,19 @@ mod tests {
                 "bodyContentEnd": 57,
             } })
         );
+    }
+
+    #[test]
+    fn binary_word_returns_docx_or_a_typed_error() {
+        let command = json!({"version":1, "cmd":"convertLegacyDoc", "nowMs":0});
+        let input = include_bytes!("../../../packages/doc2docx/tests/fixtures/text-basic.doc");
+        let (reply, blobs) = call(command.clone(), &[input]);
+        assert_eq!(reply, json!({"warnings":[]}));
+        assert_eq!(blobs.len(), 1);
+        assert!(blobs[0].starts_with(b"PK\x03\x04"));
+        let (reply, blobs) = call(command, &[&[0; 512]]);
+        assert_eq!(reply["error"]["code"], "not_cfb");
+        assert!(blobs.is_empty());
     }
 
     #[test]

@@ -186,8 +186,6 @@ gate_fns! {
         => with_existing_document_fences(binding, participants, None, Some(print_generation), Some(stop), additional, cancel, pending, effect);
     pub(crate) fn with_recovery_open_effect(receipt: &RecoverySeedReceipt, receiver: &NativeRequestOwner, cancel: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
         => with_recovery_open_service_effect(receipt, receiver, &[], None, None, cancel, None, effect);
-    pub(crate) fn with_service_recovery_open_effect(receipt: &RecoverySeedReceipt, receiver: &NativeRequestOwner, service: &DocumentContext, service_generation: &RendererGeneration, cancel: &CancelToken, effect: impl FnOnce() -> R) -> Option<R>
-        => with_recovery_open_service_effect(receipt, receiver, &[], Some(service), Some(service_generation), cancel, None, effect);
     #[allow(clippy::too_many_arguments)]
     fn with_recovery_open_service_effect(receipt: &RecoverySeedReceipt, receiver: &NativeRequestOwner, participants: &[NativeRequestOwner], service: Option<&DocumentContext>, service_generation: Option<&RendererGeneration>, cancel: &CancelToken, pending: Option<&CancelToken>, effect: impl FnOnce() -> R) -> Option<R>
         => with_recovery_open_service_effect_extra(receipt, receiver, participants, service, service_generation, cancel, pending, &[], effect);

@@ -80,6 +80,7 @@ main-core = { path = "../main-core" }
 jscompat = { path = "../jscompat" }
 file-parse = { path = "../file-parse", features = ["dispatch"] }
 seu-host = { path = "../seu-host" }
+doc-converter = { path = "../doc-converter" }
 docx-engine = { path = "../docx-engine" }
 omml = { path = "../omml" }
 pdf-analyzer = { path = "../pdf-analyzer" }

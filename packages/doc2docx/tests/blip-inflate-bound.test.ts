@@ -1,12 +1,7 @@
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { parseDocx } from '@seuoffice/docx-engine'
-import {
-  convertLegacyDocToDocx,
-  openLegacyDoc,
-  parseFloatingPictures,
-  readLegacyDocBody,
-} from '../src/index'
+import { convertLegacyDocToDocx } from '../src/index'
 import {
   SYNTHETIC_TEXT_OFFSET,
   buildSyntheticDoc,
@@ -74,10 +69,6 @@ describe('a compressed picture that inflates past the limit', () => {
     // the whole document is a small file: the size is in the inflation alone
     expect(bytes.length).toBeLessThan(512 * 1024)
 
-    const pictures = parseFloatingPictures(openLegacyDoc(bytes))
-    expect(pictures.body).toHaveLength(1)
-    expect(pictures.warnings.filter((warning) => warning.includes('omitted'))).toHaveLength(1)
-
     const { docx, warnings } = await convertLegacyDocToDocx(bytes)
     expect(warnings.filter((warning) => warning.includes('omitted'))).toHaveLength(1)
     const media = await mediaPartsOf(docx)
@@ -92,8 +83,6 @@ describe('a compressed picture that inflates past the limit', () => {
 
   it('inline: the picture is omitted and reported, the text around it stays', async () => {
     const bytes = inlineDoc(encodeBlipRecord(BOMB))
-    const body = readLegacyDocBody(bytes)
-    expect(body.warnings.filter((warning) => warning.includes('omitted'))).toHaveLength(1)
 
     const { docx, warnings } = await convertLegacyDocToDocx(bytes)
     expect(warnings.filter((warning) => warning.includes('omitted'))).toHaveLength(1)

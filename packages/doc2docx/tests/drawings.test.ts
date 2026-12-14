@@ -1,13 +1,7 @@
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { parseDocx } from '@seuoffice/docx-engine'
-import {
-  convertLegacyDocToDocx,
-  openLegacyDoc,
-  parseFloatingPictures,
-  readLegacyDocBody,
-  readLegacyDocLayout,
-} from '../src/index'
+import { convertLegacyDocToDocx } from '../src/index'
 import {
   SYNTHETIC_TEXT_OFFSET,
   buildSyntheticDoc,
@@ -18,12 +12,6 @@ import {
   type SyntheticBlip,
   type SyntheticFloatingShape,
 } from './helpers/synthetic-doc'
-import type { FloatingPicture, FloatingShape } from '../src/index'
-
-function mediaOf(shape: FloatingShape | undefined): FloatingPicture['media'] {
-  if (shape?.kind !== 'picture') throw new Error('expected a picture shape')
-  return shape.media
-}
 
 async function zipText(docx: Uint8Array, path: string): Promise<string | undefined> {
   const zip = await JSZip.loadAsync(docx)
@@ -88,31 +76,6 @@ function floatingDoc(
 }
 
 describe('floating pictures: FSPA anchors + OfficeArt blips', () => {
-  it('reads a body picture with its rectangle, relative-to and wrapping flags', () => {
-    const bytes = floatingDoc([
-      { story: 'body', cp: 7, rect: [1440, 720, 4320, 2160], bx: 1, by: 0, wr: 1, blip: PNG },
-    ])
-    const doc = openLegacyDoc(bytes)
-    const result = parseFloatingPictures(doc)
-    expect(result.warnings).toEqual([])
-    expect(result.header).toEqual([])
-    expect(result.body).toHaveLength(1)
-    expect(result.body[0]).toMatchObject({
-      cp: 7,
-      story: 'body',
-      leftTwips: 1440,
-      topTwips: 720,
-      widthTwips: 2880,
-      heightTwips: 1440,
-      horizontalRelative: 'page',
-      verticalRelative: 'margin',
-      wrap: 'topAndBottom',
-      behindText: false,
-    })
-    expect(mediaOf(result.body[0]).mediaType).toBe('image/png')
-    expect([...mediaOf(result.body[0]).bytes]).toEqual([...minimalPng()])
-  })
-
   it('reads cropFromTop/Bottom/Left/Right as a:srcRect thousandths and ignores a full crop', async () => {
     const bytes = floatingDoc([
       {
@@ -138,10 +101,6 @@ describe('floating pictures: FSPA anchors + OfficeArt blips', () => {
         ],
       },
     ])
-    const result = parseFloatingPictures(openLegacyDoc(bytes))
-    expect(result.body).toHaveLength(2)
-    expect(result.body[0]).toMatchObject({ crop: { l: 0, t: 25000, r: 3125, b: 12500 } })
-    expect(result.body[1]).not.toHaveProperty('crop')
     const { docx } = await convertLegacyDocToDocx(bytes)
     const xml = (await zipText(docx, 'word/document.xml'))!
     expect(xml).toContain('<a:srcRect t="25000" r="3125" b="12500"/>')
@@ -160,11 +119,6 @@ describe('floating pictures: FSPA anchors + OfficeArt blips', () => {
         blip: PNG,
       },
     ])
-    const body = readLegacyDocBody(bytes)
-    const first = body.blocks[0]!
-    if (first.type !== 'paragraph') throw new Error('expected a paragraph')
-    expect(first.paragraph.text).toBe('Anchor here')
-    expect(first.pictures?.floating).toHaveLength(1)
     const { docx, warnings } = await convertLegacyDocToDocx(bytes)
     expect(warnings.some((warning) => warning.includes('omitted'))).toBe(false)
     const xml = (await zipText(docx, 'word/document.xml'))!
@@ -202,10 +156,6 @@ describe('floating pictures: FSPA anchors + OfficeArt blips', () => {
       ],
       { headerStories: [undefined, '\u0008', undefined, 'Footer', undefined, undefined] },
     )
-    const layout = readLegacyDocLayout(bytes)
-    const header = layout.headerFooter[0]!.oddHeader!
-    expect(header.pictures?.get(0)).toHaveLength(1)
-    expect(header.pictures!.get(0)![0]!.wrap).toBe('none')
     const { docx, warnings } = await convertLegacyDocToDocx(bytes)
     expect(warnings.some((warning) => warning.includes('omitted'))).toBe(false)
     const headerXml = (await zipText(docx, 'word/header1.xml'))!
@@ -226,15 +176,6 @@ describe('floating pictures: FSPA anchors + OfficeArt blips', () => {
     await expect(parseDocx(docx)).resolves.toBeDefined()
   })
 
-  it('keeps a header story that holds nothing but a picture anchor', () => {
-    const bytes = floatingDoc([{ story: 'header', cp: 0, rect: [0, 0, 100, 100], blip: PNG }], {
-      headerStories: [undefined, '\u0008', undefined, undefined, undefined, undefined],
-    })
-    const layout = readLegacyDocLayout(bytes)
-    expect(layout.headerFooter[0]!.oddHeader?.paragraphs).toEqual([''])
-    expect(layout.headerFooter[0]!.oddHeader?.pictures?.size).toBe(1)
-  })
-
   it('turns a DIB blip into a .bmp and keeps an uncompressed EMF as is', async () => {
     const emf = Uint8Array.from([
       0x01, 0x00, 0x00, 0x00, 0x6c, 0x00, 0x00, 0x00, 0x20, 0x45, 0x4d, 0x46,
@@ -248,91 +189,10 @@ describe('floating pictures: FSPA anchors + OfficeArt blips', () => {
         blip: { kind: 'emf', bytes: emf, uncompressed: true, embedded: true },
       },
     ])
-    const result = parseFloatingPictures(openLegacyDoc(bytes))
-    expect(result.warnings).toEqual([])
-    expect(result.body.map((picture) => mediaOf(picture).mediaType)).toEqual([
-      'image/bmp',
-      'image/x-emf',
-    ])
-    const bmp = mediaOf(result.body[0]).bytes
-    expect(String.fromCharCode(bmp[0]!, bmp[1]!)).toBe('BM')
-    expect(new DataView(bmp.buffer, bmp.byteOffset).getUint32(2, true)).toBe(14 + 44)
-    expect(new DataView(bmp.buffer, bmp.byteOffset).getUint32(10, true)).toBe(54)
-    expect([...bmp.slice(14)]).toEqual([...fakeDib()])
-    expect([...mediaOf(result.body[1]).bytes]).toEqual([...emf])
     const { docx } = await convertLegacyDocToDocx(bytes)
     const contentTypes = (await zipText(docx, '[Content_Types].xml'))!
     expect(contentTypes).toContain('<Default Extension="bmp" ContentType="image/bmp"/>')
     expect(contentTypes).toContain('<Default Extension="emf" ContentType="image/x-emf"/>')
-  })
-
-  it('places the pictures of a group through the group coordinate space', () => {
-    const bytes = floatingDoc([
-      {
-        story: 'body',
-        cp: 7,
-        rect: [1000, 2000, 3000, 3000],
-        group: {
-          bounds: [0, 0, 200, 100],
-          children: [
-            { anchor: [0, 0, 100, 100], blip: PNG },
-            {
-              anchor: [100, 50, 200, 100],
-              blip: { kind: 'jpeg', bytes: Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]) },
-            },
-            { anchor: [0, 0, 50, 50] },
-          ],
-        },
-      },
-    ])
-    const result = parseFloatingPictures(openLegacyDoc(bytes))
-    expect(result.warnings).toEqual([
-      'floating shapes other than pictures and text boxes are not converted',
-    ])
-    expect(
-      result.body.map((picture) => [
-        picture.leftTwips,
-        picture.topTwips,
-        picture.widthTwips,
-        picture.heightTwips,
-      ]),
-    ).toEqual([
-      [1000, 2000, 1000, 1000],
-      [2000, 2500, 1000, 500],
-    ])
-  })
-
-  it('skips non-picture shapes with one warning and degrades broken blips per picture', () => {
-    const bytes = floatingDoc([
-      { story: 'body', cp: 7, rect: [0, 0, 100, 100] },
-      { story: 'body', cp: 7, rect: [0, 0, 100, 100], blip: { ...PNG, recordLength: 100000 } },
-      { story: 'body', cp: 7, rect: [0, 0, 100, 100], pib: 99 },
-      {
-        story: 'body',
-        cp: 7,
-        rect: [0, 0, 100, 100],
-        blip: { kind: 'pict', bytes: Uint8Array.from([1, 2, 3]) },
-      },
-      { story: 'body', cp: 7, rect: [0, 0, 100, 100], blip: PNG },
-    ])
-    const result = parseFloatingPictures(openLegacyDoc(bytes))
-    expect(result.body).toHaveLength(1)
-    expect(result.warnings).toContain(
-      'floating shapes other than pictures and text boxes are not converted',
-    )
-    expect(result.warnings).toContain('a picture record is truncated and was omitted')
-    expect(result.warnings).toContain(
-      'a floating picture references a missing image and was omitted',
-    )
-    expect(result.warnings).toContain('a picture uses an unsupported format (PICT) and was omitted')
-    expect(mediaOf(result.body[0]).bytes.length).toBe(minimalPng().length)
-  })
-
-  it('ignores documents without shape tables', () => {
-    const result = parseFloatingPictures(
-      openLegacyDoc(buildSyntheticDoc({ pieces: [{ text: 'x\r' }] })),
-    )
-    expect(result).toEqual({ body: [], header: [], warnings: [] })
   })
 })
 
@@ -356,11 +216,6 @@ describe('inline pictures through OfficeArt blip records', () => {
   it('decodes a compressed WMF blip inside the PICF', async () => {
     const wmf = fakeWmf()
     const bytes = inlineDoc(encodeBlipRecord({ kind: 'wmf', bytes: wmf }))
-    const body = readLegacyDocBody(bytes)
-    const image = body.blocks.find((block) => block.type === 'image')
-    if (image?.type !== 'image') throw new Error('expected an image block')
-    expect(image.image.mediaType).toBe('image/x-wmf')
-    expect([...image.image.bytes]).toEqual([...wmf])
     const { docx } = await convertLegacyDocToDocx(bytes)
     expect(await zipBytes(docx, 'word/media/image1.wmf')).toBeDefined()
     expect((await zipText(docx, 'word/document.xml'))!).toContain('<wp:inline')
@@ -371,19 +226,7 @@ describe('inline pictures through OfficeArt blip records', () => {
       Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x01, 0x02]),
       'A\u0001\rB\r',
     )
-    const body = readLegacyDocBody(bytes)
-    expect(body.blocks.some((block) => block.type === 'image')).toBe(false)
-    expect(body.warnings).toContain('a JPEG picture is truncated (no EOI marker) and was omitted')
     const { docx } = await convertLegacyDocToDocx(bytes)
     expect((await zipText(docx, 'word/document.xml'))!).toContain('>B<')
-  })
-
-  it('keeps picture characters that sit in a field result', () => {
-    const text = '\u0013 EMBED Word.Picture.8 \u0014\u0001\u0015\r'
-    const bytes = inlineDoc(encodeBlipRecord(PNG), text)
-    const body = readLegacyDocBody(bytes)
-    const first = body.blocks[0]!
-    if (first.type !== 'paragraph') throw new Error('expected a paragraph')
-    expect(first.pictures?.inline?.map((entry) => entry.position)).toEqual(['start'])
   })
 })

@@ -1,15 +1,13 @@
-//! Legacy DOC conversion through the original doc2docx library service.
-
-use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::json;
+//! Convert on the native document worker without transferring the input to a webview.
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) fn convert(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
-    let result = crate::engine_host::call(
-        "legacy-doc.convert",
-        &json!({ "bytesBase64": STANDARD.encode(bytes) }),
-    )
-    .map_err(|error| error.message)?;
-    decode(result)
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    doc_converter::convert(&bytes, now.as_secs_f64() * 1000.0)
+        .map(|converted| converted.docx)
+        .map_err(|code| format!("Cannot import this .doc file ({code})"))
 }
 
 pub(super) fn convert_recovery(
@@ -18,21 +16,10 @@ pub(super) fn convert_recovery(
     receiver: shell_contract::ipc::NativeRequestOwner,
     cancel: shell_contract::runtime::CancelToken,
 ) -> Result<Vec<u8>, String> {
-    let result = crate::engine_host::call_recovery_seed(
-        "legacy-doc.convert",
-        &json!({ "bytesBase64": STANDARD.encode(bytes) }),
-        &receipt,
-        &receiver,
-        &cancel,
-    )
-    .map_err(|error| error.message)?;
-    decode(result)
-}
-
-fn decode(result: serde_json::Value) -> Result<Vec<u8>, String> {
-    let docx = result
-        .get("docx")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "DOC conversion returned no document".to_owned())?;
-    STANDARD.decode(docx).map_err(|error| error.to_string())
+    use crate::ipc::native_owner::with_recovery_open_effect;
+    let unavailable = || "The recovery document is no longer available.".to_owned();
+    // Keep the receiver and cancellation checks on both sides of CPU-bound work.
+    with_recovery_open_effect(&receipt, &receiver, &cancel, || ()).ok_or_else(unavailable)?;
+    let result = convert(bytes);
+    with_recovery_open_effect(&receipt, &receiver, &cancel, || result).ok_or_else(unavailable)?
 }

@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { parseDocx } from '@seuoffice/docx-engine'
-import { convertLegacyDocToDocx, generateTableXml, readLegacyDocBody } from '../src/index'
+import { convertLegacyDocToDocx } from '../src/index'
 import {
   SYNTHETIC_TEXT_OFFSET,
   buildSyntheticDoc,
@@ -101,32 +101,6 @@ function syntheticTableDoc(options: {
 }
 
 describe('table.doc: reconstruction and writer output', () => {
-  const body = readLegacyDocBody(fixtureBytes('table.doc'))
-
-  it('reconstructs the 2x3 table with equal 2880-twip columns', () => {
-    expect(body.blocks.map((block) => block.type)).toEqual(['table', 'paragraph', 'paragraph'])
-    const table = body.blocks[0]!
-    if (table.type !== 'table') throw new Error('expected a table block')
-    expect(table.table.gridWidths).toEqual([2880, 2880, 2880])
-    expect(table.table.rows).toHaveLength(2)
-    expect(table.table.rows.map((row) => row.cells.length)).toEqual([3, 3])
-    expect(table.table.rows[0]!.cells.map((cell) => cell.paragraphs[0]!.text)).toEqual([
-      'C11',
-      'C12',
-      'C13',
-    ])
-    expect(table.table.rows[1]!.cells.map((cell) => cell.paragraphs[0]!.text)).toEqual([
-      'C21',
-      'C22',
-      'C23',
-    ])
-    expect(table.table.rows[0]!.cells.every((cell) => cell.borders?.top === true)).toBe(true)
-    expect(table.table.borders.top).toBe(true)
-    expect(table.table.rows[0]!.header).toBe(false)
-    expect(table.table.cellPadding).toEqual({ top: 0, left: 108, bottom: 0, right: 108 })
-    expect(body.warnings.some((warning) => warning.includes('flattened'))).toBe(false)
-  })
-
   it('writes a real w:tbl at the table position, then the paragraph after it', async () => {
     const { docx, warnings } = await convertLegacyDocToDocx(fixtureBytes('table.doc'))
     const xml = await documentXml(docx)
@@ -149,26 +123,6 @@ describe('table.doc: reconstruction and writer output', () => {
 })
 
 describe('rich.doc: merged first row plus kept honest warnings', () => {
-  const body = readLegacyDocBody(fixtureBytes('rich.doc'))
-
-  it('reconstructs a 3x3 table whose first row merges the first two columns', () => {
-    const tableBlock = body.blocks.find((block) => block.type === 'table')
-    if (!tableBlock || tableBlock.type !== 'table') throw new Error('expected a table block')
-    const table = tableBlock.table
-    expect(table.gridWidths).toEqual([2976, 2976, 2976])
-    expect(table.alignment).toBe('center')
-    expect(table.rows).toHaveLength(3)
-    expect(table.rows[0]!.cells.map((cell) => cell.gridSpan)).toEqual([2, 1])
-    expect(table.rows[0]!.cells.map((cell) => cell.widthTwips)).toEqual([5952, 2976])
-    expect(table.rows[0]!.cells[0]!.paragraphs[0]!.text).toBe('Merged header')
-    expect(table.rows[0]!.cells[1]!.paragraphs[0]!.text).toBe('R1C3')
-    expect(table.rows[1]!.cells.map((cell) => cell.paragraphs[0]!.text)).toEqual([
-      'R2C1',
-      'R2C2',
-      'R2C3',
-    ])
-  })
-
   it('writes gridSpan 2, keeps the text order, and reports the remaining gaps', async () => {
     const { docx, warnings } = await convertLegacyDocToDocx(fixtureBytes('rich.doc'))
     const xml = await documentXml(docx)
@@ -185,31 +139,6 @@ describe('rich.doc: merged first row plus kept honest warnings', () => {
 })
 
 describe('synthetic tables', () => {
-  it('reads widths, alignment and borders from the TAP', () => {
-    const bytes = syntheticTableDoc({
-      rows: [
-        {
-          gridWidths: [1200, 2400],
-          cells: [{}, {}],
-          texts: ['A', 'B'],
-          alignment: 'center',
-          tableBorders: true,
-          cantSplit: true,
-        },
-      ],
-    })
-    const body = readLegacyDocBody(bytes)
-    const tableBlock = body.blocks[0]!
-    if (tableBlock.type !== 'table') throw new Error('expected a table block')
-    const table = tableBlock.table
-    expect(table.gridWidths).toEqual([1200, 2400])
-    expect(table.alignment).toBe('center')
-    expect(table.borders.top).toBe(true)
-    expect(table.rows[0]!.cantSplit).toBe(true)
-    expect(table.rows[0]!.cells.map((cell) => cell.widthTwips)).toEqual([1200, 2400])
-    expect(table.rows[0]!.cells.map((cell) => cell.paragraphs[0]!.text)).toEqual(['A', 'B'])
-  })
-
   it('emits header rows, cantSplit and row heights in the writer', async () => {
     const bytes = syntheticTableDoc({
       rows: [
@@ -248,17 +177,6 @@ describe('synthetic tables', () => {
         ),
       ],
     })
-    const block = readLegacyDocBody(bytes).blocks[0]!
-    if (block.type !== 'table') throw new Error('expected a table block')
-    expect(block.table.position).toEqual({
-      vAnchor: 'text',
-      hAnchor: 'page',
-      xTwips: 4189,
-      yTwips: 61,
-      leftFromText: 142,
-      rightFromText: 142,
-      noOverlap: true,
-    })
     const xml = await documentXml((await convertLegacyDocToDocx(bytes)).docx)
     expect(xml).toContain(
       '<w:tblPr><w:tblpPr w:leftFromText="142" w:rightFromText="142" w:vertAnchor="text"' +
@@ -296,16 +214,6 @@ describe('synthetic tables', () => {
       rows: [{ gridWidths: [1000, 1000], cells: [{}, {}] }],
       cellSprms: [[frame, frame]],
     })
-    const block = readLegacyDocBody(bytes).blocks[0]!
-    if (block.type !== 'table') throw new Error('expected a table block')
-    expect(block.table.position).toEqual({
-      xTwips: -8,
-      yTwips: 192,
-      hAnchor: 'margin',
-      vAnchor: 'text',
-      leftFromText: 141,
-      rightFromText: 141,
-    })
     const xml = await documentXml((await convertLegacyDocToDocx(bytes)).docx)
     expect(xml).toContain(
       '<w:tblpPr w:leftFromText="141" w:rightFromText="141" w:vertAnchor="text" w:horzAnchor="margin" w:tblpXSpec="right" w:tblpY="192"/>',
@@ -340,24 +248,6 @@ describe('synthetic tables', () => {
     expect(xml.match(/<w:framePr/g)).toHaveLength(1)
   })
 
-  it('folds fMerged continuation cells into the first cell gridSpan', () => {
-    const bytes = syntheticTableDoc({
-      rows: [
-        {
-          gridWidths: [1000, 2000, 3000],
-          cells: [{ rgf: 0x0001 }, { rgf: 0x0002 }, {}],
-          texts: ['Merged', '', 'C'],
-        },
-      ],
-    })
-    const body = readLegacyDocBody(bytes)
-    const tableBlock = body.blocks[0]!
-    if (tableBlock.type !== 'table') throw new Error('expected a table block')
-    expect(tableBlock.table.rows[0]!.cells.map((cell) => cell.gridSpan)).toEqual([2, 1])
-    expect(tableBlock.table.rows[0]!.cells.map((cell) => cell.widthTwips)).toEqual([3000, 3000])
-    expect(tableBlock.table.rows[0]!.cells[0]!.paragraphs[0]!.text).toBe('Merged')
-  })
-
   it('writes vertical merges as vMerge restart/continue', async () => {
     const bytes = syntheticTableDoc({
       rows: [
@@ -365,43 +255,10 @@ describe('synthetic tables', () => {
         { gridWidths: [2000], cells: [{ rgf: 0x0020 }], texts: [''] },
       ],
     })
-    const body = readLegacyDocBody(bytes)
-    const tableBlock = body.blocks[0]!
-    if (tableBlock.type !== 'table') throw new Error('expected a table block')
-    expect(tableBlock.table.rows[0]!.cells[0]!.verticalMerge).toBe('restart')
-    expect(tableBlock.table.rows[1]!.cells[0]!.verticalMerge).toBe('continue')
     const { docx } = await convertLegacyDocToDocx(bytes)
     const xml = await documentXml(docx)
     expect(xml).toContain('<w:vMerge w:val="restart"/>')
     expect(xml).toContain('<w:vMerge/>')
-  })
-
-  it('omits borders when no border is visible', () => {
-    const bytes = syntheticTableDoc({
-      rows: [
-        {
-          gridWidths: [1000, 1000],
-          cells: [
-            { borders: { top: false, left: false, bottom: false, right: false } },
-            { borders: { top: false, left: false, bottom: false, right: false } },
-          ],
-          texts: ['A', 'B'],
-        },
-      ],
-    })
-    const body = readLegacyDocBody(bytes)
-    const tableBlock = body.blocks[0]!
-    if (tableBlock.type !== 'table') throw new Error('expected a table block')
-    expect(tableBlock.table.borders).toEqual({
-      top: false,
-      left: false,
-      bottom: false,
-      right: false,
-      insideHorizontal: false,
-      insideVertical: false,
-    })
-    expect(tableBlock.table.rows[0]!.cells[0]!.borders).toBeUndefined()
-    expect(generateTableXml(tableBlock.table)).not.toContain('<w:tblBorders>')
   })
 
   it('flattens cell borders into tcBorders but keeps the table border set', async () => {
@@ -427,12 +284,6 @@ describe('synthetic tables', () => {
     const bytes = syntheticTableDoc({
       rows: [{ gridWidths: [2000], cells: [{}], texts: ['A\rB'] }],
     })
-    const body = readLegacyDocBody(bytes)
-    const tableBlock = body.blocks[0]!
-    if (tableBlock.type !== 'table') throw new Error('expected a table block')
-    expect(
-      tableBlock.table.rows[0]!.cells[0]!.paragraphs.map((paragraph) => paragraph.text),
-    ).toEqual(['A', 'B'])
     const { docx } = await convertLegacyDocToDocx(bytes)
     const xml = await documentXml(docx)
     const tableXml = xml.slice(xml.indexOf('<w:tbl>'), xml.indexOf('</w:tbl>'))
@@ -473,18 +324,6 @@ describe('synthetic tables', () => {
       })
     })
     const bytes = buildSyntheticDoc({ pieces: [{ text }], papxFkpPages: [encodePapxFkp(entries)] })
-    const body = readLegacyDocBody(bytes)
-    expect(body.blocks.map((block) => block.type)).toEqual(['table', 'paragraph', 'paragraph'])
-    const outer = body.blocks[0]!
-    if (outer.type !== 'table') throw new Error('expected a table block')
-    expect(outer.table.gridWidths).toEqual([3000, 2000])
-    const cell = outer.table.rows[0]!.cells[0]!
-    expect(cell.paragraphs.map((paragraph) => paragraph.text)).toEqual(['Intro', 'After'])
-    const nested = cell.nestedTables?.get(1)
-    expect(nested).toHaveLength(1)
-    expect(nested![0]!.gridWidths).toEqual([1000, 1500])
-    expect(nested![0]!.rows[0]!.cells.map((inner) => inner.paragraphs[0]!.text)).toEqual(['A', 'B'])
-    expect(body.warnings.some((warning) => warning.includes('nested'))).toBe(false)
     const { docx } = await convertLegacyDocToDocx(bytes)
     const xml = await documentXml(docx)
     expect(xml.match(/<w:tbl>/g)).toHaveLength(2)
@@ -499,221 +338,14 @@ describe('synthetic tables', () => {
     expect(JSON.stringify(parsed)).toContain('After')
   })
 
-  it('keeps the direct indent of a list paragraph that follows a nested table', () => {
-    const texts = ['Intro\r', 'A\r', 'B\r', '\r', 'After\u0007', 'C2\u0007', '\u0007', 'Tail\r']
-    const innerRow: SyntheticTableRow = { gridWidths: [1000, 1500], cells: [{}, {}] }
-    const outerRow: SyntheticTableRow = { gridWidths: [3000, 2000], cells: [{}, {}] }
-    const inner = (extra: Uint8Array[]): Uint8Array =>
-      concat(encodeSprm(0x2416, [1]), encodeSprm(0x6649, [2, 0, 0, 0]), ...extra)
-    const grpprls = [
-      encodeTableCellPapx(1),
-      inner([encodeSprm(0x244b, [1])]),
-      inner([encodeSprm(0x244b, [1])]),
-      inner([
-        encodeSprm(0x244b, [1]),
-        encodeSprm(0x244c, [1]),
-        encodeTapSprm(0x08, encodeTDefTableOperand(innerRow)),
-      ]),
-      concat(encodeTableCellPapx(1), encodeListParagraphPapx(1), encodeSprm(0x840f, [0xa4, 0x01])),
-      encodeTableCellPapx(1),
-      encodeTableRowPapx(outerRow),
-      new Uint8Array(0),
-    ]
-    const entries: SyntheticPapxEntry[] = []
-    let text = ''
-    texts.forEach((part, index) => {
-      const fcStart = SYNTHETIC_TEXT_OFFSET + text.length * 2
-      text += part
-      entries.push({
-        fcStart,
-        fcEnd: SYNTHETIC_TEXT_OFFSET + text.length * 2,
-        istd: 0,
-        grpprl: grpprls[index]!,
-      })
-    })
-    const bytes = buildSyntheticDoc({
-      pieces: [{ text }],
-      papxFkpPages: [encodePapxFkp(entries)],
-      lists: [
-        {
-          lsid: 1,
-          simple: true,
-          levels: [{ numberFormat: 0, levelText: '\u0000.', indentLeft: 720 }],
-        },
-      ],
-    })
-    const body = readLegacyDocBody(bytes)
-    const outer = body.blocks[0]!
-    if (outer.type !== 'table') throw new Error('expected a table block')
-    const cell = outer.table.rows[0]!.cells[0]!
-    expect(cell.paragraphs.map((paragraph) => paragraph.text)).toEqual(['Intro', 'After'])
-    expect(cell.paragraphLists?.get(0)).toBeUndefined()
-    expect(cell.paragraphLists?.get(1)).toEqual({ kind: 'ordered', numId: '101', ilvl: 0 })
-    expect(cell.paragraphs[1]!.formatting.indentLeftTwips).toBe(420)
-  })
-
-  it('flattens a nested table whose inner row has no row-end mark, with a warning', () => {
-    const bytes = syntheticTableDoc({
-      itap: 2,
-      rows: [{ gridWidths: [1000], cells: [{}], texts: ['A'] }],
-    })
-    const body = readLegacyDocBody(bytes)
-    expect(body.blocks[0]!.type).toBe('table')
-    expect(
-      body.warnings.filter((warning) =>
-        warning.includes('a nested table could not be reconstructed'),
-      ),
-    ).toHaveLength(1)
-  })
-
-  it('reads the TAP sprms a row end stores in the Data stream (sprmPHugePapx)', () => {
-    const row: SyntheticTableRow = { gridWidths: [1200, 2400], cells: [{}, {}], texts: ['A', 'B'] }
-    const tap = encodeTableRowPapx(row)
-    const dataStream = new Uint8Array(16 + 2 + tap.length)
-    new DataView(dataStream.buffer).setInt16(16, tap.length, true)
-    dataStream.set(tap, 18)
-    const sprms = new Uint8Array([
-      ...encodeSprm(0x2416, [1]),
-      ...encodeSprm(0x2417, [1]),
-      ...encodeSprm(0x6646, [16, 0, 0, 0]),
-    ])
-    const body = readLegacyDocBody(
-      syntheticTableDoc({ rows: [row], rowPapxOverride: [sprms], dataStream }),
-    )
-    const table = body.blocks.find((block) => block.type === 'table')
-    expect(table?.type).toBe('table')
-    if (table?.type !== 'table') return
-    expect(table.table.gridWidths).toEqual([1200, 2400])
-    expect(table.table.rows[0]!.cells.map((cell) => cell.paragraphs[0]!.text)).toEqual(['A', 'B'])
-    expect(body.warnings.some((warning) => warning.includes('Data stream'))).toBe(false)
-  })
-
-  function paragraphTexts(bytes: Uint8Array): { texts: string[]; warnings: string[] } {
-    const body = readLegacyDocBody(bytes)
-    expect(body.blocks.some((block) => block.type === 'table')).toBe(false)
-    return {
-      texts: body.blocks.map((block) => (block.type === 'paragraph' ? block.paragraph.text : '?')),
-      warnings: body.warnings,
-    }
-  }
-
-  it('imports a row with a truncated TDefTable as plain paragraphs', () => {
-    const truncated = encodeTapSprm(0x08, [1, 0, 0])
-    const sprms = new Uint8Array([
-      ...encodeSprm(0x2416, [1]),
-      ...encodeSprm(0x2417, [1]),
-      ...encodeSprm(0x6649, [1, 0, 0, 0]),
-      ...truncated,
-    ])
-    const bytes = syntheticTableDoc({
-      rows: [{ gridWidths: [1000], cells: [{}], texts: ['A'] }],
-      rowPapxOverride: [sprms],
-    })
-    const { texts, warnings } = paragraphTexts(bytes)
-    expect(texts).toEqual(['A', '', 'After table', ''])
-    expect(warnings.some((warning) => warning.includes('needs 5 bytes'))).toBe(true)
-  })
-
-  it('imports a row whose TDefTable omits the rgTc80 array with default cells', () => {
-    const noTcs = encodeTapSprm(0x08, [2, 0, 0, 0xb0, 0x04, 0x60, 0x09])
-    const sprms = new Uint8Array([...encodeSprm(0x2416, [1]), ...encodeSprm(0x2417, [1]), ...noTcs])
-    const body = readLegacyDocBody(
-      syntheticTableDoc({
-        rows: [{ gridWidths: [1200, 1200], cells: [{}, {}], texts: ['A', 'B'] }],
-        rowPapxOverride: [sprms],
-      }),
-    )
-    const table = body.blocks.find((block) => block.type === 'table')
-    expect(table?.type).toBe('table')
-    if (table?.type !== 'table') return
-    expect(table.table.gridWidths).toEqual([1200, 1200])
-    expect(table.table.rows[0]!.cells.map((cell) => cell.paragraphs[0]!.text)).toEqual(['A', 'B'])
-    expect(body.warnings.some((warning) => warning.includes('could not be reconstructed'))).toBe(
-      false,
-    )
-  })
-
-  it('imports a row with no TDefTable as plain paragraphs', () => {
-    const sprms = new Uint8Array([
-      ...encodeSprm(0x2416, [1]),
-      ...encodeSprm(0x2417, [1]),
-      ...encodeSprm(0x6649, [1, 0, 0, 0]),
-    ])
-    const bytes = syntheticTableDoc({
-      rows: [{ gridWidths: [1000], cells: [{}], texts: ['A'] }],
-      rowPapxOverride: [sprms],
-    })
-    const { texts, warnings } = paragraphTexts(bytes)
-    expect(texts).toEqual(['A', '', 'After table', ''])
-    expect(warnings.some((warning) => warning.includes('row end of row 0 has no TDefTable'))).toBe(
-      true,
-    )
-  })
-
   it('keeps the good rows as a table when a later row has no TDefTable', async () => {
     const good: SyntheticTableRow = { gridWidths: [1000, 1000], cells: [{}, {}], texts: ['A', 'B'] }
     const bad: SyntheticTableRow = { gridWidths: [1000, 1000], cells: [{}, {}], texts: ['C', 'D'] }
     const sprms = new Uint8Array([...encodeSprm(0x2416, [1]), ...encodeSprm(0x2417, [1])])
     const bytes = syntheticTableDoc({ rows: [good, bad], rowPapxOverride: [undefined, sprms] })
-    const body = readLegacyDocBody(bytes)
-    expect(body.blocks.map((block) => block.type)).toEqual([
-      'table',
-      'paragraph',
-      'paragraph',
-      'paragraph',
-      'paragraph',
-      'paragraph',
-    ])
-    const table = body.blocks[0]!
-    if (table.type !== 'table') return
-    expect(table.table.rows).toHaveLength(1)
     const xml = await documentXml((await convertLegacyDocToDocx(bytes)).docx)
     expect(xml.match(/<w:tr>/g)).toHaveLength(1)
     expect(xml).toContain('>C<')
-  })
-
-  it('imports a row whose cell count does not match its TDefTable as paragraphs', () => {
-    const sprms = encodeTableRowPapx({ gridWidths: [1000, 1000], cells: [{}, {}] })
-    const bytes = syntheticTableDoc({
-      rows: [{ gridWidths: [1000], cells: [{}], texts: ['A'] }],
-      rowPapxOverride: [sprms],
-    })
-    const { texts, warnings } = paragraphTexts(bytes)
-    expect(texts).toEqual(['A', '', 'After table', ''])
-    expect(warnings.some((warning) => warning.includes('TDefTable declares 2'))).toBe(true)
-  })
-
-  it('imports a table with unordered cell boundaries as paragraphs', () => {
-    const operand = new Uint8Array(1 + 2 * 2 + 20)
-    operand[0] = 1 // itcMac
-    new DataView(operand.buffer).setInt16(1, 500, true)
-    new DataView(operand.buffer).setInt16(3, 100, true)
-    const sprms = new Uint8Array([
-      ...encodeSprm(0x2416, [1]),
-      ...encodeSprm(0x2417, [1]),
-      ...encodeSprm(0x6649, [1, 0, 0, 0]),
-      ...encodeTapSprm(0x08, operand),
-    ])
-    const bytes = syntheticTableDoc({
-      rows: [{ gridWidths: [1000], cells: [{}], texts: ['A'] }],
-      rowPapxOverride: [sprms],
-    })
-    const { texts, warnings } = paragraphTexts(bytes)
-    expect(texts).toEqual(['A', '', 'After table', ''])
-    expect(warnings.some((warning) => warning.includes('unordered cell boundaries'))).toBe(true)
-  })
-
-  it('stops at a truncated TAP sprm and keeps the properties before it', () => {
-    const row: SyntheticTableRow = { gridWidths: [1000], cells: [{}], texts: ['A'], header: true }
-    const sprms = new Uint8Array([...encodeTableRowPapx(row), 0x07, 0xd6, 0x01])
-    const body = readLegacyDocBody(syntheticTableDoc({ rows: [row], rowPapxOverride: [sprms] }))
-    const table = body.blocks[0]!
-    expect(table.type).toBe('table')
-    if (table.type !== 'table') return
-    expect(table.table.rows[0]!.header).toBe(true)
-    expect(body.warnings.some((warning) => warning.includes('table properties of row 0'))).toBe(
-      true,
-    )
   })
 
   it('keeps list membership and indents of paragraphs inside a cell', async () => {
@@ -722,14 +354,6 @@ describe('synthetic tables', () => {
       cellSprms: [[concat(encodeListParagraphPapx(1), encodeSprm(0x840f, [0xa4, 0x01]))]],
       lists: [{ lsid: 1, simple: true, levels: [{ numberFormat: 0, levelText: '\u0000.' }] }],
     })
-    const body = readLegacyDocBody(bytes)
-    const table = body.blocks.find((block) => block.type === 'table')
-    expect(table?.type).toBe('table')
-    if (table?.type !== 'table') return
-    const cell = table.table.rows[0]!.cells[0]!
-    expect(cell.paragraphLists?.get(0)).toEqual({ kind: 'ordered', numId: '101', ilvl: 0 })
-    expect(cell.paragraphs[0]!.formatting.indentLeftTwips).toBe(420)
-    expect(table.table.rows[0]!.cells[1]!.paragraphLists).toBeUndefined()
     const xml = await documentXml((await convertLegacyDocToDocx(bytes)).docx)
     const firstCell = xml.slice(xml.indexOf('<w:tc>'), xml.indexOf('</w:tc>'))
     expect(firstCell).toContain('<w:numId w:val="101"/>')
@@ -753,14 +377,6 @@ describe('synthetic tables', () => {
         { story: 'body', cp: 5, rect: [0, 0, 1440, 720], blip: { kind: 'png', bytes: png } },
       ],
     })
-    const body = readLegacyDocBody(bytes)
-    const table = body.blocks.find((block) => block.type === 'table')
-    expect(table?.type).toBe('table')
-    if (table?.type !== 'table') return
-    const cell = table.table.rows[0]!.cells[0]!
-    expect(cell.paragraphs[0]!.text).toBe('Logo ')
-    expect(cell.paragraphPictures?.get(0)?.floating).toHaveLength(1)
-    expect(body.warnings.some((warning) => warning.includes('omitted'))).toBe(false)
     const xml = await documentXml((await convertLegacyDocToDocx(bytes)).docx)
     const firstCell = xml.slice(xml.indexOf('<w:tc>'), xml.indexOf('</w:tc>'))
     expect(firstCell).toContain('<wp:anchor')
@@ -786,16 +402,6 @@ describe('synthetic tables', () => {
       encodeTapSprm(0x20, [0, 1, 0x04, ...line(6, 7, 6)]),
     )
     const bytes = syntheticTableDoc({ rows: [row], rowPapxOverride: [sprms] })
-    const body = readLegacyDocBody(bytes)
-    const table = body.blocks.find((block) => block.type === 'table')
-    expect(table?.type).toBe('table')
-    if (table?.type !== 'table') return
-    expect(table.table.borderStyles?.top).toEqual({ style: 'double', widthEighths: 18 })
-    expect(table.table.rows[0]!.cells[0]!.borderStyles?.bottom).toEqual({
-      style: 'dashed',
-      widthEighths: 6,
-      color: 'FF0000',
-    })
     const xml = await documentXml((await convertLegacyDocToDocx(bytes)).docx)
     expect(xml).toContain('<w:top w:val="double" w:sz="18" w:space="0" w:color="auto"/>')
     expect(xml).toContain('<w:bottom w:val="dashed" w:sz="6" w:space="0" w:color="FF0000"/>')
@@ -819,13 +425,6 @@ describe('synthetic tables', () => {
       encodeTapSprm(0x2c, [2, 3, 1]), // sprmTVertAlign: cell 2 centered
     )
     const bytes = syntheticTableDoc({ rows: [row], rowPapxOverride: [sprms] })
-    const table = readLegacyDocBody(bytes).blocks[0]!
-    if (table.type !== 'table') throw new Error('expected a table block')
-    expect(table.table.rows[0]!.cells.map((cell) => cell.vertAlign)).toEqual([
-      'center',
-      'bottom',
-      'center',
-    ])
     const xml = await documentXml((await convertLegacyDocToDocx(bytes)).docx)
     expect(xml).toContain('<w:vAlign w:val="center"/>')
     expect(xml).toContain('<w:vAlign w:val="bottom"/>')
@@ -847,41 +446,9 @@ describe('synthetic tables', () => {
       encodeTapSprm(0x70, [0, 0, 0, 0xff, 1, 2, 3, 0, 0, 0]),
     )
     const bytes = syntheticTableDoc({ rows: [row], rowPapxOverride: [sprms] })
-    const table = readLegacyDocBody(bytes).blocks[0]!
-    if (table.type !== 'table') throw new Error('expected a table block')
-    expect(table.table.rows[0]!.cells.map((cell) => cell.shading)).toEqual([
-      { pattern: 'clear', fill: 'B3B3B3' },
-      { pattern: 'solid', color: '000000', fill: 'FFFFFF' },
-    ])
     const xml = await documentXml((await convertLegacyDocToDocx(bytes)).docx)
     expect(xml).toContain('<w:shd w:val="clear" w:color="auto" w:fill="B3B3B3"/>')
     expect(xml).toContain('<w:shd w:val="solid" w:color="000000" w:fill="FFFFFF"/>')
-  })
-
-  it('keeps the Shd80 shading when no full Shd is present', () => {
-    const row: SyntheticTableRow = { gridWidths: [1000], cells: [{}], texts: ['A'] }
-    const sprms = concat(encodeTableRowPapx(row), encodeTapSprm(0x09, [0x00, 0x02]))
-    const table = readLegacyDocBody(syntheticTableDoc({ rows: [row], rowPapxOverride: [sprms] }))
-      .blocks[0]!
-    if (table.type !== 'table') throw new Error('expected a table block')
-    expect(table.table.rows[0]!.cells[0]!.shading).toEqual({ pattern: 'clear', fill: 'C0C0C0' })
-  })
-
-  it('applies sprmTSetShd (itcFirst, itcLim, Shd) over sprmTDefTableShd', () => {
-    const row: SyntheticTableRow = { gridWidths: [1000, 1000], cells: [{}, {}], texts: ['A', 'B'] }
-    const defShd = encodeTapSprm(0x12, [
-      ...[0, 0, 0, 0xff, 0xb3, 0xb3, 0xb3, 0, 0, 0],
-      ...[0, 0, 0, 0xff, 0xb3, 0xb3, 0xb3, 0, 0, 0],
-    ])
-    const setShd = encodeTapSprm(0x2d, [1, 2, 0, 0, 0, 0xff, 0x92, 0xd0, 0x50, 0, 0, 0])
-    const sprms = concat(encodeTableRowPapx(row), defShd, setShd)
-    const table = readLegacyDocBody(syntheticTableDoc({ rows: [row], rowPapxOverride: [sprms] }))
-      .blocks[0]!
-    if (table.type !== 'table') throw new Error('expected a table block')
-    expect(table.table.rows[0]!.cells.map((cell) => cell.shading)).toEqual([
-      { pattern: 'clear', fill: 'B3B3B3' },
-      { pattern: 'clear', fill: '92D050' },
-    ])
   })
 
   it('writes table cell margins from sprmTDxaGapHalf, sprmTCellPaddingDefault and sprmTCellPadding', async () => {

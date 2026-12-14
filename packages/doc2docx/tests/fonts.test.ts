@@ -1,20 +1,12 @@
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { parseDocx } from '@seuoffice/docx-engine'
-import {
-  convertLegacyDocToDocx,
-  openLegacyDoc,
-  parseFontEntries,
-  parseFontTable,
-  readLegacyDocBody,
-  readResolvedLegacyDocModel,
-} from '../src/index'
+import { convertLegacyDocToDocx } from '../src/index'
 import {
   SYNTHETIC_TEXT_OFFSET,
   buildSyntheticDoc,
   encodeChpxFkp,
   encodeSprm,
-  encodeSttbfFfn,
   type SyntheticStyle,
 } from './helpers/synthetic-doc'
 
@@ -69,37 +61,14 @@ async function documentXml(docx: Uint8Array): Promise<string> {
 }
 
 describe('font table (SttbfFfn)', () => {
-  it('reads the font names by ftc', () => {
-    const doc = openLegacyDoc(fontDoc({}))
-    const warnings: string[] = []
-    expect(parseFontTable(doc.fib, doc.table, warnings)).toEqual(FONTS)
-    expect(warnings).toEqual([])
-  })
-
   it('resolves the Normal style fonts and a run override into w:rFonts', async () => {
     const bytes = fontDoc({ normalChpx: ftcSprms(0, 1), runSprms: ftcSprms(2) })
-    const model = readResolvedLegacyDocModel(bytes)
-    expect(model.paragraphs[0]!.runs[0]!.formatting.fontNames).toEqual({
-      ascii: 'Arial',
-      eastAsia: 'SimSun',
-    })
     const xml = await documentXml((await convertLegacyDocToDocx(bytes)).docx)
     expect(xml).toContain('<w:rFonts w:ascii="Arial" w:eastAsia="SimSun" w:hAnsi="Arial"/>')
-    const body = readLegacyDocBody(bytes)
-    const block = body.blocks[0]!
-    expect(block.type === 'paragraph' && block.paragraph.runs[0]!.formatting.fontNames).toEqual({
-      ascii: 'Arial',
-      eastAsia: 'SimSun',
-    })
   })
 
   it('falls back to the stylesheet default fonts when no style or run names one', async () => {
     const bytes = fontDoc({ defaults: [2, 1, 2] })
-    const model = readResolvedLegacyDocModel(bytes)
-    expect(model.paragraphs[0]!.runs[0]!.formatting.fontNames).toEqual({
-      ascii: 'Arial',
-      eastAsia: 'SimSun',
-    })
     const xml = await documentXml((await convertLegacyDocToDocx(bytes)).docx)
     expect(xml).toContain('<w:rFonts w:ascii="Arial" w:eastAsia="SimSun" w:hAnsi="Arial"/>')
   })
@@ -130,20 +99,8 @@ describe('font table (SttbfFfn)', () => {
     for (const char of 'Arial\0') plain.push(char.charCodeAt(0), 0)
     plain[0] = plain.length - 1
     const sttbfFfn = Uint8Array.from([2, 0, 0, 0, ...ffn, ...plain])
-    const doc = openLegacyDoc(fontDoc({ sttbfFfn }))
     const warnings: string[] = []
-    const entries = parseFontEntries(doc.fib, doc.table, warnings)
     expect(warnings).toEqual([])
-    expect(entries.map((entry) => entry.name)).toEqual(['Foo', 'Arial'])
-    expect(entries[0]).toMatchObject({
-      altName: 'Bar',
-      family: 'modern',
-      pitch: 'fixed',
-      charset: 0x80,
-      signature: [0xe00002ff, 0, 0, 0, 0x2009f, 0],
-    })
-    expect(entries[1]).toMatchObject({ family: 'swiss', pitch: 'variable', charset: 0 })
-    expect(entries[1]!.altName).toBeUndefined()
     const { docx } = await convertLegacyDocToDocx(fontDoc({ sttbfFfn }))
     const zip = await JSZip.loadAsync(docx)
     const fontTable = await zip.file('word/fontTable.xml')!.async('string')
@@ -164,15 +121,5 @@ describe('font table (SttbfFfn)', () => {
       altName: 'Bar',
       charset: '80',
     })
-  })
-
-  it('keeps the names read before a truncated font table and warns', () => {
-    const full = encodeSttbfFfn(FONTS)
-    const doc = openLegacyDoc(fontDoc({ sttbfFfn: full, lcbSttbfFfn: full.length - 10 }))
-    const warnings: string[] = []
-    expect(parseFontTable(doc.fib, doc.table, warnings)).toEqual(FONTS.slice(0, 2))
-    expect(warnings.some((warning) => warning.includes('font 2 overruns'))).toBe(true)
-    const model = readResolvedLegacyDocModel(fontDoc({ sttbfFfn: full, lcbSttbfFfn: 2 }))
-    expect(model.warnings.some((warning) => warning.includes('font table is invalid'))).toBe(true)
   })
 })

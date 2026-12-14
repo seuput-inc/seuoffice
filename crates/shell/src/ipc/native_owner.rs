@@ -14,7 +14,6 @@ pub(crate) use effects::with_many_owner_effect_extra;
 pub(crate) use effects::with_native_invocation_operation_effect;
 pub(crate) use effects::with_native_save_revision_snapshot;
 pub(crate) use effects::with_service_many_effect;
-pub(crate) use effects::with_service_recovery_open_effect;
 pub(crate) use effects::with_startup_command_recovery_preparation_effect;
 pub(crate) use effects::with_startup_operation_effect;
 pub(crate) use effects::with_startup_recovery_preparation_effect;

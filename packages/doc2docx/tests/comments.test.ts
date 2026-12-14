@@ -1,7 +1,7 @@
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { parseDocx } from '@seuoffice/docx-engine'
-import { LegacyDocError, convertLegacyDocToDocx, readLegacyDoc } from '../src/index'
+import { convertLegacyDocToDocx } from '../src/index'
 import {
   SYNTHETIC_TEXT_OFFSET,
   buildSyntheticDoc,
@@ -40,35 +40,6 @@ const COMMENTS: SyntheticComment[] = [
 ]
 
 describe('comments', () => {
-  it('reads author, initials, date, text and range of each comment', () => {
-    const { body } = readLegacyDoc(
-      buildSyntheticDoc({ pieces: [{ text: BODY }], comments: COMMENTS }),
-    )
-    expect(body.comments).toHaveLength(2)
-    const [ranged, point] = body.comments!
-    expect(ranged).toMatchObject({
-      id: 0,
-      author: 'Ann Author',
-      initials: 'AA',
-      date: '2024-01-09T17:20:00Z',
-      referenceCp: 10,
-      rangeStartCp: 6,
-      rangeEndCp: 10,
-      paragraphs: ['Note one'],
-    })
-    expect(ranged!.formatted?.map((paragraph) => paragraph.text)).toEqual(['Note one'])
-    expect(point).toMatchObject({
-      id: 1,
-      author: 'Bob',
-      initials: 'B',
-      referenceCp: 24,
-      paragraphs: ['Point', 'second para'],
-    })
-    expect(point!.date).toBeUndefined()
-    expect(point!.rangeStartCp).toBeUndefined()
-    expect(body.warnings.filter((warning) => warning.includes('comment'))).toEqual([])
-  })
-
   it('writes comments.xml and the range / reference markers at the anchor positions', async () => {
     const { docx, warnings } = await convertLegacyDocToDocx(
       buildSyntheticDoc({ pieces: [{ text: BODY }], comments: COMMENTS }),
@@ -156,42 +127,12 @@ describe('comments', () => {
       comments: COMMENTS,
       omitPlcfandTxt: true,
     })
-    expect(readLegacyDoc(bytes).body.comments).toBeUndefined()
     const { docx, warnings } = await convertLegacyDocToDocx(bytes)
     expect(warnings).toContain(
       'the document declares comment text but has no comment table; comments are omitted',
     )
     expect(await zipText(docx, 'word/comments.xml')).toBeUndefined()
     expect(await zipText(docx, 'word/document.xml')).not.toContain('commentReference')
-  })
-
-  it('skips comments anchored outside the main text with a warning', () => {
-    const { body } = readLegacyDoc(
-      buildSyntheticDoc({
-        pieces: [{ text: BODY }],
-        comments: [{ text: 'In a header', author: 'Hy', initials: 'H', referenceCp: 40 }],
-      }),
-    )
-    expect(body.comments).toBeUndefined()
-    expect(body.warnings).toContain(
-      '1 comment(s) anchored in headers, footers or footnotes are not converted yet; they were omitted',
-    )
-  })
-
-  it('reports a structurally invalid comment reference table as bad_atn', () => {
-    const bytes = buildSyntheticDoc({
-      pieces: [{ text: BODY }],
-      comments: COMMENTS,
-      lcbPlcfandRef: 7,
-    })
-    let caught: unknown
-    try {
-      readLegacyDoc(bytes)
-    } catch (error) {
-      caught = error
-    }
-    expect(caught).toBeInstanceOf(LegacyDocError)
-    expect((caught as LegacyDocError).code).toBe('bad_atn')
   })
 })
 
@@ -203,13 +144,6 @@ describe('comments next to notes', () => {
     footnotes: [{ cp: 2, text: '\u0002Foot' }],
     endnotes: [{ cp: 9, text: '\u0002End' }],
     comments: [{ text: 'Remark', author: 'Ann', initials: 'A', referenceCp: 6, range: [4, 6] }],
-  })
-
-  it('reads the comment story placed between the header and endnote stories', () => {
-    const { body } = readLegacyDoc(bytes)
-    expect(body.notes!.footnotes.map((note) => note.paragraphs[0]!.text)).toEqual(['Foot'])
-    expect(body.notes!.endnotes.map((note) => note.paragraphs[0]!.text)).toEqual(['End'])
-    expect(body.comments!.map((comment) => comment.paragraphs)).toEqual([['Remark']])
   })
 
   it('writes note marks and comment marks without mixing their markers', async () => {

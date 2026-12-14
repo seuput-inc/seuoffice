@@ -2,19 +2,7 @@ import JSZip from 'jszip'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { parseDocx, saveDocx } from '@seuoffice/docx-engine'
 import type { Block } from '@seuoffice/docx-engine'
-import {
-  LegacyDocError,
-  convertLegacyDocToDocx,
-  readLegacyDoc,
-  readLegacyDocBody,
-  readLegacyDocLayout,
-  readLegacyDocModel,
-  readResolvedLegacyDocModel,
-  toDocxRun,
-  toParaFormat,
-  writeLegacyDocx,
-  type LegacyDocModel,
-} from '../src/index'
+import { LegacyDocError, convertLegacyDocToDocx } from '../src/index'
 import { expectedText, fixtureBytes } from './helpers/fixtures'
 import {
   SYNTHETIC_TEXT_OFFSET,
@@ -53,208 +41,13 @@ async function rejectionCode(run: () => Promise<unknown>): Promise<string> {
   throw new Error('expected the conversion to reject with a LegacyDocError')
 }
 
-describe('toDocxRun mapping', () => {
-  it('maps text and boolean character formatting', () => {
-    expect(
-      toDocxRun({
-        text: 'x',
-        formatting: {
-          bold: true,
-          italic: true,
-          strike: true,
-          fontSizeHalfPoints: 28,
-          verticalAlign: 'superscript',
-        },
-      }),
-    ).toEqual({
-      text: 'x',
-      bold: true,
-      italic: true,
-      strike: true,
-      sizeHalfPoints: 28,
-      vertAlign: 'superscript',
-    })
-  })
-
-  it('maps underline kinds to a boolean and baseline to nothing', () => {
-    for (const underline of [
-      'single',
-      'words',
-      'double',
-      'dotted',
-      'thick',
-      'dash',
-      'dotDash',
-      'dotDotDash',
-      'wave',
-    ] as const)
-      expect(toDocxRun({ text: 'x', formatting: { underline } }).underline).toBe(true)
-    for (const underline of ['none', 'inherit', 'invert', 'other:5'] as const)
-      expect(toDocxRun({ text: 'x', formatting: { underline } }).underline).toBeUndefined()
-    expect(
-      toDocxRun({ text: 'x', formatting: { verticalAlign: 'baseline' } }).vertAlign,
-    ).toBeUndefined()
-    expect(toDocxRun({ text: 'x', formatting: { verticalAlign: 'subscript' } }).vertAlign).toBe(
-      'subscript',
-    )
-  })
-
-  it('maps Word color indices 1..16 and omits auto/unknown', () => {
-    expect(toDocxRun({ text: 'x', formatting: { colorIndex: 0 } }).color).toBeUndefined()
-    expect(toDocxRun({ text: 'x', formatting: { colorIndex: 1 } }).color).toBe('000000')
-    expect(toDocxRun({ text: 'x', formatting: { colorIndex: 6 } }).color).toBe('FF0000')
-    expect(toDocxRun({ text: 'x', formatting: { colorIndex: 9 } }).color).toBe('000080')
-    expect(toDocxRun({ text: 'x', formatting: { colorIndex: 16 } }).color).toBe('C0C0C0')
-    expect(toDocxRun({ text: 'x', formatting: { colorIndex: 17 } }).color).toBeUndefined()
-  })
-
-  it('maps Word highlight indices 1..16 to OOXML names and omits unknown', () => {
-    expect(toDocxRun({ text: 'x', formatting: { highlight: 1 } }).highlight).toBe('black')
-    expect(toDocxRun({ text: 'x', formatting: { highlight: 7 } }).highlight).toBe('yellow')
-    expect(toDocxRun({ text: 'x', formatting: { highlight: 9 } }).highlight).toBe('darkBlue')
-    expect(toDocxRun({ text: 'x', formatting: { highlight: 16 } }).highlight).toBe('lightGray')
-    expect(toDocxRun({ text: 'x', formatting: { highlight: 17 } }).highlight).toBeUndefined()
-  })
-
-  it('drops explicit "off" formatting instead of inventing w:val="0" (blank template default is off)', () => {
-    expect(toDocxRun({ text: 'x', formatting: { bold: false, italic: false } })).toEqual({
-      text: 'x',
-    })
-  })
-})
-
-describe('toParaFormat mapping', () => {
-  it('returns undefined for empty formatting', () => {
-    expect(toParaFormat({})).toBeUndefined()
-  })
-
-  it('maps alignment, indents, spacing and keep flags', () => {
-    expect(
-      toParaFormat({
-        alignment: 'center',
-        indentLeftTwips: 720,
-        indentRightTwips: 180,
-        indentFirstLineTwips: 360,
-        spacingBeforeTwips: 240,
-        spacingAfterTwips: 120,
-        keepNext: true,
-        keepLines: true,
-        pageBreakBefore: true,
-      }),
-    ).toEqual({
-      align: 'center',
-      indentLeft: 720,
-      indentRight: 180,
-      indentFirstLine: 360,
-      spaceBefore: 240,
-      spaceAfter: 120,
-      keepNext: true,
-      keepLines: true,
-      pageBreakBefore: true,
-    })
-  })
-
-  it('maps multiple line spacing to a multiplier and exact spacing to a raw twips rule', () => {
-    expect(toParaFormat({ lineSpacing: { dyaLine: 360, multiple: true } })).toEqual({
-      lineSpacing: 1.5,
-    })
-    expect(toParaFormat({ lineSpacing: { dyaLine: 240, multiple: true } })).toEqual({
-      lineSpacing: 1,
-    })
-    expect(toParaFormat({ lineSpacing: { dyaLine: 360, multiple: false } })).toEqual({
-      lineRule: 'atLeast',
-      lineRawTwips: 360,
-    })
-    expect(toParaFormat({ lineSpacing: { dyaLine: -360, multiple: false } })).toEqual({
-      lineRule: 'exact',
-      lineRawTwips: 360,
-    })
-  })
-
-  it('maps tab stops, paragraph borders and character-unit first-line indents', () => {
-    expect(
-      toParaFormat({
-        tabStops: [
-          { positionTwips: 720, alignment: 'left' },
-          { positionTwips: 8640, alignment: 'right', leader: 'dot' },
-        ],
-        borders: {
-          bottom: { widthEighths: 16, spacePoints: 4, color: '2B6CB0' },
-          top: { widthEighths: 4, spacePoints: 1 },
-        },
-        charIndents: { firstLine: 200 },
-      }),
-    ).toEqual({
-      tabStops: [
-        { pos: 720, val: 'left' },
-        { pos: 8640, val: 'right', leader: 'dot' },
-      ],
-      borders: 'tb',
-      borderLines: { t: { szPt: 0.5, spacePt: 1 }, b: { szPt: 2, spacePt: 4, color: '2B6CB0' } },
-      charIndents: { firstLine: 200 },
-    })
-  })
-})
-
-describe('toDocxRun: character spacing, scale, kerning and position', () => {
-  it('maps the four measures and drops the 100% scale and zero spacing/position', () => {
-    expect(
-      toDocxRun({
-        text: 'x',
-        formatting: {
-          spacingTwips: -20,
-          scalePercent: 80,
-          kerningHalfPoints: 28,
-          positionHalfPoints: 6,
-        },
-      }),
-    ).toEqual({
-      text: 'x',
-      charSpacingTwips: -20,
-      charScalePct: 80,
-      kernHalfPoints: 28,
-      positionHalfPoints: 6,
-    })
-    expect(
-      toDocxRun({
-        text: 'y',
-        formatting: {
-          spacingTwips: 0,
-          scalePercent: 100,
-          kerningHalfPoints: 0,
-          positionHalfPoints: 0,
-        },
-      }),
-    ).toEqual({ text: 'y', kernHalfPoints: 0 })
-  })
-})
-
-describe('toDocxRun: RGB color and hidden text', () => {
-  it('prefers the sprmCCv RGB value over the palette index and writes hidden as vanish', () => {
-    expect(toDocxRun({ text: 'x', formatting: { colorIndex: 6, colorRgb: 'CC0000' } })).toEqual({
-      text: 'x',
-      color: 'CC0000',
-    })
-    expect(toDocxRun({ text: 'x', formatting: { colorRgb: 'auto' } })).toEqual({
-      text: 'x',
-      color: 'auto',
-    })
-    expect(toDocxRun({ text: 'x', formatting: { hidden: true } })).toEqual({
-      text: 'x',
-      vanishOwn: true,
-    })
-  })
-})
-
 describe('formatting.doc -> docx round trip', () => {
-  let model: LegacyDocModel
   let docx: Uint8Array
   let warnings: string[]
   let parsed: Parsed
   let paragraphs: Block[]
 
   beforeAll(async () => {
-    model = readLegacyDocModel(fixtureBytes('formatting'))
     const result = await convertLegacyDocToDocx(fixtureBytes('formatting'))
     docx = result.docx
     warnings = result.warnings
@@ -265,11 +58,6 @@ describe('formatting.doc -> docx round trip', () => {
   it('produces a valid docx with every paragraph except the trailing empty one', () => {
     expect(docx).toBeInstanceOf(Uint8Array)
     expect(docx.length).toBeGreaterThan(1000)
-    expect(model.paragraphs.at(-1)!.text).toBe('')
-    expect(paragraphs).toHaveLength(model.paragraphs.length - 1)
-    expect(paragraphs.map(textOf)).toEqual(
-      model.paragraphs.slice(0, -1).map((paragraph) => paragraph.text),
-    )
     expect(warnings).toEqual([])
   })
 
@@ -329,10 +117,6 @@ describe('formatting.doc -> docx round trip', () => {
     })
   })
 
-  it('stage-1 model text and the parsed docx text agree', () => {
-    expect(paragraphs.map(textOf).join('\n') + '\n').toBe(model.text)
-  })
-
   it('is stable through a docx-engine parse/save round trip', async () => {
     const saved = await saveDocx(
       parsed,
@@ -344,14 +128,12 @@ describe('formatting.doc -> docx round trip', () => {
 })
 
 describe('text-basic.doc -> docx round trip', () => {
-  let model: LegacyDocModel
   let parsed: Parsed
   let paragraphs: Block[]
   let documentXml: string
 
   beforeAll(async () => {
     const bytes = fixtureBytes('text-basic')
-    model = readLegacyDocModel(bytes)
     const { docx } = await convertLegacyDocToDocx(bytes)
     parsed = await parseDocx(docx)
     paragraphs = paragraphsOf(parsed)
@@ -360,8 +142,6 @@ describe('text-basic.doc -> docx round trip', () => {
   })
 
   it('keeps every paragraph text (CJK, emoji, tab, empty paragraph)', () => {
-    expect(paragraphs.map(textOf)).toEqual(model.paragraphs.slice(0, -1).map((p) => p.text))
-    expect(paragraphs.map(textOf).join('\n') + '\n').toBe(model.text)
     expect(paragraphs.map(textOf)).toContain(
       '\u4e2d\u6587\u6bb5\u843d\uff1a\u6df7\u5408\u4e2d\u82f1\u6587 ABC \u6d4b\u8bd5\u3002',
     )
@@ -423,15 +203,6 @@ describe('generated zip structure', () => {
     // parseDocx parses the part (docx-engine's XML parser rejects malformed XML)
     await expect(parseDocx(docx)).resolves.toBeDefined()
   })
-
-  it('writeLegacyDocx is usable directly on a parsed model', async () => {
-    const model = readLegacyDocModel(fixtureBytes('word97-sample'))
-    const docx = await writeLegacyDocx(model)
-    const parsed = await parseDocx(docx)
-    expect(paragraphsOf(parsed).map(textOf)).toEqual(
-      model.paragraphs.slice(0, -1).map((paragraph) => paragraph.text),
-    )
-  })
 })
 
 describe('honest conversion warnings', () => {
@@ -482,23 +253,6 @@ describe('honest conversion warnings', () => {
     expect(textbox.warnings).toContain(
       'the document declares header text box text but has no text box table; those text boxes are omitted',
     )
-  })
-
-  it('keeps the stage-1/2 model warnings', async () => {
-    // a paragraph whose properties live in a missing Data stream produces a model warning
-    const bytes = buildSyntheticDoc({
-      pieces: [{ text: 'x\r' }],
-      papxFkpPages: [
-        encodePapxFkp([
-          { fcStart: textFc(0), fcEnd: textFc(2), grpprl: sprm(0x6645, [0, 0, 0, 0]) },
-        ]),
-      ],
-    })
-    const model = readLegacyDocModel(bytes)
-    expect(model.warnings).toHaveLength(1)
-    const { warnings } = await convertLegacyDocToDocx(bytes)
-    expect(warnings[0]).toBe(model.warnings[0])
-    expect(warnings).toContain(model.warnings[0])
   })
 
   it('emits no warnings for a clean synthetic document', async () => {
@@ -564,30 +318,13 @@ describe('document defaults of a converted file', () => {
   })
 })
 
-describe('readLegacyDoc (single parse)', () => {
-  it('matches the separate model, layout and body readers', () => {
-    for (const name of ['page-setup', 'styles', 'header-footer'] as const) {
-      const bytes = fixtureBytes(name)
-      const all = readLegacyDoc(bytes)
-      const model = readResolvedLegacyDocModel(bytes)
-      expect(all.model.paragraphs).toEqual(model.paragraphs)
-      expect(all.model.warnings).toEqual(model.warnings)
-      expect(all.layout).toEqual(readLegacyDocLayout(bytes))
-      expect(all.body.blocks).toEqual(readLegacyDocBody(bytes).blocks)
-      expect(all.stylesResolved).toBe(true)
-    }
-  })
-})
-
 describe('styles.doc -> docx round trip (resolved stylesheet)', () => {
-  let model: LegacyDocModel
   let docx: Uint8Array
   let warnings: string[]
   let parsed: Parsed
   let paragraphs: Block[]
 
   beforeAll(async () => {
-    model = readResolvedLegacyDocModel(fixtureBytes('styles'))
     const result = await convertLegacyDocToDocx(fixtureBytes('styles'))
     docx = result.docx
     warnings = result.warnings
@@ -657,11 +394,6 @@ describe('styles.doc -> docx round trip (resolved stylesheet)', () => {
     expect(textOf(paragraphs[6]!)).toBe('\u4e2d\u6587\u6837\u5f0f\u6bb5\u843d')
     expect(paragraphs[6]!.runs?.[0]).toMatchObject({ bold: true, sizeHalfPoints: 32 })
     expect(paragraphs[6]!.format).toMatchObject({ align: 'center' })
-  })
-
-  it('the resolved model agrees with the written paragraphs', () => {
-    expect(paragraphs.map(textOf)).toEqual(model.paragraphs.slice(0, -1).map((p) => p.text))
-    expect(model.warnings).toEqual([])
   })
 
   it('writes the paragraph mark rPr so empty paragraphs keep their height, and w:caps', async () => {

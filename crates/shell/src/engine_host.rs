@@ -147,11 +147,6 @@ enum OwnedRequest {
         cancel: CancelToken,
         pending: CancelToken,
     },
-    Recovery {
-        receipt: shell_contract::ipc::RecoverySeedReceipt,
-        receiver: NativeRequestOwner,
-        cancel: CancelToken,
-    },
     NativeCommandPreparation {
         operation: shell_contract::ipc::NativeInvocationOperation,
         expected: shell_contract::ipc::NativeEditorCommand,
@@ -205,11 +200,6 @@ impl OwnedRequest {
                 cancel,
                 pending,
             } => no::with_native_invocation_effect(target, owner, cancel, pending, effect),
-            Self::Recovery {
-                receipt,
-                receiver,
-                cancel,
-            } => no::with_recovery_open_effect(receipt, receiver, cancel, effect),
             Self::NativeCommandPreparation {
                 operation,
                 expected,
@@ -302,13 +292,6 @@ impl OwnedRequest {
             } => no::with_service_native_invocation_effect(
                 target, owner, origin, generation, cancel, pending, effect,
             ),
-            Self::Recovery {
-                receipt,
-                receiver,
-                cancel,
-            } => no::with_service_recovery_open_effect(
-                receipt, receiver, origin, generation, cancel, effect,
-            ),
             Self::NativeCommandPreparation {
                 operation,
                 expected,
@@ -381,20 +364,6 @@ impl OwnedRequest {
                 tokens.extend([cancel.clone(), pending.clone()]);
                 tokens.extend(owner.loss_token());
                 push_op_tokens(&mut tokens, target.operation());
-            }
-            Self::Recovery {
-                receipt,
-                receiver,
-                cancel,
-            } => {
-                tokens.push(cancel.clone());
-                tokens.extend(receiver.loss_token());
-                tokens.push(receipt.target().created().loss_token());
-                if let shell_contract::ipc::RecoveryOpenContext::NativeStartup(op) =
-                    receipt.target().context()
-                {
-                    push_op_tokens(&mut tokens, op);
-                }
             }
             Self::NativeCommandPreparation {
                 operation,
@@ -1870,27 +1839,6 @@ pub(crate) fn call_existing_document_save_with_timeout(
             cancel: cancel.clone(),
             pending: pending.clone(),
             additional: additional.to_vec(),
-        },
-    )
-}
-
-/// Execute for the exact committed recovery seed and registered receiver.
-pub(crate) fn call_recovery_seed(
-    name: &str,
-    input: &Value,
-    receipt: &shell_contract::ipc::RecoverySeedReceipt,
-    receiver: &NativeRequestOwner,
-    cancel: &CancelToken,
-) -> Reply {
-    call_owned_worker(
-        name,
-        input,
-        WAIT,
-        cancel,
-        OwnedRequest::Recovery {
-            receipt: receipt.clone(),
-            receiver: receiver.clone(),
-            cancel: cancel.clone(),
         },
     )
 }

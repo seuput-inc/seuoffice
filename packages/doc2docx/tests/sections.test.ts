@@ -1,18 +1,12 @@
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { parseDocx } from '@seuoffice/docx-engine'
-import {
-  LegacyDocError,
-  convertLegacyDocToDocx,
-  openLegacyDoc,
-  readLegacyDocLayout,
-} from '../src/index'
+import { convertLegacyDocToDocx } from '../src/index'
 import {
   SYNTHETIC_TEXT_OFFSET,
   buildSyntheticDoc,
   encodeChpxFkp,
   encodePapxFkp,
-  encodePlcfHdd,
   encodeTableCellPapx,
   encodeTableRowPapx,
   type SyntheticPapxEntry,
@@ -44,16 +38,6 @@ function sectPrOf(documentXml: string): string {
   const start = documentXml.lastIndexOf('<w:sectPr')
   const end = documentXml.indexOf('</w:sectPr>', start)
   return documentXml.slice(start, end + '</w:sectPr>'.length)
-}
-
-function errorCode(run: () => unknown): string {
-  try {
-    run()
-  } catch (error) {
-    expect(error).toBeInstanceOf(LegacyDocError)
-    return (error as LegacyDocError).code
-  }
-  throw new Error('expected a LegacyDocError')
 }
 
 /** a custom landscape/title-page section (8640x12960, 720/864/1008/1152 margins, 720 header/footer) */
@@ -92,34 +76,6 @@ function syntheticSectionDoc(options: {
 }
 
 describe('page-setup.doc: decoded section geometry', () => {
-  const layout = readLegacyDocLayout(fixtureBytes('page-setup'))
-
-  it('reads one section with the fixture page size and margins', () => {
-    expect(layout.sections).toHaveLength(1)
-    const [section] = layout.sections
-    expect(section).toMatchObject({
-      startCp: 0,
-      endCp: 16,
-      pageWidthTwips: 8640,
-      // LibreOffice stores 229 mm (the python-docx 9in) as 12983 twips
-      pageHeightTwips: 12983,
-      orientation: 'portrait',
-      titlePage: false,
-      margins: {
-        left: 720,
-        right: 864,
-        top: 1008,
-        bottom: 1152,
-        header: 708,
-        footer: 708,
-        gutter: 0,
-      },
-    })
-    expect(section!.warnings).toEqual([])
-    expect(layout.headerFooter).toEqual([])
-    expect(layout.warnings).toEqual([])
-  })
-
   it('writes the geometry into the generated sectPr and adds no header/footer parts', async () => {
     const { docx, warnings } = await convertLegacyDocToDocx(fixtureBytes('page-setup'))
     expect(warnings).toEqual([])
@@ -137,29 +93,6 @@ describe('page-setup.doc: decoded section geometry', () => {
 })
 
 describe('header-footer.doc: stories + writer parts', () => {
-  const layout = readLegacyDocLayout(fixtureBytes('header-footer'))
-
-  it('reads the odd header/footer stories and the unused first variants', () => {
-    expect(layout.sections).toHaveLength(1)
-    expect(layout.sections[0]).toMatchObject({
-      pageWidthTwips: 12240,
-      pageHeightTwips: 15840,
-      titlePage: false,
-      margins: { left: 1800, right: 1800, top: 1440, bottom: 1440, header: 720, footer: 720 },
-    })
-    const [stories] = layout.headerFooter
-    expect(stories).toMatchObject({
-      oddHeader: { text: 'Header line', paragraphs: ['Header line'] },
-      oddFooter: { text: 'Footer line', paragraphs: ['Footer line'] },
-    })
-    expect(stories!.evenHeader).toBeUndefined()
-    expect(stories!.evenFooter).toBeUndefined()
-    // LibreOffice keeps first-page text in the file even though w:titlePg is off
-    expect(stories!.firstHeader?.text).toBe('Header line')
-    expect(stories!.firstFooter?.text).toBe('Footer line')
-    expect(layout.warnings).toEqual([])
-  })
-
   it('writes header1/footer1, references them from the sectPr, and links the package parts', async () => {
     const { docx, warnings } = await convertLegacyDocToDocx(fixtureBytes('header-footer'))
     expect(warnings).toEqual([])
@@ -198,38 +131,6 @@ describe('header-footer.doc: stories + writer parts', () => {
 })
 
 describe('synthetic sections', () => {
-  it('falls back to the blank-template geometry for a default SEP (fcSepx 0xFFFFFFFF)', () => {
-    const layout = readLegacyDocLayout(syntheticSectionDoc({ sections: [{ defaultSep: true }] }))
-    expect(layout.sections[0]).toMatchObject({
-      pageWidthTwips: 11906,
-      pageHeightTwips: 16838,
-      orientation: 'portrait',
-      titlePage: false,
-      margins: {
-        left: 1440,
-        right: 1440,
-        top: 1440,
-        bottom: 1440,
-        header: 708,
-        footer: 708,
-        gutter: 0,
-      },
-    })
-  })
-
-  it('reads custom page size, margins, landscape and the title-page flag', () => {
-    const layout = readLegacyDocLayout(
-      syntheticSectionDoc({ sections: [{ sepxSprms: concat(CUSTOM_SEPX, sprm(0x300a, [0x01])) }] }),
-    )
-    expect(layout.sections[0]).toMatchObject({
-      pageWidthTwips: 8640,
-      pageHeightTwips: 12960,
-      orientation: 'landscape',
-      titlePage: true,
-      margins: { left: 720, right: 864, top: 1008, bottom: 1152, header: 720, footer: 720 },
-    })
-  })
-
   it('writes landscape orientation and w:titlePg', async () => {
     const bytes = syntheticSectionDoc({
       sections: [{ sepxSprms: concat(CUSTOM_SEPX, sprm(0x300a, [0x01])) }],
@@ -273,8 +174,6 @@ describe('synthetic sections', () => {
 
   it('writes the document grid of a section that snaps to lines', async () => {
     const grid = concat(sprm(0x5032, [2, 0]), sprm(0x9031, [0x38, 0x01]))
-    const layout = readLegacyDocLayout(syntheticSectionDoc({ sections: [{ sepxSprms: grid }] }))
-    expect(layout.sections[0]!.docGrid).toEqual({ type: 'lines', linePitchTwips: 312 })
     const { docx } = await convertLegacyDocToDocx(
       syntheticSectionDoc({ sections: [{ sepxSprms: grid }] }),
     )
@@ -292,27 +191,12 @@ describe('synthetic sections', () => {
       sprm(0x9031, [0x38, 0x01]),
       sprm(0x5032, [1, 0]),
     )
-    const layout = readLegacyDocLayout(syntheticSectionDoc({ sections: [{ sepxSprms: grid }] }))
-    expect(layout.sections[0]!.docGrid).toEqual({
-      type: 'linesAndChars',
-      linePitchTwips: 312,
-      charSpace: 2624,
-    })
     const { docx } = await convertLegacyDocToDocx(
       syntheticSectionDoc({ sections: [{ sepxSprms: grid }] }),
     )
     expect(sectPrOf((await zipText(docx, 'word/document.xml'))!)).toContain(
       '<w:docGrid w:type="linesAndChars" w:linePitch="312" w:charSpace="2624"/>',
     )
-    const linesOnly = concat(
-      sprm(0x7030, [0x40, 0x0a, 0, 0]),
-      sprm(0x9031, [0x38, 0x01]),
-      sprm(0x5032, [2, 0]),
-    )
-    expect(
-      readLegacyDocLayout(syntheticSectionDoc({ sections: [{ sepxSprms: linesOnly }] }))
-        .sections[0]!.docGrid,
-    ).toEqual({ type: 'lines', linePitchTwips: 312 })
   })
 
   it('writes the resolved run and paragraph formatting of header stories', async () => {
@@ -347,10 +231,6 @@ describe('synthetic sections', () => {
         ]),
       ],
     })
-    const layout = readLegacyDocLayout(bytes)
-    const story = layout.headerFooter[0]!.oddHeader!
-    expect(story.paragraphs).toEqual([header])
-    expect(story.formatted?.[0]!.runs.map((run) => run.text)).toEqual(['Bold', ' header'])
     const { docx } = await convertLegacyDocToDocx(bytes)
     const xml = (await zipText(docx, 'word/header1.xml'))!
     expect(xml).toContain('<w:b/>')
@@ -388,7 +268,6 @@ describe('synthetic sections', () => {
         { sepxSprms: sprm(0xb01f, [0x40, 0x1f]) }, // 8000 twips wide, portrait
       ],
     })
-    expect(readLegacyDocLayout(bytes).sections).toHaveLength(2)
     const { docx, warnings } = await convertLegacyDocToDocx(bytes)
     expect(warnings).toEqual([])
     const xml = (await zipText(docx, 'word/document.xml'))!
@@ -416,11 +295,6 @@ describe('synthetic sections', () => {
         { sepxSprms: sprm(0x3009, [0x02]) },
       ],
     })
-    expect(readLegacyDocLayout(bytes).sections.map((section) => section.breakType)).toEqual([
-      'evenPage',
-      'continuous',
-      'nextPage',
-    ])
     const xml = (await zipText((await convertLegacyDocToDocx(bytes)).docx, 'word/document.xml'))!
     expect(xml.match(/<w:sectPr>(<w:type[^>]*>)?/g)).toEqual([
       '<w:sectPr><w:type w:val="evenPage"/>',
@@ -448,16 +322,6 @@ describe('synthetic sections', () => {
         { sepxSprms: concat(sprm(0x500b, [0x02, 0x00]), sprm(0x900c, [0xd0, 0x02])) },
       ],
     })
-    const layout = readLegacyDocLayout(bytes)
-    expect(layout.sections[0]!.columns).toEqual({
-      count: 2,
-      spaceTwips: 710,
-      separator: true,
-      widths: [4180, 4180],
-      spacings: [710, 710],
-    })
-    expect(layout.sections[0]!.warnings).toEqual([])
-    expect(layout.sections[1]!.columns).toEqual({ count: 3, spaceTwips: 720, separator: false })
     const xml = (await zipText((await convertLegacyDocToDocx(bytes)).docx, 'word/document.xml'))!
     expect(xml).toContain(
       '<w:cols w:num="2" w:space="710" w:sep="1" w:equalWidth="0">' +
@@ -479,12 +343,6 @@ describe('synthetic sections', () => {
         { sepxSprms: concat(sprm(0x300e, [0x00]), sprm(0x501c, [0x07, 0x00])) },
       ],
     })
-    const sections = readLegacyDocLayout(bytes).sections
-    expect(sections.map((section) => [section.pageNumberFormat, section.pageNumberStart])).toEqual([
-      ['lowerRoman', 5],
-      [undefined, 1],
-      ['decimal', undefined],
-    ])
     const xml = (await zipText((await convertLegacyDocToDocx(bytes)).docx, 'word/document.xml'))!
     expect(xml.match(/<w:pgNumType[^>]*>/g)).toEqual([
       '<w:pgNumType w:fmt="lowerRoman" w:start="5"/>',
@@ -510,17 +368,6 @@ describe('synthetic sections', () => {
           ),
         },
       ],
-    })
-    const [section] = readLegacyDocLayout(bytes).sections
-    expect(section!.pageBorders).toEqual({
-      offsetFrom: 'page',
-      display: 'firstPage',
-      sides: Object.fromEntries(
-        ['top', 'left', 'bottom', 'right'].map((side) => [
-          side,
-          { style: 'thinThickSmallGap', widthEighths: 24, color: '008000', spacePoints: 24 },
-        ]),
-      ),
     })
     const xml = (await zipText((await convertLegacyDocToDocx(bytes)).docx, 'word/document.xml'))!
     const line = (side: string): string =>
@@ -552,13 +399,6 @@ describe('synthetic sections', () => {
         },
       ],
     })
-    const [section] = readLegacyDocLayout(bytes).sections
-    expect(section!.pageBorders).toEqual({
-      offsetFrom: 'text',
-      display: 'notFirstPage',
-      zOrder: 'back',
-      sides: { top: { style: 'single', widthEighths: 12, color: '3366CC', spacePoints: 4 } },
-    })
     const xml = (await zipText((await convertLegacyDocToDocx(bytes)).docx, 'word/document.xml'))!
     expect(xml).toContain(
       '<w:pgBorders w:offsetFrom="text" w:display="notFirstPage" w:zOrder="back">' +
@@ -570,7 +410,6 @@ describe('synthetic sections', () => {
     const bytes = syntheticSectionDoc({
       sections: [{ sepxSprms: concat(sprm(0x702b, [0, 0, 0, 0]), sprm(0x522f, [0x21, 0x00])) }],
     })
-    expect(readLegacyDocLayout(bytes).sections[0]!.pageBorders).toBeUndefined()
     const xml = (await zipText((await convertLegacyDocToDocx(bytes)).docx, 'word/document.xml'))!
     expect(xml).not.toContain('pgBorders')
   })
@@ -633,14 +472,6 @@ describe('synthetic sections', () => {
   })
 
   it('keeps empty stories out of the package', async () => {
-    const layout = readLegacyDocLayout(
-      syntheticSectionDoc({
-        sections: [{}],
-        headerStories: [undefined, undefined, undefined, undefined, undefined, undefined],
-      }),
-    )
-    expect(layout.headerFooter).toHaveLength(1)
-    expect(layout.headerFooter[0]).toEqual({})
     const { docx } = await convertLegacyDocToDocx(
       syntheticSectionDoc({
         sections: [{}],
@@ -663,17 +494,6 @@ describe('synthetic sections', () => {
         undefined,
       ],
     })
-    const layout = readLegacyDocLayout(bytes)
-    const stories = layout.headerFooter[0]!
-    expect(stories.oddHeader).toMatchObject({
-      text: 'Line one\nLine two',
-      paragraphs: ['Line one', 'Line two'],
-    })
-    expect(stories.oddHeader!.formatted!.map((paragraph) => paragraph.text)).toEqual([
-      'Line one',
-      'Line two',
-    ])
-    expect(stories.oddFooter).toMatchObject({ text: 'Tab\there', paragraphs: ['Tab\there'] })
     const { docx } = await convertLegacyDocToDocx(bytes)
     const header = (await zipText(docx, 'word/header1.xml'))!
     expect((header.match(/<w:p>/g) ?? []).length).toBe(2)
@@ -682,9 +502,6 @@ describe('synthetic sections', () => {
   })
 
   it('warns instead of failing when header text exists without a header table', async () => {
-    const layout = readLegacyDocLayout(buildSyntheticDoc({ pieces: [{ text: 'x\r' }], ccpHdd: 6 }))
-    expect(layout.headerFooter).toEqual([])
-    expect(layout.warnings.some((warning) => warning.includes('no header table'))).toBe(true)
     const { warnings } = await convertLegacyDocToDocx(
       buildSyntheticDoc({ pieces: [{ text: 'x\r' }], ccpHdd: 6 }),
     )
@@ -693,50 +510,12 @@ describe('synthetic sections', () => {
 })
 
 describe('section/header errors', () => {
-  it('rejects a SEPX pointing outside the WordDocument stream', () => {
-    const bytes = syntheticSectionDoc({ sections: [{ fcSepxOverride: 0xfffffff0 }] })
-    expect(errorCode(() => readLegacyDocLayout(bytes))).toBe('bad_section')
-  })
-
-  it('rejects a section table whose length is not 16n+4', () => {
-    const bytes = syntheticSectionDoc({ sections: [{}], lcbPlcfsed: 16 })
-    expect(errorCode(() => readLegacyDocLayout(bytes))).toBe('bad_section')
-  })
-
-  it('rejects a header/footer table whose length is not a multiple of 4', () => {
-    const bytes = syntheticSectionDoc({
-      sections: [{}],
-      headerStories: [undefined, 'Header', undefined, undefined, undefined, undefined],
-      lcbPlcfhdd: 6,
-    })
-    expect(errorCode(() => readLegacyDocLayout(bytes))).toBe('bad_hdd')
-  })
-
-  it('rejects a header/footer table with too few stories for the sections', () => {
-    const bytes = syntheticSectionDoc({
-      sections: [{}],
-      plcfHdd: encodePlcfHdd([0, 0, 0, 0, 0, 0, 0, 0]),
-    })
-    expect(errorCode(() => readLegacyDocLayout(bytes))).toBe('bad_hdd')
-  })
-
-  it('rejects unordered header/footer CPs', () => {
-    const bytes = syntheticSectionDoc({
-      sections: [{}],
-      plcfHdd: encodePlcfHdd([0, 0, 0, 0, 0, 0, 0, 5, 2, 2, 2, 2, 2, 2]),
-    })
-    expect(errorCode(() => readLegacyDocLayout(bytes))).toBe('bad_hdd')
-  })
-
   it('rewrites section marks to paragraph marks and keeps manual page breaks', async () => {
     const text = 'First\u000cSecond\u000cmore\r'
     const bytes = syntheticSectionDoc({
       text,
       sections: [{ endCp: 6, defaultSep: true }, { defaultSep: true }],
     })
-    const doc = openLegacyDoc(bytes)
-    expect(doc.rawText).toBe('First\rSecond\u000cmore\r')
-    expect(doc.paragraphs).toEqual(['First', 'Second\fmore', ''])
     const { docx } = await convertLegacyDocToDocx(bytes)
     const xml = (await zipText(docx, 'word/document.xml'))!
     expect((xml.match(/<w:br w:type="page"\/>/g) ?? []).length).toBe(1)
@@ -760,16 +539,6 @@ describe('header/footer stories: tables and the facing-pages gate', () => {
     pieces: [{ text: body }],
     papxFkpPages: [encodePapxFkp(entries)],
     headerStories: [undefined, tableHeader, undefined, undefined, undefined, undefined],
-  })
-
-  it('rebuilds a header story with cell marks as blocks with a real table', () => {
-    const layout = readLegacyDocLayout(tableHeaderDoc)
-    const header = layout.headerFooter[0]!.oddHeader!
-    expect(header.blocks?.map((block) => block.type)).toEqual(['table', 'paragraph'])
-    const table = header.blocks![0]!
-    if (table.type !== 'table') throw new Error('expected a table block')
-    expect(table.table.gridWidths).toEqual([2000, 4000])
-    expect(table.table.rows[0]!.cells.map((cell) => cell.paragraphs[0]!.text)).toEqual(['A', 'B'])
   })
 
   it('writes the header table as w:tbl followed by the trailing paragraph', async () => {
