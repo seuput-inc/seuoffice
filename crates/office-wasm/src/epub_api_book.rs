@@ -35,6 +35,8 @@ use epub_engine::types::EpubBook;
 use epub_engine::utf16::units;
 use ooxml_pkg::ZipLimits;
 
+const MAX_OPEN_BOOKS: usize = 64;
+
 thread_local! {
     static BOOKS: RefCell<(u32, HashMap<u32, Rc<EpubBook>>)> = RefCell::new((0, HashMap::new()));
 }
@@ -44,23 +46,39 @@ fn blob<'a>(env: &InvokeEnv<'a>, args: &[Value], index: usize) -> Result<&'a [u8
     env.blob(arg(args, index))
 }
 
+fn handle_of(value: &Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?).ok()
+}
+
 fn book_of(value: &Value) -> Result<Rc<EpubBook>, String> {
-    let handle = value
-        .as_u64()
-        .ok_or_else(|| type_error("a book handle is not a number"))?;
+    let handle = handle_of(value).ok_or_else(|| type_error("invalid book handle"))?;
     BOOKS
-        .with(|books| books.borrow().1.get(&(handle as u32)).cloned())
+        .with(|books| books.borrow().1.get(&handle).cloned())
         .ok_or_else(|| format!("the book {handle} is closed"))
 }
 
-fn keep(book: EpubBook) -> u32 {
+// Never reuse a handle: a late finalizer must not close a different book.
+fn next_handle() -> Result<u32, String> {
+    BOOKS.with(|books| {
+        let books = books.borrow();
+        if books.1.len() >= MAX_OPEN_BOOKS {
+            return Err(format!("at most {MAX_OPEN_BOOKS} EPUB books can be open"));
+        }
+        books
+            .0
+            .checked_add(1)
+            .ok_or_else(|| "EPUB book handles exhausted".to_owned())
+    })
+}
+
+fn keep(book: EpubBook) -> Result<u32, String> {
+    let handle = next_handle()?;
     BOOKS.with(|books| {
         let mut books = books.borrow_mut();
-        books.0 += 1;
-        let handle = books.0;
+        books.0 = handle;
         books.1.insert(handle, Rc::new(book));
-        handle
-    })
+    });
+    Ok(handle)
 }
 
 /// `ZipLimits` of zip-gate; absent is the book limits.
@@ -172,19 +190,22 @@ fn run(env: &mut InvokeEnv<'_>, name: &str, args: &[Value]) -> Result<Option<Val
             env.put_blob(out)
         }
         // open.ts
-        "openEpub" => match open_epub(blob(env, args, 0)?, &limits_of(arg(args, 1))?) {
-            EpubOpenResult::Opened(book) => {
-                let info = serde_json::to_value(&book.info).map_err(|e| e.to_string())?;
-                json!({ "ok": true, "handle": keep(*book), "info": info })
+        "openEpub" => {
+            // Refuse before unpacking. Recheck in keep after any host callbacks.
+            next_handle()?;
+            match open_epub(blob(env, args, 0)?, &limits_of(arg(args, 1))?) {
+                EpubOpenResult::Opened(book) => {
+                    let info = serde_json::to_value(&book.info).map_err(|e| e.to_string())?;
+                    json!({ "ok": true, "handle": keep(*book)?, "info": info })
+                }
+                EpubOpenResult::Refused { reason, detail } => {
+                    json!({ "ok": false, "reason": reason.as_str(), "detail": detail })
+                }
             }
-            EpubOpenResult::Refused { reason, detail } => {
-                json!({ "ok": false, "reason": reason.as_str(), "detail": detail })
-            }
-        },
-        "closeBook" => {
-            let handle = arg(args, 0).as_u64().unwrap_or(0) as u32;
-            json!(BOOKS.with(|books| books.borrow_mut().1.remove(&handle).is_some()))
         }
+        "closeBook" => json!(handle_of(arg(args, 0)).is_some_and(|handle| {
+            BOOKS.with(|books| books.borrow_mut().1.remove(&handle).is_some())
+        })),
         "openBookCount" => json!(BOOKS.with(|books| books.borrow().1.len())),
         "bookHas" => json!(book_of(arg(args, 0))?.has(text(args, 1)?)),
         "bookRead" => {
@@ -361,4 +382,89 @@ fn run(env: &mut InvokeEnv<'_>, name: &str, args: &[Value]) -> Result<Option<Val
         }
         _ => return Ok(None),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::invoke::host::RecordingHost;
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    fn book_bytes() -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, xml) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+            ),
+            (
+                "book.opf",
+                r#"<package version="3.0"><manifest><item id="p" href="p.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="p"/></spine></package>"#,
+            ),
+            ("p.xhtml", "<html><body><p>Text</p></body></html>"),
+        ] {
+            zip.start_file(path, SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn call(bytes: &[u8], name: &str, args: &[Value]) -> Result<Value, String> {
+        let blobs = [bytes];
+        let media = RecordingHost::new(HashMap::new(), false);
+        let mut env = InvokeEnv::new(&blobs, HashMap::new(), 0.0, media);
+        Ok(run(&mut env, name, args)?.unwrap())
+    }
+
+    fn open(bytes: &[u8]) -> Result<Value, String> {
+        let result = call(bytes, "openEpub", &[json!({"$blob": 0})])?;
+        assert_eq!(result["ok"], true, "{result}");
+        Ok(result["handle"].clone())
+    }
+
+    #[test]
+    fn opening_at_capacity_fails_until_a_book_is_closed() {
+        let bytes = book_bytes();
+        let first = open(&bytes).unwrap();
+        for _ in 1..MAX_OPEN_BOOKS {
+            open(&bytes).unwrap();
+        }
+        assert!(open(&bytes).is_err());
+        assert_eq!(call(&[], "openBookCount", &[]).unwrap(), MAX_OPEN_BOOKS);
+        assert_eq!(
+            call(&[], "closeBook", std::slice::from_ref(&first)).unwrap(),
+            true
+        );
+        assert_ne!(open(&bytes).unwrap(), first);
+        assert!(book_of(&first).is_err());
+    }
+
+    #[test]
+    fn oversized_handles_cannot_read_or_close_the_first_book() {
+        let first = open(&book_bytes()).unwrap();
+        assert_eq!(first, 1);
+        let alias = json!((1_u64 << 32) + 1);
+        let read = call(&[], "bookHas", &[alias.clone(), json!("p.xhtml")]);
+        let closed = call(&[], "closeBook", &[alias]).unwrap();
+        assert!(read.is_err());
+        assert_eq!(closed, false);
+        assert_eq!(
+            call(&[], "bookHas", &[first, json!("p.xhtml")]).unwrap(),
+            true
+        );
+    }
+
+    #[test]
+    fn exhausted_handles_do_not_wrap_or_replace_live_books() {
+        let bytes = book_bytes();
+        let first = open(&bytes).unwrap();
+        let live = book_of(&first).unwrap();
+        BOOKS.with(|books| books.borrow_mut().0 = u32::MAX - 1);
+        let last = open(&bytes).unwrap();
+        assert_eq!(last, u32::MAX);
+        assert!(open(&bytes).is_err());
+        assert!(Rc::ptr_eq(&live, &book_of(&first).unwrap()));
+        assert!(book_of(&last).is_ok());
+    }
 }

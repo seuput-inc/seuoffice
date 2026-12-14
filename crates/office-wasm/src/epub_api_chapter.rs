@@ -193,6 +193,10 @@ thread_local! {
 pub fn chapter_of(value: &Value) -> Result<Rc<OpenChapter>, String> {
     let source = field_text(value, "source")?;
     let next_id = field_number(value, "nextId")?;
+    if !(next_id.fract() == 0.0 && next_id >= 0.0 && next_id < usize::MAX as f64) {
+        return Err(type_error("nextId is not a count"));
+    }
+    let next_id = next_id as usize;
     let mut ids = Vec::new();
     for pair in list(value.get("ids").unwrap_or(&Value::Null), "the block ids")? {
         let start = pair
@@ -203,16 +207,27 @@ pub fn chapter_of(value: &Value) -> Result<Rc<OpenChapter>, String> {
             .get(1)
             .and_then(Value::as_str)
             .ok_or_else(|| type_error("a block id has no id"))?;
-        ids.push((start as usize, id.to_owned()));
+        let start = usize::try_from(start).map_err(|_| type_error("block start out of range"))?;
+        ids.push((start, id.to_owned()));
     }
     let mut hasher = DefaultHasher::new();
     source.hash(&mut hasher);
     ids.hash(&mut hasher);
-    next_id.to_bits().hash(&mut hasher);
+    next_id.hash(&mut hasher);
     let key = hasher.finish();
     if let Some(found) = CHAPTERS.with(|kept| {
         let mut kept = kept.borrow_mut();
-        let at = kept.iter().position(|(k, _)| *k == key)?;
+        // The parsed map already owns the full key, including the source in UTF-16.
+        let at = kept.iter().position(|(hash, map)| {
+            *hash == key
+                && map.next_id == next_id
+                && map
+                    .blocks
+                    .iter()
+                    .map(|b| (b.outer.start, &b.id))
+                    .eq(ids.iter().map(|(start, id)| (*start, id)))
+                && map.source().iter().copied().eq(source.encode_utf16())
+        })?;
         let entry = kept.remove(at);
         let map = Rc::clone(&entry.1);
         kept.push(entry);
@@ -220,20 +235,16 @@ pub fn chapter_of(value: &Value) -> Result<Rc<OpenChapter>, String> {
     }) {
         return Ok(found);
     }
-    if !(next_id.fract() == 0.0 && next_id >= 0.0) {
-        return Err(type_error("nextId is not a count"));
-    }
-    let map = match chapter_with_ids(&PositionsHost, &units(source), &ids, next_id as usize)
-        .map_err(thrown)?
-    {
-        ChapterMap::Open(open) => Rc::new(open),
-        ChapterMap::Broken(broken) => {
-            return Err(format!(
-                "the chapter given is not open: {} at {}",
-                broken.error, broken.offset
-            ));
-        }
-    };
+    let map =
+        match chapter_with_ids(&PositionsHost, &units(source), &ids, next_id).map_err(thrown)? {
+            ChapterMap::Open(open) => Rc::new(open),
+            ChapterMap::Broken(broken) => {
+                return Err(format!(
+                    "the chapter given is not open: {} at {}",
+                    broken.error, broken.offset
+                ));
+            }
+        };
     CHAPTERS.with(|kept| {
         let mut kept = kept.borrow_mut();
         if kept.len() >= CHAPTERS_KEPT {
@@ -537,6 +548,15 @@ fn run(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
                 value: Vec::new(),
                 cdata: field_bool(node, "cdata"),
             };
+            // CDATA includes the nine opening and three closing code units.
+            if text.end > doc.source.len()
+                || text
+                    .end
+                    .checked_sub(text.start)
+                    .is_none_or(|len| text.cdata && len < 12)
+            {
+                return Err(type_error("invalid text node range"));
+            }
             json!(
                 text_raw_offset(&host, &doc, &text, number(args, 3)?.max(0.0) as usize)
                     .map_err(thrown)?
@@ -700,4 +720,43 @@ fn run(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
         }
         _ => return Ok(None),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_cdata_returns_an_error() {
+        let args = [
+            json!("ab"),
+            json!(false),
+            json!({"start":0, "end":2, "cdata":true}),
+            json!(1),
+        ];
+        assert!(run("textRawOffset", &args).is_err());
+    }
+
+    #[test]
+    fn matching_hashes_do_not_alias_different_chapter_references() {
+        let key = json!({"source":"<p>A</p>", "ids":[[0,"a"]], "nextId":2});
+        let expected = chapter_of(&key).unwrap();
+        for other in [
+            json!({"source":"<p>B</p>", "ids":[[0,"a"]], "nextId":2}),
+            json!({"source":"<p>A</p>", "ids":[[0,"b"]], "nextId":2}),
+            json!({"source":"<p>A</p>", "ids":[[0,"a"]], "nextId":3}),
+        ] {
+            chapter_of(&other).unwrap();
+            // Simulate a collision by giving the other entry the first one's hash.
+            CHAPTERS.with(|kept| {
+                let mut kept = kept.borrow_mut();
+                let hash = kept.remove(0).0;
+                kept[0].0 = hash;
+            });
+            assert_eq!(chapter_of(&key).unwrap(), expected);
+            CHAPTERS.with(|kept| {
+                kept.borrow_mut().remove(0);
+            });
+        }
+    }
 }
