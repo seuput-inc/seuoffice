@@ -273,24 +273,26 @@ pub(super) fn decode_xlsx_escapes(text: &str) -> String {
     }
     out
 }
-pub(super) fn find_attr_span(xml: &str, name: &str) -> Option<(usize, usize, usize, usize)> {
+/// The index of the `>` that ends the start tag `xml` begins with: a `>` or
+/// `/>` inside a quoted attribute value ends nothing.
+pub(super) fn start_tag_end(xml: &str) -> Option<usize> {
     let mut quote = 0u8;
-    let end = xml
-        .bytes()
-        .position(|b| {
-            if quote != 0 {
-                if b == quote {
-                    quote = 0;
-                }
-                false
-            } else if b == b'\'' || b == b'"' {
-                quote = b;
-                false
-            } else {
-                b == b'>'
+    xml.bytes().position(|b| {
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
             }
-        })
-        .unwrap_or(xml.len());
+            false
+        } else if b == b'\'' || b == b'"' {
+            quote = b;
+            false
+        } else {
+            b == b'>'
+        }
+    })
+}
+pub(super) fn find_attr_span(xml: &str, name: &str) -> Option<(usize, usize, usize, usize)> {
+    let end = start_tag_end(xml).unwrap_or(xml.len());
     let opening = &xml[..end];
     let bytes = opening.as_bytes();
     let mut at = opening.find(char::is_whitespace)?;
