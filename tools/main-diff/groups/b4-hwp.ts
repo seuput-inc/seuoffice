@@ -751,18 +751,8 @@ const DLG_KEYS: DlgKey[] = [
   'closeMemoMsg',
   'closeMemoDetail',
   'btnDiscardClose',
-  'dlgAddAttachment',
-  'filterSupported',
-  'filterAll',
-  'errUnsupportedExt',
-  'errNotFile',
-  'errTooLarge',
-  'errImageTooLarge',
-  'errUnreadable',
   'errFileTooLarge',
   'errParseFailed',
-  'errImageNoText',
-  'errNotImage',
 ]
 
 // ---------- field kinds ----------
@@ -1291,6 +1281,9 @@ export const group: Group = {
       ...(['en', 'ko'] as const).flatMap((lang) =>
         DLG_KEYS.map((key): Case => ({ args: [lang, key, null] })),
       ),
+      // the attachment strings these named left for the shared attachment
+      // service (`@seuoffice/electron-utils/ai-attachments`): no key here has a
+      // placeholder now, so these are keys the table does not have, with values
       ...cases(
         ['en', 'errUnsupportedExt', { ext: 'pdf' }],
         ['ko', 'errUnsupportedExt', { ext: '\u00fcn\u00ef\u{1F600}' }],

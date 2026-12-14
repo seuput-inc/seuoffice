@@ -1,6 +1,7 @@
 //! `apps/diagram/src/main/ai-attachments.ts`: the AI panel's attachments and the untitled diagram's provisional name, on the
-//! main-process side. The same contract as the other editors' attachment
-//! readers:
+//! main-process side. The attachments are the shared service of
+//! `packages/electron-utils/src/ai-attachments.ts` (`createAiAttachmentService`)
+//! as the diagram, e-book and mind map editors configure it:
 //!
 //! - A file is accepted by extension and size; pictures (5 MB at most) go to
 //!   the model as pictures with the user message, every other kind is read as
@@ -14,9 +15,10 @@
 //! `ipcMain.handle` stays in TypeScript. The handler bodies are
 //! [`pick_attachments`], [`collect_attachments`],
 //! [`AiAttachments::add_pasted_image`], [`AiAttachments::read_attachment_page`]
-//! and [`read_attachment_image`] and [`provisional_title`]. The module-level state of the
-//! TypeScript (`pastedImageSeq`, `pastedDirPruned`, `textCache`, `aiIpcRegistered`, `provisionalTitleHook`) is
-//! [`AiAttachments`], which the caller owns.
+//! and [`read_attachment_image`] and [`provisional_title`]. The state of the
+//! TypeScript (the service's `pastedDirPruned` and `textCache`, the
+//! process-wide pasted-picture count, the module's `aiIpcRegistered` and
+//! `provisionalTitleHook`) is [`AiAttachments`], which the caller owns.
 //!
 //! Engine-waiting: `parseFileToText` (the file readers), the draw.io engine
 //! behind `diagramPictureExtOf`, and the file system, behind
@@ -39,7 +41,7 @@ use jscompat::{
     to_iso_string, to_primitive, trim,
 };
 
-/// `ATTACH_STRINGS` as `(key, en, ko)`, the keys in the order of the
+/// `AI_ATTACHMENT_STRINGS` as `(key, en, ko)`, the keys in the order of the
 /// TypeScript's dictionaries. Non-ASCII text is written as escapes.
 const ATTACH_STRINGS: &[(&str, &str, &str)] = &[
     (
@@ -74,8 +76,8 @@ const ATTACH_STRINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "errImageTooLarge",
-        "image exceeds the 5MB limit",
-        "\u{C774}\u{BBF8}\u{C9C0}\u{AC00} 5MB \u{C81C}\u{D55C}\u{C744} \u{CD08}\u{ACFC}\u{D588}\u{C2B5}\u{B2C8}\u{B2E4}",
+        "image exceeds the {mb}MB limit",
+        "\u{C774}\u{BBF8}\u{C9C0}\u{AC00} {mb}MB \u{C81C}\u{D55C}\u{C744} \u{CD08}\u{ACFC}\u{D588}\u{C2B5}\u{B2C8}\u{B2E4}",
     ),
     (
         "errUnreadable",
@@ -104,7 +106,7 @@ const ATTACH_STRINGS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// `createI18n(ATTACH_STRINGS)`
+/// `createI18n(AI_ATTACHMENT_STRINGS)`
 fn attach_i18n() -> I18n {
     crate::common::i18n_from_triples(ATTACH_STRINGS)
 }
@@ -170,6 +172,19 @@ fn var(name: &str, value: JsonValue) -> JsObject<JsonValue> {
     vars
 }
 
+/// `Math.max(1, Math.round(bytes / 1024 / 1024))`: a limit as the messages
+/// name it
+fn limit_mb(bytes: f64) -> f64 {
+    let mb = math_round(bytes / 1024.0 / 1024.0);
+    if mb.is_nan() { mb } else { mb.max(1.0) }
+}
+
+/// `tm('errImageTooLarge', { mb: imageMaxMb })`
+fn image_too_large(host: &mut dyn AttachmentsHost) -> String {
+    let mb = limit_mb(ATTACHABLE_IMAGE_MAX_BYTES);
+    tm(host, "errImageTooLarge", Some(&var("mb", number(mb))))
+}
+
 /// `extOf(name)`
 fn ext_of(name: &str) -> String {
     if name.contains('.') {
@@ -217,12 +232,12 @@ fn stat_attachment(host: &mut dyn AttachmentsHost, file_path: &str) -> Result<Js
         return Err(format!("{name}: {reason}"));
     }
     if !is_image_ext(&ext) && stat.size > attachable_max_bytes(&ext) {
-        let mb = math_round(ATTACHABLE_MAX_BYTES / 1024.0 / 1024.0);
+        let mb = limit_mb(attachable_max_bytes(&ext));
         let reason = tm(host, "errTooLarge", Some(&var("mb", number(mb))));
         return Err(format!("{name}: {reason}"));
     }
     if is_image_ext(&ext) && stat.size > ATTACHABLE_IMAGE_MAX_BYTES {
-        let reason = tm(host, "errImageTooLarge", None);
+        let reason = image_too_large(host);
         return Err(format!("{name}: {reason}"));
     }
     Ok(
@@ -255,13 +270,17 @@ dto! {
     #[derive(Debug, Clone, PartialEq)] struct CachedText { path: String, stamp: String, text: String }
 }
 
-/// the module-level state: `pastedImageSeq`, `pastedDirPruned`, `textCache`, `aiIpcRegistered` and the hook of the provisional title
+/// the state: the service's `pastedDirPruned` and `textCache`, the module's
+/// `aiIpcRegistered` and the hook of the provisional title, and the
+/// pasted-picture count, which the TypeScript keeps once for the whole process
+/// (`Symbol.for('seuoffice.ai-attachments-pasted-seq')`) and this keeps per
+/// value: the comparison starts both afresh with each case
 #[derive(Debug, Default)]
 pub struct AiAttachments {
     pasted_image_seq: f64,
     pasted_dir_pruned: bool,
-    /// a changed file (time or size) is read again; the oldest of more than
-    /// eight is dropped
+    /// a changed file (time or size) is read again; of more than eight, the
+    /// one used longest ago is dropped
     text_cache: Vec<CachedText>,
     /// `let aiIpcRegistered`: a second `registerDiagramAiIpc` registers nothing
     registered: bool,
@@ -356,7 +375,7 @@ impl AiAttachments {
         let saved = self.save_pasted_image(host, data, ext)?;
         Ok(match saved {
             PastedImage::TooLarge => {
-                let reason = tm(host, "errImageTooLarge", None);
+                let reason = image_too_large(host);
                 jobj! { "accepted" => JsonValue::Array(Vec::new()), "rejected" => JsonValue::Array(vec![text(reason)]) }
             }
             PastedImage::Path(path) => collect_attachments(host, &[text(path)]),
@@ -383,12 +402,16 @@ impl AiAttachments {
             number_to_string(stat.mtime_ms),
             number_to_string(stat.size)
         );
-        if let Some(cached) = self
+        if let Some(at) = self
             .text_cache
             .iter()
-            .find(|c| c.path == file_path && c.stamp == stamp)
+            .position(|c| c.path == file_path && c.stamp == stamp)
         {
-            return Ok(cached.text.clone());
+            // a hit is the most recent use: the last to be dropped
+            let cached = self.text_cache.remove(at);
+            let text = cached.text.clone();
+            self.text_cache.push(cached);
+            return Ok(text);
         }
         let cap_ext = match diagram_picture_ext_of_name(file_path) {
             Some(ext) => ext.to_owned(),
@@ -533,7 +556,7 @@ pub fn read_attachment_image(
         return failure(format!("{name}: {reason}"));
     };
     if stat.size > ATTACHABLE_IMAGE_MAX_BYTES {
-        let reason = tm(host, "errImageTooLarge", None);
+        let reason = image_too_large(host);
         return failure(format!("{name}: {reason}"));
     }
     let Ok(bytes) = host.read_file(path) else {

@@ -432,10 +432,9 @@ pub fn files_read_image(
         return Ok(IpcValue::Undefined);
     };
     Ok(crate::attachments::read_image(
+        &SheetsPolicy(env),
         path,
         env.tm.lang(),
-        crate::attachments::IMAGE_MAX_BYTES,
-        crate::attachments::last_segment,
     ))
 }
 

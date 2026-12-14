@@ -77,10 +77,12 @@ export const ORDERS_PATH = join(HERE, 'model-orders.json')
  * extraction opens (types.ts, resolve-props.ts, parse.ts for the result of
  * parseDocx, and what they import) is `git show <commit>:<path>`. A clone
  * without the commit fails; the workflow fetches the whole history.
+ * The history of main was rewritten on 2026-12-13 (commit identities only):
+ * this is the commit that was a9e4aaa68 before, with the same tree.
  */
 export const MODEL_SOURCE = {
   ref: 'origin/main',
-  commit: 'a9e4aaa68c5f6d94a52a7fb6c08953143957528b',
+  commit: '430856c9809e6c5e65b3eb067c0b97b14af44be9',
 }
 
 /** A file of the repository as the pinned commit holds it: the frozen

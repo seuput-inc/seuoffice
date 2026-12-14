@@ -310,7 +310,7 @@ const cases: Case[] = [
     ],
   },
   {
-    note: 'files-read: a path that is not a string throws',
+    note: 'files-read: a path that is not a string cannot be read',
     views: hwp,
     calls: [
       { channel: 'hwp:files-read', args: [5, 0, 5] },
@@ -468,7 +468,7 @@ const cases: Case[] = [
     ].map(image),
   },
   {
-    note: 'files-read-image: Korean errors; a path that is not a string throws',
+    note: 'files-read-image: Korean errors; a path that is not a string is no image',
     views: hwp,
     hosts: { d2: { hwp: { ui_lang: 'ko' } } },
     calls: [

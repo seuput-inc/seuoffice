@@ -1099,13 +1099,13 @@ fn attachments_are_checked_by_type_and_size() {
         )
         .unwrap();
     assert_eq!(field(&image, "ok"), &false.into_ipc());
-    let thrown = rt
+    // a path that is no string is a file that cannot be read, not a thrown
+    // TypeError, as the shared attachment service answers it
+    let no_path = rt
         .invoke_now("html:files-read", v, vec![IpcValue::Undefined])
-        .unwrap_err();
-    assert_eq!(
-        thrown.name.as_deref(),
-        Some("TypeError [ERR_INVALID_ARG_TYPE]")
-    );
+        .unwrap();
+    assert_eq!(field(&no_path, "ok"), &false.into_ipc());
+    assert_eq!(field(&no_path, "error"), &s("cannot be read"));
     let not_image = rt
         .invoke_now("html:files-read-image", v, vec![s(&txt)])
         .unwrap();

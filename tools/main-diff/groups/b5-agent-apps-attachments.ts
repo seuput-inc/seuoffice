@@ -1,10 +1,14 @@
 /**
  * `{diagram,epub,mindmap}/ai-attachments`: the AI panel's attachments. Each
- * module is loaded as a patched copy per case (its module state, the text
- * cache, the pasted-picture counter and the one-time prune, starts afresh):
- * `parseFileToText`, `diagramPictureExtOf` and `assertFileSaved` are stubs
- * the case's `ctx` drives, the files are the case's own folder, and the
- * clock is the comparison's.
+ * module configures the shared service of `@seuoffice/electron-utils/ai-attachments`
+ * (`createAiAttachmentService`, `registerAiAttachmentIpc`); the functions below
+ * are that service's as the module configures it. Each module is loaded as a
+ * patched copy per case, so its service (the text cache and the one-time prune)
+ * starts afresh, and the pasted-picture counter, which the service keeps for
+ * the whole process, starts over with it: `parseFileToText`,
+ * `diagramPictureExtOf` and the service's `assertFileSaved` are stubs the
+ * case's `ctx` drives, the files are the case's own folder, and the clock is
+ * the comparison's.
  *
  * ctx: `{ lang?, temp?, diagram?: { path: ext }, saved?: { path: message } (the message is
  * the shell's own: the Rust side reads the file as open and dirty),
@@ -64,6 +68,9 @@ async function withClock<T>(run: () => Promise<T> | T): Promise<T> {
   }
 }
 
+/** the shared service's pasted-picture count, kept for the whole process */
+const PASTED_IMAGE_SEQ = Symbol.for('seuoffice.ai-attachments-pasted-seq')
+
 /** the tables of a case are keyed by file name */
 const baseOf = (path: string): string => path.replace(/^.*[\\/]/, '')
 
@@ -90,13 +97,14 @@ async function attachmentsModule(
       return ctx.diagram?.[baseOf(path)] ?? null
     },
   }
+  delete (g as Record<symbol, unknown>)[PASTED_IMAGE_SEQ]
   return loadPatched(`apps/${app}/src/main/ai-attachments.ts`, (src) => {
     let out = must(
       src,
-      "import { assertFileSaved, showOpenDialogWithMemory } from '@seuoffice/electron-utils'",
+      'const attachments = createAiAttachmentService({',
       [
-        "import { showOpenDialogWithMemory } from '@seuoffice/electron-utils'",
-        'const assertFileSaved = (path: string): any => (globalThis as any).__b5Attach.assertSaved(path)',
+        'export const attachments = createAiAttachmentService({',
+        '  assertFileSaved: (path: string): any => (globalThis as any).__b5Attach.assertSaved(path),',
       ].join('\n'),
       `${app}/ai-attachments.ts`,
     )
@@ -769,12 +777,15 @@ function attachmentFns(app: AppId): Group {
     [`${prefix}ATTACHMENT_IMAGE_MAX_BYTES`]: constant(5 * 1024 * 1024),
     [`${prefix}ATTACHMENT_READ_MAX_CHARS`]: constant(48000),
     [`${prefix}ATTACHMENT_EXTS`]: {
-      ts: async (_a, cx) => [...(await attachmentsModule(app, {}, cx.log)).ATTACHMENT_EXTS],
+      ts: async (_a, cx) => [
+        ...(await attachmentsModule(app, {}, cx.log)).attachments.parser.attachableExts,
+      ],
       cases: [{ args: [] }],
       single: 'a constant',
     },
     [`${prefix}collectAttachments`]: {
-      ts: (a, cx) => withClockCall(app, a, cx, (mod) => mod.collectAttachments(a[0] as unknown[])),
+      ts: (a, cx) =>
+        withClockCall(app, a, cx, (mod) => mod.attachments.collectAttachments(a[0] as unknown[])),
       cases: collectCases(),
     },
     [`${prefix}readAttachmentPage`]: {
@@ -782,7 +793,7 @@ function attachmentFns(app: AppId): Group {
       cases: pageCases(),
     },
     [`${prefix}readAttachmentImage`]: {
-      ts: (a, cx) => withClockCall(app, a, cx, (mod) => mod.readAttachmentImage(a[0])),
+      ts: (a, cx) => withClockCall(app, a, cx, (mod) => mod.attachments.readAttachmentImage(a[0])),
       cases: imageCases(),
     },
     [`${prefix}${registerFn[app]}`]: {
@@ -860,7 +871,7 @@ async function runPages(app: AppId, a: unknown[], cx: TsContext): Promise<unknow
         utimesSync(step.write.path, step.write.mtimeMs / 1000, step.write.mtimeMs / 1000)
       }
     } else if (step.read) {
-      answers.push(await mod.readAttachmentPage(...step.read))
+      answers.push(await mod.attachments.readAttachmentPage(...step.read))
     }
   }
   return answers

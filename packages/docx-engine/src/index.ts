@@ -335,6 +335,7 @@ export {
   type CompareResult,
   type CompareSummary,
 } from './compare'
+export { paragraphDiff, type ParagraphDiffKind, type ParagraphDiffRun } from './paragraph-diff'
 export { keepsHangulKanaSingle } from './parse-block-passes'
 export {
   charClass,

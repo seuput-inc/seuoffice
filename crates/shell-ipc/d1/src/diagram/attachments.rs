@@ -8,6 +8,7 @@ use jscompat::node_path::host::basename;
 use jscompat::{js_regex, slice_utf16, trim};
 use main_core::node_fs::node_error;
 use main_core::packages::electron_utils::dialog_memory::show_open_dialog_with_memory;
+use main_core::packages::i18n::Lang;
 use shell_contract::ipc::{CallContext, Responder};
 use shell_contract::runtime::PathName;
 use shell_contract::{IpcError, IpcValue};
@@ -32,6 +33,14 @@ impl Policy for DiagramPolicy<'_> {
             .diagram_picture_ext_of(path)
             .map(|format| format.as_str().to_owned()))
     }
+
+    fn too_large(&self, lang: Lang, ext: &str) -> String {
+        attachments::too_large_for(lang, self.max_bytes(ext))
+    }
+
+    fn image_too_large(&self, lang: Lang) -> String {
+        attachments::image_too_large(lang, self.image_max_bytes() as f64)
+    }
 }
 
 /// Everything a worker needs to read one attachment's text.
@@ -50,7 +59,7 @@ impl TextJob {
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(path, &stamp)
+            .get_recent(path, &stamp)
         {
             return Ok(text);
         }
@@ -142,12 +151,7 @@ impl DiagramViews {
                     attachments::prune_pasted_dir(dir, now);
                 }
             },
-            || {
-                self.with_state(|state| {
-                    state.pasted_seq += 1;
-                    u64::from(state.pasted_seq)
-                })
-            },
+            attachments::next_shared_pasted_seq,
         )? {
             PastedOutcome::Saved(path) => Ok(attachments::collect_attachments(
                 &self.policy(),
@@ -157,10 +161,9 @@ impl DiagramViews {
             PastedOutcome::NotImage => {
                 Ok(attachments::rejected(attachments::tm(lang, "errNotImage")))
             }
-            PastedOutcome::TooLarge => Ok(attachments::rejected(attachments::tm(
-                lang,
-                "errImageTooLarge",
-            ))),
+            PastedOutcome::TooLarge => {
+                Ok(attachments::rejected(&self.policy().image_too_large(lang)))
+            }
         }
     }
 
@@ -222,10 +225,9 @@ impl DiagramViews {
         args: Args,
     ) -> Result<IpcValue, IpcError> {
         Ok(attachments::read_image(
+            &self.policy(),
             args.str(0).unwrap_or(""),
             self.lang(),
-            ATTACHMENT_IMAGE_MAX_BYTES,
-            attachments::ext_of,
         ))
     }
 

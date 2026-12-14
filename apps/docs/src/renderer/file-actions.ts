@@ -488,11 +488,14 @@ function phasedHostFor(ctx: FileActionContext): PhasedContentHost {
 /** Word parity: a freshly opened or created document starts with the caret at
  *  its beginning — typing must work without a click into the page.
  *  Skipped when something else in this webContents already holds keyboard
- *  focus (e.g. the user clicked into the AI composer while the file parsed). */
+ *  focus (e.g. the user clicked into the AI composer while the file parsed).
+ *  A read-only page (view mode, a co-editing viewer) takes no keys and never
+ *  takes DOM focus, so it gets no caret: retrying there would move the start
+ *  caret over whatever the reader selects, on every frame. */
 function focusDocumentStart(editor: Editor): void {
   const startedAt = performance.now()
   const attempt = (): void => {
-    if (editor.isDestroyed) return
+    if (editor.isDestroyed || !editor.isEditable) return
     const active = document.activeElement
     if (active && active !== document.body) return
     const dom = editor.view.dom as HTMLElement

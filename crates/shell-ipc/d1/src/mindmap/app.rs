@@ -190,9 +190,8 @@ pub(super) struct State {
     pub seeds: HashMap<ViewId, Seed>,
     pub taken_handoff: HashMap<ViewId, String>,
     pub asks: HashMap<(Ask, ViewId), PendingAsk>,
-    /// text already read, by path, oldest first
+    /// text already read, by path, the one used longest ago first
     pub text_cache: crate::attachments::TextCache,
-    pub pasted_seq: u32,
     pub pasted_pruned: bool,
     pub timers: Vec<(Instant, TimerJob)>,
     pub next_gen: u64,

@@ -144,8 +144,17 @@ function refusal(call: Call, surface: string): string | undefined {
 
 let freshCount = 0
 
+/**
+ * The pasted-picture count of the shared attachment service
+ * (`@seuoffice/electron-utils/ai-attachments`), kept for the whole process.
+ * Its Rust counterpart lives on the shell's dispatch thread, which ipc-probe
+ * starts afresh for every case: each case starts the count over on both sides.
+ */
+const PASTED_IMAGE_SEQ = Symbol.for('seuoffice.ai-attachments-pasted-seq')
+
 /** The TypeScript side of one case: `{calls: [{answer, events}], log}` */
 async function typescriptSide(group: Group, c: Case, dir: string): Promise<unknown> {
+  delete (globalThis as Record<symbol, unknown>)[PASTED_IMAGE_SEQ]
   const electron = caseElectron(dir, c)
   useElectron(electron)
   const cx: LoadContext = {

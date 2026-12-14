@@ -203,6 +203,29 @@ for (const format of FORMATS) {
   })
 }
 
+test('docx opened for viewing keeps the text a reader selects', async ({ page }) => {
+  const app = await open(page, 'fixtures/generated/simple.docx', false, '.ProseMirror')
+  const paragraph = app.locator('.ProseMirror p').filter({ hasText: '第二段。' })
+  // a selection made without a click, as a co-editing viewer's page shares it
+  await paragraph.evaluate((el) => {
+    const text = document.createTreeWalker(el, NodeFilter.SHOW_TEXT).nextNode()!
+    getSelection()!.setBaseAndExtent(text, 1, text, 3)
+  })
+  // a caret put at the start of the document on any frame would take the selection away
+  const kept = await paragraph.evaluate(
+    () =>
+      new Promise<string>((resolve) => {
+        let frames = 0
+        const tick = (): void => {
+          if (++frames < 30) requestAnimationFrame(tick)
+          else resolve(String(getSelection()))
+        }
+        requestAnimationFrame(tick)
+      }),
+  )
+  expect(kept).toBe('二段')
+})
+
 test.describe('on an iPhone', () => {
   test.use({
     userAgent:

@@ -18,8 +18,8 @@ use crate::kit::{self, IntoIpc, obj};
 pub(crate) use shell_ipc_common::attachments::{
     AttachState, IMAGE_MAX_BYTES, MAX_BYTES, PastedImage, attachable_max_bytes,
     collect_attachments, diagram_picture_ext_of_name, ext_of, format_text_page, image_mime,
-    is_attachable, is_image, js_number, pick_dialog_options, read_error, rejected,
-    save_pasted_image, tm,
+    is_attachable, is_image, js_number, own_pasted_seq, pick_dialog_options, read_error, rejected,
+    save_pasted_image, shared_pasted_seq, tm,
 };
 
 /// `name.split('.').pop()?.toLowerCase() ?? ''`
@@ -47,14 +47,12 @@ pub(crate) fn path_type_error(v: &IpcValue) -> IpcError {
     )
 }
 
-/// Read an image attachment into `{ ok: true, base64, mime }` or `{ ok: false, error: "{name}: ..." }`.
-pub(crate) fn read_image_attachment(path: &str, lang: Lang, use_last_ext: bool) -> IpcValue {
+/// The shared attachment service's `readAttachmentImage(filePath)`: an image
+/// attachment into `{ ok: true, base64, mime }` or `{ ok: false, error: "{name}: ..." }`.
+/// A path that is not a string comes as `""`.
+pub(crate) fn read_image_attachment(path: &str, lang: Lang) -> IpcValue {
     let name = basename(path, None);
-    let ext = if use_last_ext {
-        last_ext(&name)
-    } else {
-        ext_of(&name)
-    };
+    let ext = ext_of(&name);
     let fail = |key: &str| read_error(format!("{name}: {}", tm(lang, key)));
     let Some(mime) = image_mime(&ext).filter(|_| !path.is_empty()) else {
         return fail("errNotImage");
@@ -120,7 +118,9 @@ pub(crate) fn assert_open_files_saved(
     assert_file_saved(&holder, path).map_err(str::to_owned)
 }
 
-/// Save a pasted image and collect its attachment metadata (or rejection).
+/// Save a pasted image and collect its attachment metadata (or rejection);
+/// `next_seq` numbers it ([`own_pasted_seq`] or [`shared_pasted_seq`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paste_attachment(
     state: &mut AttachState,
     temp_dir: &Path,
@@ -128,10 +128,11 @@ pub(crate) fn paste_attachment(
     lang: Lang,
     data: &IpcValue,
     ext: &IpcValue,
+    next_seq: impl FnOnce(&mut AttachState) -> u64,
     diagram_ext: impl FnMut(&str) -> Option<&'static str>,
 ) -> Result<IpcValue, IpcError> {
     Ok(
-        match save_pasted_image(state, temp_dir, now_ms, data, ext)? {
+        match save_pasted_image(state, temp_dir, now_ms, data, ext, next_seq)? {
             PastedImage::TooLarge => rejected(tm(lang, "errImageTooLarge")),
             PastedImage::NotImage => rejected(tm(lang, "errNotImage")),
             PastedImage::Saved(path) => collect_attachments(&[path.into_ipc()], lang, diagram_ext),

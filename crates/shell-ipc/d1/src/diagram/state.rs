@@ -172,8 +172,6 @@ pub struct State {
     pub headless: HashMap<ViewId, HeadlessJob>,
     /// source of the generations that timers check
     pub generation: u64,
-    /// `pastedImageSeq`
-    pub pasted_seq: u32,
     /// `pastedDirPruned`
     pub pasted_pruned: bool,
 }

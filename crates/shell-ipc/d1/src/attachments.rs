@@ -14,8 +14,9 @@ use shell_contract::{IpcError, IpcValue};
 
 pub(crate) use shell_ipc_common::attachments::{
     ATTACHABLE_EXTS, IMAGE_MAX_BYTES, MAX_BYTES, TextCache, attachable_max_bytes,
-    diagram_picture_ext_of_name, ext_of, format_text_page, image_mime, is_attachable, is_image,
-    js_number, read_error, rejected, tm,
+    diagram_picture_ext_of_name, ext_of, format_text_page, image_mime, image_too_large,
+    is_attachable, is_image, js_number, next_shared_pasted_seq, read_error, rejected, tm,
+    too_large_for,
 };
 
 use crate::value::{as_bytes, num, obj, string, thrown};
@@ -31,11 +32,21 @@ pub(crate) trait Policy {
     fn max_bytes(&self, ext: &str) -> f64 {
         attachable_max_bytes(ext)
     }
-    fn max_bytes_default(&self) -> f64 {
-        MAX_BYTES as f64
-    }
     fn image_max_bytes(&self) -> u64 {
         IMAGE_MAX_BYTES
+    }
+    /// What a file over its limit is refused with: by default the editors'
+    /// older text, which names `ATTACHABLE_MAX_BYTES` whatever the limit; the
+    /// shared attachment service names the file's own limit
+    /// ([`too_large_for`]).
+    fn too_large(&self, lang: Lang, _ext: &str) -> String {
+        too_large(lang, MAX_BYTES as f64)
+    }
+    /// What a picture over its limit is refused with: by default the older
+    /// text, which names 5 MB; the shared attachment service names the limit
+    /// ([`image_too_large`]).
+    fn image_too_large(&self, lang: Lang) -> String {
+        tm(lang, "errImageTooLarge").to_owned()
     }
     fn ext_of_name(&self, name: &str) -> String {
         ext_of(name)
@@ -110,13 +121,10 @@ pub(crate) fn stat_attachment(
     let size = meta.len();
     let img = policy.is_image(&ext);
     if !img && size as f64 > policy.max_bytes(&ext) {
-        return Err(format!(
-            "{name}: {}",
-            too_large(lang, policy.max_bytes_default())
-        ));
+        return Err(format!("{name}: {}", policy.too_large(lang, &ext)));
     }
     if img && size > policy.image_max_bytes() {
-        return Err(format!("{name}: {}", tm(lang, "errImageTooLarge")));
+        return Err(format!("{name}: {}", policy.image_too_large(lang)));
     }
     Ok(obj([
         ("path", string(path)),
@@ -276,23 +284,19 @@ pub(crate) fn text_page(
     format_text_page(name, text, js_number(offset), js_number(max_chars))
 }
 
-/// Read an image attachment into D1's `{ok: true, base64, mime}` or `{ok: false, error: "{name}: ..."}`.
-pub(crate) fn read_image(
-    path: &str,
-    lang: Lang,
-    image_max_bytes: u64,
-    ext_of_name: impl FnOnce(&str) -> String,
-) -> IpcValue {
+/// Read an image attachment into D1's `{ok: true, base64, mime}` or `{ok: false, error: "{name}: ..."}`,
+/// under `policy`'s picture limit and naming of extensions.
+pub(crate) fn read_image(policy: &dyn Policy, path: &str, lang: Lang) -> IpcValue {
     let name = basename(path, None);
-    let mime = image_mime(&ext_of_name(&name));
+    let mime = image_mime(&policy.ext_of_name(&name));
     let (false, Some(mime)) = (path.is_empty(), mime) else {
         return read_error(format!("{name}: {}", tm(lang, "errNotImage")));
     };
     let Ok(meta) = fs::metadata(path) else {
         return read_error(format!("{name}: {}", tm(lang, "errUnreadable")));
     };
-    if meta.len() > image_max_bytes {
-        return read_error(format!("{name}: {}", tm(lang, "errImageTooLarge")));
+    if meta.len() > policy.image_max_bytes() {
+        return read_error(format!("{name}: {}", policy.image_too_large(lang)));
     }
     match fs::read(path) {
         Ok(bytes) => obj([

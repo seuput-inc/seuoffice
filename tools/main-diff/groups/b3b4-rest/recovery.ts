@@ -1,7 +1,8 @@
 /**
  * Part `recovery` of group `b3b4-rest`: the editors' crash-recovery modules,
- * `apps/{html,markdown}/src/main/recovery.ts` (the same file twice, both
- * compared), `apps/docs/src/main/docs-recovery.ts`,
+ * the text editors' `@seuoffice/electron-utils/recovery-text` (the HTML and
+ * Markdown editors each configure one from it; compared once per editor, as
+ * when each kept its own copy of the file), `apps/docs/src/main/docs-recovery.ts`,
  * `apps/pdf/src/main/pdf-recovery.ts` and
  * `apps/sheets/src/main/recovery-policy.ts`. Their Rust is
  * crates/main-core/src/calls/b3b4_rest/recovery.rs.
@@ -44,8 +45,8 @@ const utils = await import('@seuoffice/electron-utils')
 // the apps are CommonJS, which `require` loads as a second instance of the
 // package: the headless flag of both is set
 const required = createRequire(import.meta.url)('@seuoffice/electron-utils') as typeof utils
-const htmlRecovery = await import('../../../../apps/html/src/main/recovery.ts')
-const markdownRecovery = await import('../../../../apps/markdown/src/main/recovery.ts')
+// the HTML and Markdown editors' recovery (html-main.ts, markdown-main.ts)
+const textRecovery = await import('@seuoffice/electron-utils/recovery-text')
 const docsRecovery = await import('../../../../apps/docs/src/main/docs-recovery.ts')
 const pdfRecovery = await import('../../../../apps/pdf/src/main/pdf-recovery.ts')
 const policy = await import('../../../../apps/sheets/src/main/recovery-policy.ts')
@@ -255,7 +256,7 @@ const seed = (name: string, mtimeMs: number, text = 'orig'): Step => ({
 const hexOf = (text: string): string => Buffer.from(text, 'latin1').toString('hex')
 
 // ---------------------------------------------------------------------------
-// html/recovery.ts and markdown/recovery.ts
+// html/recovery and markdown/recovery: electron-utils' recovery-text.ts
 // ---------------------------------------------------------------------------
 
 interface ViewSpec {
@@ -2336,23 +2337,23 @@ const sheetsOf = (...bytes: (number | null)[]): unknown[] =>
 const MB64 = 64 * 1024 * 1024
 
 export const part: Group = {
-  // ---- html/recovery.ts and markdown/recovery.ts
+  // ---- html/recovery and markdown/recovery: electron-utils' recovery-text.ts
   'html/recovery.RECOVERY_FLUSH_TIMEOUT_MS': {
-    ts: () => htmlRecovery.RECOVERY_FLUSH_TIMEOUT_MS,
+    ts: () => textRecovery.RECOVERY_FLUSH_TIMEOUT_MS,
     cases: [{ args: [] }],
     single: 'a constant',
   },
   'html/recovery.createTextRecovery': {
-    ts: (args, cx) => runText(htmlRecovery.createTextRecovery as never, args[0] as never, cx),
+    ts: (args, cx) => runText(textRecovery.createTextRecovery as never, args[0] as never, cx),
     cases: textCases,
   },
   'markdown/recovery.RECOVERY_FLUSH_TIMEOUT_MS': {
-    ts: () => markdownRecovery.RECOVERY_FLUSH_TIMEOUT_MS,
+    ts: () => textRecovery.RECOVERY_FLUSH_TIMEOUT_MS,
     cases: [{ args: [] }],
     single: 'a constant',
   },
   'markdown/recovery.createTextRecovery': {
-    ts: (args, cx) => runText(markdownRecovery.createTextRecovery as never, args[0] as never, cx),
+    ts: (args, cx) => runText(textRecovery.createTextRecovery as never, args[0] as never, cx),
     cases: textCases,
   },
 

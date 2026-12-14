@@ -18,7 +18,7 @@ use crate::attachments::{
     self, MAX_BYTES, assert_open_files_saved, attachable_max_bytes, collect_attachments,
     diagram_picture_ext_of_name, ext_of, format_text_page, is_attachable, is_image, js_number,
     paste_attachment, pick_dialog_options, picked_paths, read_error, read_image_attachment,
-    stamp_of, tm,
+    shared_pasted_seq, stamp_of, tm,
 };
 use crate::kit::{self, Args};
 
@@ -64,9 +64,16 @@ impl Epub {
         let temp = self.services.paths.path(PathName::Temp);
         let now = self.shell.now();
         let mut state = self.state.borrow_mut();
-        paste_attachment(&mut state.attach, &temp, now, lang, data, ext, |path| {
-            self.diagram_picture_ext_of(path)
-        })
+        paste_attachment(
+            &mut state.attach,
+            &temp,
+            now,
+            lang,
+            data,
+            ext,
+            shared_pasted_seq,
+            |path| self.diagram_picture_ext_of(path),
+        )
     }
 
     pub(super) fn read_attachment_page(
@@ -132,7 +139,13 @@ impl Epub {
             Err(e) => return then(Err(node_error(&e, "stat", &path).message)),
         };
         let stamp = stamp_of(&meta);
-        if let Some(text) = self.state.borrow().attach.text_cache.get(&path, &stamp) {
+        let cached = self
+            .state
+            .borrow_mut()
+            .attach
+            .text_cache
+            .get_recent(&path, &stamp);
+        if let Some(text) = cached {
             return then(Ok(text));
         }
         let cap_ext =
@@ -168,6 +181,6 @@ impl Epub {
     }
 
     pub(super) fn read_attachment_image(&self, file_path: &IpcValue) -> IpcValue {
-        read_image_attachment(kit::as_str(file_path).unwrap_or(""), self.lang(), false)
+        read_image_attachment(kit::as_str(file_path).unwrap_or(""), self.lang())
     }
 }

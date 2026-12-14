@@ -1219,9 +1219,10 @@ pub(crate) fn prepare_assets_for_save_as_authorized_with(
             .collect();
         for destination in rewrites.values() {
             if !rewritten_destinations.contains(destination) {
-                return Err(plain(
-                    "could not safely rewrite a Markdown image during Save As",
-                ));
+                return Err(plain(format!(
+                    "could not safely rewrite a {} image during Save As",
+                    d.kind
+                )));
             }
         }
         write_manifest_scoped(&mut session, &manifest, manifest_path, &mut effects)

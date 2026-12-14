@@ -1,5 +1,8 @@
 //! Chat attachments of `html-main.ts`, built on `crate::attachments`
-//! (`shell_ipc_common::attachments`).
+//! (`shell_ipc_common::attachments`). Picking, adding and reading are the
+//! shared attachment service's (`@seuoffice/electron-utils/ai-attachments`);
+//! a pasted picture is saved by the editor's own `savePastedImage`, with its
+//! own count.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -12,9 +15,9 @@ use shell_contract::runtime::{PathName, Services};
 
 use super::{HtmlEditors, HtmlEngineHost};
 use crate::attachments::{
-    AttachState, attachable_max_bytes, collect_attachments, diagram_picture_ext_of_name,
-    format_text_page, is_attachable, is_image, js_number, last_ext, paste_attachment,
-    path_type_error, pick_dialog_options, read_error, read_image_attachment, stamp_of, tm,
+    AttachState, attachable_max_bytes, collect_attachments, diagram_picture_ext_of_name, ext_of,
+    format_text_page, is_attachable, is_image, js_number, own_pasted_seq, paste_attachment,
+    pick_dialog_options, read_error, read_image_attachment, stamp_of, tm,
 };
 use crate::kit::{self, Entry, IntoIpc};
 
@@ -70,18 +73,25 @@ pub(super) fn entries(
             let temp = sv.paths.path(PathName::Temp);
             let now = e.docs.now_ms();
             let mut st = st.borrow_mut();
-            let reply = paste_attachment(&mut st, &temp, now, lang, args.get(0), args.get(1), |p| {
-                diagram_ext(en, p)
-            });
+            let reply = paste_attachment(
+                &mut st,
+                &temp,
+                now,
+                lang,
+                args.get(0),
+                args.get(1),
+                own_pasted_seq,
+                |p| diagram_ext(en, p),
+            );
             responder.reply(reply);
         },
         later "html:files-read" => |(e, en, sv, st), cx, args, responder| {
-            let Some(file_path) = args.str(0).map(str::to_owned) else {
-                return responder.reply(Err(path_type_error(args.get(0))));
-            };
             let lang = lang_of(e);
+            let Some(file_path) = args.str(0).filter(|p| !p.is_empty()).map(str::to_owned) else {
+                return responder.reply(Ok(read_error(tm(lang, "errUnreadable"))));
+            };
             let name = basename(&file_path, None);
-            let ext = diagram_ext(en, &file_path).map_or_else(|| last_ext(&name), str::to_owned);
+            let ext = diagram_ext(en, &file_path).map_or_else(|| ext_of(&name), str::to_owned);
             if !is_attachable(&ext) {
                 return responder.reply(Ok(read_error(
                     tm(lang, "errUnsupportedExt").replace("{ext}", &ext),
@@ -112,7 +122,8 @@ pub(super) fn entries(
                         }
                     };
                     let stamp = stamp_of(&stat);
-                    if let Some(text) = st.borrow().text_cache.get(&file_path, &stamp) {
+                    let cached = st.borrow_mut().text_cache.get_recent(&file_path, &stamp);
+                    if let Some(text) = cached {
                         return responder.reply(Ok(format_text_page(&name, &text, offset, max_chars)));
                     }
                     let cap_ext = diagram_picture_ext_of_name(&file_path)
@@ -149,13 +160,11 @@ pub(super) fn entries(
             );
         },
         later "html:files-read-image" => |(e, _, sv, _), _, args, responder| {
-            let Some(file_path) = args.str(0).map(str::to_owned) else {
-                return responder.reply(Err(path_type_error(args.get(0))));
-            };
+            let file_path = args.str(0).unwrap_or_default().to_owned();
             let lang = lang_of(e);
             kit::on_worker(
                 sv,
-                move || read_image_attachment(&file_path, lang, true),
+                move || read_image_attachment(&file_path, lang),
                 move |result| responder.reply(Ok(result)),
             );
         },

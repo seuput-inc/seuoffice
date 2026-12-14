@@ -947,7 +947,9 @@ jobs:
           # seuoffice workflow on this very commit, the newest run of it that finished.
           run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow seuoffice.yml --commit "$GITHUB_SHA" --limit 20 --json databaseId,status --jq '[.[] | select(.status == "completed")][0].databaseId // empty')
           if [ -n "$run" ]; then
-            conclusion=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json jobs --jq '[.jobs[] | select(.name == "web")][0].conclusion // "missing"')
+            # The web job is a matrix (`web (1)` .. `web (editing)`): it passed only when every
+            # share did, else it ended as the first share that did not pass.
+            conclusion=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json jobs --jq '[.jobs[] | select(.name == "web" or (.name | startswith("web (")))] | if length == 0 then "missing" else (map(select(.conclusion != "success") | .conclusion // "pending")[0] // "success") end')
             printf '{"sha":"%s","run":%s,"conclusion":"%s"}\n' "$GITHUB_SHA" "$run" "$conclusion" > "$root/web-job.json"
           else
             echo null > "$root/web-job.json"

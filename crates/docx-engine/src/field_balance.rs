@@ -7,7 +7,7 @@
 //! and end runs go, and a begin left open is closed at the end of its own
 //! paragraph.
 
-use jscompat::js_regex;
+use jscompat::{is_js_space, js_regex};
 use ooxml_xml::{opaque_end, tag_at};
 
 const END_RUN: &str = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
@@ -61,24 +61,28 @@ fn next_tag(xml: &str, cursor: usize) -> Option<NextTag<'_>> {
     })
 }
 
-fn starts_with_tag(tag: &str, name: &str) -> bool {
-    let Some(rest) = tag.strip_prefix(name) else {
-        return false;
-    };
-    matches!(
-        rest.as_bytes().first(),
-        Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
-    )
+/// `^{name}(?:\s|>)`, with JavaScript's `\s`.
+fn opens_tag(tag: &str, name: &str) -> bool {
+    tag.strip_prefix(name)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|next| next == '>' || is_js_space(next))
 }
 
+/// `^{name}\b` for a name ending in a word character: what follows is no
+/// ASCII word character, or nothing.
+fn opens_word(tag: &str, name: &str) -> bool {
+    tag.strip_prefix(name).is_some_and(|rest| {
+        !rest
+            .as_bytes()
+            .first()
+            .is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+/// `^{prefix}\s*>`, with JavaScript's `\s`.
 fn is_close_tag(tag: &str, prefix: &str) -> bool {
-    let Some(rest) = tag.strip_prefix(prefix) else {
-        return false;
-    };
-    let Some(ws) = rest.strip_suffix('>') else {
-        return false;
-    };
-    ws.bytes().all(|b| b.is_ascii_whitespace())
+    tag.strip_prefix(prefix)
+        .is_some_and(|rest| rest.trim_start_matches(is_js_space).starts_with('>'))
 }
 
 fn field_tokens(xml: &str) -> Vec<Token> {
@@ -92,7 +96,7 @@ fn field_tokens(xml: &str) -> Vec<Token> {
         if tag.text.is_empty() {
             continue;
         }
-        if starts_with_tag(tag.text, "<w:p") && !tag.text.starts_with("<w:p/") {
+        if opens_tag(tag.text, "<w:p") {
             tokens.push(Token {
                 start: tag.start,
                 kind: TokenKind::POpen {
@@ -104,7 +108,7 @@ fn field_tokens(xml: &str) -> Vec<Token> {
                 start: tag.start,
                 kind: TokenKind::PClose,
             });
-        } else if starts_with_tag(tag.text, "<w:fldChar") {
+        } else if opens_word(tag.text, "<w:fldChar") {
             let found = js_regex!(
                 r#"\bw:fldCharType\s*=\s*(?:"(begin|separate|end)"|'(begin|separate|end)')"#
             )
@@ -137,10 +141,7 @@ fn run_bounds(xml: &str, at: usize, scan_from: usize) -> Option<(usize, usize)> 
         if tag.text.is_empty() || tag.start >= at {
             continue;
         }
-        if starts_with_tag(tag.text, "<w:r")
-            && !tag.text.starts_with("<w:r/")
-            && !tag.text.ends_with("/>")
-        {
+        if opens_tag(tag.text, "<w:r") && !tag.text.ends_with("/>") {
             open = Some(tag.start);
         } else if is_close_tag(tag.text, "</w:r") {
             open = None;

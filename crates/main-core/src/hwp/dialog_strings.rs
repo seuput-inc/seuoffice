@@ -1,5 +1,6 @@
 //! `apps/hwp/src/main/dialog-strings.ts`: text the main process shows or hands
-//! back (the save dialogs, the unsaved-changes prompt, attachment errors).
+//! back (the save dialogs, the unsaved-changes prompt, the parse errors).
+//! The attachment strings left it for the shared attachment service.
 //!
 //! The string table is `(key, en, ko)`; `en` defines the key set. Non-ASCII
 //! text is written as escapes. `tm` reads the process-wide UI language in the
@@ -72,46 +73,6 @@ pub const DLG_STRINGS: &[(&str, &str, &str)] = &[
         "\u{BC84}\u{B9AC}\u{ACE0} \u{B2EB}\u{AE30}",
     ),
     (
-        "dlgAddAttachment",
-        "Add Attachments",
-        "\u{CCA8}\u{BD80} \u{D30C}\u{C77C} \u{CD94}\u{AC00}",
-    ),
-    (
-        "filterSupported",
-        "Supported Files",
-        "\u{C9C0}\u{C6D0}\u{B418}\u{B294} \u{D30C}\u{C77C}",
-    ),
-    (
-        "filterAll",
-        "All Files",
-        "\u{BAA8}\u{B4E0} \u{D30C}\u{C77C}",
-    ),
-    (
-        "errUnsupportedExt",
-        ".{ext} files are not supported",
-        ".{ext} \u{D615}\u{C2DD}\u{C740} \u{C9C0}\u{C6D0}\u{B418}\u{C9C0} \u{C54A}\u{C2B5}\u{B2C8}\u{B2E4}",
-    ),
-    (
-        "errNotFile",
-        "not a file",
-        "\u{D30C}\u{C77C}\u{C774} \u{C544}\u{B2D9}\u{B2C8}\u{B2E4}",
-    ),
-    (
-        "errTooLarge",
-        "exceeds the {mb}MB limit",
-        "{mb}MB \u{C81C}\u{D55C}\u{C744} \u{CD08}\u{ACFC}\u{D588}\u{C2B5}\u{B2C8}\u{B2E4}",
-    ),
-    (
-        "errImageTooLarge",
-        "image exceeds the 5MB limit",
-        "\u{C774}\u{BBF8}\u{C9C0}\u{AC00} 5MB \u{C81C}\u{D55C}\u{C744} \u{CD08}\u{ACFC}\u{D588}\u{C2B5}\u{B2C8}\u{B2E4}",
-    ),
-    (
-        "errUnreadable",
-        "cannot be read",
-        "\u{C77D}\u{C744} \u{C218} \u{C5C6}\u{C2B5}\u{B2C8}\u{B2E4}",
-    ),
-    (
         "errFileTooLarge",
         "File exceeds the size limit",
         "\u{D30C}\u{C77C}\u{C774} \u{D06C}\u{AE30} \u{C81C}\u{D55C}\u{C744} \u{CD08}\u{ACFC}\u{D588}\u{C2B5}\u{B2C8}\u{B2E4}",
@@ -120,16 +81,6 @@ pub const DLG_STRINGS: &[(&str, &str, &str)] = &[
         "errParseFailed",
         "Failed to parse file",
         "\u{D30C}\u{C77C}\u{C744} \u{BD84}\u{C11D}\u{D558}\u{C9C0} \u{BABB}\u{D588}\u{C2B5}\u{B2C8}\u{B2E4}",
-    ),
-    (
-        "errImageNoText",
-        "Image attachments have no text; the image is sent along with the user message",
-        "\u{C774}\u{BBF8}\u{C9C0} \u{CCA8}\u{BD80} \u{D30C}\u{C77C}\u{C740} \u{D14D}\u{C2A4}\u{D2B8}\u{B97C} \u{C81C}\u{ACF5}\u{D558}\u{C9C0} \u{C54A}\u{C73C}\u{BA70}, \u{C774}\u{BBF8}\u{C9C0} \u{D615}\u{D0DC}\u{B85C} \u{C0AC}\u{C6A9}\u{C790} \u{BA54}\u{C2DC}\u{C9C0}\u{C640} \u{D568}\u{AED8} \u{C804}\u{C1A1}\u{B418}\u{BBC0}\u{B85C} \u{C774}\u{BBF8}\u{C9C0}\u{B97C} \u{C9C1}\u{C811} \u{D655}\u{C778}\u{D558}\u{BA74} \u{B429}\u{B2C8}\u{B2E4}",
-    ),
-    (
-        "errNotImage",
-        "not a supported image type",
-        "\u{C9C0}\u{C6D0}\u{B418}\u{C9C0} \u{C54A}\u{B294} \u{C774}\u{BBF8}\u{C9C0} \u{D615}\u{C2DD}\u{C785}\u{B2C8}\u{B2E4}",
     ),
 ];
 

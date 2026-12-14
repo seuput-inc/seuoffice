@@ -1033,12 +1033,30 @@ fn private_staging_does_not_outlive_a_failed_prepare() {
         &mut allow,
     )
     .unwrap_err();
+    // The shared TypeScript lifecycle names the editor whose image it could not rewrite.
     assert_eq!(
         error.message,
-        "could not safely rewrite a Markdown image during Save As"
+        "could not safely rewrite a html image during Save As"
     );
     assert!(staging_entries(&root, "target/assets").is_empty());
     assert!(!root.path("target/assets/image.png").exists());
+
+    root.file("md-source/image.png", b"original");
+    fs::create_dir_all(root.path("md-target")).unwrap();
+    let error = markdown::prepare_assets_for_save_as_authorized(
+        &root.text("md-source/doc.md"),
+        &root.text("md-target/doc.md"),
+        "no images",
+        &["image.png".to_owned()],
+        &mut allow,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.message,
+        "could not safely rewrite a markdown image during Save As"
+    );
+    assert!(staging_entries(&root, "md-target/assets").is_empty());
+    assert!(!root.path("md-target/assets/image.png").exists());
 }
 
 #[cfg(unix)]
