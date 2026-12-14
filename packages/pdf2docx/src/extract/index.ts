@@ -3,23 +3,17 @@
  * (chars, images, page geometry, quality flags) for the pure-geometry analysis
  * layer. No filesystem access; the initialized wasm module comes from the caller.
  */
+import { convert } from '../convert'
 import { detectVectorRegions } from '../analyze/vector'
+
 import type { Rect } from '../geometry'
-import {
-  bboxOfPoints,
-  coversBox,
-  intersectArea,
-  maxOf,
-  minOf,
-  overlapRatio,
-  printContentBox,
-  rectArea,
-} from '../geometry'
+import { bboxOfPoints, intersectArea, overlapRatio, rectArea } from '../geometry'
 import type { PdfChar, PageRender, RawPath, RawSubpath } from '../ir'
 import { pageAnchorName } from '../ir'
-import { isEastAsianScript, scriptOf } from '../script'
+import { scriptOf } from '../script'
 import type { PdfiumModule } from './pdfium'
 import {
+  allocate,
   BITMAP_FORMAT_BGR,
   BITMAP_FORMAT_BGRA,
   BITMAP_FORMAT_BGRX,
@@ -35,8 +29,6 @@ import {
   FPDF_PAGEOBJ_PATH,
   FPDF_PAGEOBJ_SHADING,
   FPDF_PAGEOBJ_TEXT,
-  FPDF_SEGMENT_BEZIERTO,
-  FPDF_SEGMENT_MOVETO,
   PDFACTION_GOTO,
   PDFACTION_URI,
   withAlloc,
@@ -136,52 +128,15 @@ export interface ExtractOptions {
   deferScannedRender?: boolean
 }
 
-/** ToUnicode quality gate: this share of bad code points marks the page degraded */
-const BAD_UNICODE_RATIO = 0.15
-/** minimum sample size before the bad-unicode ratio is trusted */
-const BAD_UNICODE_MIN_CHARS = 10
-// ── mojibake gate ──
-// A ToUnicode map that is present but WRONG yields real code points, so the
-// U+FFFD/PUA ratio above never fires: a Type3 font with a bogus map voices
-// CJK as "¯?vxwn~·Ï¯¿²xvå", UTF-8 CJK read as Latin-1 as "å¤§æ–‡æœ¬". Both
-// pile up Latin-1 symbols (¯ ¿ ² » ¾, U+00A0–00BF) next to accented letters
-// (U+00C0–00FF) in shares no real language reaches: measured 0.10–0.35 and
-// 0.15–0.37 on the broken pages, ≤0.05 symbols on every legitimate page
-// (Korean dot-leader TOCs score 0.87 symbols but 0 accents).
-/** minimum sample before the mojibake shares mean anything */
-const MOJIBAKE_MIN_CHARS = 40
-/** share of U+00A0–00BF symbol code points */
-const MOJIBAKE_SYMBOL_SHARE = 0.08
-/** share of U+00C0–00FF accented letters */
-const MOJIBAKE_ACCENT_SHARE = 0.15
-
-/** text whose decoded code points cannot be a real language (see above) */
 export function looksLikeMojibake(codes: readonly number[]): boolean {
-  if (codes.length < MOJIBAKE_MIN_CHARS) return false
-  let symbols = 0
-  let accents = 0
-  for (const code of codes) {
-    if (code >= 0xa0 && code <= 0xbf) symbols++
-    else if (code >= 0xc0 && code <= 0xff) accents++
-  }
-  return (
-    symbols / codes.length >= MOJIBAKE_SYMBOL_SHARE &&
-    accents / codes.length >= MOJIBAKE_ACCENT_SHARE
-  )
+  return convert('extract.mojibake', codes)
 }
-/** |angle| above this (radians, ~15°) counts a char as rotated/vertical */
-const ANGLED_CHAR_RAD = 0.26
-/** share of rotated chars that triggers the vertical-text fallback */
-const ANGLED_RATIO = 0.3
-/** one ±90° angle owning this share of text chars ⇒ page-rotated sheet, not
- * mixed rotated labels (real rotated sheets measure ~100%, CAD pages ≤34%) */
-const QUARTER_TURN_RATIO = 0.9
-/** image covering this share of the page + no text ⇒ scanned page */
 const SCANNED_IMAGE_COVER = 0.8
-/** "no text layer" threshold for scanned detection */
-const SCANNED_MAX_CHARS = 2
-/** content is on-page when it reaches within this many points of the page box (P14) */
-const PAGE_CLIP_TOL_PT = 0.01
+// Glyph and path arrays are sent as UTF-8 blobs to avoid building a second object tree.
+function readModel<T>(name: string, ...args: unknown[]): T {
+  const bytes = convert<Uint8Array>('extract.' + name, ...args)
+  return JSON.parse(new TextDecoder().decode(bytes)) as T
+}
 
 const utf8Decoder = new TextDecoder()
 
@@ -192,18 +147,6 @@ function toHexColor(r: number, g: number, b: number): string {
 
 const isWhitespaceCode = (code: number): boolean =>
   code === 0x20 || code === 0xa0 || code === 0x0d || code === 0x0a || code === 0x09
-
-const isBadUnicode = (code: number): boolean =>
-  code === 0xfffd || code === 0xfffe || (code >= 0xe000 && code <= 0xf8ff) || isControlCode(code)
-
-/** C0/C1 control code (not tab/newline/CR): never real text — a broken
- * ToUnicode map voicing raw glyph ids (mojibake headings render as tofu) */
-const isControlCode = (code: number): boolean =>
-  (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || (code >= 0x7f && code <= 0x9f)
-
-/** PDFium voices a line-end hyphen as control code 0x02 flagged IsHyphen:
- * the hyphen-wrap signal the line layer reads (P21 B), not broken text */
-const isHyphenMarker = (c: PdfChar): boolean => c.isHyphen && c.code === 0x02
 
 interface FontInfo {
   family: string
@@ -223,7 +166,7 @@ function readFontFamilyName(m: PdfiumModule, textPage: number, index: number): s
   const font = m._FPDFTextObj_GetFont(obj)
   if (!font) return ''
   const needed = m._FPDFFont_GetFamilyName(font, 0, 0)
-  if (needed <= 1) return ''
+  if (needed <= 1 || needed > 65536) return ''
   return withAlloc(m, needed, (buf) => {
     m._FPDFFont_GetFamilyName(font, buf, needed)
     return utf8Decoder
@@ -236,7 +179,7 @@ function readFontFamilyName(m: PdfiumModule, textPage: number, index: number): s
 function readCharFontInfo(m: PdfiumModule, textPage: number, index: number): FontInfo | null {
   return withAlloc(m, 4, (flagsPtr) => {
     const needed = m._FPDFText_GetFontInfo(textPage, index, 0, 0, flagsPtr)
-    if (needed <= 0) return null
+    if (needed <= 0 || needed > 65536) return null
     return withAlloc(m, needed, (buf) => {
       m._FPDFText_GetFontInfo(textPage, index, buf, needed, flagsPtr)
       // buffer is UTF-8 with a trailing NUL; usually the PostScript name
@@ -267,69 +210,13 @@ function readCharFontInfo(m: PdfiumModule, textPage: number, index: number): Fon
 // means the char is invisible in the source and rides to the docx as
 // w:vanish. Direction is conservative: any ink found keeps the char visible.
 
-/** per-page cap on verification renders (cost guard) */
-const INKLESS_MAX_CLUSTERS = 12
-/** suspects darker than this luminance are verifiable against "no dark ink" */
-const INKLESS_MAX_LUMINANCE = 0.5
-/** only chars set well below the page's median size are suspects — hidden
- * formatting marks are tiny (6.5pt vs 10.5pt body); body text never qualifies
- * and footnote refs merely cost one verification render each */
-const INKLESS_MAX_SIZE_RATIO = 0.7
-/** a rendered pixel darker than this channel value counts as ink */
-const INK_CHANNEL_MAX = 120
 const INKLESS_RENDER_SCALE = 3
 
-function luminanceOfHex(hex: string): number {
-  const v = parseInt(hex, 16)
-  if (Number.isNaN(v)) return 0
-  const r = (v >> 16) & 0xff
-  const g = (v >> 8) & 0xff
-  const b = v & 0xff
-  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
-}
-
 function markInklessChars(m: PdfiumModule, page: number, chars: PdfChar[]): void {
-  const sizes = chars
-    .filter((c) => c.code > 0x20 && c.fontSize > 0)
-    .map((c) => c.fontSize)
-    .sort((a, b) => a - b)
-  if (sizes.length === 0) return
-  const medianSize = sizes[Math.floor(sizes.length / 2)]!
-  const suspects = chars.filter(
-    (c) =>
-      c.code > 0x20 &&
-      c.fontSize > 0 &&
-      c.fontSize <= INKLESS_MAX_SIZE_RATIO * medianSize &&
-      luminanceOfHex(c.color) <= INKLESS_MAX_LUMINANCE &&
-      c.box.x1 > c.box.x0 &&
-      c.box.y1 > c.box.y0,
-  )
-  if (suspects.length === 0) return
-  // cluster line-wise: same baseline band, no wild x jumps
-  suspects.sort((a, b) => b.originY - a.originY || a.box.x0 - b.box.x0)
-  const clusters: PdfChar[][] = []
-  for (const c of suspects) {
-    const last = clusters[clusters.length - 1]
-    const tail = last?.[last.length - 1]
-    if (
-      tail !== undefined &&
-      Math.abs(tail.originY - c.originY) <= 2 &&
-      c.box.x0 - tail.box.x1 <= 24
-    ) {
-      last!.push(c)
-    } else {
-      clusters.push([c])
-    }
-  }
-  for (const cluster of clusters.slice(0, INKLESS_MAX_CLUSTERS)) {
-    const region: Rect = {
-      x0: Math.min(...cluster.map((c) => c.box.x0)) - 1,
-      x1: Math.max(...cluster.map((c) => c.box.x1)) + 1,
-      y0: Math.min(...cluster.map((c) => c.box.y0)) - 1,
-      y1: Math.max(...cluster.map((c) => c.box.y1)) + 1,
-    }
+  const probes = convert<Array<[Rect, number[]]>>('extract.probes', chars)
+  for (const [region, indices] of probes) {
     if (regionHasDarkInk(m, page, region)) continue
-    for (const c of cluster) c.invisible = true
+    for (const i of indices) chars[i]!.invisible = true
   }
 }
 
@@ -339,7 +226,7 @@ function regionHasDarkInk(m: PdfiumModule, page: number, region: Rect): boolean 
   const pageHeightPt = m._FPDF_GetPageHeightF(page)
   const width = Math.max(1, Math.round((region.x1 - region.x0) * INKLESS_RENDER_SCALE))
   const height = Math.max(1, Math.round((region.y1 - region.y0) * INKLESS_RENDER_SCALE))
-  const bitmap = m._FPDFBitmap_Create(width, height, 0)
+  const bitmap = boundedBitmap(m, width, height, 0)
   if (!bitmap) return true // cannot verify → keep visible
   try {
     m._FPDFBitmap_FillRect(bitmap, 0, 0, width, height, 0xffffffff)
@@ -355,32 +242,43 @@ function regionHasDarkInk(m: PdfiumModule, page: number, region: Rect): boolean 
     )
     const px = bitmapToRgba(m, bitmap)
     if (!px) return true
-    for (let i = 0; i < px.rgba.length; i += 4) {
-      if (
-        px.rgba[i]! <= INK_CHANNEL_MAX &&
-        px.rgba[i + 1]! <= INK_CHANNEL_MAX &&
-        px.rgba[i + 2]! <= INK_CHANNEL_MAX
-      )
-        return true
-    }
-    return false
+    return convert('extract.ink', px.rgba)
   } finally {
     m._FPDFBitmap_Destroy(bitmap)
   }
 }
 
-function readChars(m: PdfiumModule, textPage: number): PdfChar[] {
+type RawGlyph = Pick<
+  PdfChar,
+  | 'code'
+  | 'box'
+  | 'looseBox'
+  | 'originX'
+  | 'originY'
+  | 'fontSize'
+  | 'fontWeight'
+  | 'fontFamily'
+  | 'italic'
+  | 'angle'
+  | 'color'
+  | 'isGenerated'
+  | 'isHyphen'
+  | 'pdfCharIndex'
+  | 'textObjId'
+> & { renderMode: number; matrix?: number[]; nameWeight: PsNameWeight }
+function readChars(m: PdfiumModule, textPage: number): RawGlyph[] {
   const count = m._FPDFText_CountChars(textPage)
-  const chars: PdfChar[] = []
+  const chars: RawGlyph[] = []
   if (count <= 0) return chars
+  if (count > 200_000) throw new RangeError('PDF glyph limit exceeded')
 
   // 8-byte-aligned scratch: 4 doubles for the char box, 2 for the origin,
   // 4 uints for the color, 4 floats for the loose box, 6 for the matrix
-  const d4 = m._malloc(4 * 8)
-  const d2 = m._malloc(2 * 8)
-  const u4 = m._malloc(4 * 4)
-  const f4 = m._malloc(4 * 4)
-  const f6 = m._malloc(6 * 4)
+  const d4 = allocate(m, 6 * 8 + 14 * 4)
+  const d2 = d4 + 4 * 8
+  const u4 = d2 + 2 * 8
+  const f4 = u4 + 4 * 4
+  const f6 = f4 + 4 * 4
   // font info is per text object; chars of one object share it
   const fontCache = new Map<number, FontInfo | null>()
   const objSerial = new Map<number, number>()
@@ -431,8 +329,6 @@ function readChars(m: PdfiumModule, textPage: number): PdfChar[] {
         renderMode = obj ? m._FPDFTextObj_GetTextRenderMode(obj) : -1
         renderModeCache.set(obj, renderMode)
       }
-      // FPDF_TEXTRENDERMODE_INVISIBLE = 3; mode 7 adds a clip path on top
-      const invisible = renderMode === 3 || renderMode === 7
 
       let color = '000000'
       if (m._FPDFText_GetFillColor(textPage, i, u4, u4 + 4, u4 + 8, u4 + 12)) {
@@ -442,64 +338,51 @@ function readChars(m: PdfiumModule, textPage: number): PdfChar[] {
           m.HEAPU32[(u4 >> 2) + 2]!,
         )
       }
-      // horizontal squeeze (PDF Tz / docx w:w) shows up as matrix a ≠ d;
-      // the matrix also scales the nominal font size into page space (Chromium
-      // print PDFs use size 16 with a 0.75 matrix for an effective 12pt)
-      let hscale = 1
-      let vscale = 1
-      if (m._FPDFText_GetMatrix(textPage, i, f6)) {
-        const base = f6 >> 2
-        const sx = Math.hypot(m.HEAPF32[base]!, m.HEAPF32[base + 1]!)
-        const sy = Math.hypot(m.HEAPF32[base + 2]!, m.HEAPF32[base + 3]!)
-        if (sx > 0 && sy > 0) {
-          hscale = sx / sy
-          vscale = sy
-        }
-      }
-
-      const weight = m._FPDFText_GetFontWeight(textPage, i)
+      const matrix = m._FPDFText_GetMatrix(textPage, i, f6)
+        ? Array.from(m.HEAPF32.subarray(f6 >> 2, (f6 >> 2) + 4))
+        : undefined
       const info = font ?? lastFont
       chars.push({
         code,
-        text: code > 0 ? String.fromCodePoint(code) : '',
         box,
         looseBox,
         originX,
         originY,
-        // some producers land a hair below 0 and PDFium reports ~2π; wrap to
-        // (-π, π] here or the vertical-text gate reads upright text as rotated
-        angle: normalizeAngle(m._FPDFText_GetCharAngle(textPage, i)),
-        hscale,
-        fontSize: m._FPDFText_GetFontSize(textPage, i) * vscale,
-        // an explicit PS-name style outranks the descriptor weight in BOTH
-        // directions: PDFium derives that weight from /StemV, and producers
-        // write StemV values that read as bold on declared-Roman faces (P21 A)
-        fontWeight:
-          info.nameWeight === 'bold'
-            ? Math.max(weight, 700)
-            : info.nameWeight === 'regular'
-              ? 400
-              : weight > 0
-                ? weight
-                : 400,
+        matrix,
+        renderMode,
+        angle: m._FPDFText_GetCharAngle(textPage, i),
+        fontSize: m._FPDFText_GetFontSize(textPage, i),
+        fontWeight: m._FPDFText_GetFontWeight(textPage, i),
+        nameWeight: info.nameWeight,
         fontFamily: info.family,
         italic: info.italic,
         color,
         isGenerated: m._FPDFText_IsGenerated(textPage, i) === 1,
-        ...(invisible ? { invisible: true } : {}),
+
         isHyphen: m._FPDFText_IsHyphen(textPage, i) === 1,
-        script: scriptOf(code),
+
         pdfCharIndex: i,
         textObjId: serial,
       })
     }
   } finally {
-    for (const p of [d4, d2, u4, f4, f6]) m._free(p)
+    m._free(d4)
   }
   return chars
 }
 
 /** Copy a PDFium bitmap out of the heap as tightly-packed RGBA. */
+function boundedBitmap(m: PdfiumModule, width: number, height: number, alpha: number): number {
+  if (
+    !Number.isSafeInteger(width * height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width * height > RENDER_MAX_TOTAL_PX
+  )
+    return 0
+  return m._FPDFBitmap_Create(width, height, alpha)
+}
+
 function bitmapToRgba(
   m: PdfiumModule,
   bitmap: number,
@@ -510,44 +393,16 @@ function bitmapToRgba(
   const format = m._FPDFBitmap_GetFormat(bitmap)
   const buffer = m._FPDFBitmap_GetBuffer(bitmap)
   if (width <= 0 || height <= 0 || !buffer) return null
-
-  const rgba = new Uint8Array(width * height * 4)
-  const heap = m.HEAPU8
-  for (let y = 0; y < height; y++) {
-    const rowIn = buffer + y * stride
-    const rowOut = y * width * 4
-    if (format === BITMAP_FORMAT_BGRA || format === BITMAP_FORMAT_BGRX) {
-      for (let x = 0; x < width; x++) {
-        const src = rowIn + x * 4
-        const dst = rowOut + x * 4
-        rgba[dst] = heap[src + 2]!
-        rgba[dst + 1] = heap[src + 1]!
-        rgba[dst + 2] = heap[src]!
-        rgba[dst + 3] = format === BITMAP_FORMAT_BGRA ? heap[src + 3]! : 255
-      }
-    } else if (format === BITMAP_FORMAT_BGR) {
-      for (let x = 0; x < width; x++) {
-        const src = rowIn + x * 3
-        const dst = rowOut + x * 4
-        rgba[dst] = heap[src + 2]!
-        rgba[dst + 1] = heap[src + 1]!
-        rgba[dst + 2] = heap[src]!
-        rgba[dst + 3] = 255
-      }
-    } else if (format === BITMAP_FORMAT_GRAY) {
-      for (let x = 0; x < width; x++) {
-        const v = heap[rowIn + x]!
-        const dst = rowOut + x * 4
-        rgba[dst] = v
-        rgba[dst + 1] = v
-        rgba[dst + 2] = v
-        rgba[dst + 3] = 255
-      }
-    } else {
-      return null
-    }
-  }
-  return { rgba, width, height }
+  if (stride <= 0 || width * height > 24_000_000 || stride * height > 128 * 1024 * 1024) return null
+  const rgba = convert<Uint8Array | null>(
+    'extract.rgba',
+    m.HEAPU8.subarray(buffer, buffer + height * stride),
+    width,
+    height,
+    stride,
+    format,
+  )
+  return rgba ? { rgba, width, height } : null
 }
 
 function readImages(
@@ -567,8 +422,10 @@ function readImages(
   skipPayloadBox?: (box: Rect) => boolean,
 ): ExtractedImage[] {
   const images: ExtractedImage[] = []
+  let mediaRemaining = 128 * 1024 * 1024
   const count = m._FPDFPage_CountObjects(page)
-  const f6 = m._malloc(6 * 4)
+  let objectsRemaining = 500_000
+  const f6 = allocate(m, 6 * 4)
   const readMatrix = (obj: number): Matrix => {
     if (!m._FPDFPageObj_GetMatrix(obj, f6)) return IDENTITY
     const base = f6 >> 2
@@ -596,6 +453,7 @@ function readImages(
     gsAlpha: number,
   ): void => {
     const type = m._FPDFPageObj_GetType(obj)
+    if (--objectsRemaining < 0) throw new RangeError('PDF object limit exceeded')
     const ownClip = objectClipBox(m, obj)
     if (ownClip) {
       const mapped = mapRectByMatrix(parent ?? IDENTITY, ownClip)
@@ -621,63 +479,27 @@ function readImages(
     }
     if (type !== FPDF_PAGEOBJ_IMAGE) return
     const own = readMatrix(obj)
-    const composed = parent === null ? own : composeMatrix(parent, own)
-    // GetRenderedBitmap draws in the object's own frame; an enclosing form
-    // that flips an axis (Skia wraps svg content in a y-flipping form and
-    // pre-flips the image matrix to compensate) leaves those pixels mirrored
-    // relative to the page
-    const mirror = parent === null ? NO_MIRROR : mirrorBetweenFrames(own, composed)
-    let box: Rect
+    let bounds: Rect | null = null
     if (parent === null) {
       if (!m._FPDFPageObj_GetBounds(obj, f6, f6 + 4, f6 + 8, f6 + 12)) return
-      box = {
+      bounds = {
         x0: m.HEAPF32[f6 >> 2]!,
         y0: m.HEAPF32[(f6 >> 2) + 1]!,
         x1: m.HEAPF32[(f6 >> 2) + 2]!,
         y1: m.HEAPF32[(f6 >> 2) + 3]!,
       }
-    } else {
-      const [a, b, c, d, e, f] = composed
-      const xs = [e, a + e, c + e, a + c + e]
-      const ys = [f, b + f, d + f, b + d + f]
-      box = {
-        x0: minOf(xs),
-        y0: minOf(ys),
-        x1: maxOf(xs),
-        y1: maxOf(ys),
-      }
     }
-    if (rectArea(box) <= 0) return
     const alpha = objectFillAlpha(m, obj) ?? gsAlpha
-    if (alpha <= IMAGE_MIN_ALPHA) return // invisible ghost (soft-shadow plates)
-    // visible extent = bounds ∩ clip; crop the pixels to match when the clip
-    // meaningfully shrinks the box (a page-covering photo clipped to its hero
-    // band would otherwise land squashed into the band)
-    let cropBox: Rect | null = null
-    if (clip !== null) {
-      const visible = intersectRects(box, clip)
-      if (visible === null) return
-      const shrinks =
-        visible.x0 - box.x0 > CLIP_SHRINK_MIN_PT ||
-        visible.y0 - box.y0 > CLIP_SHRINK_MIN_PT ||
-        box.x1 - visible.x1 > CLIP_SHRINK_MIN_PT ||
-        box.y1 - visible.y1 > CLIP_SHRINK_MIN_PT
-      // fraction-cropping the render assumes the bitmap spans the box without
-      // rotation — skew/rotation keeps the old uncropped behavior
-      const [ma, mb, mc, md] = composed
-      const axisAligned = Math.abs(mb) + Math.abs(mc) < 1e-3 * (Math.abs(ma) + Math.abs(md))
-      if (shrinks && axisAligned) cropBox = visible
-    }
+    const placement = convert<{
+      box: Rect
+      cropBox: Rect | null
+      crop: CropWindow | null
+      mirror: Mirror
+    } | null>('extract.placement', own, parent, bounds, clip, alpha)
+    if (!placement) return
+    const { box, cropBox, crop, mirror } = placement
     const effectiveBox = cropBox ?? box
-    if (skipBox !== undefined && skipBox(effectiveBox)) return
-    const crop: CropWindow | null = cropBox
-      ? {
-          left: (cropBox.x0 - box.x0) / (box.x1 - box.x0),
-          right: (box.x1 - cropBox.x1) / (box.x1 - box.x0),
-          top: (box.y1 - cropBox.y1) / (box.y1 - box.y0),
-          bottom: (cropBox.y0 - box.y0) / (box.y1 - box.y0),
-        }
-      : null
+    if (skipBox?.(effectiveBox)) return
     if (skipPayloadBox !== undefined && skipPayloadBox(effectiveBox)) {
       const probed = probeScanImagePayload(m, doc, page, obj, box, crop, alpha, rotation, mirror)
       if (probed) {
@@ -693,7 +515,11 @@ function readImages(
       return
     }
     const image = extractImagePayload(m, doc, page, obj, box, crop, alpha, rotation, mirror)
-    if (image) images.push({ ...image, ...(cropBox ? { box: cropBox } : {}), z })
+    if (image) {
+      mediaRemaining -= image.data.byteLength
+      if (mediaRemaining < 0) throw new RangeError('PDF image limit exceeded')
+      images.push({ ...image, ...(cropBox ? { box: cropBox } : {}), z })
+    }
   }
   try {
     for (let i = skipBelowIndex; i < count; i++) {
@@ -720,20 +546,10 @@ function imageFilters(m: PdfiumModule, obj: number): string[] {
   return filters
 }
 
-/** alpha below this marks a pixel as meaningfully transparent (rounding-safe) */
-const ALPHA_OPAQUE_MIN = 250
-
 function rgbaHasTransparency(rgba: Uint8Array): boolean {
-  for (let i = 3; i < rgba.length; i += 4) {
-    if (rgba[i]! < ALPHA_OPAQUE_MIN) return true
-  }
-  return false
+  return convert<number>('extract.transparent', rgba, 1) > 0
 }
 
-/** re-rendered transparent images cap at this size per dimension (px) */
-const RERENDER_MAX_PX = 4096
-/** natural resolution must beat the device-size render by this much to re-render */
-const RERENDER_MIN_GAIN = 1.3
 /**
  * total-pixel ceiling for one image render: GetRenderedBitmap follows the
  * object matrix, and a scan tile placed with a huge matrix asks the wasm heap
@@ -875,31 +691,22 @@ function probeScanImagePayload(
     // Match extractImagePayload: when a Form XObject places an image with a tiny
     // local matrix (e.g. 1x1) and scales the form up, scale-1 renders a 1px bitmap
     // where fractional cropping collapses to empty; upscale before validating crop.
-    const gain = Math.max(
-      naturalW / Math.max(1, rendered.width),
-      naturalH / Math.max(1, rendered.height),
+    const scale = convert<number>(
+      'extract.gain',
+      rendered.width,
+      rendered.height,
+      naturalW,
+      naturalH,
     )
-    if (gain > RERENDER_MIN_GAIN) {
-      const scale = Math.min(
-        gain,
-        RERENDER_MAX_PX / Math.max(1, rendered.width),
-        RERENDER_MAX_PX / Math.max(1, rendered.height),
-      )
-      if (scale > 1) rendered = readRenderedBitmapSize(m, doc, page, obj, scale) ?? rendered
-    }
-    const x0 = Math.max(0, Math.min(rendered.width, Math.round(crop.left * rendered.width)))
-    const x1 = Math.max(0, Math.min(rendered.width, Math.round((1 - crop.right) * rendered.width)))
-    const y0 = Math.max(0, Math.min(rendered.height, Math.round(crop.top * rendered.height)))
-    const y1 = Math.max(
-      0,
-      Math.min(rendered.height, Math.round((1 - crop.bottom) * rendered.height)),
+    if (scale > 1) rendered = readRenderedBitmapSize(m, doc, page, obj, scale) ?? rendered
+    const dims = convert<[number, number] | null>(
+      'extract.dimensions',
+      crop,
+      rendered.width,
+      rendered.height,
+      rotation,
     )
-    const w = x1 - x0
-    const h = y1 - y0
-    if (w <= 0 || h <= 0) return null
-    return rotation === 1 || rotation === 3
-      ? { pixelWidth: h, pixelHeight: w }
-      : { pixelWidth: w, pixelHeight: h }
+    return dims ? { pixelWidth: dims[0], pixelHeight: dims[1] } : null
   }
   return { pixelWidth: naturalW || rendered.width, pixelHeight: naturalH || rendered.height }
 }
@@ -911,32 +718,8 @@ function probeScanImagePayload(
  * rendered RGBA (P29 A).
  */
 export function jpegSofComponents(data: Uint8Array): number {
-  if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return 0
-  let i = 2
-  while (i + 3 < data.length) {
-    if (data[i] !== 0xff) return 0
-    const marker = data[i + 1]!
-    // Any number of 0xFF fill bytes may precede a marker (ITU T.81 B.1.1.2)
-    if (marker === 0xff) {
-      i += 1
-      continue
-    }
-    // Standalone markers (SOI, RSTn, TEM) carry no length field
-    if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
-      i += 2
-      continue
-    }
-    if (marker === 0xda || marker === 0xd9) return 0 // hit scan data without a SOF
-    const len = (data[i + 2]! << 8) | data[i + 3]!
-    if (len < 2) return 0
-    const isSof =
-      marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc
-    if (isSof) return i + 9 < data.length ? data[i + 9]! : 0
-    i += 2 + len
-  }
-  return 0
+  return convert('extract.jpeg', data)
 }
-
 /** raw JPEG passthrough for a single-DCT image object; null = not eligible */
 function tryRawJpeg(
   m: PdfiumModule,
@@ -946,7 +729,7 @@ function tryRawJpeg(
   naturalH: number,
 ): ExtractedImage | null {
   const size = m._FPDFImageObj_GetImageDataRaw(obj, 0, 0)
-  if (size <= 0 || naturalW <= 0 || naturalH <= 0) return null
+  if (size <= 0 || size > 128 * 1024 * 1024 || naturalW <= 0 || naturalH <= 0) return null
   const data = withAlloc(m, size, (buf) => {
     m._FPDFImageObj_GetImageDataRaw(obj, buf, size)
     return Uint8Array.from(m.HEAPU8.subarray(buf, buf + size))
@@ -997,33 +780,22 @@ function extractImagePayload(
   // already carries full resolution for eligible JPEGs). Either axis counts:
   // a scan drawn with a quarter-turn matrix maps its tall side onto the
   // device width, and judging the width alone halved its resolution.
-  const gain = Math.max(naturalW / Math.max(1, px.width), naturalH / Math.max(1, px.height))
-  if (gain > RERENDER_MIN_GAIN) {
-    const scale = Math.min(
-      gain,
-      RERENDER_MAX_PX / Math.max(1, px.width),
-      RERENDER_MAX_PX / Math.max(1, px.height),
-    )
-    if (scale > 1) px = renderImageObjRgba(m, doc, page, obj, scale) ?? px
-  }
-  if (mirror.x || mirror.y) px = mirrorRgba(px, mirror)
-  if (crop !== null) {
-    px = cropRgba(px, crop)
-    if (!px) return null
-  }
-  if (gsAlpha < IMAGE_OPAQUE_ALPHA) {
-    // constant alpha rides the graphics state, not the pixels — bake it into
-    // the PNG so Word composites the same pale wash the PDF shows (P34)
-    const rgba = px.rgba
-    for (let i = 3; i < rgba.length; i += 4) rgba[i] = (rgba[i]! * gsAlpha + 127) >> 8
-  }
-  if (rotation !== 0) px = rotateRgbaQuarter(px, rotation)
+  const scale = convert<number>('extract.gain', px.width, px.height, naturalW, naturalH)
+  if (scale > 1) px = renderImageObjRgba(m, doc, page, obj, scale) ?? px
+  const rendered = convert<{ data: Uint8Array; width: number; height: number } | null>(
+    'extract.image',
+    px.rgba,
+    px.width,
+    px.height,
+    { mirror, crop, alpha: gsAlpha, rotation },
+  )
+  if (!rendered) return null
   return {
     box,
-    data: encodeRgbaPng(px.rgba, px.width, px.height),
+    data: rendered.data,
     mime: 'image/png',
-    pixelWidth: px.width,
-    pixelHeight: px.height,
+    pixelWidth: rendered.width,
+    pixelHeight: rendered.height,
   }
 }
 
@@ -1033,37 +805,11 @@ const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0]
 
 /** outer ∘ inner: apply `inner` first, then `outer` */
 function composeMatrix(outer: Matrix, inner: Matrix): Matrix {
-  const [oa, ob, oc, od, oe, of_] = outer
-  const [ia, ib, ic, id, ie, if_] = inner
-  return [
-    oa * ia + oc * ib,
-    ob * ia + od * ib,
-    oa * ic + oc * id,
-    ob * ic + od * id,
-    oa * ie + oc * if_ + oe,
-    ob * ie + od * if_ + of_,
-  ]
+  return convert('extract.compose', outer, inner)
 }
-
-/** bbox of `r` mapped through `mat` (bbox of the four transformed corners) */
-function mapRectByMatrix(mat: Matrix, r: Rect): Rect {
-  const [a, b, c, d, e, f] = mat
-  const xs = [
-    a * r.x0 + c * r.y0 + e,
-    a * r.x1 + c * r.y0 + e,
-    a * r.x0 + c * r.y1 + e,
-    a * r.x1 + c * r.y1 + e,
-  ]
-  const ys = [
-    b * r.x0 + d * r.y0 + f,
-    b * r.x1 + d * r.y0 + f,
-    b * r.x0 + d * r.y1 + f,
-    b * r.x1 + d * r.y1 + f,
-  ]
-  return { x0: minOf(xs), y0: minOf(ys), x1: maxOf(xs), y1: maxOf(ys) }
+function mapRectByMatrix(matrix: Matrix, box: Rect): Rect {
+  return convert('extract.map', matrix, box)
 }
-
-/** rect intersection; null when empty */
 function intersectRects(a: Rect, b: Rect): Rect | null {
   const x0 = Math.max(a.x0, b.x0)
   const y0 = Math.max(a.y0, b.y0)
@@ -1140,12 +886,8 @@ function objectFillAlpha(m: PdfiumModule, obj: number): number | null {
   )
 }
 
-/** images at/below this composed constant alpha are invisible ghosts (drop) */
-const IMAGE_MIN_ALPHA = 20
 /** … and below this they carry the wash into their PNG alpha channel (P34) */
 const IMAGE_OPAQUE_ALPHA = 250
-/** per-edge clip shrink below this is rounding noise, not a real crop (pt) */
-const CLIP_SHRINK_MIN_PT = 1
 
 /** fractional crop window measured from the page-space top-left of the box */
 interface CropWindow {
@@ -1162,32 +904,13 @@ export function rotateRgbaQuarter(
 ): { rgba: Uint8Array; width: number; height: number } {
   const t = ((turns % 4) + 4) % 4
   if (t === 0) return px
-  const { width: w, height: h, rgba } = px
-  const ow = t === 2 ? w : h
-  const oh = t === 2 ? h : w
-  const out = new Uint8Array(rgba.length)
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const ox = t === 1 ? h - 1 - y : t === 2 ? w - 1 - x : y
-      const oy = t === 1 ? x : t === 2 ? h - 1 - y : w - 1 - x
-      const si = (y * w + x) * 4
-      const di = (oy * ow + ox) * 4
-      out[di] = rgba[si]!
-      out[di + 1] = rgba[si + 1]!
-      out[di + 2] = rgba[si + 2]!
-      out[di + 3] = rgba[si + 3]!
-    }
-  }
-  return { rgba: out, width: ow, height: oh }
+  return convert('extract.transform', px.rgba, px.width, px.height, { rotate: t })
 }
-
 /** which axes of a rendered image run opposite to the page (mirroring form matrix) */
 export interface Mirror {
   x: boolean
   y: boolean
 }
-
-const NO_MIRROR: Mirror = { x: false, y: false }
 
 /**
  * Axes along which the render frame (the image's own matrix) runs opposite to
@@ -1195,10 +918,7 @@ const NO_MIRROR: Mirror = { x: false, y: false }
  * rotated form leaves both diagonals near zero, which is no sign flip at all.
  */
 export function mirrorBetweenFrames(own: Matrix, composed: Matrix): Mirror {
-  const aligned = (mt: Matrix) =>
-    Math.abs(mt[1]) + Math.abs(mt[2]) < 1e-3 * (Math.abs(mt[0]) + Math.abs(mt[3]))
-  if (!aligned(own) || !aligned(composed)) return NO_MIRROR
-  return { x: own[0] * composed[0] < 0, y: own[3] * composed[3] < 0 }
+  return convert('extract.mirror', own, composed)
 }
 
 /** mirror an RGBA render along the flagged axes so row 0 / column 0 face the page's top-left */
@@ -1207,24 +927,7 @@ export function mirrorRgba(
   mirror: Mirror,
 ): { rgba: Uint8Array; width: number; height: number } {
   if (!mirror.x && !mirror.y) return px
-  const { width: w, height: h, rgba } = px
-  const out = new Uint8Array(rgba.length)
-  for (let y = 0; y < h; y++) {
-    const sy = mirror.y ? h - 1 - y : y
-    if (!mirror.x) {
-      out.set(rgba.subarray(sy * w * 4, (sy + 1) * w * 4), y * w * 4)
-      continue
-    }
-    for (let x = 0; x < w; x++) {
-      const si = (sy * w + (w - 1 - x)) * 4
-      const di = (y * w + x) * 4
-      out[di] = rgba[si]!
-      out[di + 1] = rgba[si + 1]!
-      out[di + 2] = rgba[si + 2]!
-      out[di + 3] = rgba[si + 3]!
-    }
-  }
-  return { rgba: out, width: w, height: h }
+  return convert('extract.transform', px.rgba, px.width, px.height, { mirror })
 }
 
 /** crop an RGBA render to a fractional window (row 0 = page-space top) */
@@ -1232,19 +935,7 @@ export function cropRgba(
   px: { rgba: Uint8Array; width: number; height: number },
   crop: CropWindow,
 ): { rgba: Uint8Array; width: number; height: number } | null {
-  const x0 = Math.max(0, Math.min(px.width, Math.round(crop.left * px.width)))
-  const x1 = Math.max(0, Math.min(px.width, Math.round((1 - crop.right) * px.width)))
-  const y0 = Math.max(0, Math.min(px.height, Math.round(crop.top * px.height)))
-  const y1 = Math.max(0, Math.min(px.height, Math.round((1 - crop.bottom) * px.height)))
-  const w = x1 - x0
-  const h = y1 - y0
-  if (w <= 0 || h <= 0) return null
-  const rgba = new Uint8Array(w * h * 4)
-  for (let y = 0; y < h; y++) {
-    const src = ((y0 + y) * px.width + x0) * 4
-    rgba.set(px.rgba.subarray(src, src + w * 4), y * w * 4)
-  }
-  return { rgba, width: w, height: h }
+  return convert('extract.transform', px.rgba, px.width, px.height, { crop })
 }
 
 /** nested form XObjects deeper than this are ignored (malformed/pathological) */
@@ -1257,12 +948,18 @@ const FORM_RECURSION_MAX = 4
  * Form XObjects are entered recursively (P14 C): PowerPoint's PDF export
  * wraps divider lines in forms, and a top-level-only walk never sees them.
  */
-function readPaths(m: PdfiumModule, page: number, skipBelowIndex = 0): RawPath[] {
-  const paths: RawPath[] = []
+type PdfPath = Omit<RawPath, 'subpaths'> & {
+  matrix: Matrix
+  segments: Array<[number, number, number, boolean]>
+}
+function readPaths(m: PdfiumModule, page: number, skipBelowIndex = 0): PdfPath[] {
+  const paths: PdfPath[] = []
+  let remaining = 1_500_000
   const count = m._FPDFPage_CountObjects(page)
+  let objectsRemaining = 500_000
   // scratch: 6 matrix floats / 2 point floats / 4 color uints / 2 drawmode ints share buffers
-  const f6 = m._malloc(6 * 4)
-  const u4 = m._malloc(4 * 4)
+  const f6 = allocate(m, 10 * 4)
+  const u4 = f6 + 6 * 4
 
   const readMatrix = (obj: number): Matrix => {
     if (!m._FPDFPageObj_GetMatrix(obj, f6)) return IDENTITY
@@ -1286,6 +983,7 @@ function readPaths(m: PdfiumModule, page: number, skipBelowIndex = 0): RawPath[]
   ): void => {
     const type = m._FPDFPageObj_GetType(obj)
     // the accumulated clip region bounds where this object can paint (P34)
+    if (--objectsRemaining < 0) throw new RangeError('PDF object limit exceeded')
     const ownClip = objectClipBox(m, obj)
     if (ownClip) {
       const mapped = mapRectByMatrix(parent, ownClip)
@@ -1319,7 +1017,7 @@ function readPaths(m: PdfiumModule, page: number, skipBelowIndex = 0): RawPath[]
     }
     if (!filled && !stroked) return // invisible (clip-only) path
 
-    const [ma, mb, mc, md, me, mf] = composeMatrix(parent, readMatrix(obj))
+    const matrix = composeMatrix(parent, readMatrix(obj))
 
     const readColor = (fn: (o: number, r: number, g: number, b: number, a: number) => number) => {
       if (!fn(obj, u4, u4 + 4, u4 + 8, u4 + 12)) return '000000'
@@ -1334,12 +1032,10 @@ function readPaths(m: PdfiumModule, page: number, skipBelowIndex = 0): RawPath[]
     const strokeColor = readColor(m._FPDFPageObj_GetStrokeColor.bind(m))
     let strokeWidth = 1
     if (m._FPDFPageObj_GetStrokeWidth(obj, f6)) strokeWidth = m.HEAPF32[f6 >> 2]!
-    // scale the stroke width along with the object transform
-    strokeWidth *= Math.sqrt(Math.abs(ma * md - mb * mc)) || 1
-
-    const subpaths: RawSubpath[] = []
-    let current: RawSubpath | null = null
+    const segments: PdfPath['segments'] = []
     const segCount = m._FPDFPath_CountSegments(obj)
+    remaining -= Math.max(0, segCount)
+    if (remaining < 0) throw new RangeError('PDF path segment limit exceeded')
     for (let s = 0; s < segCount; s++) {
       const seg = m._FPDFPath_GetPathSegment(obj, s)
       if (!seg) continue
@@ -1347,20 +1043,12 @@ function readPaths(m: PdfiumModule, page: number, skipBelowIndex = 0): RawPath[]
       if (!m._FPDFPathSegment_GetPoint(seg, f6, f6 + 4)) continue
       const px = m.HEAPF32[f6 >> 2]!
       const py = m.HEAPF32[(f6 >> 2) + 1]!
-      const point = { x: ma * px + mc * py + me, y: mb * px + md * py + mf }
-      if (type === FPDF_SEGMENT_MOVETO || !current) {
-        current = { points: [point], closed: false, hasCurves: false, lineTo: [false] }
-        subpaths.push(current)
-      } else {
-        current.points.push(point)
-        current.lineTo!.push(type !== FPDF_SEGMENT_BEZIERTO && type !== FPDF_SEGMENT_MOVETO)
-        if (type === FPDF_SEGMENT_BEZIERTO) current.hasCurves = true
-      }
-      if (m._FPDFPathSegment_GetClose(seg)) current.closed = true
+      segments.push([px, py, type, Boolean(m._FPDFPathSegment_GetClose(seg))])
     }
-    if (subpaths.length === 0) return
+    if (segments.length === 0) return
     paths.push({
-      subpaths,
+      matrix,
+      segments,
       filled,
       stroked,
       fillColor,
@@ -1380,7 +1068,6 @@ function readPaths(m: PdfiumModule, page: number, skipBelowIndex = 0): RawPath[]
     }
   } finally {
     m._free(f6)
-    m._free(u4)
   }
   return paths
 }
@@ -1391,141 +1078,16 @@ function readPaths(m: PdfiumModule, page: number, skipBelowIndex = 0): RawPath[]
 // nearly ALL body text is invisible AND a page-covering image is present the
 // page is a searchable scan: the OCR text is the page's real content.
 
-/** minimum body chars before the OCR-overlay verdict is trusted */
-const OCR_OVERLAY_MIN_CHARS = 20
-/** visible body chars a page must have had before wholesale loss trips the guard */
 const TEXT_LOST_MIN_CHARS = 10
-/** share of invisible body chars that marks the page a searchable scan */
-const OCR_OVERLAY_MIN_SHARE = 0.8
-/** an image covering this share of the page area counts as the scan layer */
 const OCR_SCAN_IMAGE_COVER = 0.8
-/** char boxes shorter than this × fontSize are degenerate (OCR junk boxes) */
-const OCR_BOX_MIN_H_RATIO = 0.3
-/** nominal font sizes below this are OCR placeholders, resynth from box height */
-const OCR_MIN_FONT_SIZE = 2
-/** tight glyph boxes run about this share of an em (cap-height-ish) */
-const OCR_BOX_EM_RATIO = 0.72
-/** this many page-covering tiles mark a searchable scan graphics-dominant (P29 B) */
-const OCR_GRAPHICS_MIN_TILES = 3
 
-/** page-covering raw image objects: how many, and the topmost one's object index */
-function pageCoveringImageStats(
-  m: PdfiumModule,
-  page: number,
-  widthPt: number,
-  heightPt: number,
-): { count: number; topIndex: number } {
-  const pageArea = widthPt * heightPt
-  if (pageArea <= 0) return { count: 0, topIndex: -1 }
-  return withAlloc(m, 16, (f4) => {
-    const total = m._FPDFPage_CountObjects(page)
-    let count = 0
-    let topIndex = -1
-    for (let i = 0; i < total; i++) {
-      const obj = m._FPDFPage_GetObject(page, i)
-      if (m._FPDFPageObj_GetType(obj) !== FPDF_PAGEOBJ_IMAGE) continue
-      if (!m._FPDFPageObj_GetBounds(obj, f4, f4 + 4, f4 + 8, f4 + 12)) continue
-      const w = Math.min(m.HEAPF32[(f4 >> 2) + 2]!, widthPt) - Math.max(m.HEAPF32[f4 >> 2]!, 0)
-      const h =
-        Math.min(m.HEAPF32[(f4 >> 2) + 3]!, heightPt) - Math.max(m.HEAPF32[(f4 >> 2) + 1]!, 0)
-      if (w > 0 && h > 0 && (w * h) / pageArea >= OCR_SCAN_IMAGE_COVER) {
-        count++
-        topIndex = i
-      }
-    }
-    return { count, topIndex }
-  })
-}
-
-/**
- * Flip a searchable scan's OCR layer visible. OCR geometry is sloppy in both
- * directions — pr-136-style zero-height boxes next to sane font sizes, and
- * jpeg2000-style 1pt nominal sizes next to sane boxes — so each char gets the
- * broken half resynthesized from the intact one. Returns true when the page
- * was recovered (caller drops the scan image and surfaces a warning).
- */
-function recoverOcrOverlay(
-  m: PdfiumModule,
-  page: number,
-  chars: PdfChar[],
-  widthPt: number,
-  heightPt: number,
-): boolean {
-  const body = chars.filter((c) => !c.isGenerated && !isWhitespaceCode(c.code))
-  if (body.length < OCR_OVERLAY_MIN_CHARS) return false
-  const invisible = body.filter((c) => c.invisible).length
-  if (invisible / body.length < OCR_OVERLAY_MIN_SHARE) return false
-  if (pageCoveringImageStats(m, page, widthPt, heightPt).count === 0) return false
-
-  for (const c of chars) {
-    if (c.invisible) delete c.invisible
-    if (isWhitespaceCode(c.code)) continue
-    const boxH = c.box.y1 - c.box.y0
-    if (c.fontSize < OCR_MIN_FONT_SIZE && boxH >= OCR_MIN_FONT_SIZE) {
-      c.fontSize = boxH / OCR_BOX_EM_RATIO
-    } else if (c.fontSize >= OCR_MIN_FONT_SIZE && boxH < OCR_BOX_MIN_H_RATIO * c.fontSize) {
-      // rebuild the tight box around the origin: ~0.8 em ascent, ~0.2 descent
-      c.box = {
-        x0: c.box.x0,
-        x1: c.box.x1,
-        y0: c.originY - 0.2 * c.fontSize,
-        y1: c.originY + 0.8 * c.fontSize,
-      }
-      c.looseBox = c.box
-    }
-  }
-  return true
-}
-
-// ── full-page background stack (P9 B) ──
-
-/** a background-layer object must cover this share of BOTH page dimensions */
-const BG_LAYER_DIM_COVER = 0.9
-/**
- * beyond the z-order prefix the bar is higher (P16 B): a ~92%-cover white
- * CONTENT card over a photo must not extend the stack — only true full-bleed
- * washes/wallpapers do, or the card's own text would leave the flow
- */
-const BG_EXT_DIM_COVER = 0.96
-/** raster scale for background renders (px per pt) — backgrounds are soft imagery */
 const BG_RENDER_SCALE = 1.5
-
-/** stack path fills at/below this alpha are tints, not the page's background */
-const BG_FILL_MIN_ALPHA = 128
-/** every fill channel at/above this is the default paper tone, not a background */
-const BG_FILL_WHITE_MIN = 0xf2
-
-/**
- * The page's background stack: everything below (and including) the LAST
- * page-covering paint object (path fill / image / gradient shading).
- * `count` is the stack length; `rasterIndices` marks the page-covering
- * members a flat w:background color cannot carry — shadings/images, and
- * (P10 B) opaque non-white vector fills: w:background is one color per
- * DOCUMENT, so a lone colored page (deck cover, closing slide) loses its
- * wash unless it rides a per-page behindDoc render.
- *
- * The stack is not required to be a z-order prefix (P16 B): slide templates
- * leave wallpaper + junk furniture at the bottom and designers blank them
- * with a page wash drawn later; the wash's ExtGState transparency is
- * invisible to the object API, so only a true composite render (which also
- * bakes the buried furniture, occluded exactly as authored) is faithful.
- * Without a page-covering raster member the stack never extends past plain
- * washes — `rasterIndices` stays empty and the caller keeps the page as-is.
- */
-/** a non-prefix page-covering image this transparent is a watermark overlay, not a wash */
-const OVERLAY_TRANSPARENT_SHARE = 0.5
 
 /** share of meaningfully transparent pixels in the image object's own render */
 function imageTransparentShare(m: PdfiumModule, doc: number, page: number, obj: number): number {
   const px = renderImageObjRgba(m, doc, page, obj, 1)
   if (!px) return 0
-  let transparent = 0
-  let sampled = 0
-  for (let i = 3; i < px.rgba.length; i += 16) {
-    sampled++
-    if (px.rgba[i]! < ALPHA_OPAQUE_MIN) transparent++
-  }
-  return sampled > 0 ? transparent / sampled : 0
+  return convert('extract.transparent', px.rgba, 4)
 }
 
 /** a background-wrapper form may carry at most this many furniture text objects */
@@ -1575,137 +1137,76 @@ function formBgProfile(
   return paints > 0 ? { paints, textHandles } : null
 }
 
+interface BackgroundObject {
+  index: number
+  kind: number
+  bounds?: Rect
+  fill?: number[]
+  handles?: number[]
+  transparency?: number
+}
+interface BackgroundStack {
+  count: number
+  rasterIndices: number[]
+  formTextHandles: number[]
+  suspectOnly: boolean
+  scans: number
+  contentBox: Rect | null
+  probes: number[]
+  patterns: Array<{ index: number; box: Rect; channel: number; probe: number; scale: number }>
+}
+
+// Read the object list once. Rust identifies the full-bleed overlays that actually
+// need a pixel probe before the host decodes any image.
 function detectBackgroundStack(
   m: PdfiumModule,
   doc: number,
   page: number,
-  widthPt: number,
-  heightPt: number,
-  contentBox: Rect | null,
-): {
-  count: number
-  rasterIndices: number[]
-  formTextHandles: Set<number>
-  /** every raster member is a white-reporting fill — probe the bake first */
-  suspectOnly: boolean
-} {
+  pageBox: Rect,
+): BackgroundStack {
   const total = m._FPDFPage_CountObjects(page)
-  const pageBox: Rect = { x0: 0, y0: 0, x1: widthPt, y1: heightPt }
-  const rasterIndices: number[] = []
-  const formTextHandles = new Set<number>()
-  let count = 0
-  let sureCount = 0
-  let inPrefix = true
-  withAlloc(m, 4 * 4, (f4) => {
-    for (let i = 0; i < total; i++) {
-      const obj = m._FPDFPage_GetObject(page, i)
-      const type = m._FPDFPageObj_GetType(obj)
-      // a path with no visible ink (Skia exporters park page-covering alpha-0
-      // bounding rects high in the z-order) cannot occlude anything — it must
-      // neither ride the stack (it would pull live content under it into the
-      // "buried" purge) nor break the prefix
-      if (type === FPDF_PAGEOBJ_PATH && !pathPaintsInk(m, obj, f4)) continue
-      // a page-covering background-wrapper FORM in the bottom prefix joins the
-      // stack (gradient washes hide inside XObjects); above live content it
-      // could be a watermark riding on text, so only the prefix admits forms
-      const formProfile = type === FPDF_PAGEOBJ_FORM && inPrefix ? formBgProfile(m, obj) : null
-      const isPaint =
-        type === FPDF_PAGEOBJ_PATH || type === FPDF_PAGEOBJ_IMAGE || type === FPDF_PAGEOBJ_SHADING
-      if (
-        (!isPaint && formProfile === null) ||
-        !m._FPDFPageObj_GetBounds(obj, f4, f4 + 4, f4 + 8, f4 + 12)
-      ) {
-        inPrefix = false
-        continue
-      }
-      const bounds: Rect = {
-        x0: m.HEAPF32[f4 >> 2]!,
-        y0: m.HEAPF32[(f4 >> 2) + 1]!,
-        x1: m.HEAPF32[(f4 >> 2) + 2]!,
-        y1: m.HEAPF32[(f4 >> 2) + 3]!,
-      }
-      const cover = inPrefix ? BG_LAYER_DIM_COVER : BG_EXT_DIM_COVER
-      // a fill covering the print content box occludes everything on such a
-      // page just like a full-bleed wash does (the margins carry no ink)
-      if (
-        !coversBox(bounds, pageBox, cover) &&
-        !(contentBox !== null && coversBox(bounds, contentBox, cover))
-      ) {
-        inPrefix = false
-        continue
-      }
-      // a page-covering image drawn OVER the content that is mostly
-      // transparent pixels is a watermark riding on top, not a background
-      // wash — extending the stack would bury the live text under it (P27)
-      if (
-        !inPrefix &&
-        type === FPDF_PAGEOBJ_IMAGE &&
-        imageTransparentShare(m, doc, page, obj) > OVERLAY_TRANSPARENT_SHARE
-      ) {
-        continue
-      }
-      const sureRaster = type !== FPDF_PAGEOBJ_PATH || pathIsColoredFill(m, obj, f4)
-      // pattern/gradient fills voice the white fallback color through the
-      // color API, indistinguishable from a real white wash here — a
-      // bottom-prefix one is a raster SUSPECT: the caller probe-bakes the
-      // stack and deactivates it when the result is near-white (plain page)
-      const suspect = !sureRaster && inPrefix && pathIsOpaqueFill(m, obj, f4)
-      const raster = sureRaster || suspect
-      // plain (near-white / translucent) washes only ride the stack when a
-      // raster member is already below them — alone they never pull
-      // mid-stack content into the bake
-      if (inPrefix || raster || rasterIndices.length > 0) count = i + 1
-      if (raster) {
-        rasterIndices.push(i)
-        if (sureRaster) sureCount++
-      }
-      if (formProfile !== null && raster) {
-        for (const h of formProfile.textHandles) formTextHandles.add(h)
-      }
-    }
-  })
-  return { count, rasterIndices, formTextHandles, suspectOnly: sureCount === 0 }
-}
-
-/**
- * Print content box (P35): the bottom-most opaque fill whose bounds frame the
- * page's ink inside uniform margins. Alpha-0 page-covering rects (Skia
- * bounding artifacts) lay no ink and neither widen the ink nor qualify.
- */
-function pageContentBox(
-  m: PdfiumModule,
-  page: number,
-  widthPt: number,
-  heightPt: number,
-): Rect | null {
-  const total = m._FPDFPage_CountObjects(page)
-  const boxes: Rect[] = []
-  const fills: Rect[] = []
-  withAlloc(m, 4 * 4, (f4) => {
+  const objects: BackgroundObject[] = []
+  withAlloc(m, 16, (ptr) => {
+    const base = ptr >> 2
     for (let i = 0; i < total; i++) {
       const obj = m._FPDFPage_GetObject(page, i)
       if (!obj) continue
-      const type = m._FPDFPageObj_GetType(obj)
-      const isPath = type === FPDF_PAGEOBJ_PATH
-      if (isPath && !pathPaintsInk(m, obj, f4)) continue
-      if (!m._FPDFPageObj_GetBounds(obj, f4, f4 + 4, f4 + 8, f4 + 12)) continue
-      const box: Rect = {
-        x0: m.HEAPF32[f4 >> 2]!,
-        y0: m.HEAPF32[(f4 >> 2) + 1]!,
-        x1: m.HEAPF32[(f4 >> 2) + 2]!,
-        y1: m.HEAPF32[(f4 >> 2) + 3]!,
+      const kind = m._FPDFPageObj_GetType(obj)
+      if (kind === FPDF_PAGEOBJ_PATH && !pathPaintsInk(m, obj, ptr)) continue
+      const entry: BackgroundObject = { index: i, kind }
+      if (m._FPDFPageObj_GetBounds(obj, ptr, ptr + 4, ptr + 8, ptr + 12)) {
+        entry.bounds = {
+          x0: m.HEAPF32[base]!,
+          y0: m.HEAPF32[base + 1]!,
+          x1: m.HEAPF32[base + 2]!,
+          y1: m.HEAPF32[base + 3]!,
+        }
       }
-      if (box.x1 <= box.x0 || box.y1 <= box.y0) continue
-      boxes.push(box)
-      if (isPath && pathIsOpaqueFill(m, obj, f4)) fills.push(box)
+      if (
+        kind === FPDF_PAGEOBJ_PATH &&
+        m._FPDFPath_GetDrawMode(obj, ptr, ptr + 4) &&
+        m.HEAPU32[base] &&
+        m._FPDFPageObj_GetFillColor(obj, ptr, ptr + 4, ptr + 8, ptr + 12)
+      ) {
+        entry.fill = Array.from(m.HEAPU32.subarray(base, base + 4))
+      }
+      if (kind === FPDF_PAGEOBJ_FORM) entry.handles = formBgProfile(m, obj)?.textHandles
+      objects.push(entry)
     }
   })
-  // the wash is drawn early: the first (bottom-z) opaque fill that frames the ink wins
-  for (const f of fills) {
-    const box = printContentBox(f, boxes, widthPt, heightPt)
-    if (box) return box
+  const plan = convert<BackgroundStack>('extract.background', objects, pageBox)
+  if (!plan.probes.length) return plan
+  const probes = new Set(plan.probes)
+  for (const entry of objects) {
+    if (probes.has(entry.index))
+      entry.transparency = imageTransparentShare(
+        m,
+        doc,
+        page,
+        m._FPDFPage_GetObject(page, entry.index),
+      )
   }
-  return null
+  return convert('extract.background', objects, pageBox)
 }
 
 // ── pattern-filled paths (P35) ──
@@ -1718,24 +1219,7 @@ function pageContentBox(
 // whose pixels disagree with the reported color rasterize transparent into
 // the image stream and leave the path stream.
 
-/** PDFium's pattern fallback colors (channel value, all three equal) */
-const PATTERN_FALLBACK_CHANNELS = new Set([0xff, 0xbf])
-/** smaller fills are bullets/rules — never gradients worth a bitmap */
-const PATTERN_MIN_AREA_PT2 = 400
-/** thinner strips are text-line highlights/underlines — a flow-breaking image buys nothing */
-const PATTERN_MIN_DIM_PT = 12
-/** probe render longest side (px) — enough to tell a gradient from a flat fill */
-const PATTERN_PROBE_PX = 24
-/** a probe pixel this far from the reported color (any channel) is not that color */
-const PATTERN_COLOR_TOL = 24
-/** probe pixels below this alpha are unpainted */
-const PATTERN_PROBE_MIN_ALPHA = 8
-/** the object must actually paint this share of its own bounds to be judged */
-const PATTERN_PROBE_MIN_COVER = 0.05
-/** per page, largest candidates first */
 const PATTERN_MAX_PROBES = 48
-const PATTERN_RENDER_SCALE = 1.5
-const PATTERN_RENDER_MAX_PX = 4_000_000
 
 /** render one top-level object alone, transparent, cropped to `region` at `scale` */
 function renderObjectAloneRgba(
@@ -1759,7 +1243,7 @@ function renderObjectAloneRgba(
     const pageHeightPt = m._FPDF_GetPageHeightF(page)
     const width = Math.max(1, Math.round((region.x1 - region.x0) * scale))
     const height = Math.max(1, Math.round((region.y1 - region.y0) * scale))
-    const bitmap = m._FPDFBitmap_Create(width, height, 1)
+    const bitmap = boundedBitmap(m, width, height, 1)
     if (!bitmap) return null
     try {
       m._FPDFBitmap_FillRect(bitmap, 0, 0, width, height, 0x00000000)
@@ -1789,25 +1273,7 @@ function renderObjectAloneRgba(
  * soft-masked layer — drop, it must not survive as a grey rectangle).
  */
 function probeVerdict(px: { rgba: Uint8Array }, channel: number): 'flat' | 'pattern' | 'invisible' {
-  let covered = 0
-  let sampled = 0
-  let off = false
-  for (let i = 0; i < px.rgba.length; i += 4) {
-    sampled++
-    // any paint counts: a translucent white plate (alpha 0.15) is a real flat
-    // fill, only a fully masked-out layer is invisible
-    if (px.rgba[i + 3]! < PATTERN_PROBE_MIN_ALPHA) continue
-    covered++
-    if (
-      Math.abs(px.rgba[i]! - channel) > PATTERN_COLOR_TOL ||
-      Math.abs(px.rgba[i + 1]! - channel) > PATTERN_COLOR_TOL ||
-      Math.abs(px.rgba[i + 2]! - channel) > PATTERN_COLOR_TOL
-    ) {
-      off = true
-    }
-  }
-  if (sampled === 0 || covered / sampled < PATTERN_PROBE_MIN_COVER) return 'invisible'
-  return off ? 'pattern' : 'flat'
+  return convert('extract.probe', px.rgba, channel)
 }
 
 /**
@@ -1818,52 +1284,15 @@ function readPatternFills(
   m: PdfiumModule,
   doc: number,
   pageIndex: number,
-  page: number,
-  widthPt: number,
-  heightPt: number,
+  candidates: BackgroundStack['patterns'],
   skipBelowIndex: number,
 ): { images: ExtractedImage[]; consumed: Set<number> } {
   const images: ExtractedImage[] = []
   const consumed = new Set<number>()
-  const total = m._FPDFPage_CountObjects(page)
-  const candidates: { index: number; box: Rect; channel: number }[] = []
-  withAlloc(m, 4 * 4, (u4) => {
-    for (let i = skipBelowIndex; i < total; i++) {
-      const obj = m._FPDFPage_GetObject(page, i)
-      if (!obj || m._FPDFPageObj_GetType(obj) !== FPDF_PAGEOBJ_PATH) continue
-      if (!m._FPDFPath_GetDrawMode(obj, u4, u4 + 4) || (m.HEAPU32[u4 >> 2]! | 0) === 0) continue
-      if (!m._FPDFPageObj_GetFillColor(obj, u4, u4 + 4, u4 + 8, u4 + 12)) continue
-      const r = m.HEAPU32[u4 >> 2]!
-      const g = m.HEAPU32[(u4 >> 2) + 1]!
-      const b = m.HEAPU32[(u4 >> 2) + 2]!
-      const a = m.HEAPU32[(u4 >> 2) + 3]!
-      if (r !== g || g !== b || !PATTERN_FALLBACK_CHANNELS.has(r) || a <= IMAGE_MIN_ALPHA) continue
-      if (!m._FPDFPageObj_GetBounds(obj, u4, u4 + 4, u4 + 8, u4 + 12)) continue
-      const box: Rect = {
-        x0: Math.max(0, m.HEAPF32[u4 >> 2]!),
-        y0: Math.max(0, m.HEAPF32[(u4 >> 2) + 1]!),
-        x1: Math.min(widthPt, m.HEAPF32[(u4 >> 2) + 2]!),
-        y1: Math.min(heightPt, m.HEAPF32[(u4 >> 2) + 3]!),
-      }
-      const w = box.x1 - box.x0
-      const h = box.y1 - box.y0
-      if (w < PATTERN_MIN_DIM_PT || h < PATTERN_MIN_DIM_PT || w * h < PATTERN_MIN_AREA_PT2) continue
-      candidates.push({ index: i, box, channel: r })
-    }
-  })
-  if (candidates.length === 0) return { images, consumed }
-  candidates.sort((p, q) => rectArea(q.box) - rectArea(p.box))
-  for (const c of candidates.slice(0, PATTERN_MAX_PROBES)) {
-    const w = c.box.x1 - c.box.x0
-    const h = c.box.y1 - c.box.y0
-    const probe = renderObjectAloneRgba(
-      m,
-      doc,
-      pageIndex,
-      c.index,
-      c.box,
-      PATTERN_PROBE_PX / Math.max(w, h),
-    )
+  for (const c of candidates
+    .filter((c) => c.index >= skipBelowIndex)
+    .slice(0, PATTERN_MAX_PROBES)) {
+    const probe = renderObjectAloneRgba(m, doc, pageIndex, c.index, c.box, c.probe)
     if (!probe) continue
     const verdict = probeVerdict(probe, c.channel)
     if (process.env['PDF2DOCX_DEBUG_PATTERN'] !== undefined) {
@@ -1878,8 +1307,7 @@ function readPatternFills(
     // 0xBFBFBF is only ever the colored-tiling placeholder — a flat probe
     // means a uniform tile, still not grey
     if (verdict === 'flat' && c.channel !== 0xbf) continue
-    const scale = Math.min(PATTERN_RENDER_SCALE, Math.sqrt(PATTERN_RENDER_MAX_PX / (w * h)))
-    const px = renderObjectAloneRgba(m, doc, pageIndex, c.index, c.box, scale)
+    const px = renderObjectAloneRgba(m, doc, pageIndex, c.index, c.box, c.scale)
     if (!px) continue
     consumed.add(c.index)
     images.push({
@@ -1905,15 +1333,6 @@ function buriedTextObjects(m: PdfiumModule, page: number, stackCount: number): S
   return handles
 }
 
-/** a filled path whose color is opaque and clearly not the white paper tone */
-function pathIsColoredFill(m: PdfiumModule, obj: number, scratch16: number): boolean {
-  if (!pathIsOpaqueFill(m, obj, scratch16)) return false
-  const r = m.HEAPU32[scratch16 >> 2]!
-  const g = m.HEAPU32[(scratch16 >> 2) + 1]!
-  const b = m.HEAPU32[(scratch16 >> 2) + 2]!
-  return r < BG_FILL_WHITE_MIN || g < BG_FILL_WHITE_MIN || b < BG_FILL_WHITE_MIN
-}
-
 /** a path lays visible ink when it fills or strokes with alpha > 0 */
 function pathPaintsInk(m: PdfiumModule, obj: number, scratch16: number): boolean {
   if (!m._FPDFPath_GetDrawMode(obj, scratch16, scratch16 + 4)) return false
@@ -1936,31 +1355,9 @@ function pathPaintsInk(m: PdfiumModule, obj: number, scratch16: number): boolean
   return false
 }
 
-/** opaque filled path of ANY reported color — leaves the fill color in scratch16 */
-function pathIsOpaqueFill(m: PdfiumModule, obj: number, scratch16: number): boolean {
-  if (!m._FPDFPath_GetDrawMode(obj, scratch16, scratch16 + 4)) return false
-  if ((m.HEAPU32[scratch16 >> 2]! | 0) === 0) return false // not filled
-  if (!m._FPDFPageObj_GetFillColor(obj, scratch16, scratch16 + 4, scratch16 + 8, scratch16 + 12)) {
-    return false
-  }
-  return m.HEAPU32[(scratch16 >> 2) + 3]! >= BG_FILL_MIN_ALPHA
-}
-
 /** every sampled channel at/above this = white page, background not worth carrying */
-const BG_RENDER_WHITE_MIN = 0xf2
-
-/** samples every 4th pixel — a near-white render is the default paper, not a background */
 function rgbaIsNearWhite(rgba: Uint8Array): boolean {
-  for (let i = 0; i < rgba.length; i += 16) {
-    if (
-      rgba[i]! < BG_RENDER_WHITE_MIN ||
-      rgba[i + 1]! < BG_RENDER_WHITE_MIN ||
-      rgba[i + 2]! < BG_RENDER_WHITE_MIN
-    ) {
-      return false
-    }
-  }
-  return true
+  return convert('extract.white', rgba)
 }
 
 /**
@@ -1986,7 +1383,7 @@ function renderPageBackground(
     }
     const width = Math.max(1, Math.round(m._FPDF_GetPageWidthF(page) * BG_RENDER_SCALE))
     const height = Math.max(1, Math.round(m._FPDF_GetPageHeightF(page) * BG_RENDER_SCALE))
-    const bitmap = m._FPDFBitmap_Create(width, height, 0)
+    const bitmap = boundedBitmap(m, width, height, 0)
     if (!bitmap) return null
     try {
       m._FPDFBitmap_FillRect(bitmap, 0, 0, width, height, 0xffffffff)
@@ -2011,7 +1408,7 @@ function renderPageBackground(
 export function renderPagePng(m: PdfiumModule, page: number, scale: number): PageRender | null {
   const width = Math.max(1, Math.round(m._FPDF_GetPageWidthF(page) * scale))
   const height = Math.max(1, Math.round(m._FPDF_GetPageHeightF(page) * scale))
-  const bitmap = m._FPDFBitmap_Create(width, height, 0)
+  const bitmap = boundedBitmap(m, width, height, 0)
   if (!bitmap) return null
   try {
     m._FPDFBitmap_FillRect(bitmap, 0, 0, width, height, 0xffffffff)
@@ -2044,7 +1441,7 @@ export function renderPageRegionPng(
   const pageHeightPt = m._FPDF_GetPageHeightF(page)
   const width = Math.max(1, Math.round((region.x1 - region.x0) * scale))
   const height = Math.max(1, Math.round((region.y1 - region.y0) * scale))
-  const bitmap = m._FPDFBitmap_Create(width, height, 0)
+  const bitmap = boundedBitmap(m, width, height, 0)
   if (!bitmap) return null
   try {
     m._FPDFBitmap_FillRect(bitmap, 0, 0, width, height, 0xffffffff)
@@ -2103,10 +1500,7 @@ function readShadingDecor(
   try {
     const total = m._FPDFPage_CountObjects(page)
     const keep = new Map<number, Rect>()
-    const toDisplay =
-      rotation === 1 || rotation === 2 || rotation === 3
-        ? rotateToDisplay(rotation, widthPt, heightPt)
-        : null
+
     withAlloc(m, 4 * 4, (f4) => {
       for (let i = stackSkip; i < total; i++) {
         const obj = m._FPDFPage_GetObject(page, i)
@@ -2119,7 +1513,7 @@ function readShadingDecor(
           y1: m.HEAPF32[(f4 >> 2) + 3]!,
         }
         shiftRect(rawBox, dx, dy)
-        toDisplay?.rect(rawBox)
+        rotateToDisplay(rawBox, rotation, widthPt, heightPt)
         const box: Rect = {
           x0: Math.max(0, rawBox.x0),
           y0: Math.max(0, rawBox.y0),
@@ -2149,7 +1543,7 @@ function readShadingDecor(
     }
     const bw = Math.max(1, Math.round(widthPt * DECOR_RENDER_SCALE))
     const bh = Math.max(1, Math.round(heightPt * DECOR_RENDER_SCALE))
-    const bitmap = m._FPDFBitmap_Create(bw, bh, 1)
+    const bitmap = boundedBitmap(m, bw, bh, 1)
     if (!bitmap) return []
     try {
       m._FPDFBitmap_FillRect(bitmap, 0, 0, bw, bh, 0x00000000)
@@ -2170,14 +1564,16 @@ function readShadingDecor(
           Math.max(1, Math.ceil((box.y1 - box.y0) * DECOR_RENDER_SCALE)),
         )
         if (cw <= 0 || ch <= 0) continue
-        const rgba = new Uint8Array(cw * ch * 4)
-        for (let y = 0; y < ch; y++) {
-          const src = ((cy0 + y) * px.width + cx0) * 4
-          rgba.set(px.rgba.subarray(src, src + cw * 4), y * cw * 4)
-        }
+        const cropped = cropRgba(px, {
+          left: cx0 / px.width,
+          right: 1 - (cx0 + cw) / px.width,
+          top: cy0 / px.height,
+          bottom: 1 - (cy0 + ch) / px.height,
+        })
+        if (!cropped) continue
         out.push({
           box,
-          data: encodeRgbaPng(rgba, cw, ch),
+          data: encodeRgbaPng(cropped.rgba, cw, ch),
           mime: 'image/png',
           pixelWidth: cw,
           pixelHeight: ch,
@@ -2287,45 +1683,6 @@ function probeStructTree(m: PdfiumModule, page: number): boolean {
   return hasChildren
 }
 
-/** Quality verdicts that force the bitmap fallback (computed on raw chars). */
-function assessQuality(
-  chars: PdfChar[],
-  images: ExtractedImage[],
-  pageRect: Rect,
-  rotation: number,
-): { degraded: boolean; reason?: string; scanned: boolean; badUnicodeRatio: number } {
-  const textChars = chars.filter((c) => !c.isGenerated && !isWhitespaceCode(c.code))
-  const badUnicodeRatio =
-    textChars.length >= BAD_UNICODE_MIN_CHARS
-      ? textChars.filter((c) => isBadUnicode(c.code) && !isHyphenMarker(c)).length /
-        textChars.length
-      : 0
-
-  if (textChars.length <= SCANNED_MAX_CHARS) {
-    const pageArea = rectArea(pageRect)
-    const covered = images.some(
-      (img) => pageArea > 0 && intersectArea(img.box, pageRect) / pageArea > SCANNED_IMAGE_COVER,
-    )
-    if (covered) return { degraded: false, scanned: true, badUnicodeRatio }
-  }
-
-  // /Rotate pages are geometry-normalized into display space at extraction
-  // (P27) — no hard degrade; producers that pre-rotate content anyway are
-  // caught by the angled-char check below exactly like unrotated pages.
-  void rotation
-
-  if (textChars.length >= BAD_UNICODE_MIN_CHARS) {
-    if (badUnicodeRatio > BAD_UNICODE_RATIO || looksLikeMojibake(textChars.map((c) => c.code))) {
-      return { degraded: true, reason: 'bad-tounicode', scanned: false, badUnicodeRatio }
-    }
-    const angled = textChars.filter((c) => Math.abs(c.angle) > ANGLED_CHAR_RAD).length
-    if (angled / textChars.length > ANGLED_RATIO) {
-      return { degraded: true, reason: 'vertical-text', scanned: false, badUnicodeRatio }
-    }
-  }
-  return { degraded: false, scanned: false, badUnicodeRatio }
-}
-
 /** Info-dictionary metadata for the P19 slide prior (Producer/Creator). */
 export interface DocMetadata {
   producer?: string
@@ -2386,15 +1743,6 @@ const shiftRect = (r: Rect, dx: number, dy: number): void => {
   r.y1 += dy
 }
 
-/**
- * Display-space normalization for /Rotate pages (P27): PDFium reports the
- * rotated display dims and renders display space, but every text / object
- * coordinate stays in the unrotated user space. Rotating the geometry here
- * lets rotated pages (landscape tables in portrait media boxes) flow through
- * the regular pipeline instead of hard-degrading to a full-page bitmap.
- * Note: embedded image PIXELS keep their authored orientation — only their
- * placement box is normalized.
- */
 // ── AcroForm widget checkboxes (P29) ──
 // Interactive checkbox/radio fields are ANNOTATIONS, not page content: the
 // object walk never sees them and every form lost its boxes. Synthesize the
@@ -2407,13 +1755,6 @@ const WIDGET_BOX_MIN_PT = 4
 const MAX_LINK_ANNOTS = 2000
 const MAX_LINK_URI_BYTES = 8192
 const WIDGET_BOX_MAX_PT = 24
-/** snap a glyph beside its label when the gap is under this (pt) */
-const WIDGET_SNAP_MAX_GAP_PT = 24
-
-const WIDGET_TEXT_PAD_PT = 2
-const WIDGET_TEXT_MIN_PT = 5
-const WIDGET_TEXT_MAX_PT = 14
-const WIDGET_TEXT_LEADING = 1.15
 
 /** UTF-16LE annotation string/name value ('' when absent or API missing) */
 interface LinkAnnot {
@@ -2483,28 +1824,7 @@ function readLinkAnnots(m: PdfiumModule, doc: number, page: number): LinkAnnot[]
 
 /** Word rejects control chars and unknown schemes in a relationship target */
 function isSafeLinkUri(uri: string): boolean {
-  for (const ch of uri) {
-    const code = ch.codePointAt(0)!
-    if (code < 0x20 || code === 0x7f || /\s/.test(ch)) return false
-  }
-  return /^(https?|ftp|mailto|tel):/i.test(uri)
-}
-
-/** stamp each real char whose center lies inside a link annotation with its target */
-function tagLinkChars(chars: PdfChar[], links: readonly LinkAnnot[]): void {
-  if (links.length === 0) return
-  for (const c of chars) {
-    if (c.isGenerated) continue
-    const cx = (c.box.x0 + c.box.x1) / 2
-    const cy = (c.box.y0 + c.box.y1) / 2
-    for (const link of links) {
-      const r = link.rect
-      if (cx >= r.x0 && cx <= r.x1 && cy >= r.y0 && cy <= r.y1) {
-        c.href = link.href
-        break
-      }
-    }
-  }
+  return convert('extract.safe', uri)
 }
 
 function annotStringValue(m: PdfiumModule, annot: number, key: string): string {
@@ -2521,129 +1841,12 @@ function annotStringValue(m: PdfiumModule, annot: number, key: string): string {
   })
 }
 
-function widgetTextWeight(code: number): number {
-  if (isEastAsianScript(scriptOf(code))) return 1
-  const ch = String.fromCodePoint(code)
-  if (ch === ' ') return 0.4
-  if (/[0-9A-Z]/.test(ch)) return 0.6
-  if (/[.,:;!'"|()[\]{}]/.test(ch)) return 0.3
-  return 0.5
-}
-
-/** glyph ascent / descent as a share of the font size (Helvetica-ish) */
-const WIDGET_TEXT_ASCENT = 0.72
-const WIDGET_TEXT_DESCENT = 0.21
-
-/**
- * Break one logical row into visual rows that fit `maxW` (weights are em
- * fractions, so widths are `weight * fontSize`). Breaks after the last space
- * that fits, else between glyphs — never mid-glyph.
- */
-function wrapWidgetRow(glyphs: string[], fontSize: number, maxW: number): string[][] {
-  const rows: string[][] = []
-  let start = 0
-  while (start < glyphs.length) {
-    let w = 0
-    let end = start
-    let lastSpace = -1
-    while (end < glyphs.length) {
-      const gw = widgetTextWeight(glyphs[end]!.codePointAt(0) ?? 0) * fontSize
-      if (w + gw > maxW && end > start) break
-      if (glyphs[end] === ' ') lastSpace = end
-      w += gw
-      end++
-    }
-    if (end < glyphs.length && lastSpace > start) end = lastSpace + 1
-    rows.push(glyphs.slice(start, end))
-    start = end
-  }
-  return rows
-}
-
-interface TextFieldOptions {
-  /** /Ff multiline bit: rows start at the top and long rows wrap */
-  multiline?: boolean
-  /** /DA font size (pt); 0 / absent = auto (fit the box height) */
-  fontSize?: number
-}
-
-/**
- * Lay out a text field's /V inside its widget box. Coordinates are PDF user
- * space (y up, like every other PdfChar here): the first row hangs from the
- * top of the box (multiline) or sits vertically centered (single-line, the
- * way viewers draw it), and each following row steps DOWN by one leading.
- * Advances come from the font size — a short value in a wide field keeps
- * its natural glyph widths; a value wider than the field is shrunk to fit
- * (auto-size viewers do the same), never stretched.
- */
-function textFieldChars(box: Rect, value: string, opts: TextFieldOptions = {}): PdfChar[] {
-  const out: PdfChar[] = []
-  const innerH = box.y1 - box.y0 - 2 * WIDGET_TEXT_PAD_PT
-  const innerW = box.x1 - box.x0 - 2 * WIDGET_TEXT_PAD_PT
-  if (innerH <= 0 || innerW <= 0) return out
-  const rawRows = value.split(/\r\n|[\r\n]/).map((r) => [...r])
-  const multiline = opts.multiline === true || rawRows.length > 1
-  let fontSize =
-    opts.fontSize && opts.fontSize > 0
-      ? Math.min(opts.fontSize, Math.max(innerH, WIDGET_TEXT_MIN_PT))
-      : Math.min(Math.max(innerH, WIDGET_TEXT_MIN_PT), WIDGET_TEXT_MAX_PT)
-  const rowWidth = (glyphs: string[], fs: number): number =>
-    glyphs.reduce((a, g) => a + widgetTextWeight(g.codePointAt(0) ?? 0) * fs, 0)
-  let rows: string[][]
-  if (multiline) {
-    rows = rawRows.flatMap((r) => (r.length === 0 ? [r] : wrapWidgetRow(r, fontSize, innerW)))
-  } else {
-    rows = rawRows
-    const natural = rowWidth(rows[0] ?? [], fontSize)
-    if (natural > innerW) fontSize = Math.max(WIDGET_TEXT_MIN_PT, (fontSize * innerW) / natural)
-  }
-  const lineH = fontSize * WIDGET_TEXT_LEADING
-  // y of the first row's top edge; rows step down from here
-  const firstTop = multiline
-    ? box.y1 - WIDGET_TEXT_PAD_PT
-    : (box.y0 + box.y1) / 2 + (fontSize * (WIDGET_TEXT_ASCENT + WIDGET_TEXT_DESCENT)) / 2
-  for (let r = 0; r < rows.length; r++) {
-    const glyphs = rows[r]!
-    if (glyphs.length === 0) continue
-    const baseline = firstTop - r * lineH - fontSize * WIDGET_TEXT_ASCENT
-    if (baseline < box.y0) break // the rest would hang below the box
-    let x = box.x0 + WIDGET_TEXT_PAD_PT
-    const limit = box.x1 - WIDGET_TEXT_PAD_PT
-    for (const g of glyphs) {
-      const code = g.codePointAt(0) ?? 0
-      const w = widgetTextWeight(code) * fontSize
-      if (x + w > limit + 0.01) break // clip, never squeeze
-      out.push({
-        code,
-        text: g.trim() === '' ? ' ' : g,
-        box: {
-          x0: x,
-          x1: x + w,
-          y0: baseline - fontSize * WIDGET_TEXT_DESCENT,
-          y1: baseline + fontSize * WIDGET_TEXT_ASCENT,
-        },
-        looseBox: {
-          x0: x,
-          x1: x + w,
-          y0: baseline - fontSize * 0.25,
-          y1: baseline + fontSize * 0.95,
-        },
-        originX: x,
-        originY: baseline,
-        angle: 0,
-        fontSize,
-        fontWeight: 400,
-        fontFamily: 'Helvetica',
-        italic: false,
-        color: '000000',
-        isGenerated: true,
-        isHyphen: false,
-        script: scriptOf(code),
-      })
-      x += w
-    }
-  }
-  return out
+function textFieldChars(
+  box: Rect,
+  value: string,
+  opts: { multiline: boolean; fontSize?: number },
+): PdfChar[] {
+  return convert('extract.field', box, value, opts.multiline, opts.fontSize ?? null)
 }
 
 /**
@@ -2786,38 +1989,24 @@ function readWidgetChars(m: PdfiumModule, doc: number, page: number): WidgetChar
   return { glyphs, text }
 }
 
-function rotateToDisplay(
-  rotation: number,
-  widthPt: number,
-  heightPt: number,
-): {
-  point: (x: number, y: number) => [number, number]
-  rect: (r: Rect) => void
-  angleDelta: number
-} {
-  const userW = rotation % 2 === 1 ? heightPt : widthPt
-  const userH = rotation % 2 === 1 ? widthPt : heightPt
-  const point: (x: number, y: number) => [number, number] =
-    rotation === 1
-      ? (x, y) => [y, userW - x]
-      : rotation === 2
-        ? (x, y) => [userW - x, userH - y]
-        : (x, y) => [userH - y, x]
-  const rect = (r: Rect): void => {
-    const [ax, ay] = point(r.x0, r.y0)
-    const [bx, by] = point(r.x1, r.y1)
-    r.x0 = Math.min(ax, bx)
-    r.x1 = Math.max(ax, bx)
-    r.y0 = Math.min(ay, by)
-    r.y1 = Math.max(ay, by)
+// Map PDFium's unrotated user-space bounds to its rotated rendering surface.
+function rotateToDisplay(r: Rect, rotation: number, width: number, height: number): void {
+  let matrix: Matrix
+  switch (rotation) {
+    case 1:
+      matrix = [0, -1, 1, 0, 0, height]
+      break
+    case 2:
+      matrix = [-1, 0, 0, -1, width, height]
+      break
+    case 3:
+      matrix = [0, 1, -1, 0, width, 0]
+      break
+    default:
+      return
   }
-  // FPDFText angles are clockwise-positive relative to display: upright text
-  // on a /Rotate 90 page reads back as -π/2, so the delta ADDS the rotation
-  return { point, rect, angleDelta: rotation * (Math.PI / 2) }
+  Object.assign(r, mapRectByMatrix(matrix, r))
 }
-
-/** wrap an angle into (-π, π] */
-const normalizeAngle = (a: number): number => a - 2 * Math.PI * Math.round(a / (2 * Math.PI))
 
 /** Extract one page: chars + images + geometry + quality flags (+ fallback render). */
 export function extractPage(
@@ -2829,6 +2018,7 @@ export function extractPage(
   const page = m._FPDF_LoadPage(doc, pageIndex)
   if (!page) throw new Error(`could not load page ${pageIndex + 1}`)
   try {
+    if (m._FPDFPage_CountObjects(page) > 500_000) throw new RangeError('PDF object limit exceeded')
     const widthPt = m._FPDF_GetPageWidthF(page)
     const heightPt = m._FPDF_GetPageHeightF(page)
     const rotation = m._FPDFPage_GetRotation(page)
@@ -2836,40 +2026,23 @@ export function extractPage(
 
     const { dx, dy } = pageOriginOffset(m, page)
     const shifted = dx !== 0 || dy !== 0
-
+    const frame = { width: widthPt, height: heightPt, rotation, dx, dy }
+    const bgStack = detectBackgroundStack(m, doc, page, pageRect)
+    const scans = bgStack.scans
     const textPage = m._FPDFText_LoadPage(page)
     let chars: PdfChar[] = []
     try {
       if (textPage) {
-        chars = readChars(m, textPage)
-        // link rects are raw page space like the char boxes: tag before any shift/rotation
-        tagLinkChars(chars, readLinkAnnots(m, doc, page))
-        // crop-origin shift BEFORE the ink check: it renders in crop space
-        if (shifted) {
-          for (const c of chars) {
-            shiftRect(c.box, dx, dy)
-            shiftRect(c.looseBox, dx, dy)
-            c.originX += dx
-            c.originY += dy
-          }
-        }
-        // /Rotate pages: normalize chars into display space BEFORE the ink
-        // check — it samples the rendered (display-space) bitmap (P27)
-        if (rotation === 1 || rotation === 2 || rotation === 3) {
-          const t = rotateToDisplay(rotation, widthPt, heightPt)
-          for (const c of chars) {
-            t.rect(c.box)
-            t.rect(c.looseBox)
-            const [ox, oy] = t.point(c.originX, c.originY)
-            c.originX = ox
-            c.originY = oy
-            c.angle = normalizeAngle(c.angle + t.angleDelta)
-          }
-        }
+        chars = readModel<PdfChar[]>(
+          'glyphs',
+          readChars(m, textPage),
+          readLinkAnnots(m, doc, page),
+          frame,
+        )
         // over a page-covering image (scan) the region renders find ink
         // everywhere — a guaranteed no-op that decodes the whole tile stack
         // into PDFium's page cache and exhausts the wasm heap (P29 B)
-        if (pageCoveringImageStats(m, page, widthPt, heightPt).count === 0) {
+        if (scans === 0) {
           markInklessChars(m, page, chars)
         }
       }
@@ -2877,113 +2050,17 @@ export function extractPage(
       if (textPage) m._FPDFText_ClosePage(textPage)
     }
 
-    // interactive checkbox/radio widgets → synthesized glyph chars (P29),
-    // text field values → laid-out runs, through the same crop-shift /
-    // rotation normalization as real chars
-    const widgetChars = readWidgetChars(m, doc, page)
-    const allWidgetChars = [...widgetChars.text, ...widgetChars.glyphs]
-    if (allWidgetChars.length > 0) {
-      for (const c of allWidgetChars) {
-        if (shifted) {
-          shiftRect(c.box, dx, dy)
-          shiftRect(c.looseBox, dx, dy)
-          c.originX += dx
-          c.originY += dy
-        }
-        if (rotation === 1 || rotation === 2 || rotation === 3) {
-          const t = rotateToDisplay(rotation, widthPt, heightPt)
-          t.rect(c.box)
-          t.rect(c.looseBox)
-          const [ox, oy] = t.point(c.originX, c.originY)
-          c.originX = ox
-          c.originY = oy
-        }
-      }
-      chars.push(...widgetChars.text)
-      for (const c of widgetChars.glyphs) {
-        // ride the neighboring label's line: a widget box is taller than the
-        // text beside it, and an unaligned baseline mints a lone line that
-        // adds flow height per field (a 261-field form grew 24 → 36 pages).
-        // Snap the glyph ADJACENT to its closest same-row label too — the
-        // widget rect often sits across a drawn input-box boundary, and a
-        // center-routed glyph then lands in the wrong (empty) grid cell.
-        const cy = (c.box.y0 + c.box.y1) / 2
-        const mates = chars.filter(
-          (r) => !r.isGenerated && r.box.y0 <= cy && r.box.y1 >= cy && !isWhitespaceCode(r.code),
-        )
-        if (mates.length === 0) {
-          chars.push(c)
-          continue
-        }
-        // closest same-row label; a label INSIDE a padded widget rect
-        // (overlap) counts as gap 0, center distance breaks ties — skipping
-        // overlaps attached the glyph to a different field on the row
-        const widgetCx = (c.box.x0 + c.box.x1) / 2
-        let best = mates[0]!
-        let bestGap = Infinity
-        let bestKey = Infinity
-        for (const r of mates) {
-          const overlaps = r.box.x0 < c.box.x1 && r.box.x1 > c.box.x0
-          const gap = overlaps
-            ? 0
-            : r.box.x0 >= c.box.x1
-              ? r.box.x0 - c.box.x1
-              : c.box.x0 - r.box.x1
-          const key = gap + Math.abs((r.box.x0 + r.box.x1) / 2 - widgetCx) * 0.001
-          if (key < bestKey) {
-            bestKey = key
-            bestGap = gap
-            best = r
-          }
-        }
-        c.originY = best.originY
-        c.fontSize = best.fontSize
-        c.fontFamily = best.fontFamily
-        const side = c.fontSize
-        let x0 = c.box.x0
-        if (bestGap < WIDGET_SNAP_MAX_GAP_PT) {
-          const bestCx = (best.box.x0 + best.box.x1) / 2
-          x0 = bestCx >= widgetCx ? best.box.x0 - side - 2 : best.box.x1 + 2
-        }
-        c.box = { x0, x1: x0 + side, y0: c.originY, y1: c.originY + side }
-        c.looseBox = { ...c.box }
-        c.originX = x0
-        // line grouping clusters consecutive STREAM-order chars — an appended
-        // glyph would gather with its siblings into a lone "☐ ☐ ☐" line, so
-        // splice it right beside its label instead
-        const at = chars.indexOf(best)
-        chars.splice(c.box.x0 <= best.box.x0 ? at : at + 1, 0, c)
-      }
-    }
-
-    // P27: searchable scans (invisible OCR layer over a page-covering image)
-    // recover their OCR text instead of silently dropping it
-    const ocrTextRecovered = recoverOcrOverlay(m, page, chars, widthPt, heightPt)
-    // P29 B: a graphics-dominant searchable scan (flyer/poster built from a
-    // stack of page-covering tiles, often clipped patches over a base scan)
-    // is its IMAGE — text-only output would ship a near-blank page, and no
-    // single tile carries the composite. The page exports as its full-page
-    // render, like a plain scan.
-    const ocrImageDominant =
-      ocrTextRecovered &&
-      pageCoveringImageStats(m, page, widthPt, heightPt).count >= OCR_GRAPHICS_MIN_TILES
-    const countVisibleBody = (list: PdfChar[]): number => {
-      let n = 0
-      for (const c of list) {
-        if (!c.isGenerated && !c.invisible && !isWhitespaceCode(c.code)) n++
-      }
-      return n
-    }
-    const rawVisibleBody = countVisibleBody(chars)
+    const [prepared, ocrTextRecovered, ocrImageDominant, rawVisibleBody, hasRealText] = readModel<
+      [PdfChar[], boolean, boolean, number, boolean]
+    >('prepare', chars, readWidgetChars(m, doc, page), frame, scans)
+    chars = prepared
 
     // P9 B: a page-covering background stack with raster members (gradient
     // shadings / wallpaper images) becomes one behindDoc bitmap. Text-less
     // pages stay out — the scanned/degraded fallback serves them better, and
     // excluding a scan's own image here would break scanned detection.
-    const contentBox = pageContentBox(m, page, widthPt, heightPt)
-    const bgStack = detectBackgroundStack(m, doc, page, widthPt, heightPt, contentBox)
-    const hasRealText =
-      chars.filter((c) => !c.isGenerated && !isWhitespaceCode(c.code)).length > SCANNED_MAX_CHARS
+    let contentBox = bgStack.contentBox
+
     // P29 B: a graphics-dominant scan's tile stack must NOT bake — the bake
     // decodes every tile (heap death); the tiles embed raw via readImages
     let bgActive = hasRealText && bgStack.rasterIndices.length > 0 && !ocrImageDominant
@@ -3032,9 +2109,7 @@ export function extractPage(
         ? (rawBox: Rect): boolean => {
             const b: Rect = { ...rawBox }
             if (shifted) shiftRect(b, dx, dy)
-            if (rotation === 1 || rotation === 2 || rotation === 3) {
-              rotateToDisplay(rotation, widthPt, heightPt).rect(b)
-            }
+            rotateToDisplay(b, rotation, widthPt, heightPt)
             const displayArea = rectArea(pageRect)
             return displayArea > 0 && intersectArea(b, pageRect) / displayArea > SCANNED_IMAGE_COVER
           }
@@ -3052,9 +2127,7 @@ export function extractPage(
       m,
       doc,
       pageIndex,
-      page,
-      widthPt,
-      heightPt,
+      bgStack.patterns,
       bgActive ? bgStack.count : 0,
     )
     if (patternFills.images.length > 0) {
@@ -3064,147 +2137,55 @@ export function extractPage(
     // detection (a gradient blob is part of the illustration it sits in) and
     // leave the stream afterwards — the region bitmap or the pattern image
     // carries them
-    let paths = readPaths(m, page, bgActive ? bgStack.count : 0)
-    if (shifted) {
-      if (contentBox) shiftRect(contentBox, dx, dy)
-      for (const img of images) shiftRect(img.box, dx, dy)
-      for (const p of paths) {
-        if (p.clipBox) shiftRect(p.clipBox, dx, dy)
-        for (const sub of p.subpaths) {
-          for (const pt of sub.points) {
-            pt.x += dx
-            pt.y += dy
-          }
+    const rawPaths = readPaths(m, page, bgActive ? bgStack.count : 0)
+    type Model = {
+      chars: PdfChar[]
+      images: Array<{ source: number; box: Rect }>
+      paths: Array<
+        Omit<RawPath, 'subpaths'> & {
+          subpaths: Array<Omit<RawSubpath, 'points'> & { points: Array<[number, number]> }>
         }
-      }
+      >
+      contentBox: Rect | null
     }
-    // /Rotate pages: image boxes and path points into display space too (P27)
-    if (rotation === 1 || rotation === 2 || rotation === 3) {
-      const t = rotateToDisplay(rotation, widthPt, heightPt)
-      for (const img of images) t.rect(img.box)
-      if (contentBox) t.rect(contentBox)
-      for (const p of paths) {
-        if (p.clipBox) t.rect(p.clipBox)
-        for (const sub of p.subpaths) {
-          for (const pt of sub.points) {
-            const [px, py] = t.point(pt.x, pt.y)
-            pt.x = px
-            pt.y = py
-          }
-        }
-      }
+    type Quality = {
+      degraded: boolean
+      reason?: string
+      scanned: boolean
+      badUnicodeRatio: number
+      quarterTurned: boolean
+      rotatedDropped: number
     }
-    // a recovered searchable scan keeps its OCR text ONLY: leaving the scan
-    // bitmap in would paint the same words twice (pixels + recovered text).
-    // Graphics-dominant scans keep the tiles instead (text re-hides below).
-    if (ocrTextRecovered && !ocrImageDominant) {
-      const pageArea = rectArea(pageRect)
-      images = images.filter(
-        (img) =>
-          pageArea <= 0 || intersectArea(img.box, pageRect) / pageArea < OCR_SCAN_IMAGE_COVER,
-      )
-    }
-    // content ENTIRELY outside the page box is invisible in every renderer —
-    // PowerPoint exports keep neighboring-slide leftovers parked off-canvas
-    // (whole card lists at x < 0, P14) and un-clipped they duplicate text and
-    // wreck the column solve. Partially-visible content stays whole.
-    const intersectsPage = (r: Rect): boolean =>
-      r.x1 > -PAGE_CLIP_TOL_PT &&
-      r.x0 < widthPt + PAGE_CLIP_TOL_PT &&
-      r.y1 > -PAGE_CLIP_TOL_PT &&
-      r.y0 < heightPt + PAGE_CLIP_TOL_PT
-    chars = chars.filter((c) => intersectsPage(c.box))
-    images = images.filter((img) => intersectsPage(img.box))
-    paths = paths.filter((p) =>
-      p.subpaths.some((sub) => {
-        if (sub.points.length === 0) return false
-        return intersectsPage(bboxOfPoints(sub.points))
-      }),
+    const [normalized, quality] = readModel<[Model, Quality]>(
+      'finish',
+      {
+        chars,
+        images: images.map(({ box, synthetic }, source) => ({ box, synthetic, source })),
+        paths: rawPaths,
+        contentBox,
+      },
+      frame,
+      options.cellData === true,
+      ocrTextRecovered,
+      ocrImageDominant,
     )
-    // spurious 180° char angles: some producers draw through a flipped font
-    // matrix — boxes and reading order come out correct, but PDFium reports
-    // every char at ~180°, tripping the vertical-text gate on a plainly
-    // horizontal page. When the ~180° angle DOMINATES, it is that artifact
-    // (a real upside-down page cannot read correctly), so remove the bias.
-    if (options.cellData) {
-      const textChars = chars.filter((c) => !c.isGenerated && !isWhitespaceCode(c.code))
-      const upsideDown = textChars.filter(
-        (c) => Math.abs(Math.abs(normalizeAngle(c.angle)) - Math.PI) < ANGLED_CHAR_RAD,
-      ).length
-      if (textChars.length >= BAD_UNICODE_MIN_CHARS && upsideDown / textChars.length > 0.5) {
-        for (const c of chars) c.angle = normalizeAngle(c.angle - Math.PI)
-      }
-    }
-
-    // quality verdicts judge the page as authored (before vector-art rewriting)
-    // rasterized pattern fills are vector art, never a scan's page image
-    const quality = assessQuality(
-      chars,
-      images.filter((img) => !img.synthetic),
-      pageRect,
-      rotation,
-    )
-    if (ocrImageDominant) quality.scanned = true
-    let rotatedDropped = 0
-    let quarterTurned = false
-    if (options.cellData && quality.degraded && quality.reason === 'vertical-text') {
-      quality.degraded = false
-      quality.reason = undefined
-      // quarter-turn recovery: a landscape sheet drawn rotated into a portrait
-      // page reports ONE dominant ±90° angle (a CAD page mixes angles) — turn
-      // the geometry upright so the data survives as cells instead of dropping
-      // every char
-      const textChars = chars.filter((c) => !c.isGenerated && !isWhitespaceCode(c.code))
-      const at = (target: number): number =>
-        textChars.filter((c) => Math.abs(normalizeAngle(c.angle - target)) <= ANGLED_CHAR_RAD)
-          .length
-      const cw = at(Math.PI / 2)
-      const ccw = at(-Math.PI / 2)
-      if (
-        textChars.length >= BAD_UNICODE_MIN_CHARS &&
-        Math.max(cw, ccw) / textChars.length > QUARTER_TURN_RATIO
-      ) {
-        // +π/2 chars need angleDelta -π/2 (synthetic /Rotate 270) and vice versa
-        const t = rotateToDisplay(cw >= ccw ? 3 : 1, heightPt, widthPt)
-        for (const c of chars) {
-          t.rect(c.box)
-          t.rect(c.looseBox)
-          const [ox, oy] = t.point(c.originX, c.originY)
-          c.originX = ox
-          c.originY = oy
-          c.angle = normalizeAngle(c.angle + t.angleDelta)
-        }
-        for (const img of images) t.rect(img.box)
-        if (contentBox) t.rect(contentBox)
-        for (const p of paths) {
-          if (p.clipBox) t.rect(p.clipBox)
-          for (const sub of p.subpaths) {
-            for (const pt of sub.points) {
-              const [px, py] = t.point(pt.x, pt.y)
-              pt.x = px
-              pt.y = py
-            }
-          }
-        }
-        quarterTurned = true
-      }
-      const before = chars.length
-      chars = chars.filter((c) => c.isGenerated || Math.abs(c.angle) <= ANGLED_CHAR_RAD)
-      rotatedDropped = before - chars.length
-    }
+    chars = normalized.chars
+    contentBox = normalized.contentBox
+    images = normalized.images.map(({ box, source }) => ({ ...images[source]!, box }))
+    const paths: RawPath[] = normalized.paths.map((path) => ({
+      ...path,
+      subpaths: path.subpaths.map((sub) => ({
+        ...sub,
+        points: sub.points.map(([x, y]) => ({ x, y })),
+      })),
+    }))
+    const { rotatedDropped, quarterTurned } = quality
     const needsRender = quality.scanned || quality.degraded
     const deferRender = options.deferScannedRender === true && quality.scanned && !quality.degraded
     const render =
       needsRender && !deferRender
         ? (renderPagePng(m, page, options.renderScale ?? 2) ?? undefined)
         : undefined
-    // control-code chars on an otherwise-healthy page (one mojibake heading
-    // on a valid CJK page) leave the stream AFTER the quality verdict — they
-    // render as tofu in Word and shift every following span. The hyphen
-    // marker stays: without it a wrapped "clas-|sification" joins with a space
-    if (!needsRender) {
-      chars = chars.filter((c) => c.isGenerated || isHyphenMarker(c) || !isControlCode(c.code))
-    }
 
     // cell-data mode never emits bitmaps, so producing bgRender would only
     // mute the content-lost guard below (a fully rotated page with a
@@ -3269,7 +2250,7 @@ export function extractPage(
     const textLost =
       !needsRender &&
       rawVisibleBody >= TEXT_LOST_MIN_CHARS &&
-      countVisibleBody(outChars) === 0 &&
+      !outChars.some((c) => !c.isGenerated && !c.invisible && !isWhitespaceCode(c.code)) &&
       vectorRegions.length === 0 &&
       bgRender === undefined
 

@@ -36,6 +36,7 @@ export function pathsOf(paths: readonly RawPath[]) {
 }
 
 export interface AnalyzeOptions {
+  fidelity?: { fallback?: string | null }
   absoluteLayout?: boolean
   listSeq?: ListSeq
 }
@@ -61,6 +62,7 @@ export function applyGlyphUpdates(chars: PdfChar[], updates: GlyphUpdate[]): voi
 }
 
 interface Reply {
+  fallback: string | null
   page: IrPage
   chars: GlyphUpdate[]
   pixels: Uint8Array[]
@@ -75,7 +77,7 @@ function textKind(block: TextBlock): void {
 
 export function analyzePage(raw: ExtractedPage, opts: AnalyzeOptions = {}): IrPage {
   const images = [...raw.images, ...(raw.decorImages ?? [])]
-  const { page, chars, pixels, counts, seq } = analyze<Reply>(
+  const { page, chars, pixels, counts, seq, fallback } = analyze<Reply>(
     'page',
     {
       ...raw,
@@ -89,6 +91,7 @@ export function analyzePage(raw: ExtractedPage, opts: AnalyzeOptions = {}): IrPa
     opts.listSeq ?? { next: 0 },
     opts.absoluteLayout === true,
   )
+  if (opts.fidelity) opts.fidelity.fallback = fallback
   page.rotation = raw.rotation
   page.hasStructTree = raw.hasStructTree
   page.render = raw.render

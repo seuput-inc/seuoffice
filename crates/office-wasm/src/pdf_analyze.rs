@@ -52,12 +52,76 @@ pub fn invoke(
     fn text_reply(env: &mut InvokeEnv<'_>, value: &impl serde::Serialize) -> Result<Value, String> {
         Ok(env.put_blob(serde_json::to_vec(value).map_err(|e| e.to_string())?))
     }
+    use pdf_analyzer::geometry as geo;
+    use pdf_converter::pipeline;
     let out = match name {
+        "ink" => json!(pipeline::ink(&read(args, 0)?)),
+        "stitches" => json!(pipeline::stitches(&mut read::<Vec<_>>(args, 0)?)),
+        "minimum" | "maximum" => {
+            let values = read::<Vec<jscompat::JsNum>>(args, 0)?
+                .into_iter()
+                .map(|n| n.0);
+            let n = if name == "minimum" {
+                geo::min_f64(values)
+            } else {
+                geo::max_f64(values)
+            };
+            json!(jscompat::number_to_string(n))
+        }
+        "approx" => json!(geo::approx_eq(
+            read(args, 0)?,
+            read(args, 1)?,
+            read(args, 2)?
+        )),
+        "gte" => json!(read::<f64>(args, 0)? >= read::<f64>(args, 1)? - read::<f64>(args, 2)?),
+        "lte" => json!(read::<f64>(args, 0)? <= read::<f64>(args, 1)? + read::<f64>(args, 2)?),
+        "rectWidth" => json!(read::<Rect>(args, 0)?.width()),
+        "rectHeight" => json!(read::<Rect>(args, 0)?.height()),
+        "rectArea" => json!(read::<Rect>(args, 0)?.area()),
+        "centerX" => json!(read::<Rect>(args, 0)?.center_x()),
+        "centerY" => json!(read::<Rect>(args, 0)?.center_y()),
+        "intersectArea" => json!(read::<Rect>(args, 0)?.intersection_area(read(args, 1)?)),
+        "overlapRatio" => json!(read::<Rect>(args, 0)?.overlap_ratio(read(args, 1)?)),
+        "verticalOverlapRatio" => {
+            json!(read::<Rect>(args, 0)?.vertical_overlap_ratio(read(args, 1)?))
+        }
+        "coversBox" => json!(read::<Rect>(args, 0)?.covers(read(args, 1)?, read(args, 2)?)),
+        "unionAll" => json!(geo::rect_union_all(&read::<Vec<_>>(args, 0)?)),
+        "bbox" => json!(geo::bbox_of_points(&read::<Vec<_>>(args, 0)?)),
+        "mergeIntervals" => json!(geo::merge_intervals(
+            &read::<Vec<_>>(args, 0)?,
+            read(args, 1)?
+        )),
+        "intersectIntervals" => json!(geo::intersect_intervals(
+            &read::<Vec<_>>(args, 0)?,
+            &read::<Vec<_>>(args, 1)?
+        )),
+        "complementIntervals" => json!(geo::complement_intervals(
+            &read::<Vec<_>>(args, 0)?,
+            read(args, 1)?,
+            read(args, 2)?
+        )),
+        "median" => json!(geo::median(&read::<Vec<_>>(args, 0)?)),
+        "coverage" => json!(geo::coverage_ratio(
+            &read::<Vec<_>>(args, 0)?,
+            read(args, 1)?,
+            read(args, 2)?
+        )),
+        "printBox" => json!(geo::print_content_box(
+            read(args, 0)?,
+            &read::<Vec<_>>(args, 1)?,
+            read(args, 2)?,
+            read(args, 3)?
+        )),
         "page" => {
             let mut raw: ExtractedPage = read(args, 0)?;
             mark_sources(&mut raw.chars);
             let mut seq = read(args, 1)?;
-            let mut page = analyze::one_page(&mut raw, read(args, 2)?, &mut seq)?;
+            let absolute = read(args, 2)?;
+            let mut page = analyze::one_page(&mut raw, absolute, &mut seq)?;
+            // Decide before dropping panel pixels, using the normalized glyphs
+            // already resident in the analyzer.
+            let fallback = pipeline::fallback(&raw, &page, raw.cell_data, absolute);
             // A column and the flat reading order share their block objects
             // in JS. Send each block once, in reading order, plus column sizes.
             let counts: Vec<_> = page
@@ -71,7 +135,7 @@ pub fn invoke(
                 .iter_mut()
                 .map(|p| env.put_blob(std::mem::take(&mut p.data)))
                 .collect();
-            json!({"page":page,"seq":seq,"counts":counts,"pixels":pixels,"chars":glyph_updates(&raw.chars)})
+            json!({"fallback":fallback,"page":page,"seq":seq,"counts":counts,"pixels":pixels,"chars":glyph_updates(&raw.chars)})
         }
 
         "cluster" => text_reply(

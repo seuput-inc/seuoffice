@@ -2068,6 +2068,7 @@ dependencies = [
  "ooxml-pkg",
  "ooxml-xml",
  "pdf-analyzer",
+ "pdf-converter",
  "pptx-engine",
  "pptx-ops",
  "pptx-render",
@@ -2245,6 +2246,20 @@ dependencies = [
  "serde",
  "unicode-bidi",
  "unicode-bidi-mirroring",
+]
+
+[[package]]
+name = "pdf-converter"
+version = "0.1.0"
+dependencies = [
+ "docx-engine",
+ "flate2",
+ "jscompat",
+ "ooxml-pkg",
+ "pdf-analyzer",
+ "pptx-engine",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

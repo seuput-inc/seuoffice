@@ -1,0 +1,20 @@
+[package]
+name = "pdf-converter"
+description = "PDF extraction policy and editable Office document reconstruction"
+version.workspace = true
+edition.workspace = true
+license = "FSL-1.1-ALv2"
+publish.workspace = true
+
+[dependencies]
+pdf-analyzer.workspace = true
+pptx-engine.workspace = true
+docx-engine.workspace = true
+ooxml-pkg.workspace = true
+jscompat.workspace = true
+serde.workspace = true
+flate2.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+docx-engine = { workspace = true, features = ["icu-collation"] }
