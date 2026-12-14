@@ -99,9 +99,8 @@ describe('font table (SttbfFfn)', () => {
     for (const char of 'Arial\0') plain.push(char.charCodeAt(0), 0)
     plain[0] = plain.length - 1
     const sttbfFfn = Uint8Array.from([2, 0, 0, 0, ...ffn, ...plain])
-    const warnings: string[] = []
+    const { docx, warnings } = await convertLegacyDocToDocx(fontDoc({ sttbfFfn }))
     expect(warnings).toEqual([])
-    const { docx } = await convertLegacyDocToDocx(fontDoc({ sttbfFfn }))
     const zip = await JSZip.loadAsync(docx)
     const fontTable = await zip.file('word/fontTable.xml')!.async('string')
     expect(fontTable).toContain(
