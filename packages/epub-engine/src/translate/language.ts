@@ -5,27 +5,21 @@
  * only `und`) gets pdf-structure's script-based guess from its text, with
  * that guess's limits (every Latin-script book reads as `en`). An easy
  * explanation (`mode` 'easy') defaults to the UI language always, also for a
- * book written in it.
+ * book written in it. The Rust engine decides (crates/epub-engine
+ * `translate::language`).
  */
-import {
-  LANGUAGE_SAMPLE_CHARS,
-  defaultTargetLanguage,
-  guessLanguageFromText,
-  type TranslationMode,
-} from '@seuoffice/pdf-structure'
-import { EPUB_METADATA_PAGE, type EpubTranslationUnit } from './units'
+import type { TranslationMode, defaultTargetLanguage } from '@seuoffice/pdf-structure'
+import { callEpub, callEpubOptional } from '../engine'
+import type { EpubTranslationUnit } from './units'
 
 type TargetLanguage = ReturnType<typeof defaultTargetLanguage>
-
-const primary = (tag: string): string => tag.toLowerCase().split(/[-_]/)[0]!
 
 /** the book's language: the first named `dc:language`, else the guess from `sampleText` */
 export function epubBookLanguage(
   languages: readonly string[],
   sampleText: string,
 ): string | undefined {
-  const named = languages.map((l) => l.trim()).find((l) => l !== '' && primary(l) !== 'und')
-  return named ?? guessLanguageFromText(sampleText)
+  return callEpubOptional<string>('epubBookLanguage', [languages, sampleText])
 }
 
 /**
@@ -39,22 +33,17 @@ export function defaultEpubTargetLanguage(
   sampleText: string,
   mode: TranslationMode = 'translate',
 ): TargetLanguage {
-  // with no text to guess from, the PDF rule gives the normalized UI language
-  const ui = defaultTargetLanguage(uiLanguage, '')
-  if (mode === 'easy') return ui
-  const book = epubBookLanguage(bookLanguages, sampleText)
-  return book !== undefined && primary(book) === primary(ui) ? 'en' : ui
+  return callEpub<TargetLanguage>('defaultEpubTargetLanguage', [
+    uiLanguage,
+    bookLanguages,
+    sampleText,
+    mode,
+  ])
 }
 
 /** the chapter text of the units, in order, up to the guess's sample size */
 export function epubSampleText(units: readonly EpubTranslationUnit[]): string {
-  const parts: string[] = []
-  let length = 0
-  for (const unit of units) {
-    if (unit.page === EPUB_METADATA_PAGE) continue
-    parts.push(unit.plainText)
-    length += unit.plainText.length + 1
-    if (length >= LANGUAGE_SAMPLE_CHARS) break
-  }
-  return parts.join('\n')
+  return callEpub<string>('epubSampleText', [
+    units.map((unit) => ({ page: unit.page, plainText: unit.plainText })),
+  ])
 }

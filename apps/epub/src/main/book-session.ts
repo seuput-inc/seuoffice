@@ -16,9 +16,10 @@
  * inner ranges without taking the chapter back to a text it already had in
  * this session (what undo, redo and rollback send).
  *
- * The book reads from the session's bytes themselves (the engine is handed
- * them, not given a copy), and a save writes from the opened book, so the
- * main process holds one copy of each book.
+ * The engine keeps its own copy of the opened book (it runs in WebAssembly
+ * memory), and a save writes from that opened book. The session lets the
+ * engine's book go when a save replaces it (`rebase`) and when the session
+ * itself is let go (`close`).
  */
 import { createHash } from 'node:crypto'
 import {
@@ -226,6 +227,7 @@ export function bookSummary(book: EpubBook): EpubBookSummary {
 export class EpubBookSession {
   private chapters = new Map<string, ChapterState>()
   private translationLocked = false
+  private closed = false
 
   private constructor(
     private currentBytes: Uint8Array,
@@ -240,10 +242,23 @@ export class EpubBookSession {
   static async open(bytes: Uint8Array): Promise<OpenSessionResult> {
     const opened = await openEpub(bytes, { takeOwnership: true })
     if (!opened.ok) return { ok: false, reason: opened.reason }
-    return {
-      ok: true,
-      session: new EpubBookSession(bytes, opened.book, await epubDocumentHash(bytes)),
+    let docHash: string
+    try {
+      docHash = await epubDocumentHash(bytes)
+    } catch (err) {
+      opened.book.close()
+      throw err
     }
+    return { ok: true, session: new EpubBookSession(bytes, opened.book, docHash) }
+  }
+
+  /**
+   * Lets the engine's book go. The session is not used afterwards; a save that
+   * was already running lets its new book go as soon as it opens it.
+   */
+  close(): void {
+    this.closed = true
+    this.currentBook.close()
   }
 
   /** the bytes the book was opened from or last saved as */
@@ -520,10 +535,20 @@ export class EpubBookSession {
     const opened = await openEpub(saved, { takeOwnership: true })
     if (!opened.ok) throw new Error(`the saved book does not open (${opened.reason})`)
     const oldDocHash = this.currentDocHash
-    const newDocHash = await epubDocumentHash(saved)
+    let newDocHash: string
+    try {
+      newDocHash = await epubDocumentHash(saved)
+    } catch (err) {
+      opened.book.close()
+      throw err
+    }
+    const previous = this.currentBook
     this.currentBytes = saved
     this.currentBook = opened.book
     this.currentDocHash = newDocHash
+    // the book the save was written from is done with; a closed session keeps no book
+    previous.close()
+    if (this.closed) opened.book.close()
     for (const state of this.chapters.values()) {
       const stored = snapshot.get(state.path) ?? state.stored
       state.stored = stored

@@ -62,6 +62,5 @@ export type {
   EpubSaveRefusalReason,
   EpubSaveResult,
 } from './save'
-// what @seuoffice/file-parse hands the Rust EPUB reader as a host step
-export { parseHtml } from './xml'
-export type { XmlElement } from './xml'
+// the steps the Rust engine asks its host for, which @seuoffice/file-parse answers too
+export { EPUB_HOST_STEPS } from './host-steps'

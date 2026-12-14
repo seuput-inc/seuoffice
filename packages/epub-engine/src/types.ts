@@ -1,6 +1,7 @@
 /**
  * The book model `openEpub` returns (spec §3). Plain data, apart from the
  * entry readers on `EpubBook`; nothing here is read from the zip until asked.
+ * The opened archive stays in the Rust engine until the book is closed.
  */
 import type { DecodedText } from './encoding'
 import type { FontObfuscationAlgorithm } from './fonts'
@@ -143,6 +144,12 @@ export interface EpubBook extends EpubBookInfo {
    * stored. Never use this for saving.
    */
   readForRendering(path: string): Promise<Uint8Array | null>
+  /**
+   * Lets the engine drop the opened archive. Reading or saving a closed book
+   * fails; closing again does nothing. A book that is never closed is let go
+   * when it is collected.
+   */
+  close(): void
 }
 
 export type EpubOpenResult =

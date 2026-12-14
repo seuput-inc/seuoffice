@@ -14,55 +14,48 @@
  * engine computes those); they live here because pdf-structure exports its
  * key helpers only from its Node-only store entry. A test holds them equal.
  *
- * Changing any value here loses every stored book translation.
+ * Changing any value here loses every stored book translation. The Rust
+ * engine computes them (crates/epub-engine `translate::keys`).
  */
-import { runsText, sha256Hex, type InlineRun } from '@seuoffice/pdf-structure'
+import type { InlineRun } from '@seuoffice/pdf-structure'
 import type { TranslationBlockKey } from '@seuoffice/pdf-structure/store'
+import { callEpub } from '../engine'
 
 /** the text the title and contents fingerprint is made from; never change it */
 export const EPUB_METADATA_FINGERPRINT_SOURCE = 'epub-translation:title-and-contents'
 
-/** page fingerprint of every title and contents unit */
-export const EPUB_METADATA_FINGERPRINT = sha256Hex(EPUB_METADATA_FINGERPRINT_SOURCE)
+/**
+ * page fingerprint of every title and contents unit: the SHA-256 hex of
+ * EPUB_METADATA_FINGERPRINT_SOURCE, written out so that it is there before
+ * the engine starts (a test holds it equal)
+ */
+export const EPUB_METADATA_FINGERPRINT =
+  'adbdedae04b74ed92f1c3502ff314917095d40a772e5fe9a1ff7dccb795a714e'
 
 /** page fingerprint of a chapter: SHA-256 hex of its zip entry path */
 export function epubChapterFingerprint(path: string): string {
-  return sha256Hex(path)
-}
-
-/** what the key hashes: NFC, whitespace runs collapsed, trimmed (as pdf-structure) */
-function normalizedText(runs: readonly InlineRun[]): string {
-  return runsText(runs).normalize('NFC').replace(/\s+/g, ' ').trim()
+  return callEpub<string>('epubChapterFingerprint', [path])
 }
 
 /**
- * One key per unit, in the given order: fingerprint, text hash, and how many
- * earlier units with that fingerprint had the same hash.
+ * One key per unit, in the given order: fingerprint, text hash (of the text
+ * NFC-normalized, whitespace runs collapsed and trimmed, as pdf-structure
+ * hashes), and how many earlier units with that fingerprint had the same hash.
  */
 export function epubTranslationKeys(
   units: readonly { runs: readonly InlineRun[]; pageFingerprint: string }[],
 ): TranslationBlockKey[] {
-  const seen = new Map<string, number>()
-  return units.map((u) => {
-    const textHash = sha256Hex(normalizedText(u.runs))
-    const slot = `${u.pageFingerprint}\u0000${textHash}`
-    const occurrence = seen.get(slot) ?? 0
-    seen.set(slot, occurrence + 1)
-    return { pageFingerprint: u.pageFingerprint, textHash, occurrence }
-  })
+  return callEpub('epubTranslationKeys', [
+    units.map((u) => ({ runs: u.runs, pageFingerprint: u.pageFingerprint })),
+  ])
 }
 
 /** the map key of a block in a stored translation (`StoredTranslation.blocks`) */
 export function epubBlockKeyString(key: TranslationBlockKey): string {
-  return `${key.pageFingerprint}:${key.textHash}:${key.occurrence}`
+  return callEpub<string>('epubBlockKeyString', [key])
 }
 
 /** document key of a book: SHA-256 hex of the file bytes */
 export async function epubDocumentHash(bytes: Uint8Array): Promise<string> {
-  const subtle = globalThis.crypto?.subtle
-  if (!subtle) return sha256Hex(bytes)
-  const digest = new Uint8Array(await subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>))
-  let hex = ''
-  for (const byte of digest) hex += byte.toString(16).padStart(2, '0')
-  return hex
+  return callEpub<string>('epubDocumentHash', [bytes])
 }

@@ -130,6 +130,8 @@ export function openEpub(bytes: Uint8Array, _options?: unknown): unknown {
       const valid = field(known, 'valid')
       return { text: textOf(known, 'text'), valid: typeof valid === 'boolean' ? valid : true }
     },
+    // the engine's book is let go here; the fake holds nothing and logs nothing
+    close() {},
   }
   bytesOf.set(book, bytes)
   return { ok: true, book }

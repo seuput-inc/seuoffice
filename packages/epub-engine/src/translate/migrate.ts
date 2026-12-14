@@ -4,12 +4,13 @@
  * the fingerprints are made from. A block whose chapter path and text did not
  * change keeps its key in the saved book, so the store's `migrateDocument`
  * moves exactly the blocks whose key the saved book still has
- * (`keepBlockKeys`); the translation of an edited block stays behind.
+ * (`keepBlockKeys`); the translation of an edited block stays behind. The
+ * Rust engine reads the saved book (crates/epub-engine `translate::migrate`).
  */
 import type { MigrateInput, TranslationBlockKey } from '@seuoffice/pdf-structure/store'
 import type { EpubBook } from '../types'
-import { EPUB_METADATA_FINGERPRINT, epubChapterFingerprint } from './keys'
-import { epubTranslationUnits } from './units'
+import { callEpub } from '../engine'
+import { openHandle } from './units'
 
 export interface EpubMigrationInfo extends MigrateInput {
   /** the keys of every unit of the saved book (all chapters, title and contents) */
@@ -27,18 +28,5 @@ export async function epubMigrationInfo(
   saved: EpubBook,
   hashes: { oldDocHash: string; newDocHash: string },
 ): Promise<EpubMigrationInfo> {
-  const fingerprints = [EPUB_METADATA_FINGERPRINT]
-  for (const item of saved.spine.items) {
-    const fp = epubChapterFingerprint(item.path)
-    if (!fingerprints.includes(fp)) fingerprints.push(fp)
-  }
-  const { units } = await epubTranslationUnits(saved)
-  const blockKeys = units.map((u) => u.key)
-  return {
-    oldDocHash: hashes.oldDocHash,
-    newDocHash: hashes.newDocHash,
-    pageFingerprints: fingerprints,
-    blockKeys,
-    keepBlockKeys: blockKeys,
-  }
+  return callEpub('epubMigrationInfo', [openHandle(saved), hashes.oldDocHash, hashes.newDocHash])
 }

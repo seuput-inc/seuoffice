@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * The book session: chapters read from the one copy of the bytes, edits as
+ * The book session: chapters read from the opened book, edits as
  * block edits or range replacements, and the refusals that do not depend on
  * the renderer (translation lock, fixed layout, broken chapters, stale
  * versions).
@@ -30,30 +30,50 @@ async function firstParagraph(s: EpubBookSession) {
 }
 
 describe('opening', () => {
-  it('holds one copy of the book: the opened book reads from the session bytes', async () => {
+  it('keeps the bytes it opened, and the engine reads its own copy of them', async () => {
     const bytes = await buildBook()
     const opened = await EpubBookSession.open(bytes)
     if (!opened.ok) throw new Error(opened.reason)
     const s = opened.session
     expect(s.bytes).toBe(bytes)
-    expect(new TextDecoder().decode((await s.book.read('mimetype'))!)).toBe('application/epub+zip')
-    // a change to the bytes shows through the book: there is no second copy
     bytes.fill(0)
-    expect(await s.book.read('mimetype')).toEqual(new Uint8Array(20))
+    expect(new TextDecoder().decode((await s.book.read('mimetype'))!)).toBe('application/epub+zip')
+    s.close()
   })
 
-  it('stands on the saved bytes alone after a save', async () => {
+  it('stands on the saved bytes after a save and lets the book it saved from go', async () => {
     const s = await session()
     const { block } = await firstParagraph(s)
     await s.applyEdits(0, [{ op: 'replace', blockId: block.id, text: 'Changed.' }])
     const prepared = await s.prepareSave({ now: () => new Date('2026-10-24T00:00:00Z') })
     if (!prepared.result.ok || !prepared.result.changed) throw new Error('nothing to save')
     const saved = prepared.result.bytes
+    const before = s.book
     await s.rebase(saved, prepared.snapshot)
     expect(s.bytes).toBe(saved)
+    expect(s.book).not.toBe(before)
     expect((await s.book.readText('OEBPS/text/one.xhtml'))!.text).toContain('<p>Changed.</p>')
-    saved.fill(0)
-    expect(await s.book.read('mimetype')).toEqual(new Uint8Array(20))
+    await expect(before.read('mimetype')).rejects.toThrow(/closed/)
+    s.close()
+  })
+
+  it('lets its book go on close, once', async () => {
+    const s = await session()
+    const book = s.book
+    s.close()
+    s.close()
+    await expect(book.read('mimetype')).rejects.toThrow(/closed/)
+  })
+
+  it('a save that ends after the session closed keeps no book', async () => {
+    const s = await session()
+    const { block } = await firstParagraph(s)
+    await s.applyEdits(0, [{ op: 'replace', blockId: block.id, text: 'Changed.' }])
+    const prepared = await s.prepareSave({ now: () => new Date('2026-10-24T00:00:00Z') })
+    if (!prepared.result.ok || !prepared.result.changed) throw new Error('nothing to save')
+    s.close()
+    await s.rebase(prepared.result.bytes, prepared.snapshot)
+    await expect(s.book.read('mimetype')).rejects.toThrow(/closed/)
   })
 
   it('refuses bytes that are not a book, with the engine reason', async () => {

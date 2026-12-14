@@ -130,16 +130,16 @@ describe('openEpub: EPUB 3', () => {
     expect(copy).not.toEqual(bytes)
   })
 
-  it('reads from the caller bytes without a copy when it is handed them', async () => {
+  it('takes the caller bytes over, and a later change to them does not reach the book', async () => {
     const bytes = await buildEpub(epub3Files())
     const opened = await openEpub(bytes, { takeOwnership: true })
     if (!opened.ok) throw new Error(opened.reason)
+    // the engine keeps its own copy of the archive, so the handed-over buffer can be reused
+    bytes.fill(0)
     expect(new TextDecoder().decode((await opened.book.read('mimetype'))!)).toBe(
       'application/epub+zip',
     )
-    // the stored mimetype entry is read straight from the handed-over buffer
-    bytes.fill(0)
-    expect(await opened.book.read('mimetype')).toEqual(new Uint8Array(20))
+    expect(await text(opened.book, 'OEBPS/text/c2.xhtml')).toContain('Second chapter.')
   })
 
   it('takes over a view of a larger buffer without reading past it', async () => {
