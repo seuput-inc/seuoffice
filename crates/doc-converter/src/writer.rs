@@ -6,6 +6,7 @@ use docx_engine::{
         rpr::merge_r_pr_model,
     },
     model::MapEntries,
+    xml_tag::{TagName, find_start_tag, xml_segments},
 };
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -606,13 +607,109 @@ fn clean(v: &mut Value) {
     }
 }
 fn insert_leading(xml: &mut String, run: &str) {
-    if xml == "<w:p/>" {
-        *xml = format!("<w:p>{run}</w:p>");
+    let Some(p) = find_start_tag(xml, TagName::Exact("w:p"), 0).filter(|p| p.start == 0) else {
+        xml.insert_str(0, &format!("<w:p>{run}</w:p>"));
+        return;
+    };
+    if p.self_closing {
+        xml.replace_range(p.end - "/>".len()..p.end, &format!(">{run}</w:p>"));
         return;
     }
-    let at = xml
-        .find("</w:pPr>")
-        .filter(|i| *i < xml.find("</w:p>").unwrap_or(xml.len()))
-        .map_or(5, |i| i + 8);
+    // Only the first child of this paragraph can be its properties.
+    let mut at = p.end;
+    let content = &xml[at..];
+    if content.starts_with("<w:pPr") {
+        let first = content
+            .split_once("</w:p>")
+            .map_or(content, |(first, _)| first);
+        if let Some(props) = xml_segments(first, "w:pPr", 0, first.len()).first()
+            && props.start == 0
+        {
+            at += props.end;
+        }
+    }
     xml.insert_str(at, run);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use docx_engine::parse::{drawings::host::NoHost, parse_docx};
+
+    const TABLE: &str = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>";
+    const RUN: &str = "<w:r><w:annotationRef/></w:r>";
+    const PROPS: &str = "<w:pPr><w:keepNext/></w:pPr>";
+
+    #[test]
+    fn table_first_notes_and_comments_round_trip() {
+        let mut zip = blank_docx_package(&Default::default(), 0.0).unwrap();
+        for (kind, mark) in [
+            ("footnote", "footnoteRef"),
+            ("endnote", "endnoteRef"),
+            ("comment", "annotationRef"),
+        ] {
+            let run = format!("<w:r><w:{mark}/></w:r>");
+            let mut story = format!("{TABLE}<w:p><w:r><w:t>tail</w:t></w:r></w:p>");
+            let original = story.clone();
+            insert_leading(&mut story, &run);
+            assert_eq!(story, format!("<w:p>{run}</w:p>{original}"));
+            let author = if kind == "comment" {
+                r#" w:author="Editor""#
+            } else {
+                ""
+            };
+            let xml = format!(
+                r#"<w:{kind}s xmlns:w="{W}"><w:{kind} w:id="1"{author}>{story}</w:{kind}></w:{kind}s>"#
+            );
+            zip.set_file(format!("word/{kind}s.xml"), xml.into_bytes());
+        }
+        let bytes = ooxml_pkg::write::generate(&zip, 0.0).unwrap();
+        let doc = parse_docx(&bytes, &NoHost).unwrap();
+        for notes in [&doc.footnotes, &doc.endnotes] {
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].no_ref_mark.is_none());
+            assert!(notes[0].text.ends_with("tail"));
+        }
+        assert_eq!(doc.comments.len(), 1);
+        assert!(doc.comments[0].text.ends_with("tail"));
+    }
+
+    #[test]
+    fn leading_run_preserves_paragraph_attributes_and_properties() {
+        let open = r#"<w:p w:rsidR="12345678">"#;
+        for props in ["", PROPS, "<w:pPr/>"] {
+            let mut story = format!("{open}{props}<w:r/></w:p>");
+            insert_leading(&mut story, RUN);
+            assert_eq!(story, format!("{open}{props}{RUN}<w:r/></w:p>"));
+        }
+    }
+
+    #[test]
+    fn leading_run_ignores_properties_in_later_blocks() {
+        let table = TABLE.replace("<w:p>", &format!("<w:p>{PROPS}"));
+        let mut story = table.clone();
+        insert_leading(&mut story, RUN);
+        assert_eq!(story, format!("<w:p>{RUN}</w:p>{table}"));
+
+        for tail in [table, format!("<w:p>{PROPS}</w:p>")] {
+            let mut story = format!("<w:p><w:r/></w:p>{tail}");
+            insert_leading(&mut story, RUN);
+            assert_eq!(story, format!("<w:p>{RUN}<w:r/></w:p>{tail}"));
+        }
+    }
+
+    #[test]
+    fn leading_run_handles_empty_stories_and_paragraphs() {
+        for first in ["", "<w:p/>"] {
+            let mut story = first.to_owned();
+            insert_leading(&mut story, RUN);
+            assert_eq!(story, format!("<w:p>{RUN}</w:p>"));
+        }
+        let mut story = format!(r#"<w:p w:rsidR="12345678"/>{TABLE}"#);
+        insert_leading(&mut story, RUN);
+        assert_eq!(
+            story,
+            format!(r#"<w:p w:rsidR="12345678">{RUN}</w:p>{TABLE}"#)
+        );
+    }
 }
