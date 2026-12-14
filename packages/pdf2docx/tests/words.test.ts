@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { groupIntoWords, spaceGapThreshold } from '../src/analyze'
+import {
+  groupIntoWords,
+  spaceGapThreshold,
+  isLetterSpacedLine,
+  medianCharGap,
+  columnGapThreshold,
+} from '../src/analyze'
 import { mkChar, mkText } from './helpers/chars'
 
 const texts = (words: ReturnType<typeof groupIntoWords>) => words.map((w) => w.text)
@@ -46,6 +52,8 @@ describe('latin word segmentation', () => {
     // tracking 1pt at 10pt: base threshold 1.8pt would misread every gap of
     // 1.9pt as a space; the adaptive rule lifts it to median(1) + 1 = 2pt
     const { chars } = mkText('letterspaced', 72, { fontSize: 10, tracking: 1 })
+    expect(medianCharGap(chars)).toBeCloseTo(1)
+    expect(columnGapThreshold(10, 1)).toBeCloseTo(9)
     const tail = mkText('xy', chars[chars.length - 1]!.box.x1 + 1.9, { fontSize: 10 })
     const words = groupIntoWords([...chars, ...tail.chars])
     expect(texts(words)).toEqual(['letterspacedxy'])
@@ -166,7 +174,9 @@ describe('letter-spaced display text (P10 C)', () => {
   it('detects uniform tracking gaps and suppresses inferred spaces', () => {
     // "TOAST" with a 6pt gap between every 5pt-wide glyph at 10.5pt
     const t = mkText('TOAST', 72, { fontSize: 10.5, width: 5, tracking: 6 })
+    expect(isLetterSpacedLine(t.chars)).toBe(true)
     const words = groupIntoWords(t.chars)
+    expect(words[0]!.chars[0]).toBe(t.chars[0])
     expect(texts(words)).toEqual(['TOAST'])
     expect(words[0]!.spaceBefore).toBe(false)
   })

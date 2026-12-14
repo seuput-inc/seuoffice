@@ -4,10 +4,12 @@ use super::ir::PdfChar;
 use super::lines::space;
 use super::script::no_space;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Word {
     pub chars: Vec<PdfChar>,
     pub space_before: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub space_advance_pt: Option<f64>,
 }
 fn gap(a: &PdfChar, b: &PdfChar) -> f64 {

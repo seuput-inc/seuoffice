@@ -2,14 +2,16 @@ import { engineInvoke } from '../../../engine-wasm/src/index'
 import type { ExtractedPage } from '../extract'
 import { encodeRgbaPng } from '../extract/png'
 import type { ImageBlock, IrPage, PdfChar, TextBlock, PageShapes, TableBlock, RawPath } from '../ir'
-import type { LineUnit } from './units'
-import type { ListSeq } from './lists'
+import type { LineUnit, ListSeq } from './passes'
 
 // The loader sends long strings as text blobs. Keep the extracted
 // bitmaps on this side and carry non-finite PDF coordinates explicitly.
 function wire(key: string, value: unknown): unknown {
   if (key === 'data') return undefined
-  if (typeof value === 'number' && !Number.isFinite(value)) return String(value)
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    // A glyph scale is optional. Only coordinates accept special strings.
+    return key === 'hscale' ? undefined : String(value)
+  }
   return value
 }
 

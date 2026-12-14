@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import {
   analyzeChars,
   firstStrongDir,
+  lineHasRtl,
   normalizeArabicForms,
   reorderVisualToLogical,
 } from '../src/analyze'
@@ -36,6 +37,8 @@ describe('reorderVisualToLogical', () => {
   it('handles mixed LTR/RTL lines', () => {
     // logical "abc עב" displays as "abc בע"
     const visual = mkText('abc בע', 100).chars
+    expect(lineHasRtl(visual)).toBe(true)
+    expect(lineHasRtl(visual.slice(0, 3))).toBe(false)
     expect(joined(reorderVisualToLogical(visual)).replace(/\s+/g, ' ')).toBe('abc עב')
   })
 

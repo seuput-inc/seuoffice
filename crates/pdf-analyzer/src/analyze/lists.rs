@@ -9,8 +9,20 @@ macro_rules! list_structs {
         $($(#[$m])* $vis struct $name { $($fvis $f: $ty),* })*
     };
 }
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Marker {
+    kind: &'static str,
+    weak: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    values: Option<Vec<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    style: Option<&'static str>,
+    text: String,
+}
 list_structs! {
-    #[derive(Clone, Debug)] struct Marker { kind: &'static str, weak: bool, value: Option<i64>, values: Option<Vec<i64>>, style: Option<&'static str>, text: String }
+
     #[derive(Clone)] struct Item { src: usize, lines: Vec<Line>, marker: Marker, x: f64, font: f64, hanging: bool }
     struct Exploded { block: TextBlock, prefix: Vec<Line>, items: Vec<usize> }
 }
@@ -30,7 +42,7 @@ pub struct ListSeq {
     #[serde(rename = "lastOrdered", skip_serializing_if = "Option::is_none")]
     pub last_ordered: Option<LastOrdered>,
 }
-fn parse(line: &Line) -> Option<Marker> {
+pub fn parse(line: &Line) -> Option<Marker> {
     let text = line.text();
     let first = text.chars().next()?;
     let mut end = first.len_utf8();
@@ -321,7 +333,7 @@ fn validate(
         seq.last_ordered = Some(last);
     }
 }
-pub(super) fn detect_list_blocks(
+pub fn detect_list_blocks(
     blocks: Vec<TextBlock>,
     seq: &mut ListSeq,
     fallback_body: Option<f64>,

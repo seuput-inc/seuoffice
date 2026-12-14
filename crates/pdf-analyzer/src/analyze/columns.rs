@@ -9,22 +9,29 @@ use super::super::{
 };
 use super::units::LineUnit;
 use std::collections::HashSet;
-#[derive(Debug, Clone, Copy)]
-pub(super) struct SectionElement<'a> {
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy)]
+pub struct SectionElement<'a> {
+    pub source: usize,
+    #[serde(rename = "box")]
     pub bounds: Rect,
+    #[serde(skip)]
     pub unit: Option<&'a LineUnit>,
+    #[serde(skip)]
     pub block: Option<&'a PageBlock>,
 }
-#[derive(Debug, Clone)]
-pub(super) struct LayoutColumn<'a> {
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct LayoutColumn<'a> {
+    #[serde(rename = "box")]
     pub bounds: Rect,
     pub elements: Vec<SectionElement<'a>>,
 }
-#[derive(Debug, Clone)]
-pub(super) struct LayoutSection<'a> {
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct LayoutSection<'a> {
+    #[serde(rename = "box")]
     pub bounds: Rect,
     pub columns: Vec<LayoutColumn<'a>>,
     pub gutters: Vec<Interval>,
+    #[serde(rename = "dir")]
     pub direction: Direction,
 }
 #[derive(Clone, Copy)]
@@ -309,7 +316,7 @@ fn peel<'a>(
     }
     (head, body, foot)
 }
-pub(super) fn merge_twin_sections<'a>(sections: &[LayoutSection<'a>]) -> Vec<LayoutSection<'a>> {
+pub fn merge_twin_sections<'a>(sections: &[LayoutSection<'a>]) -> Vec<LayoutSection<'a>> {
     let mut out: Vec<LayoutSection<'a>> = Vec::new();
     for section in sections {
         let twins = out.last().is_some_and(|p| {
@@ -340,7 +347,7 @@ pub(super) fn merge_twin_sections<'a>(sections: &[LayoutSection<'a>]) -> Vec<Lay
     }
     out
 }
-pub(super) fn detect_sections<'a>(
+pub fn detect_sections<'a>(
     elements: &[SectionElement<'a>],
     height: f64,
     width: Option<f64>,
@@ -413,7 +420,9 @@ mod tests {
         ];
         let elements: Vec<_> = rects
             .iter()
-            .map(|(x, y)| SectionElement {
+            .enumerate()
+            .map(|(source, (x, y))| SectionElement {
+                source,
                 bounds: Rect::new(*x, *y, x + 50., y + 10.),
                 unit: None,
                 block: None,

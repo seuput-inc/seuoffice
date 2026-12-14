@@ -1,10 +1,15 @@
-/** TOC-entry detection unit tests: dot leaders + leaderless rows (no wasm). */
+/** TOC-entry detection unit tests: dot leaders + leaderless rows. */
 import { describe, expect, it } from 'vitest'
 import { groupIntoBlocks } from '../src/analyze/blocks'
 import { analyzeChars } from '../src/analyze/chars'
-import { clusterCombiningMarks, groupIntoLines } from '../src/analyze/lines'
-import { detectTocBlocks, detectTocRows, hasDotLeaderRun } from '../src/analyze/toc'
-import { splitIntoUnits } from '../src/analyze/units'
+import {
+  clusterCombiningMarks,
+  groupIntoLines,
+  detectTocBlocks,
+  detectTocRows,
+  hasDotLeaderRun,
+  splitIntoUnits,
+} from '../src/analyze'
 import type { PdfChar } from '../src/ir'
 import { mkChar, mkText } from './helpers/chars'
 

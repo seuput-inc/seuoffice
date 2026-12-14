@@ -14,7 +14,7 @@ fn set_spacing(block: &mut PageBlock, spacing: f64) {
         PageBlock::Image(b) => b.spacing_before_pt = Some(spacing),
     }
 }
-pub(super) fn apply(sections: &mut [PageSection]) -> Vec<String> {
+pub fn apply(sections: &mut [PageSection]) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut previous_section_bottom: Option<f64> = None;
     for section in sections {

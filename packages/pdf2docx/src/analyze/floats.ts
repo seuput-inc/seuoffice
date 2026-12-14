@@ -1,5 +1,5 @@
 import type { Rect } from '../geometry'
-import type { LineUnit } from './units'
+import type { LineUnit } from './passes'
 import { analyze, unitRef } from './engine'
 import type { ImageBlock } from '../ir'
 

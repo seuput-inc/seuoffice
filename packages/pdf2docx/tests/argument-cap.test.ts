@@ -5,15 +5,11 @@
  * (analyzePage and the extractIrDocument page loop have no try/catch).
  * Every page-sized reduction must be a loop. Measured on V8: 100k args OK,
  * 125k args throws.
- *
- * These drive the pure-logic entry points directly, so they need no wasm.
  */
 import { describe, expect, it } from 'vitest'
-import { detectSections } from '../src/analyze/columns'
-import { detectFootnotes } from '../src/analyze/footnotes'
+import { detectSections, detectFootnotes, type LineUnit } from '../src/analyze'
 import { classifyFloatImages } from '../src/analyze/floats'
 import type { ImageBlock, PageShapes, PdfChar } from '../src/ir'
-import type { LineUnit } from '../src/analyze/units'
 import type { Rect } from '../src/geometry'
 
 /** well past the ~124,600-argument cap */

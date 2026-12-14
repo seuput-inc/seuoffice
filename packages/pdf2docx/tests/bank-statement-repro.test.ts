@@ -8,9 +8,8 @@
  * anchor rows only.
  */
 import { describe, expect, it } from 'vitest'
-import { clusterCombiningMarks, groupIntoLines } from '../src/analyze/lines'
+import { clusterCombiningMarks, groupIntoLines, splitIntoUnits } from '../src/analyze'
 import { detectStreamTables } from '../src/analyze/stream'
-import { splitIntoUnits } from '../src/analyze/units'
 import type { PageShapes, PdfChar, TableBlock } from '../src/ir'
 import { mkText } from './helpers/chars'
 

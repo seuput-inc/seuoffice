@@ -2,24 +2,24 @@
 pub mod blocks;
 pub mod canvas;
 pub mod cards;
-mod columns;
+pub mod columns;
 pub mod confidence;
-mod decor;
+pub mod decor;
 pub mod floats;
-mod footnotes;
+pub mod footnotes;
 pub mod form;
-mod frames;
+pub mod frames;
 pub mod furniture;
 mod layout;
-mod lists;
+pub mod lists;
 pub mod panels;
 pub mod pictures;
 pub mod shapes;
-mod spacing;
+pub mod spacing;
 pub mod stream;
-mod styling;
+pub mod styling;
 pub mod table;
-mod toc;
+pub mod toc;
 mod turned;
 pub mod units;
 pub mod vector;
@@ -334,17 +334,25 @@ pub fn one_page(
     other.extend(inline.iter().cloned().map(PageBlock::Image));
     let mut elements: Vec<columns::SectionElement<'_>> = remaining
         .iter()
-        .map(|u| columns::SectionElement {
+        .enumerate()
+        .map(|(source, u)| columns::SectionElement {
+            source,
             bounds: u.bounds,
             unit: Some(u),
             block: None,
         })
         .collect();
-    elements.extend(other.iter().map(|b| columns::SectionElement {
-        bounds: b.bounds(),
-        unit: None,
-        block: Some(b),
-    }));
+    elements.extend(
+        other
+            .iter()
+            .enumerate()
+            .map(|(i, b)| columns::SectionElement {
+                source: remaining.len() + i,
+                bounds: b.bounds(),
+                unit: None,
+                block: Some(b),
+            }),
+    );
     let leaders = raw
         .iter()
         .filter(|l| toc::has_dot_leader_run(&l.chars))

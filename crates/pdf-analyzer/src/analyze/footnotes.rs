@@ -8,7 +8,8 @@ use super::super::{
 use super::blocks::{BlockOptions, group_into_blocks};
 use std::collections::HashSet;
 
-pub(super) struct DetectedFootnotes {
+pub struct DetectedFootnotes {
+    pub separator: Option<usize>,
     pub body_chars: Vec<PdfChar>,
     pub footnotes: Vec<Footnote>,
 }
@@ -190,7 +191,7 @@ fn anchor(body: &[usize], chars: &[PdfChar], num: usize) -> Option<Vec<usize>> {
     }
     None
 }
-pub(super) fn detect_footnotes(
+pub fn detect_footnotes(
     chars: &[PdfChar],
     shapes: &mut PageShapes,
     page_index: usize,
@@ -198,6 +199,7 @@ pub(super) fn detect_footnotes(
     height: f64,
 ) -> Result<DetectedFootnotes, String> {
     let none = || DetectedFootnotes {
+        separator: None,
         body_chars: chars.to_vec(),
         footnotes: Vec::new(),
     };
@@ -290,6 +292,7 @@ pub(super) fn detect_footnotes(
         }
         shapes.strokes.remove(sep_idx);
         return Ok(DetectedFootnotes {
+            separator: Some(sep_idx),
             body_chars,
             footnotes,
         });

@@ -3,7 +3,7 @@ use super::super::geometry::{Rect, median};
 use super::super::ir::{PageShapes, PdfChar};
 use std::collections::HashSet;
 
-pub(super) struct StyledChars {
+pub struct StyledChars {
     pub chars: Vec<PdfChar>,
     pub warnings: Vec<String>,
     pub consumed_strokes: HashSet<usize>,
@@ -24,7 +24,7 @@ fn white(s: &str) -> bool {
             }
         })
 }
-pub(super) fn apply(
+pub fn apply(
     chars: &[PdfChar],
     shapes: &PageShapes,
     tables: &[Rect],

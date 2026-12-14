@@ -5,7 +5,9 @@ use super::super::{
 };
 use std::collections::HashSet;
 
-pub(super) struct DecorResult {
+pub struct DecorResult {
+    /// Standalone bars in insertion order (section, column, block).
+    pub inserted: Vec<(usize, usize, usize)>,
     pub ignored_vertical: usize,
     pub dropped_bars: usize,
 }
@@ -33,7 +35,7 @@ fn border(
         indent_right_pt: right,
     }
 }
-pub(super) fn apply_decor_borders(
+pub fn apply_decor_borders(
     sections: &mut [PageSection],
     strokes: &[Stroke],
     exclude: &[Rect],
@@ -152,9 +154,9 @@ pub(super) fn apply_decor_borders(
         standalone.push(s);
     }
     standalone.sort_by(|a, b| b.bounds.width().total_cmp(&a.bounds.width()));
-    let mut placed = 0;
+    let mut inserted = Vec::new();
     for s in &standalone {
-        if placed >= 2 {
+        if inserted.len() >= 2 {
             break;
         }
         let b = s.bounds;
@@ -197,7 +199,7 @@ pub(super) fn apply_decor_borders(
         {
             continue;
         }
-        placed += 1;
+
         let t = TextBlock {
             bounds: b,
             border: Some(border(
@@ -214,13 +216,15 @@ pub(super) fn apply_decor_borders(
             .iter()
             .position(|v| v.bounds().y1 < b.y1)
             .unwrap_or(col.blocks.len());
+        inserted.push((si, ci, at));
         col.blocks.insert(at, PageBlock::Text(Box::new(t)));
         col.bounds = col.bounds.union(b);
         sections[si].bounds = sections[si].bounds.union(b);
     }
     DecorResult {
         ignored_vertical: ignored,
-        dropped_bars: standalone.len() - placed,
+        dropped_bars: standalone.len() - inserted.len(),
+        inserted,
     }
 }
 #[cfg(test)]

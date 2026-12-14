@@ -3,10 +3,12 @@ use super::geometry::{Rect, median};
 use super::ir::PdfChar;
 use super::script::combining;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RawLine {
     pub chars: Vec<PdfChar>,
     pub baseline: f64,
+    #[serde(rename = "box")]
     pub bounds: Rect,
     pub ends_with_hyphen: bool,
 }

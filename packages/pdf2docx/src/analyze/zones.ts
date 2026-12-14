@@ -1,5 +1,5 @@
 import type { Rect } from '../geometry'
-import type { LineUnit } from './units'
+import type { LineUnit } from './passes'
 import { tablePass } from './engine'
 import type { PageShapes, TableBlock, Stroke } from '../ir'
 
