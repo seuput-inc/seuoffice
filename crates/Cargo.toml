@@ -8,6 +8,8 @@ members = [
   "doc-converter",
   "odt-engine",
   "pptx-engine",
+  "pptx-render",
+  "pptx-ops",
   "mtx",
   "omml",
   "file-parse",
@@ -51,6 +53,8 @@ ooxml-pkg = { path = "ooxml-pkg" }
 docx-engine = { path = "docx-engine", default-features = false }
 doc-converter = { path = "doc-converter" }
 pptx-engine = { path = "pptx-engine" }
+pptx-render = { path = "pptx-render" }
+pptx-ops = { path = "pptx-ops" }
 odt-engine = { path = "odt-engine" }
 mtx = { path = "mtx" }
 omml = { path = "omml" }

@@ -31,7 +31,6 @@ import {
   setShapeAdjustValues,
   setShapeCustomGeometry,
   setGroupChildShapeCustomGeometry,
-  validCustGeomPath,
   type CustGeomPath,
   setGroupChildShapeAdjustValues,
   ungroupElement,
@@ -47,7 +46,6 @@ import {
   GuidedError,
   matchesElementRef,
   register,
-  requireFinite,
   requireLinkTarget,
   resolveElement,
   resolveGroup,
@@ -57,25 +55,15 @@ import {
   type OpRecord,
 } from './registry'
 
-function emuRect(op: Op, field = 'box'): EmuRect {
-  const b = op[field] as Partial<EmuRect> | undefined
-  if (
-    !b ||
-    typeof b.x !== 'number' ||
-    typeof b.y !== 'number' ||
-    typeof b.cx !== 'number' ||
-    typeof b.cy !== 'number'
-  ) {
-    throw new GuidedError(`op "${op.op}" needs "${field}": an EMU rect {x, y, cx, cy}.`)
-  }
-  for (const k of ['x', 'y', 'cx', 'cy'] as const)
-    requireFinite(b[k], op.op as string, `${field}.${k}`)
-  if (b.cx < 0 || b.cy < 0) {
-    throw new GuidedError(`op "${op.op}": "${field}.cx/cy" must be >= 0 (EMU).`)
-  }
-  // EMU are integers (ST_Coordinate); models happily compute thirds and halves
-  return { x: Math.round(b.x), y: Math.round(b.y), cx: Math.round(b.cx), cy: Math.round(b.cy) }
+import { call } from '../engine'
+
+function plan<T = void>(op: Op, group?: unknown): T {
+  const result = call<string | T>('elementPlan', [op, group])
+  if (typeof result === 'string') throw new GuidedError(result)
+  return result
 }
+
+type Placement = { box: EmuRect; rot: number; rotDeg: number }
 
 // ── setTransform ────────────────────────────────────────────────────────
 // Top-level: tables optionally redistribute their grid to the new frame
@@ -87,7 +75,7 @@ function emuRect(op: Op, field = 'box'): EmuRect {
 register({
   name: 'setTransform',
   validate(op, ctx) {
-    emuRect(op, op.group && op.absBox !== undefined ? 'absBox' : 'box')
+    plan(op)
     if (op.group) {
       const { index, slide } = resolveSlide(ctx, op)
       resolveGroup(op, index, slide.elements)
@@ -96,7 +84,6 @@ register({
     resolveElement(ctx, op, { allowPart: true })
   },
   apply(op, ctx): OpRecord {
-    const rotDeg = typeof op.rotDeg === 'number' ? op.rotDeg : 0
     if (op.group) {
       const { index, slide } = resolveSlide(ctx, op)
       const groupId = resolveGroup(op, index, slide.elements)
@@ -106,28 +93,15 @@ register({
       // moved/resized the group, and a pre-transaction conversion would double-shift
       // the child. (`box` stays for callers that already speak child space, e.g. the
       // interactive drag shim.)
-      let box: EmuRect
+      let group
       if (op.absBox !== undefined) {
         const found = findGroupChild(slide, groupId, id)
         if (!found) {
           throw new GuidedError(`op "setTransform": no child "${id}" in group "${groupId}".`)
         }
-        const abs = emuRect(op, 'absBox')
-        const ch = found.grp.childOffset
-        const gExt = found.grp.transform.offset
-        const chX = ch?.x ?? gExt.x
-        const chY = ch?.y ?? gExt.y
-        const gsx = ch?.cx ? gExt.cx / ch.cx : 1
-        const gsy = ch?.cy ? gExt.cy / ch.cy : 1
-        box = {
-          x: Math.round((abs.x - gExt.x) / gsx) + chX,
-          y: Math.round((abs.y - gExt.y) / gsy) + chY,
-          cx: Math.round(abs.cx / gsx),
-          cy: Math.round(abs.cy / gsy),
-        }
-      } else {
-        box = emuRect(op)
+        group = { childOffset: found.grp.childOffset, offset: found.grp.transform.offset }
       }
+      const { box, rotDeg } = plan<Placement>(op, group)
       if (!editGroupChildTransform(slide, groupId, id, box, rotDeg)) {
         throw new GuidedError(
           `op "setTransform": the child slice for "${id}" could not be located inside group "${groupId}".`,
@@ -135,7 +109,7 @@ register({
       }
       return { op, after: { ...box, rotDeg } }
     }
-    const box = emuRect(op)
+    const { box, rot, rotDeg } = plan<Placement>(op)
     const { slide, el } = resolveElement(ctx, op, { allowPart: true })
     const before = { ...el.transform.offset, rot: el.transform.rot }
     const isTable = el.type === 'table' && op.resizeTableGrid === true
@@ -149,7 +123,7 @@ register({
         cx: isTable ? el.transform.offset.cx : box.cx,
         cy: isTable ? el.transform.offset.cy : box.cy,
       },
-      rot: Math.round(rotDeg * 60000),
+      rot,
     }
     el.dirtyTransform = true
     updateConnectorsForMoved(slide, [el.id])
@@ -169,18 +143,7 @@ register({
     if (!isConnectorXml(el.anchor.originalXml)) {
       throw new GuidedError(`op "setConnectorEndpoints": element "${el.id}" is not a connector.`)
     }
-    for (const k of ['p1', 'p2'] as const) {
-      const p = op[k] as { x?: unknown; y?: unknown } | undefined
-      if (
-        !p ||
-        typeof p.x !== 'number' ||
-        typeof p.y !== 'number' ||
-        !Number.isFinite(p.x) ||
-        !Number.isFinite(p.y)
-      ) {
-        throw new GuidedError(`op "setConnectorEndpoints" needs "${k}": an EMU point {x, y}.`)
-      }
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide, el } = resolveElement(ctx, op)
@@ -195,18 +158,7 @@ register({
     )
     const end = toRef(slide, 'end', op.end as { targetId: string; idx: number } | null | undefined)
     const before = { ...el.transform.offset }
-    el.transform = {
-      ...el.transform,
-      offset: {
-        x: Math.min(p1.x, p2.x),
-        y: Math.min(p1.y, p2.y),
-        cx: Math.abs(p2.x - p1.x),
-        cy: Math.abs(p2.y - p1.y),
-      },
-      rot: 0,
-      flipH: p1.x > p2.x,
-      flipV: p1.y > p2.y,
-    }
+    el.transform = { ...el.transform, ...plan<typeof el.transform>(op) }
     el.dirtyTransform = true
     setElementConnection(slide, el.id, { start, end })
     return { op, before, after: { p1, p2 } }
@@ -236,12 +188,7 @@ register({
   name: 'flipElements',
   validate(op, ctx) {
     resolveSlide(ctx, op)
-    if (!Array.isArray(op.els) || op.els.length === 0) {
-      throw new GuidedError('op "flipElements" needs "els": a non-empty element id array.')
-    }
-    if (op.axis !== 'h' && op.axis !== 'v') {
-      throw new GuidedError('op "flipElements" needs "axis": "h" or "v".')
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { index, slide } = resolveSlide(ctx, op)
@@ -282,43 +229,20 @@ register({
   name: 'setPictureSrcRect',
   validate(op, ctx) {
     resolveElement(ctx, op)
-    // null removes the crop (the documented contract; the engine already handles it)
-    if (op.srcRect !== null) {
-      if (typeof op.srcRect !== 'object' || op.srcRect === undefined) {
-        throw new GuidedError(
-          'op "setPictureSrcRect" needs "srcRect": fractions {l, t, r, b}, or null to remove the crop.',
-        )
-      }
-      const rect = op.srcRect as Record<string, unknown>
-      for (const side of ['l', 't', 'r', 'b']) {
-        if (rect[side] === undefined) continue
-        requireFinite(rect[side], 'setPictureSrcRect', `srcRect.${side}`)
-        if ((rect[side] as number) < 0 || (rect[side] as number) >= 1) {
-          throw new GuidedError(
-            `op "setPictureSrcRect": "srcRect.${side}" must be a fraction 0..1.`,
-          )
-        }
-      }
-      const num = (v: unknown) => (typeof v === 'number' ? v : 0)
-      if (num(rect.l) + num(rect.r) >= 1 || num(rect.t) + num(rect.b) >= 1) {
-        throw new GuidedError(
-          'op "setPictureSrcRect": opposing crops must leave a visible strip (< 1 combined).',
-        )
-      }
-    }
-    if (op.box !== undefined) emuRect(op)
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide, el } = resolveElement(ctx, op)
-    const raw = op.srcRect as { l?: number; t?: number; r?: number; b?: number } | null
-    const rect = raw && { l: raw.l ?? 0, t: raw.t ?? 0, r: raw.r ?? 0, b: raw.b ?? 0 }
+    const { rect, box } = plan<{
+      rect: { l: number; t: number; r: number; b: number } | null
+      box: EmuRect | null
+    }>(op)
     if (!editPictureSrcRect(slide, el.id, rect)) {
       throw new GuidedError(
         `op "setPictureSrcRect": element "${el.id}" is not a croppable picture.`,
       )
     }
-    if (op.box !== undefined) {
-      const box = emuRect(op)
+    if (box) {
       el.transform = { ...el.transform, offset: box }
       el.dirtyTransform = true
       updateConnectorsForMoved(slide, [el.id])
@@ -335,11 +259,7 @@ register({
   name: 'setRedaction',
   validate(op, ctx) {
     resolveElement(ctx, op)
-    if (op.label != null && typeof op.label !== 'string') {
-      throw new GuidedError(
-        'op "setRedaction" needs "label": a non-empty string, or null to stop withholding.',
-      )
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide, el } = resolveElement(ctx, op)
@@ -359,7 +279,7 @@ register({
   name: 'setPictureOpacity',
   validate(op, ctx) {
     resolveElement(ctx, op)
-    requireFinite(op.opacity, 'setPictureOpacity', 'opacity') // NaN survives the engine clamp
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide, el } = resolveElement(ctx, op)
@@ -375,9 +295,7 @@ register({
   name: 'reorderElement',
   validate(op, ctx) {
     resolveElement(ctx, op)
-    if (!['front', 'back', 'forward', 'backward'].includes(String(op.dir))) {
-      throw new GuidedError('op "reorderElement" needs "dir": front/back/forward/backward.')
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide, el } = resolveElement(ctx, op)
@@ -393,9 +311,7 @@ register({
   name: 'groupElements',
   validate(op, ctx) {
     resolveSlide(ctx, op)
-    if (!Array.isArray(op.els) || op.els.length < 2) {
-      throw new GuidedError('op "groupElements" needs "els": at least two element ids.')
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { index } = resolveSlide(ctx, op)
@@ -427,9 +343,7 @@ register({
 register({
   name: 'setShapeGeometry',
   validate(op, ctx) {
-    if (typeof op.prst !== 'string' || !op.prst) {
-      throw new GuidedError('op "setShapeGeometry" needs "prst": an OOXML preset geometry name.')
-    }
+    plan(op)
     if (op.group) {
       const { index, slide } = resolveSlide(ctx, op)
       resolveGroup(op, index, slide.elements)
@@ -460,18 +374,7 @@ register({
 register({
   name: 'setShapeAdjust',
   validate(op, ctx) {
-    const adjust = op.adjust as Record<string, unknown> | undefined
-    if (
-      !adjust ||
-      typeof adjust !== 'object' ||
-      Array.isArray(adjust) ||
-      Object.keys(adjust).length === 0 ||
-      Object.values(adjust).some((v) => typeof v !== 'number' || !Number.isFinite(v))
-    ) {
-      throw new GuidedError(
-        'op "setShapeAdjust" needs "adjust": a non-empty { gdName: number } map of avLst values.',
-      )
-    }
+    plan(op)
     if (op.group) {
       const { index, slide } = resolveSlide(ctx, op)
       resolveGroup(op, index, slide.elements)
@@ -503,11 +406,7 @@ register({
 register({
   name: 'setShapeCustomGeometry',
   validate(op, ctx) {
-    if (!validCustGeomPath(op.path)) {
-      throw new GuidedError(
-        'op "setShapeCustomGeometry" needs "path": { w, h, cmds:[{op:"M"|"L"|"C"|"Q"|"Z", pts:number[]}] } starting with "M" (pts: M/L 2, Q 4, C 6, Z 0).',
-      )
-    }
+    plan(op)
     if (op.group) {
       const { index, slide } = resolveSlide(ctx, op)
       resolveGroup(op, index, slide.elements)
@@ -540,9 +439,7 @@ register({
   name: 'setTextAnchor',
   validate(op, ctx) {
     resolveElement(ctx, op)
-    if (!['top', 'middle', 'bottom'].includes(String(op.anchor))) {
-      throw new GuidedError('op "setTextAnchor" needs "anchor": top/middle/bottom.')
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide, el } = resolveElement(ctx, op)
@@ -557,20 +454,7 @@ register({
   name: 'setTextBodyProps',
   validate(op, ctx) {
     resolveElement(ctx, op)
-    const props = op.props as TextBodyPropsPatch | undefined
-    if (!props || (!props.vert && !props.autofit && !props.insets && props.wrap === undefined)) {
-      throw new GuidedError(
-        'op "setTextBodyProps" needs "props" with at least one of vert/autofit/insets/wrap.',
-      )
-    }
-    if (props.vert && !['horz', 'eaVert', 'vert', 'vert270', 'wordArtVert'].includes(props.vert)) {
-      throw new GuidedError(
-        'op "setTextBodyProps": "vert" must be horz/eaVert/vert/vert270/wordArtVert.',
-      )
-    }
-    if (props.autofit && !['none', 'shrink', 'resize'].includes(props.autofit)) {
-      throw new GuidedError('op "setTextBodyProps": "autofit" must be none/shrink/resize.')
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide, el } = resolveElement(ctx, op)
@@ -585,18 +469,7 @@ register({
   name: 'setEffects',
   validate(op, ctx) {
     resolveElement(ctx, op)
-    const p = op.effects as EffectsPatch | undefined
-    if (
-      !p ||
-      (p.shadow === undefined &&
-        p.glow === undefined &&
-        p.reflection === undefined &&
-        p.softEdge === undefined)
-    ) {
-      throw new GuidedError(
-        'op "setEffects" needs "effects" with at least one of shadow/glow/reflection/softEdge (null clears).',
-      )
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide, el } = resolveElement(ctx, op)
@@ -677,9 +550,7 @@ register({
 register({
   name: 'setElementHidden',
   validate(op, ctx) {
-    if (typeof op.hidden !== 'boolean') {
-      throw new GuidedError('op "setElementHidden" needs "hidden": true to hide, false to show.')
-    }
+    plan(op)
     resolveElement(ctx, op)
   },
   apply(op, ctx): OpRecord {
@@ -696,11 +567,7 @@ register({
 register({
   name: 'renameElement',
   validate(op, ctx) {
-    if (typeof op.name !== 'string' || !op.name.trim() || op.name.length > 255) {
-      throw new GuidedError(
-        'op "renameElement" needs "name": a non-empty string up to 255 characters.',
-      )
-    }
+    plan(op)
     resolveElement(ctx, op)
   },
   apply(op, ctx): OpRecord {

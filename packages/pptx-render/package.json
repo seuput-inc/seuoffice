@@ -16,6 +16,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@seuoffice/engine-wasm": "*",
     "@seuoffice/pptx-engine": "*",
     "opentype.js": "^2.0.0",
     "bidi-js": "^1.0.3"

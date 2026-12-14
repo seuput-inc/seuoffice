@@ -45,11 +45,6 @@ import {
   setSlideNotes,
   setSlideSize,
   setSlideTransition,
-  elementSpid,
-  matchesElementRef,
-  ANIM_EFFECTS,
-  ANIM_TRIGGERS,
-  TRANSITION_KINDS,
   type SectionInfo,
   type ThemeSpec,
   type SlideAnimation,
@@ -69,6 +64,14 @@ import {
   type OpContext,
   type OpRecord,
 } from './registry'
+
+import { call } from '../engine'
+
+function plan<T = void>(op: Op, context?: unknown, method = 'slidePlan'): T {
+  const result = call<string | T>(method, [op, context])
+  if (typeof result === 'string') throw new GuidedError(result)
+  return result
+}
 
 // ── slide lifecycle ─────────────────────────────────────────────────────
 
@@ -118,34 +121,7 @@ register({
 
 /** `layout` (gallery name, 0-based index or part path) or the legacy `layoutPath` → layout part path. */
 function resolveLayoutPath(op: Op, ctx: OpContext): string {
-  const layouts = listSlideLayouts(ctx.opened.archive)
-  const ref = op.layout ?? op.layoutPath
-  const available = () => layouts.map((l, i) => `${i}: "${l.name}"`).join(', ')
-  if (typeof ref === 'number') {
-    const hit = layouts[ref]
-    if (!hit) {
-      throw new GuidedError(
-        `op "${op.op}": layout index ${ref} is out of range (0-${layouts.length - 1}). Layouts: [${available()}].`,
-      )
-    }
-    return hit.path
-  }
-  if (typeof ref !== 'string' || !ref.trim()) {
-    throw new GuidedError(
-      `op "${op.op}" needs "layout": a layout name or 0-based index. Layouts: [${available()}].`,
-    )
-  }
-  const byPath = layouts.find((l) => l.path === ref)
-  if (byPath) return byPath.path
-  const norm = ref.trim().toLowerCase()
-  const byName = layouts.filter((l) => l.name.toLowerCase() === norm)
-  if (byName.length === 1) return byName[0]!.path
-  if (byName.length > 1) {
-    throw new GuidedError(
-      `op "${op.op}": ${byName.length} layouts are named "${ref}" — pass the index instead. Layouts: [${available()}].`,
-    )
-  }
-  throw new GuidedError(`op "${op.op}": no layout "${ref}". Layouts: [${available()}].`)
+  return plan<{ path: string }>(op, listSlideLayouts(ctx.opened.archive), 'layoutPath').path
 }
 
 // The new slide goes after target.slide (default: the last slide).
@@ -179,18 +155,16 @@ register({
 register({
   name: 'pasteSlide',
   validate(op) {
-    if (typeof op.afterIndex !== 'number') {
-      throw new GuidedError('op "pasteSlide" needs "afterIndex": the slide index to paste after.')
-    }
-    if (op.mode === 'picture') {
-      if (typeof op.png !== 'string' || !op.png) {
-        throw new GuidedError('op "pasteSlide" mode "picture" needs "png": base64 slide bitmap.')
-      }
-      return
-    }
-    if (typeof op.bundle !== 'object' || op.bundle === null) {
-      throw new GuidedError('op "pasteSlide" needs "bundle": a copied slide bundle.')
-    }
+    // The clipboard owns the bytes. Only the payload type and presence
+    // are needed before the actual paste.
+    const { bundle, png, mode, afterIndex } = op
+    plan({
+      op: op.op,
+      mode,
+      afterIndex,
+      bundle: bundle !== null && typeof bundle === 'object' ? {} : null,
+      png: typeof png === 'string' ? png.slice(0, 1) : undefined,
+    })
   },
   apply(op, ctx): OpRecord {
     const afterIndex = op.afterIndex as number
@@ -228,33 +202,7 @@ register({
 register({
   name: 'insertSlidePptx',
   validate(op, ctx) {
-    const source = op.source as
-      | { slideXml?: unknown; rels?: unknown; media?: unknown; layoutChain?: unknown }
-      | null
-      | undefined
-    if (typeof source !== 'object' || source === null || typeof source.slideXml !== 'string') {
-      throw new GuidedError(
-        'op "insertSlidePptx" needs "source": an extracted single-slide pptx (main-process payload).',
-      )
-    }
-    // The merge dereferences these without guards; a missing key is a TypeError
-    for (const f of ['rels', 'media', 'layoutChain'] as const) {
-      if (!Array.isArray(source[f])) {
-        throw new GuidedError(
-          `op "insertSlidePptx": "source.${f}" must be an array (may be empty).`,
-        )
-      }
-    }
-    const total = ctx.opened.deck.slides.length
-    const at = op.at
-    if (at != null && (typeof at !== 'number' || !Number.isInteger(at) || at < 0 || at > total)) {
-      throw new GuidedError(`op "insertSlidePptx": "at" is out of range (0-${total}).`)
-    }
-    if (op.replace && (typeof at !== 'number' || at >= total)) {
-      throw new GuidedError(
-        'op "insertSlidePptx": "replace" needs "at" pointing at an existing slide.',
-      )
-    }
+    plan(op, ctx.opened.deck.slides.length)
   },
   apply(op, ctx): OpRecord {
     const opened = ctx.opened
@@ -282,8 +230,7 @@ register({
   name: 'moveSlide',
   validate(op, ctx) {
     resolveSlide(ctx, op)
-    if (typeof op.to !== 'number')
-      throw new GuidedError('op "moveSlide" needs "to": a slide index.')
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { index } = resolveSlide(ctx, op)
@@ -319,16 +266,7 @@ register({
 register({
   name: 'setSlideSize',
   validate(op) {
-    if (
-      typeof op.cx !== 'number' ||
-      typeof op.cy !== 'number' ||
-      !Number.isFinite(op.cx) ||
-      !Number.isFinite(op.cy) ||
-      op.cx <= 0 ||
-      op.cy <= 0
-    ) {
-      throw new GuidedError('op "setSlideSize" needs "cx"/"cy" (EMU).')
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const before = { ...ctx.opened.deck.size }
@@ -361,17 +299,9 @@ function repaintFullBleedBackdrops(
       }
     | { type: 'none' },
 ): void {
-  const size = ctx.opened.deck.size
-  for (const raw of slide.elements) {
-    const el = raw as TextElement
-    if (el.type !== 'shape' && el.type !== 'text') continue
-    const fillType = el.fill?.type
-    if (fillType !== 'solid' && fillType !== 'gradient') continue
-    if (el.text?.paragraphs.some((p) => p.runs.some((r) => r.text.trim()))) continue
-    const { x, y, cx, cy } = el.transform.offset
-    const coversX = x <= size.cx * 0.05 && x + cx >= size.cx * 0.95
-    const coversY = y <= size.cy * 0.05 && y + cy >= size.cy * 0.95
-    if (!coversX || !coversY) continue
+  const indexes = call<number[]>('backdropIndexes', [slide.elements, ctx.opened.deck.size])
+  for (const i of indexes) {
+    const el = slide.elements[i] as TextElement
     el.fill = fill
     el.dirtyFill = true
   }
@@ -421,20 +351,12 @@ register({
       return { op, after: { kind: 'solid' } }
     }
     if (op.kind === 'gradient') {
-      const stops = [
-        { pos: 0, color: String(op.from) },
-        { pos: 1, color: String(op.to) },
-      ]
-      const angle = Math.round(((op.angleDeg as number | undefined) ?? 0) * 60000)
-      setSlideBackground(ctx.opened, slide, {
-        stops,
-        ...(op.radial ? { radial: true } : { angle }),
-      })
-      repaintFullBleedBackdrops(ctx, slide, {
-        type: 'gradient',
-        stops,
-        ...(op.radial ? { path: 'circle' as const } : { angle }),
-      })
+      const { gradient, fill } = plan<{
+        gradient: Parameters<typeof setSlideBackground>[2]
+        fill: Parameters<typeof repaintFullBleedBackdrops>[2]
+      }>(op)
+      setSlideBackground(ctx.opened, slide, gradient)
+      repaintFullBleedBackdrops(ctx, slide, fill)
       return { op, after: { kind: 'gradient' } }
     }
     if (op.kind === 'image') {
@@ -475,12 +397,7 @@ register({
   name: 'setTransition',
   validate(op, ctx) {
     resolveSlide(ctx, op)
-    // An unmapped kind would serialize as literal element text ("undefined")
-    if (!TRANSITION_KINDS.includes(op.kind as (typeof TRANSITION_KINDS)[number])) {
-      throw new GuidedError(
-        `op "setTransition" needs "kind": one of [${TRANSITION_KINDS.join(', ')}].`,
-      )
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide } = resolveSlide(ctx, op)
@@ -493,16 +410,11 @@ register({
   name: 'setAdvanceTime',
   validate(op, ctx) {
     resolveSlide(ctx, op)
-    // advTm is xsd:unsignedInt — negatives/NaN would land verbatim
-    if (op.ms !== null && (typeof op.ms !== 'number' || !Number.isFinite(op.ms) || op.ms < 0)) {
-      throw new GuidedError(
-        'op "setAdvanceTime" needs "ms": non-negative milliseconds, or null to clear.',
-      )
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide } = resolveSlide(ctx, op)
-    setSlideAdvanceTime(slide, op.ms == null ? null : Math.round(op.ms as number))
+    setSlideAdvanceTime(slide, plan<{ ms: number | null }>(op).ms)
     return { op, after: op.ms }
   },
 })
@@ -513,68 +425,11 @@ register({
   name: 'setAnimations',
   validate(op, ctx) {
     resolveSlide(ctx, op)
-    if (!Array.isArray(op.items)) throw new GuidedError('op "setAnimations" needs "items".')
-    for (const [i, raw] of (op.items as Array<Record<string, unknown>>).entries()) {
-      if (typeof raw?.sourceId !== 'string' || !raw.sourceId) {
-        throw new GuidedError(`op "setAnimations": items[${i}] needs "sourceId": an element id.`)
-      }
-      if (!ANIM_EFFECTS.includes(raw.effect as (typeof ANIM_EFFECTS)[number])) {
-        throw new GuidedError(
-          `op "setAnimations": items[${i}].effect must be one of [${ANIM_EFFECTS.join(', ')}].`,
-        )
-      }
-      if (!ANIM_TRIGGERS.includes(raw.trigger as (typeof ANIM_TRIGGERS)[number])) {
-        throw new GuidedError(
-          `op "setAnimations": items[${i}].trigger must be one of [${ANIM_TRIGGERS.join(', ')}].`,
-        )
-      }
-      for (const f of ['durationMs', 'delayMs'] as const) {
-        if (
-          typeof raw[f] !== 'number' ||
-          !Number.isFinite(raw[f] as number) ||
-          (raw[f] as number) < 0
-        ) {
-          throw new GuidedError(`op "setAnimations": items[${i}].${f} must be >= 0 milliseconds.`)
-        }
-      }
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { slide } = resolveSlide(ctx, op)
-    const anims: SlideAnimation[] = []
-    const unresolved: string[] = []
-    for (const raw of op.items as Array<Record<string, unknown>>) {
-      // Refs resolve like every other op — durable e_<guid8>/e_<cNvPr id> included.
-      // Silent dropping is not an option: a full-replace op that drops every item
-      // would wipe the slide's existing animations while reporting success.
-      const el = slide.elements.find((x) => matchesElementRef(x, String(raw.sourceId)))
-      const spid = el ? elementSpid(el) : null
-      if (spid == null) {
-        unresolved.push(String(raw.sourceId))
-        continue
-      }
-      anims.push({
-        spid,
-        effect: raw.effect as SlideAnimation['effect'],
-        trigger: raw.trigger as SlideAnimation['trigger'],
-        durationMs: Math.max(0, Math.round(raw.durationMs as number)),
-        delayMs: Math.max(0, Math.round(raw.delayMs as number)),
-        ...(raw.motionPath != null
-          ? { motionPath: raw.motionPath as SlideAnimation['motionPath'] }
-          : {}),
-        ...(raw.paragraph != null ? { paragraph: raw.paragraph as number } : {}),
-        ...(typeof raw.direction === 'string'
-          ? { direction: raw.direction as SlideAnimation['direction'] }
-          : {}),
-        ...(typeof raw.presetXml === 'string' ? { presetXml: raw.presetXml } : {}),
-        ...(el!.type === 'picture' && el!.media ? { mediaKind: el!.media.kind } : {}),
-      })
-    }
-    if (unresolved.length) {
-      throw new GuidedError(
-        `op "setAnimations": no element ${unresolved.map((u) => `"${u}"`).join(', ')} on the slide. Available: [${slide.elements.map((x) => x.id).join(', ')}].`,
-      )
-    }
+    const anims = plan<SlideAnimation[]>(op, slide.elements, 'animationItems')
     setSlideAnimations(slide, anims)
     return { op, after: { count: anims.length } }
   },
@@ -585,10 +440,7 @@ register({
 register({
   name: 'findReplace',
   validate(op) {
-    if (typeof op.find !== 'string' || !op.find) {
-      throw new GuidedError('op "findReplace" needs "find": a non-empty search string.')
-    }
-    if (typeof op.replace !== 'string') throw new GuidedError('op "findReplace" needs "replace".')
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { count, changedSlides } = replaceAllInDeck(
@@ -613,9 +465,7 @@ register({
 register({
   name: 'applyHeaderFooter',
   validate(op) {
-    if (typeof op.settings !== 'object' || op.settings === null) {
-      throw new GuidedError('op "applyHeaderFooter" needs "settings".')
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     if (!applyHeaderFooter(ctx.opened, op.settings as Parameters<typeof applyHeaderFooter>[1])) {
@@ -650,9 +500,7 @@ sectionOp(
     setSections(ctx.opened, op.sections as SectionInfo[])
     return true
   },
-  (op) => {
-    if (!Array.isArray(op.sections)) throw new GuidedError('op "setSections" needs "sections".')
-  },
+  (op) => plan(op),
 )
 sectionOp('addSection', (op, ctx) =>
   addSection(ctx.opened, op.atSlideIndex as number, op.name as string),
@@ -673,7 +521,7 @@ register({
   name: 'setNotes',
   validate(op, ctx) {
     resolveSlide(ctx, op)
-    if (typeof op.text !== 'string') throw new GuidedError('op "setNotes" needs "text".')
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { index } = resolveSlide(ctx, op)
@@ -688,10 +536,7 @@ register({
   name: 'addComment',
   validate(op, ctx) {
     resolveSlide(ctx, op)
-    if (typeof op.text !== 'string' || !op.text)
-      throw new GuidedError('op "addComment" needs "text".')
-    if (typeof op.author !== 'string' || !op.author)
-      throw new GuidedError('op "addComment" needs "author".')
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { index } = resolveSlide(ctx, op)
@@ -709,9 +554,7 @@ register({
   name: 'deleteComment',
   validate(op, ctx) {
     resolveSlide(ctx, op)
-    if (typeof op.authorId !== 'number' || typeof op.idx !== 'number') {
-      throw new GuidedError('op "deleteComment" needs "authorId" and "idx".')
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
     const { index } = resolveSlide(ctx, op)
@@ -738,28 +581,10 @@ register({
 register({
   name: 'applyTheme',
   validate(op) {
-    if (typeof op.name !== 'string' || !op.name) {
-      throw new GuidedError('op "applyTheme" needs "name": the theme name.')
-    }
-    const colors = op.colors
-    if (typeof colors !== 'object' || colors === null || Array.isArray(colors)) {
-      throw new GuidedError(
-        'op "applyTheme" needs "colors": a scheme-slot → "#RRGGBB" record (dk1/lt1/dk2/lt2/accent1..6/hlink/folHlink).',
-      )
-    }
-    for (const [k, v] of Object.entries(colors as Record<string, unknown>)) {
-      if (typeof v !== 'string' || !/^#?[0-9a-fA-F]{6}$/.test(v.trim())) {
-        throw new GuidedError(`op "applyTheme": colors.${k} must be a "#RRGGBB" string.`)
-      }
-    }
+    plan(op)
   },
   apply(op, ctx): OpRecord {
-    const spec: ThemeSpec = {
-      name: op.name as string,
-      colors: op.colors as Record<string, string>,
-      ...(typeof op.majorFont === 'string' && op.majorFont ? { majorFont: op.majorFont } : {}),
-      ...(typeof op.minorFont === 'string' && op.minorFont ? { minorFont: op.minorFont } : {}),
-    }
+    const spec = plan<ThemeSpec>(op)
     commitSaved(ctx.opened)
     const patched = applyThemeToArchive(ctx.opened, spec)
     const remapped = remapDeckColors(ctx.opened, spec)
