@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@exodus/bytes": "1.15.1",
+    "@seuoffice/engine-wasm": "*",
     "jszip": "^3.10.1",
     "@seuoffice/zip-gate": "*",
     "numfmt": "^3.2.6",

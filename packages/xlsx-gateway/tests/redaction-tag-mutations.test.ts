@@ -429,10 +429,6 @@ describe.each(ASSEMBLERS)('a sheet past 2 MiB with > and /> inside values (%s)',
     ['insert_rows', [{ sheetName: 'Data', ops: [{ kind: 'insert-rows', index: 0, count: 1 }] }]],
     ['insert_cols', [{ sheetName: 'Data', ops: [{ kind: 'insert-cols', index: 0, count: 1 }] }]],
     [
-      'delete a row above',
-      [{ sheetName: 'Data', ops: [{ kind: 'remove-rows', index: 0, count: 1 }] }],
-    ],
-    [
       'delete a column before',
       [{ sheetName: 'Data', ops: [{ kind: 'remove-cols', index: 0, count: 1 }] }],
     ],
@@ -461,5 +457,23 @@ describe.each(ASSEMBLERS)('a sheet past 2 MiB with > and /> inside values (%s)',
     const states = parseRedactionPart(await savedZip.file(REDACTION_PART_PATH)!.async('string'))
     await expectSecretCovered(saved, states)
     await expectWellFormed(saved)
+  })
+
+  // Every row above the mark holds a cell the chart reads (B1, B2), and a save
+  // that deletes a cell a chart reads is refused, whatever the spelling of its
+  // <c:f>: nothing is written, so the secret stays under its mark.
+  it('delete a row above: refused, as in the plain spelling', async () => {
+    for (const index of [0, 1]) {
+      const ops = [{ sheetName: 'Data', ops: [{ kind: 'remove-rows' as const, index, count: 1 }] }]
+      await expect(save(await large('part'), { ops, states: null })).rejects.toThrow(
+        /A formula references the deleted range \(\$B\$[12]\) — deletion aborted\./,
+      )
+      await expect(
+        save(Buffer.from(await hiddenBook({ record: 'part', pivotOver: 'Report' })), {
+          ops,
+          states: null,
+        }),
+      ).rejects.toThrow(/A formula references the deleted range/)
+    }
   })
 })

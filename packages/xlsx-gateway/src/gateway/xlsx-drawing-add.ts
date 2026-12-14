@@ -82,28 +82,6 @@ export interface ChartAdd {
   readonly pivotSourceName?: string | undefined
 }
 
-/// Resolves a chart addition's pivotTablePath against the package into the
-/// final pivotSource name. c:name grammar (per real Excel PivotChart parts,
-/// e.g. `[files.xlsx]PIVOT!PivotTable1`): `[workbook]sheet!pivotTable`, where
-/// the workbook bracket may be empty — EPPlus ships `[]Sheet!PivotTable` and
-/// Excel accepts it, so the file-name-independent empty form is used (the
-/// save does not know the eventual file name). Missing part, non-pivot path,
-/// or a definition without a name degrades to a regular chart (writing a
-/// pivotSource Excel cannot resolve would make it refuse the file).
-export async function resolveChartPivotSource(
-  pkg: MutablePackage,
-  sheetName: string,
-  chart: ChartAdd,
-): Promise<ChartAdd> {
-  const path = chart.pivotTablePath
-  if (path === undefined || !/^xl\/pivotTables\/[^/]+\.xml$/.test(path)) return chart
-  if (!(await pkg.has(path))) return chart
-  const name =
-    /<pivotTableDefinition\b[^>]*\bname="([^"]+)"/.exec(await pkg.readText(path))?.[1] ?? undefined
-  if (name === undefined || name === '') return chart
-  return { ...chart, pivotSourceName: `[]${sheetName}!${name}` }
-}
-
 /// Anchor-level properties a session visual carries into the file:
 /// rotation/flip on a:xfrm, descr/hlinkClick on cNvPr, editAs on the anchor.
 export interface VisualAddProperties {
@@ -144,17 +122,6 @@ export interface ImageAdd extends VisualAddProperties {
     | undefined
 }
 
-const HYPERLINK_REL_TYPE =
-  'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink'
-
-export interface VisualAddition {
-  readonly worksheetPath: string
-  readonly anchor: DrawingAnchor
-  readonly chart?: ChartAdd | undefined
-  readonly shape?: ShapeAdd | undefined
-  readonly image?: ImageAdd | undefined
-}
-
 /// Structural view of the gateway's PackageEditor: reads see earlier
 /// overlay writes, so successive additions compose.
 export interface MutablePackage {
@@ -173,81 +140,7 @@ export interface MutablePackage {
 
 const DRAWING_REL_TYPE =
   'http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing'
-const CHART_REL_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart'
-const IMAGE_REL_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image'
-const IMAGE_EXTENSIONS: Record<ImageAdd['mediaType'], string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpeg',
-  'image/gif': 'gif',
-}
 const DRAWING_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.drawing+xml'
-const CHART_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.drawingml.chart+xml'
-
-export async function applyVisualAdditions(
-  pkg: MutablePackage,
-  additions: readonly VisualAddition[],
-  touchedEntries: Set<string>,
-): Promise<void> {
-  for (const addition of additions) {
-    const drawing = await ensureSheetDrawing(pkg, addition.worksheetPath, touchedEntries)
-    if (addition.chart) {
-      const chartPath = await allocatePartPath(pkg, 'xl/charts/chart', '.xml')
-      pkg.add(chartPath, buildChartXml(addition.chart))
-      touchedEntries.add(chartPath)
-      await registerContentTypeOverride(pkg, chartPath, CHART_CONTENT_TYPE, touchedEntries)
-      const chartRelId = await appendRelationship(
-        pkg,
-        relsPathFor(drawing.path),
-        CHART_REL_TYPE,
-        relativeTarget(drawing.path, chartPath),
-      )
-      touchedEntries.add(relsPathFor(drawing.path))
-      const chart = addition.chart
-      await appendAnchor(
-        pkg,
-        drawing.path,
-        addition.anchor,
-        (shapeId) => chartFrameXml(shapeId, chartRelId, chart),
-        chart.editAs,
-      )
-    } else if (addition.shape) {
-      const shape = addition.shape
-      const linkRelId = await hyperlinkRelationship(pkg, drawing.path, shape, touchedEntries)
-      await appendAnchor(
-        pkg,
-        drawing.path,
-        addition.anchor,
-        (shapeId) => shapeXml(shapeId, shape, linkRelId),
-        shape.editAs,
-      )
-    } else if (addition.image) {
-      const image = addition.image
-      const extension = IMAGE_EXTENSIONS[image.mediaType]
-      const mediaPath = await allocatePartPath(pkg, 'xl/media/image', `.${extension}`)
-      pkg.addBinary(mediaPath, Uint8Array.from(Buffer.from(image.base64, 'base64')))
-      touchedEntries.add(mediaPath)
-      await registerContentTypeDefault(pkg, extension, image.mediaType, touchedEntries)
-      const imageRelId = await appendRelationship(
-        pkg,
-        relsPathFor(drawing.path),
-        IMAGE_REL_TYPE,
-        relativeTarget(drawing.path, mediaPath),
-      )
-      touchedEntries.add(relsPathFor(drawing.path))
-      const linkRelId = await hyperlinkRelationship(pkg, drawing.path, image, touchedEntries)
-      await appendAnchor(
-        pkg,
-        drawing.path,
-        addition.anchor,
-        (shapeId) => pictureXml(shapeId, imageRelId, image, linkRelId),
-        image.editAs,
-      )
-    } else {
-      throw new VisualAddError('A visual addition carries exactly one of chart, shape, or image.')
-    }
-    touchedEntries.add(drawing.path)
-  }
-}
 
 /// Finds the sheet's drawing part, creating (and wiring) one if absent.
 export async function ensureSheetDrawing(
@@ -318,185 +211,6 @@ async function insertWorksheetDrawingElement(
   touchedEntries.add(worksheetPath)
 }
 
-async function hyperlinkRelationship(
-  pkg: MutablePackage,
-  drawingPath: string,
-  properties: VisualAddProperties,
-  touchedEntries: Set<string>,
-): Promise<string | undefined> {
-  if (!properties.hyperlink) return undefined
-  const relsPath = relsPathFor(drawingPath)
-  const id = await appendRelationship(
-    pkg,
-    relsPath,
-    HYPERLINK_REL_TYPE,
-    properties.hyperlink,
-    'External',
-  )
-  touchedEntries.add(relsPath)
-  return id
-}
-
-function cNvPrXml(
-  shapeId: number,
-  name: string,
-  properties: VisualAddProperties,
-  linkRelId: string | undefined,
-): string {
-  const descr = properties.altText ? ` descr="${escapeXmlAttribute(properties.altText)}"` : ''
-  const open = `<xdr:cNvPr id="${shapeId}" name="${escapeXmlAttribute(name)}"${descr}`
-  if (linkRelId === undefined) return `${open}/>`
-  return (
-    `${open}>` +
-    '<a:hlinkClick xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"' +
-    ` r:id="${escapeXmlAttribute(linkRelId)}"/>` +
-    '</xdr:cNvPr>'
-  )
-}
-
-function xfrmXml(properties: VisualAddProperties): string {
-  const rot = Math.round((properties.rotation ?? 0) * 60_000)
-  const normalized = ((rot % 21_600_000) + 21_600_000) % 21_600_000
-  const attributes =
-    (normalized === 0 ? '' : ` rot="${normalized}"`) +
-    (properties.flipH ? ' flipH="1"' : '') +
-    (properties.flipV ? ' flipV="1"' : '')
-  const ext = properties.frameSize
-    ? `<a:ext cx="${Math.round(properties.frameSize.width)}" cy="${Math.round(properties.frameSize.height)}"/>`
-    : '<a:ext cx="0" cy="0"/>'
-  return `<a:xfrm${attributes}><a:off x="0" y="0"/>${ext}</a:xfrm>`
-}
-
-async function appendAnchor(
-  pkg: MutablePackage,
-  drawingPath: string,
-  anchor: DrawingAnchor,
-  buildInner: (shapeId: number) => string,
-  editAs?: 'twoCell' | 'oneCell' | 'absolute',
-): Promise<void> {
-  let xml = await pkg.readText(drawingPath)
-  // Other producers write the wsDr root with any prefix and self-close it
-  // when the drawing is empty (Google Sheets exports do); normalize before
-  // appending, and declare our prefixes locally when the root lacks them.
-  const root = /<(?:([A-Za-z_][\w.-]*):)?wsDr(?=[\s/>])([^>]*)>/.exec(xml)
-  if (!root) throw new VisualAddError(`${drawingPath} is not a spreadsheet drawing part.`)
-  const closeTag = `</${root[1] === undefined ? '' : `${root[1]}:`}wsDr>`
-  if ((root[2] ?? '').trimEnd().endsWith('/')) {
-    const openTag = root[0].replace(/\/\s*>$/, '>')
-    xml = xml.slice(0, root.index) + openTag + closeTag + xml.slice(root.index + root[0].length)
-  }
-  const closeAt = xml.lastIndexOf(closeTag)
-  if (closeAt < 0) throw new VisualAddError(`${drawingPath} is not a spreadsheet drawing part.`)
-  const namespaceFix =
-    (root[0].includes('xmlns:xdr=')
-      ? ''
-      : ' xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"') +
-    (root[0].includes('xmlns:a=')
-      ? ''
-      : ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"')
-  const marker = (row: number, column: number, rowOffset: number, columnOffset: number) =>
-    `<xdr:col>${column}</xdr:col><xdr:colOff>${columnOffset}</xdr:colOff>` +
-    `<xdr:row>${row}</xdr:row><xdr:rowOff>${rowOffset}</xdr:rowOff>`
-  const editAsAttribute = editAs && editAs !== 'twoCell' ? ` editAs="${editAs}"` : ''
-  const element =
-    `<xdr:twoCellAnchor${editAsAttribute}${namespaceFix}>` +
-    `<xdr:from>${marker(anchor.fromRow, anchor.fromColumn, anchor.fromRowOffset, anchor.fromColumnOffset)}</xdr:from>` +
-    `<xdr:to>${marker(anchor.toRow, anchor.toColumn, anchor.toRowOffset, anchor.toColumnOffset)}</xdr:to>` +
-    buildInner(nextShapeId(xml)) +
-    '<xdr:clientData/>' +
-    '</xdr:twoCellAnchor>'
-  pkg.write(drawingPath, xml.slice(0, closeAt) + element + xml.slice(closeAt))
-}
-
-function chartFrameXml(shapeId: number, chartRelId: string, chart: ChartAdd): string {
-  return (
-    '<xdr:graphicFrame macro="">' +
-    '<xdr:nvGraphicFramePr>' +
-    cNvPrXml(shapeId, `Chart ${shapeId}`, { altText: chart.altText }, undefined) +
-    '<xdr:cNvGraphicFramePr/>' +
-    '</xdr:nvGraphicFramePr>' +
-    '<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>' +
-    '<a:graphic>' +
-    '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">' +
-    '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"' +
-    ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"' +
-    ` r:id="${escapeXmlAttribute(chartRelId)}"/>` +
-    '</a:graphicData>' +
-    '</a:graphic>' +
-    '</xdr:graphicFrame>'
-  )
-}
-
-function pictureXml(
-  shapeId: number,
-  imageRelId: string,
-  image: ImageAdd,
-  linkRelId: string | undefined,
-): string {
-  return (
-    '<xdr:pic>' +
-    '<xdr:nvPicPr>' +
-    cNvPrXml(shapeId, `Picture ${shapeId}`, image, linkRelId) +
-    '<xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr>' +
-    '</xdr:nvPicPr>' +
-    '<xdr:blipFill>' +
-    '<a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"' +
-    ` r:embed="${escapeXmlAttribute(imageRelId)}"` +
-    (image.opacity !== undefined && image.opacity < 1
-      ? `><a:alphaModFix amt="${Math.round(image.opacity * 100_000)}"/></a:blip>`
-      : '/>') +
-    srcRectXml(image.crop) +
-    '<a:stretch><a:fillRect/></a:stretch>' +
-    '</xdr:blipFill>' +
-    '<xdr:spPr>' +
-    xfrmXml(image) +
-    '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>' +
-    '</xdr:spPr>' +
-    '</xdr:pic>'
-  )
-}
-
-function srcRectXml(crop: ImageAdd['crop']): string {
-  if (!crop) return ''
-  const sides = (['l', 't', 'r', 'b'] as const).map((side, at) => {
-    const value = [crop.left, crop.top, crop.right, crop.bottom][at]!
-    const amount = Math.round(value * 100_000)
-    return amount === 0 ? '' : ` ${side}="${amount}"`
-  })
-  return sides.every((side) => side === '') ? '' : `<a:srcRect${sides.join('')}/>`
-}
-
-function shapeXml(shapeId: number, shape: ShapeAdd, linkRelId: string | undefined): string {
-  const name = shape.isTextBox ? `TextBox ${shapeId}` : `Shape ${shapeId}`
-  const fill = solidFillXml(shape.fillColor ?? 'none')
-  const outline =
-    shape.lineColor !== undefined
-      ? outlineXml(shape.lineColor)
-      : shape.isTextBox
-        ? outlineXml('#808080')
-        : ''
-  const body =
-    shape.text !== undefined || shape.isTextBox
-      ? '<xdr:txBody><a:bodyPr wrap="square" rtlCol="0"/><a:lstStyle/>' +
-        `<a:p><a:r><a:t>${escapeXmlText(shape.text ?? '')}</a:t></a:r></a:p></xdr:txBody>`
-      : ''
-  return (
-    '<xdr:sp macro="" textlink="">' +
-    '<xdr:nvSpPr>' +
-    cNvPrXml(shapeId, name, shape, linkRelId) +
-    `<xdr:cNvSpPr${shape.isTextBox ? ' txBox="1"' : ''}/>` +
-    '</xdr:nvSpPr>' +
-    '<xdr:spPr>' +
-    xfrmXml(shape) +
-    `<a:prstGeom prst="${escapeXmlAttribute(shape.shapeType)}"><a:avLst/></a:prstGeom>` +
-    fill +
-    outline +
-    '</xdr:spPr>' +
-    body +
-    '</xdr:sp>'
-  )
-}
-
 export function solidFillXml(color: string): string {
   return color === 'none'
     ? '<a:noFill/>'
@@ -505,14 +219,6 @@ export function solidFillXml(color: string): string {
 
 export function outlineXml(color: string): string {
   return `<a:ln w="9525">${solidFillXml(color)}</a:ln>`
-}
-
-function nextShapeId(drawingXml: string): number {
-  let max = 1
-  for (const match of drawingXml.matchAll(/<(?:[\w.-]+:)?cNvPr [^>]*id="(\d+)"/g)) {
-    max = Math.max(max, Number(match[1]))
-  }
-  return max + 1
 }
 
 // ---- chart XML ----
@@ -1023,50 +729,6 @@ export function resolveRelTarget(fromPart: string, target: string): string {
   const resolved = base.join('/')
   if (resolved.length === 0) throw new Error('Invalid OPC relationship target.')
   return resolved
-}
-
-/// The entries a relationship target may name, read the way a part name must
-/// be written (OPC part names): a target with a backslash, an empty segment, a
-/// segment ending in a dot, a last segment that is `.` or `..` (a folder, not
-/// a part), a percent-encoded slash, a fragment or query, or whitespace is
-/// refused, as is everything resolveRelTarget refuses. A percent-encoded name
-/// is looked up first as written, then decoded as resolveRelTarget reads it.
-/// Callers that must not take a malformed target for a missing part use this.
-export function resolvePartNameTargets(fromPart: string, target: string): string[] {
-  if (
-    target === '' ||
-    /[\\#?\s]/.test(target) ||
-    [...target].some((char) => char.charCodeAt(0) < 0x20) ||
-    /%2f|%5c/i.test(target)
-  ) {
-    throw new Error('Invalid OPC relationship target.')
-  }
-  const decoded = resolveRelTarget(fromPart, target)
-  // an absolute target starts with one empty segment before its first slash
-  const segments = (target.startsWith('/') ? target.slice(1) : target).split('/')
-  const last = segments.at(-1)
-  if (
-    last === '.' ||
-    last === '..' ||
-    segments.some(
-      (segment) => segment === '' || (segment.endsWith('.') && segment !== '.' && segment !== '..'),
-    )
-  ) {
-    throw new Error('Invalid OPC relationship target.')
-  }
-  const encoded = target.startsWith('/')
-    ? []
-    : fromPart
-        .split('/')
-        .slice(0, -1)
-        .filter((segment) => segment !== '' && segment !== '.')
-  for (const segment of segments) {
-    if (segment === '.') continue
-    if (segment === '..') encoded.pop()
-    else encoded.push(segment)
-  }
-  const written = encoded.join('/')
-  return written === decoded ? [decoded] : [written, decoded]
 }
 
 /// Adds a relationship (creating the rels part when missing); returns its id.

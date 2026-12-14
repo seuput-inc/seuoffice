@@ -1,11 +1,6 @@
 import { FORMULA_REFERENCE_PATTERN, qualifierMatches } from './xlsx-structure'
 import { ensureRelationshipNamespace } from './xlsx-namespace'
-import {
-  decodeXmlEntities,
-  elementText,
-  rewriteElementTexts,
-  rootNamespaceElements,
-} from './xlsx-xml-scan'
+import { decodeXmlEntities, rootNamespaceElements } from './xlsx-xml-scan'
 
 /// '>' is legal inside XML attribute values (sheet names can carry it), so
 /// element scans consume quoted runs atomically instead of using [^>]*.
@@ -62,39 +57,6 @@ export function validateSheetName(name: string): void {
   }
 }
 
-/// Every per-sheet state names an existing sheet by its original file name and
-/// an added sheet by its final name, so a new sheet that takes the old name of
-/// a sheet renamed in the same save makes both read as one: cell values, row
-/// and column operations, formats and page setup meant for the renamed sheet
-/// would land on the new one. Refuse instead of guessing — but only when some
-/// state in the save names that sheet; the rename and the addition alone are
-/// unambiguous (the CLI's `sheet apply` draws the same line). A new sheet
-/// that takes a removed sheet's name is fine: a removed sheet carries no
-/// states.
-export function assertAddedSheetsKeepRenamedNames(
-  plan: SheetEditPlan,
-  addressedSheets: ReadonlySet<string>,
-): void {
-  const renamedAway = new Set(
-    plan.renames
-      .filter((rename) => rename.newName !== rename.sheetName)
-      .map((rename) => rename.sheetName),
-  )
-  const addressed = (name: string): boolean =>
-    addressedSheets.has(name) ||
-    (plan.hiddenChanges ?? []).some((change) => change.sheetName === name) ||
-    plan.additions.some((addition) => addition.sourceSheetName === name)
-  const taken = plan.additions.find(
-    (addition) => renamedAway.has(addition.name) && addressed(addition.name),
-  )
-  if (taken !== undefined) {
-    throw new SheetEditError(
-      `Sheet "${taken.name}" is renamed while a new sheet takes its old name in the same save — ` +
-        'save with the new sheet under another name first, then rename it.',
-    )
-  }
-}
-
 /// Quotes a sheet name for use as a formula qualifier when Excel requires it
 /// (non-identifier characters, or a name that parses as a cell reference).
 export function formatSheetQualifier(name: string): string {
@@ -123,107 +85,6 @@ export function renameSheetInFormula(formula: string, oldName: string, newName: 
           ),
     )
     .join('"')
-}
-
-/// True when the formula contains a reference qualified with sheetName.
-export function formulaReferencesSheet(formula: string, sheetName: string): boolean {
-  let found = false
-  formula.split('"').forEach((segment, index) => {
-    if (index % 2 === 1 || found) return
-    segment.replace(
-      FORMULA_REFERENCE_PATTERN,
-      (full, _lead: string, qualifier: string | undefined) => {
-        if (qualifier !== undefined && qualifierMatches(qualifier, sheetName)) found = true
-        return full
-      },
-    )
-  })
-  return found
-}
-
-const FORMULA_ELEMENTS: ReadonlySet<string> = new Set(['f', 'formula', 'formula1', 'formula2'])
-
-/// Rewrites qualified references in a worksheet part: formula bodies, CF/DV
-/// rule formulas, and internal hyperlink anchors.
-export function renameSheetReferencesInWorksheet(
-  worksheetXml: string,
-  oldName: string,
-  newName: string,
-): string {
-  // A self-closed `<f/>` (a shared-formula follower) holds no formula.
-  const xml = rewriteElementTexts(worksheetXml, FORMULA_ELEMENTS, (formula) =>
-    renameSheetInFormula(formula, oldName, newName),
-  )
-  return xml.replace(
-    new RegExp(`(<hyperlink\\b${TAG_ATTRIBUTES}\\blocation=")([^"]+)(")`, 'g'),
-    (full, prefix: string, location: string, suffix: string) => {
-      const renamed = renameHyperlinkLocation(decodeAttribute(location), oldName, newName)
-      if (renamed === null) return full
-      return `${prefix}${escapeXmlAttribute(renamed)}${suffix}`
-    },
-  )
-}
-
-function renameHyperlinkLocation(
-  location: string,
-  oldName: string,
-  newName: string,
-): string | null {
-  const match = /^('(?:[^']|'')+'|[^'!]+)!([\s\S]*)$/.exec(location)
-  if (!match?.[1] || match[2] === undefined) return null
-  if (!qualifierMatches(match[1], oldName)) return null
-  return `${formatSheetQualifier(newName)}!${match[2]}`
-}
-
-/// Rewrites qualified references in chart series (`<c:f>` bodies).
-export function renameSheetReferencesInChart(
-  chartXml: string,
-  oldName: string,
-  newName: string,
-): string {
-  return chartXml.replace(
-    /(<c:f>)([\s\S]*?)(<\/c:f>)/g,
-    (_full, open: string, body: string, close: string) =>
-      `${open}${escapeXmlText(renameSheetInFormula(decodeXmlEntities(body), oldName, newName))}${close}`,
-  )
-}
-
-/// Rewrites qualified references in workbook definedName bodies.
-export function renameSheetReferencesInDefinedNames(
-  workbookXml: string,
-  oldName: string,
-  newName: string,
-): string {
-  let result = workbookXml
-  for (const element of rootNamespaceElements(workbookXml, 'definedName').reverse()) {
-    if (element.closeStart === element.end) continue
-    const formula = elementText(workbookXml, element)
-    const renamed = renameSheetInFormula(formula, oldName, newName)
-    // an entry that names nothing renamed keeps its bytes: comments and CDATA in it are the producer's
-    if (renamed === formula) continue
-    result =
-      result.slice(0, element.openEnd) + escapeXmlText(renamed) + result.slice(element.closeStart)
-  }
-  return result
-}
-
-export function worksheetReferencesSheet(worksheetXml: string, sheetName: string): boolean {
-  for (const pattern of [
-    /<f\b(?:[^>]*[^/>])?>([\s\S]*?)<\/f>/g,
-    /<(?:formula[12]?)>([\s\S]*?)<\/(?:formula[12]?)>/g,
-  ]) {
-    for (const match of worksheetXml.matchAll(pattern)) {
-      if (formulaReferencesSheet(decodeXmlEntities(match[1] ?? ''), sheetName)) return true
-    }
-  }
-  return false
-}
-
-export function chartReferencesSheet(chartXml: string, sheetName: string): boolean {
-  for (const match of chartXml.matchAll(/<c:f>([\s\S]*?)<\/c:f>/g)) {
-    if (formulaReferencesSheet(decodeXmlEntities(match[1] ?? ''), sheetName)) return true
-  }
-  return false
 }
 
 /// Prepares a source sheet's relationships part for its duplicate. Hyperlink
@@ -271,39 +132,6 @@ export function sanitizeClonedWorksheetXml(worksheetXml: string): string {
   return worksheetXml.replace(
     /(<sheetView\b[^>]*?)\s+tabSelected="[^"]*"/g,
     (_full, prefix: string) => prefix,
-  )
-}
-
-/// Excel clones sheet-scoped defined names when copying a sheet; this save
-/// path does not yet, and silently diverging (formulas on the copy resolving
-/// to a workbook-level name or #NAME?) is worse than refusing.
-export function assertNoSheetScopedDefinedNames(workbookXml: string, sourceName: string): void {
-  const index = parseSheetElements(workbookXml).findIndex((sheet) => sheet.name === sourceName)
-  if (index < 0) throw new SheetEditError(`Sheet "${sourceName}" was not found in the workbook.`)
-  // Excel stores the filter range twice. All criteria and the range already
-  // live in the cloned worksheet's autoFilter, as for a new in-app filter.
-  if (
-    rootNamespaceElements(workbookXml, 'definedName').some(
-      ({ attributes }) =>
-        Number(attributes.get('localSheetId')) === index &&
-        attributes.get('name') !== '_xlnm._FilterDatabase',
-    )
-  ) {
-    throw new SheetEditError(
-      `Sheet "${sourceName}" has sheet-scoped defined names — duplicating it is ` +
-        'not supported yet.',
-    )
-  }
-}
-
-/// Blank worksheet part for added sheets.
-export function buildWorksheetPartXml(): string {
-  return (
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
-    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"' +
-    ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
-    '<dimension ref="A1"/><sheetViews><sheetView workbookViewId="0"/></sheetViews>' +
-    '<sheetData/></worksheet>'
   )
 }
 
@@ -371,17 +199,6 @@ function firstFreeRelationshipId(used: ReadonlySet<string>): string {
 
 export function nextFreeRelationshipId(relationshipsXml: string): string {
   return firstFreeRelationshipId(relationshipIds(relationshipsXml))
-}
-
-export function nextFreeRelationshipIds(relationshipsXml: string, count: number): string[] {
-  const used = relationshipIds(relationshipsXml)
-  const ids: string[] = []
-  for (let index = 0; index < count; index += 1) {
-    const id = firstFreeRelationshipId(used)
-    used.add(id)
-    ids.push(id)
-  }
-  return ids
 }
 
 /// Rebuilds workbook.xml for the plan: sheet elements renamed / added /
@@ -496,14 +313,6 @@ function setSheetStateAttribute(sheetXml: string, hidden: boolean): string {
   return withoutState.replace(/^<sheet\b/, '<sheet state="hidden"')
 }
 
-export function addWorksheetOverride(contentTypesXml: string, partPath: string): string {
-  const override = `<Override PartName="/${partPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
-  if (!contentTypesXml.includes('</Types>')) {
-    throw new SheetEditError('The workbook has no [Content_Types].xml Types element.')
-  }
-  return contentTypesXml.replace('</Types>', () => `${override}</Types>`)
-}
-
 /// Removes the [Content_Types].xml Override for any part path (worksheets,
 /// drawings, charts, comments, tables). Parts covered by a Default extension
 /// mapping have no Override; the call is a no-op for them.
@@ -512,18 +321,6 @@ export function removePartOverride(contentTypesXml: string, partPath: string): s
     new RegExp(`<Override\\b[^>]*PartName="/${escapeRegExp(partPath)}"[^>]*/>\\s*`),
     '',
   )
-}
-
-export function addWorksheetRelationship(
-  relationshipsXml: string,
-  relationshipId: string,
-  target: string,
-): string {
-  const relationship = `<Relationship Id="${relationshipId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${target}"/>`
-  if (!relationshipsXml.includes('</Relationships>')) {
-    throw new SheetEditError('The workbook has no relationships part.')
-  }
-  return relationshipsXml.replace('</Relationships>', () => `${relationship}</Relationships>`)
 }
 
 export function removeRelationshipById(relationshipsXml: string, relationshipId: string): string {
@@ -657,21 +454,6 @@ export function renameSheetInPivotCacheSource(
     if (sheet === undefined || decodeAttribute(sheet).toLowerCase() !== target) return element
     return element.replace(/\ssheet="[^"]*"/, () => ` sheet="${escapeXmlAttribute(newName)}"`)
   })
-}
-
-/// DefinedNames scoped to a removed sheet are dropped with it, so their
-/// bodies referencing the sheet must not block the removal.
-export function definedNamesReferenceSheet(
-  workbookXml: string,
-  sheetName: string,
-  removedLocalIds: ReadonlySet<number>,
-): boolean {
-  for (const match of workbookXml.matchAll(/<definedName\b([^>]*)>([\s\S]*?)<\/definedName>/g)) {
-    const localId = readAttribute(`<definedName${match[1] ?? ''}/>`, 'localSheetId')
-    if (localId !== undefined && removedLocalIds.has(Number(localId))) continue
-    if (formulaReferencesSheet(decodeXmlEntities(match[2] ?? ''), sheetName)) return true
-  }
-  return false
 }
 
 export function readAttribute(elementXml: string, name: string): string | undefined {

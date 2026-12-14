@@ -65,13 +65,6 @@ export type StructuralOp =
 
 export type AxisAttributeOp = Extract<StructuralOp, { start: number }>
 
-/// True for operations that shift coordinates or reshape merges — the ones
-/// whose sibling parts (drawing anchors, table ranges, calcChain) must move
-/// with the sheet. Sizing and visibility changes don't move anything.
-export function isShiftingOp(op: StructuralOp): boolean {
-  return 'index' in op || 'range' in op
-}
-
 export interface CellArea {
   readonly startRow: number
   readonly endRow: number
@@ -854,27 +847,6 @@ export function shiftDefinedNames(
     const shift = toShift(op)
     xml = xml.replace(
       /(<definedName\b[^>]*>)([\s\S]*?)(<\/definedName>)/g,
-      (_full, open: string, body: string, close: string) =>
-        `${open}${escapeXmlText(
-          shiftFormulaText(decodeEntities(body), editedSheetName, shift, axis, true),
-        )}${close}`,
-    )
-  }
-  return xml
-}
-
-/// Rewrites chart series references (`<c:f>` elements) to the edited sheet.
-export function shiftChartReferences(
-  chartXml: string,
-  editedSheetName: string,
-  ops: readonly StructuralOp[],
-): string {
-  let xml = chartXml
-  for (const op of rowColumnOps(ops)) {
-    const axis: Axis = axisOf(op)
-    const shift = toShift(op)
-    xml = xml.replace(
-      /(<c:f>)([\s\S]*?)(<\/c:f>)/g,
       (_full, open: string, body: string, close: string) =>
         `${open}${escapeXmlText(
           shiftFormulaText(decodeEntities(body), editedSheetName, shift, axis, true),
