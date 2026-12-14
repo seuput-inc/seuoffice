@@ -124,11 +124,14 @@ export function shardCount(seconds, { target = TARGET_SECONDS, cap }) {
   return Math.max(1, Math.min(cap, seconds.length, Math.ceil(total / target)))
 }
 
-// A shared input, or a wasm file without a single known owner, requires every engine.
+// Shared inputs and unknown wasm files require every engine. Known wasm files list their callers.
 function sharedOrWasmScope(file) {
   if (
-    file === 'crates/Cargo.toml' ||
+    // Cargo unifies features of shared dependencies across workspace members.
+    /^crates\/(.+\/)?Cargo\.toml$/.test(file) ||
     file === 'crates/Cargo.lock' ||
+    /^tools\/fault-[^/]*\.mjs$/.test(file) ||
+    file === 'tools/build-rhwp-core.mjs' ||
     file.startsWith('scripts/ci/') ||
     file === '.github/workflows/seuoffice-rust.yml'
   )
@@ -136,11 +139,13 @@ function sharedOrWasmScope(file) {
   if (!file.startsWith('crates/office-wasm/')) return undefined
 
   const path = file.slice('crates/office-wasm/'.length)
-  if (/^src\/calls\/(?:parse|save)(?:[_/][a-z0-9_]+)?\.rs$/.test(path)) return 'docx'
+  // Both epub.rs and file_parse.rs dispatch epubToText to epub_xml::run_named.
+  if (path === 'src/epub_xml.rs') return ['epub', 'fileparse']
+  if (/^src\/calls\/(?:parse|save)(?:[_/][a-z0-9_]+)?\.rs$/.test(path)) return ['docx']
   const match =
     /^src\/(?:calls\/)?(docx|pptx|odt|file_parse|fileparse|epub)(?:_[a-z0-9_]+)?\.rs$/.exec(path)
   if (!match) return 'all'
-  return match[1] === 'file_parse' ? 'fileparse' : match[1]
+  return [match[1] === 'file_parse' ? 'fileparse' : match[1]]
 }
 
 export function changeMode(changed) {
@@ -163,9 +168,9 @@ export function affectedFaults(engine, faults, changed, ctx) {
   for (const file of changed) {
     const scope = sharedOrWasmScope(file)
     if (scope === 'all') why.gate.push(file)
-    else if (scope === engine) why.wasm.push(file)
-    else if (scope !== undefined) continue
-    else if (!file.startsWith('crates/')) {
+    else if (scope) {
+      if (scope.includes(engine)) why.wasm.push(file)
+    } else if (!file.startsWith('crates/')) {
       // Gate programs name crates/ as an output path, not a source dependency.
       if (gatePathReach(file, ctx).includes(engine)) why.gate.push(file)
     } else {

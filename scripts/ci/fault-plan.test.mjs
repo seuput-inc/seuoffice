@@ -159,7 +159,6 @@ test('a change of the comparisons, their corpus or the own wasm calls runs every
 
 test('a change of the engine itself selects its own crate faults', () => {
   assert.deepEqual(ids(['crates/docx-engine/src/other.rs']), ['a', 'b'])
-  assert.deepEqual(ids(['crates/docx-engine/Cargo.toml']), ['a', 'b'])
   assert.deepEqual(ids(['crates/docx-engine/tests/x.rs', 'crates/jscompat/src/lib.rs']), [
     'a',
     'b',
@@ -179,7 +178,7 @@ test('shared crates reach all direct and transitive consumers, including other e
     assert.deepEqual(reachedEngines(file), ['docx', 'pptx', 'odt'], file)
     assert.deepEqual(ids([file]), ['a', 'b', 'c'], file)
   }
-  assert.deepEqual(reachedEngines('crates/omml/Cargo.toml'), ['docx', 'odt'])
+  assert.deepEqual(reachedEngines('crates/omml/src/lib.rs'), ['docx', 'odt'])
   assert.deepEqual(reachedEngines('crates/saxes/src/lib.rs'), ['fileparse', 'epub'])
   assert.deepEqual(reachedEngines('crates/pptx-engine/src/scan.rs'), ['docx', 'pptx', 'odt'])
 })
@@ -202,13 +201,43 @@ test('engine-specific wasm changes reach only their engine', () => {
     ['calls/save/features.rs', 'docx'],
     ['calls/pptx_parse.rs', 'pptx'],
     ['calls/odt_table.rs', 'odt'],
-    ['epub_xml.rs', 'epub'],
+    ['epub_pure.rs', 'epub'],
   ]) {
     const file = `crates/office-wasm/src/${path}`
     assert.deepEqual(reachedEngines(file), [engine], file)
     assert.equal(changeMode([file]), 'affected', file)
   }
 })
+
+test('the EPUB XML adapter also runs every fileparse fault through epubToText', () => {
+  const file = 'crates/office-wasm/src/epub_xml.rs'
+  const faults = readFaults()
+  for (const engine of ['fileparse', 'epub']) {
+    const { ids } = affectedFaults(engine, faults[engine], [file], { graph, engines: ENGINES })
+    assert.deepEqual(
+      ids,
+      faults[engine].map((fault) => fault.id),
+      engine,
+    )
+  }
+})
+
+for (const file of [
+  'tools/fault-reach.mjs',
+  'tools/fault-shards.mjs',
+  'tools/build-rhwp-core.mjs',
+  'crates/doc-converter/Cargo.toml',
+  'crates/pdf-analyzer/Cargo.toml',
+  'crates/pptx-engine/Cargo.toml',
+  'crates/docx-engine/Cargo.toml',
+  'crates/omml/Cargo.toml',
+  'crates/nested/member/Cargo.toml',
+]) {
+  test(`a change to ${file} alone runs all faults`, () => {
+    assert.equal(changeMode([file]), 'all')
+    assert.deepEqual(ids([file]), ['a', 'b', 'c'])
+  })
+}
 
 test('shared build inputs and unclassified wasm changes force a full PR run', () => {
   for (const file of [
