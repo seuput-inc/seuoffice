@@ -148,6 +148,12 @@ jobs:
         run: |
           if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ github.event_name }}" != "pull_request" ]; then
             LAST_GREEN_MAIN=$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
+            # The last green run before the history rewrite names the old v0.13.6 commit.
+            if [ "$LAST_GREEN_MAIN" = c7c815d2ccaa3f7509cc1f62c060c89a672457e0 ]; then
+              LAST_GREEN_MAIN=d651c1517aa80c20e307696d0c9cb120240bd3ce
+              test "$(git rev-parse "$LAST_GREEN_MAIN^{tree}")" = 481daaf180dec8ed0dafc958d354780ef021fc51
+              git merge-base --is-ancestor "$LAST_GREEN_MAIN" HEAD
+            fi
             export LAST_GREEN_MAIN
           fi
           base=$(node tools/changed-files-base.mjs)
