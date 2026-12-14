@@ -66,9 +66,9 @@ jobs:
           echo "count=$SHARES" >> "$GITHUB_OUTPUT"
           for i in $(seq 0 $((SHARES - 1))); do echo "share $i: $(node scripts/ci/native-host.mjs shard "$i/$SHARES")"; done
 
-  # The document engine and every renderer bundle the app serves, on Linux. The Electron main
-  # bundles take the engine as an asset, so it is built first. The sheets sidecar is native and
-  # built by each OS's app job instead.
+  # The document engine, every renderer bundle the app serves and the engine host, on Linux. The
+  # Electron main bundles and the engine host take the engine as an asset, so it is built first.
+  # The sheets sidecar is native and built by each OS's app job instead.
   renderers:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -102,6 +102,9 @@ jobs:
           native='npm run build -w @seuoffice/sheets'
           case "$apps" in *"$native"*) ;; *) echo "::error::build:apps no longer builds sheets as '$native'"; exit 1 ;; esac
           bash -euo pipefail -c "${apps/"$native"/npm run build:app -w @seuoffice/sheets}"
+      # a browser bundle that carries the engine, the same on every OS
+      - name: engine host
+        run: node crates/shell/engine-host/build.mjs
       - name: keep the bundles
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -112,10 +115,11 @@ jobs:
           path: |
             apps/*/out/
             packages/cli/dist/
+            crates/shell/out/engine-host/
             crates/target/wasm32-wasip1/release/office_wasm.wasm
 
   # The app with the e2e replay markers, per OS, with every resource built on that OS. The
-  # renderer bundles and the engine come from the renderers job, at the share.
+  # renderer bundles, the engine and the engine host come from the renderers job, at the share.
   app:
     strategy:
       fail-fast: false
@@ -168,9 +172,6 @@ jobs:
       - name: preloads
         working-directory: .
         run: node crates/shell/bridge/preloads.mjs
-      - name: engine host
-        working-directory: .
-        run: node crates/shell/engine-host/build.mjs
       - name: native helpers (macOS)
         if: runner.os == 'macOS'
         working-directory: .
