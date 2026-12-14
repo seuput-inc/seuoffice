@@ -637,13 +637,17 @@ pub(super) fn shift_qualified_formulas(
             && element.name == "hyperlink"
             && let Some(location) = attr(element.xml, "location")
         {
-            let shifted = shift_formula_text(&decode_basic(location), sheet, shift, axis, true)?;
-            push_patch(
-                &mut changes,
-                xml,
-                element.xml,
-                set_attribute(element.xml, "location", Some(&shifted)),
-            );
+            let decoded = decode_basic(location);
+            let shifted = shift_formula_text(&decoded, sheet, shift, axis, true)?;
+            // a location the shift does not move keeps its bytes (and its entities)
+            if shifted != decoded {
+                push_patch(
+                    &mut changes,
+                    xml,
+                    element.xml,
+                    set_attribute(element.xml, "location", Some(&shifted)),
+                );
+            }
         }
     }
     Ok(apply_patches(xml, changes))
@@ -2121,6 +2125,28 @@ pub(super) fn sync_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_sheet_shift_leaves_a_hyperlink_it_does_not_move_byte_for_byte() {
+        let xml = r#"<worksheet><hyperlinks><hyperlink ref="A2" location="Data!$A$5" display="go"/><hyperlink ref="A3" location="'Re&quot;port'!$A$5" display="stay"/></hyperlinks></worksheet>"#;
+        let shifted = shift_qualified_formulas(
+            xml,
+            "Data",
+            Shift::Insert {
+                boundary: 0,
+                count: 1,
+            },
+            Axis::Row,
+            FormulaPart::Worksheet,
+        )
+        .unwrap();
+        assert!(shifted.contains(r#"location="Data!$A$6""#), "{shifted}");
+        assert!(
+            shifted
+                .contains(r#"<hyperlink ref="A3" location="'Re&quot;port'!$A$5" display="stay"/>"#),
+            "{shifted}"
+        );
+    }
 
     #[test]
     fn deletion_shrinks_or_removes_ranges() {
