@@ -1,14 +1,14 @@
 name: seuoffice rust
 
 # The Rust document engines (crates/) and their parity gates against the
-# TypeScript engines (tools/*-diff), on GitHub runners. Decisions 0025 and 0046.
+# TypeScript engines (tools/*-diff), on GitHub runners. Decisions 0025 and 0047.
 #
 # It runs for a pull request to main and a push to main that touch the crates or
 # the gates, every night on main, and by hand on a branch:
 #   gh workflow run "seuoffice rust" --ref <branch> [-f full=true]
 #
 # One run is every check, side by side; nothing waits on another check it does
-# not read (decision 0046):
+# not read (decision 0047):
 #   - plan       which fault probes run and over how many runners
 #                (scripts/ci/fault-plan.mjs). A pull request or a branch run
 #                takes the faults its changed files can move; a push to main,
