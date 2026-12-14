@@ -521,7 +521,7 @@ export async function applyRedactionPart(
 ///
 /// Two properties keep the mirror out of the reader's way. The names are
 /// hidden, so they never appear in the Name Manager or the name box, and so
-/// `applyDefinedNamesState` leaves them alone (it preserves hidden entries
+/// the save planner's defined-name edit leaves them alone (it preserves hidden entries
 /// verbatim). They are workbook-scoped rather than sheet-scoped, so deleting a
 /// sheet cannot renumber every `localSheetId` behind it.
 export const REDACTION_MIRROR_PREFIX = '_gxRedaction_'
