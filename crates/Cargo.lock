@@ -2067,6 +2067,7 @@ dependencies = [
  "serde_json",
  "seu-host",
  "sha2 0.10.9",
+ "xlsx-pivot",
  "xlsx-save-planner",
  "zip",
 ]
@@ -4260,6 +4261,15 @@ dependencies = [
  "brotli-decompressor",
  "bytes",
  "flate2",
+]
+
+[[package]]
+name = "xlsx-pivot"
+version = "0.1.0"
+dependencies = [
+ "jscompat",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
