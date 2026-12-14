@@ -35,7 +35,7 @@ pub mod wire;
 pub use atob::{InvalidCharacterError, atob};
 pub use date::utc_date_parts;
 pub use date_iso::to_iso_string;
-pub use date_parse::date_parse;
+pub use date_parse::{date_parse, date_parse_zoned};
 pub use json::{
     JsNum, js_f64, js_f64_nullable, js_f64_opt, json_to_string, lenient, reading_leniently,
     writing_for_host,
