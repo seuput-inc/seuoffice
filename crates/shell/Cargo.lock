@@ -1505,6 +1505,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "doc-converter"
+version = "0.1.0"
+dependencies = [
+ "docx-engine",
+ "file-parse",
+ "flate2",
+ "ooxml-pkg",
+ "serde_json",
+]
+
+[[package]]
 name = "docx-engine"
 version = "0.1.0"
 dependencies = [
@@ -6403,6 +6414,7 @@ dependencies = [
  "chrono",
  "clipboard-rs",
  "dirs 6.0.0",
+ "doc-converter",
  "docx-engine",
  "encoding_rs",
  "epub-engine",

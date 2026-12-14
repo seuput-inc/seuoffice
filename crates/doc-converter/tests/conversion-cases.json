@@ -1,0 +1,1468 @@
+{
+  "0029450312307115053ed8f93e3d5123778e71477b2489471ea594049a3cd068.doc": {
+    "error": "bad_clx"
+  },
+  "012a09e042eb0a063a89f22880c65661ebeea8109995c6cda6a996518e7c9f2c.doc": {
+    "sha256": "22005ca8b14b48a2f8ac18b4022705c111d59e0ad5b12dec1473870af7f4a33e",
+    "warnings": [
+      "an embedded picture uses an unsupported format and was omitted"
+    ]
+  },
+  "012a90bc03bc852100889a6873f1094cd64d8242e6b3f64d93fbf5e21e5a176b.doc": {
+    "sha256": "22005ca8b14b48a2f8ac18b4022705c111d59e0ad5b12dec1473870af7f4a33e",
+    "warnings": [
+      "the document has pictures but no Data stream; images are omitted"
+    ]
+  },
+  "014d1160e3907ed6c93f10475b213e39381a23a4256bf9472aeb93dc345b07ad.doc": {
+    "sha256": "a57ec56e121829de87b62dd5c50ebc6780cc8fc12934049d14a7f2fdc475d643",
+    "warnings": []
+  },
+  "021079be906d2a104813c9c5269c41d45617ad461619a1eeb21c61d172ef4139.doc": {
+    "error": "corrupt"
+  },
+  "02cef03463e93823554a9d55a504eedd6dbf38e34036de03f4ee93548262ff20.doc": {
+    "sha256": "a728c8fb04319f371aa4356f4908bc511328794168ce672d6130ee1fbd8efc89",
+    "warnings": []
+  },
+  "03bf80cecb30311bec0b84095bdfa60f1a4675ef8594aeba9b4f85311d9e079a.doc": {
+    "error": "bad_atn"
+  },
+  "0423fffe2ac363db53a8e42d5c3d58f6d043da53d1bfda238b173ea2791f2239.doc": {
+    "error": "corrupt"
+  },
+  "07cf7852f1112d9c25dfbd1a489efe7a3e9b691ef725d2578c8a05a92894e625.doc": {
+    "sha256": "77047b997fae138484976f2840c250fbff7c6932b20a642192686d1e3639f47c",
+    "warnings": []
+  },
+  "0905386dd7d63af44f553ba73cbbc6d57a3d85979cde0f521dbc9f5e3d266bf5.doc": {
+    "sha256": "dba8c89dfb24eb95ad2c18c47464bf44ad91969ceab5a3f0ec4c893df0688d06",
+    "warnings": [
+      "a JPEG picture is truncated (no EOI marker) and was omitted"
+    ]
+  },
+  "09a4bd9a6bca003740e038d4fb3ee10ede18a3986ba970cf04231e7afc553697.doc": {
+    "error": "bad_piece_table"
+  },
+  "0a2590be6ed56b2c36573b5327f82e55ca2cc22ead80587329a8135c40f94e59.doc": {
+    "error": "corrupt"
+  },
+  "0a29da8449a943ec7d6167d86f40fd57f1e3869ae398119f8658369974a0129f.doc": {
+    "sha256": "a2141d415d0322f122d8dffab7056a4044d68a0a7c218a3ddf3aeb062c494a8d",
+    "warnings": []
+  },
+  "0a90b2b0549d54cf40e31430d404692a068e644e59b819ac8bbd888752b27433.doc": {
+    "sha256": "66568df9404f05af3a1121d8f7f3023e439730cc38c9b91424a8b6a84b9510ef",
+    "warnings": []
+  },
+  "0a9eb876a4332522768a67634a71430b7d2ff64254a1e6e6a004bde95b826bdf.doc": {
+    "error": "corrupt"
+  },
+  "0b4eae792b524cd1f3eb8c9cc4acd2a7ce18d6aafb227cf4c69da171288cfd67.doc": {
+    "sha256": "cb60ba5e95ce540163717edb831d1fa9b953a231f494bfa37fe734ad0f42344c",
+    "warnings": []
+  },
+  "0c05619aabcf0d0b7162f97642fa4e46dce5c2e7d91446e8e1150fde75013e86.doc": {
+    "error": "corrupt"
+  },
+  "0c3ca6110a904bf00275dd9287299e113ee3f56ac8fb7ffd8edbb312a62bfa20.doc": {
+    "error": "corrupt"
+  },
+  "0c5fd567cd6ca35b06d6f9d0dc8429f6563a3772b4afbb03b148e5f8649954ca.doc": {
+    "sha256": "f8f1cd68b8a00412ad7f1a112da64a03397a5ea75a0c3d5d07fbeed869403d5e",
+    "warnings": []
+  },
+  "0d86123019cb353da59f695827d19f64bdd73ab21a0bf3fcff647a425a1c6047.doc": {
+    "sha256": "f8f1cd68b8a00412ad7f1a112da64a03397a5ea75a0c3d5d07fbeed869403d5e",
+    "warnings": []
+  },
+  "0e558028ca59befc653e8014d821eaaf37dafcd938a0667dbb5ecc1dd018af37.doc": {
+    "error": "corrupt"
+  },
+  "0ea8ade4c290dc111c8eccda76630c9069c5e17355c00027950a12da1443d846.doc": {
+    "error": "corrupt"
+  },
+  "0fa0695153a53c8c1a83518753cd61d2eb8d0dcd3b3ad5d561a60528d2f196a6.doc": {
+    "sha256": "aaef03b32f0835077d279b79d2c5d641ce1b72a67c1e5dae6d5ef7b85e82ce33",
+    "warnings": [
+      "a picture record is truncated and was omitted",
+      "a floating picture references a missing image and was omitted",
+      "a picture uses an unsupported format (PICT) and was omitted",
+      "floating shapes other than pictures and text boxes are not converted"
+    ]
+  },
+  "0fa0a0f3978ccd79faa5631d29f55714c02c72bd1b4d436d46f428742e11f8e1.doc": {
+    "error": "truncated"
+  },
+  "109caba0209ac113ecbafc9da4a49f42798d7c60c60a32fe2d51d4e3c05ffd48.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": [
+      "the document declares footnote text but has no footnote text table; footnotes are omitted"
+    ]
+  },
+  "10a9c4f158f93696f4835fd32681b9cb9c49923c4ff4450e6145f0dd71c56ae9.doc": {
+    "sha256": "1281d17573ef2dae51d88df979b04eff2e6aef744a6dfaeac70588b5065f76cc",
+    "warnings": [
+      "a nested table could not be reconstructed (a nested table row has no row-end mark); its text was imported as cell paragraphs"
+    ]
+  },
+  "10b75d9c4d2fb05467504948781621f8b9d5c83787d3c2882a78729ace420116.doc": {
+    "sha256": "c63aeebdf9a85498be58ffdc1d05840e2482314f726bdc45372dce7243f1793d",
+    "warnings": []
+  },
+  "11865f6372f5e5fa65f1f4b6d83c565df6057ae92d7133d493cd5d5bf340778a.doc": {
+    "sha256": "7d7fdba38db622b2c468b4f6b4f9527112fc844a2ce107143c575da867e95dcb",
+    "warnings": []
+  },
+  "11fef80524211a018bcc5ed472843be03b50992785b8cce24ede8dae3a2f312b.doc": {
+    "sha256": "7b26354e29cd19fc491976eb29d0b84f9ed6f42aa0c3d6e56f860e7c5fa66efc",
+    "warnings": []
+  },
+  "12b581fe0744ca31742d8a4634b9f2bde2c403b6be111f3b5f2cc8c8a422f315.doc": {
+    "error": "bad_hdd"
+  },
+  "15309cab99c0307ab2009961c6f6decc801da65f65bb3a05603f0573c34092d3.doc": {
+    "error": "corrupt"
+  },
+  "1591b8c309cb70a1b1db49a1eb27f2f87a8780dfae0783c9f31c6065ae8e1e58.doc": {
+    "sha256": "e816fbc5cfca91e8b1fcc80ab71150c1e6d44142481655865948b05efd0565fb",
+    "warnings": []
+  },
+  "15fbcd56afdacce83c9f15b46a569ef8814d6f8ee9c09f16633967f8125090af.doc": {
+    "sha256": "3e711e1b7c1cb14872917a620d39681cfc03817d9d7d7bc74a4d5b2cd4dabb55",
+    "warnings": []
+  },
+  "16b3c5e29f961589900e8b9d60845bcebb4a38fa9ed511e5d28850ecee50ec28.doc": {
+    "error": "corrupt"
+  },
+  "16bd73d42577cba9fa7bad7e25532e0987f40e1f6caac5e10114455d46566607.doc": {
+    "sha256": "bf542cec5f3380e27c6e87163acd95a819aafec3fbea6825147e379d296e7c72",
+    "warnings": []
+  },
+  "171bda67c1f174b1491944debe227b5d6b9f5565a4740565d3395e18fcc4aefa.doc": {
+    "sha256": "32a5b6036ca01a90453ad55a03641142f30d618d9d4933fd19d71eae75d538c1",
+    "warnings": []
+  },
+  "174fb6a0d97541b2fd68769fdcf73e461741cd506b82a9c20617999cc3db3ad8.doc": {
+    "sha256": "2278f737a35d1a06c26a38f73e1b11eaa0aebf1f9721e3798d699abbafe0661e",
+    "warnings": [
+      "a paragraph formatting record starts at CP 1, which is not a paragraph start; it was ignored"
+    ]
+  },
+  "17836743c1f2fa08d5ca9649e711cf5e7bf51c4d87f8d8360e89b391309dbf4b.doc": {
+    "error": "corrupt"
+  },
+  "17d422dcac461a70b0615267c8059ee450f1750b69c30529c53cbd189a651424.doc": {
+    "sha256": "b960467992d6b82e4926327644cc36697ec40c8f33d8f11b01f0f1ed17188e31",
+    "warnings": []
+  },
+  "18d8c736fc8e2cf55363899701c5cddb4f195d346b9c3bca46d71b9b7776c4af.doc": {
+    "error": "corrupt"
+  },
+  "19b5d314ab96aeb97c431e25f44f32dff3363026671bcb7d949c091fe17cb693.doc": {
+    "sha256": "4f5127d5b472bb14e9c51f07326cddf94610a7c1646871024c92a08ea619900a",
+    "warnings": []
+  },
+  "1b2f902849639d2749ce010f6104a7e6eb5047ebc5a7af41ebce858b5036f49e.doc": {
+    "error": "bad_stsh"
+  },
+  "1b834e2ed44d727c5d0c5a89478c7e388a8f9d1f447bb24c1dce52fc5cd57728.doc": {
+    "sha256": "7d9cef619e2ac663d013a52fbcf53d7db3dd00465d8ccef35c2544b34d8c83da",
+    "warnings": []
+  },
+  "1bbf4f391e46210163779a4f2d175bf122fe7e596a075a66aa434d6de5165404.doc": {
+    "sha256": "7fb717ac307569de3af404f2f18b1b302769c2ccba37ec32319b5738649543b8",
+    "warnings": [
+      "the TOC field is not supported yet; its result text is imported as plain text"
+    ]
+  },
+  "1c3ef18a51f916f362f2720d657cf91212787a1b3eb4d960e8f2b0ca8ef0df12.doc": {
+    "sha256": "385498f5fffebcee37fb7941913df602b2f6b269bfbda161711fb376e01450e5",
+    "warnings": []
+  },
+  "1c4cc926c5e25bca6dbd7e14c61685b603d43e2096d233660ccf2cfd319b86c0.doc": {
+    "error": "corrupt"
+  },
+  "1d1d691687fca6920eebc3d3278be93e07a87c5d248e4b6510a790f221414802.doc": {
+    "error": "corrupt"
+  },
+  "1e5e2440a2b746d7555a49de910788549337d90fbc9c57862da0dcc635526cbd.doc": {
+    "error": "bad_picture"
+  },
+  "1e8c45792f03abf96ec7b066a6b53ba51147d15a6355d49f56fac2c277e0f424.doc": {
+    "sha256": "f8f1cd68b8a00412ad7f1a112da64a03397a5ea75a0c3d5d07fbeed869403d5e",
+    "warnings": []
+  },
+  "1fa8883ef5b0ff1ab27c5b212c4ac5f62380fdc73a290532cea287185b34c1ea.doc": {
+    "sha256": "4baa98773a74d19294b50e781d65d034cac27f46f0da75797c532c21664a9a31",
+    "warnings": []
+  },
+  "20134e47d5326c788f68f23c791a7aca0264327253f56c35e32f91ec12b3b046.doc": {
+    "sha256": "270fc8b8ded4a4d60713973fe4a7c20e62c8cd2a4cd8d23bd6735cc17c987187",
+    "warnings": [
+      "a compressed metafile picture expands past the import limit and was omitted"
+    ]
+  },
+  "20bf7eb614d6e967952d8f2afa48751ce38e3b44a5b897e597ae7f7581f0e36e.doc": {
+    "error": "corrupt"
+  },
+  "2279127e278df579b04cb8abd220b3279e3ea48febb301b801dd957999956941.doc": {
+    "sha256": "a7f9ab0b71f3812b8ad0cb1f73841d133219d116f90a4fed5f90a8a6991e35b9",
+    "warnings": []
+  },
+  "2368e5e51d7e1e207ab4e4159b2e9ae7ea41b709eaf4fd6b91d3c730479d5146.doc": {
+    "error": "bad_fib"
+  },
+  "23b7d66409442739bf84fed11f6a09eb4e59580b710479573c3d2f300c0d1e43.doc": {
+    "error": "corrupt"
+  },
+  "23c2510bbe8cfb5d8120e679d425775de59db2ec4fd3382a0419dd70b91d9aab.doc": {
+    "sha256": "b51a28ca0cdd8bb2e434c37944e5771c6921f7d9e212c2676e584b1c7bde85ab",
+    "warnings": []
+  },
+  "23ce6c01cc241524a5402c811098aa670ff5fe2359fb7de2bece6c43e7740912.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "2525345e125abd8c28d98bd441669c884b20a02565811e4394b1b899a78bcec3.doc": {
+    "sha256": "ee333e49daf9f662ffe20df499dc4c0857a969de0303c776f3d739227abc5e4e",
+    "warnings": []
+  },
+  "25d696e199a094938a52fd6cb0a4ed58bdc92aaf7187ff7e32004b2f69ddfee1.doc": {
+    "sha256": "dc818148046f7a73eb9aa573fd99e0239aec0da76e4a58387b4c4f6c597f1a7a",
+    "warnings": []
+  },
+  "25efa2d904aa4062f58debc800e67a5fae4bc850c7ef529f72bc8e1ba5492523.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": [
+      "the document declares body text box text but has no text box table; those text boxes are omitted",
+      "the document declares header text box text but has no text box table; those text boxes are omitted"
+    ]
+  },
+  "26126f7d16127054077c6b0930f7006ecfee88c13b86fc958e93efd41079da5a.doc": {
+    "sha256": "710e977aa89ffe2594afe2bb9499759ea27aff34b9078c7a3edb6724b0d5bcc9",
+    "warnings": [
+      "the EMBED field is not supported yet; its result text is imported as plain text"
+    ]
+  },
+  "26901ee5176f1e258be7dd358f4e1b00c72f4ab57a8de65496b9b844238804bf.doc": {
+    "error": "corrupt"
+  },
+  "29b99e505fa46940a53740642e10c93306e800963fa35e7a89553305173c8ef3.doc": {
+    "sha256": "50a977d854bc889a4bd511e3efb9045e1a9622b280188fbb852bc1b04f0eb37a",
+    "warnings": []
+  },
+  "29c2abd6843add81e5f7aeaa92181f2310656a83d67cac210d7901c4b0d4a274.doc": {
+    "error": "bad_clx"
+  },
+  "2afa4d44dc3c96c278505711d936065aadea0357f738a5a3d9ac23c6fb449a19.doc": {
+    "sha256": "239fff6b47646b88a2df80b4ee80b34caaf2c947d025e65f1868eef5f0769968",
+    "warnings": []
+  },
+  "2bd7a8b577babc5129498c22e7284446776d354f7ddee49c3964b45ad3bedcf1.doc": {
+    "sha256": "a9fdd76a6b5d1665a0fe78ee89776a41085f91bbeafb41e6e268fdc05eba1ff1",
+    "warnings": [
+      "tables are flattened to paragraphs (stage 3a); cell structure is not preserved",
+      "a paragraph references a list (ilfo 3) that is missing; list formatting was omitted"
+    ]
+  },
+  "2dd7e33bdb10bf257e59516f79883dd9d5501821c24349f5a827706870b58b65.doc": {
+    "sha256": "57374162fcabf452ae11eaa498b96eafcbc575c55590782f6eed1e8a6fd391e5",
+    "warnings": []
+  },
+  "2fbdc8beaea7d915334c3e9d43fa960e6233306219593f7df3321dd570b48c8a.doc": {
+    "sha256": "a179a8c6d30ed9115d4fff29effb0944f22d4b1f60b028c2b1e588475d6266e9",
+    "warnings": []
+  },
+  "3004ef4c56ceaa2961aec7b28a1b056e7a6790df92c7a14d2c6718ebebb7b484.doc": {
+    "sha256": "d970b00f72fdd13477b8bf41c95210e8a9ff4ef4659a06ccf75a6e2825b1010e",
+    "warnings": []
+  },
+  "315c349070c3585482c9123694cd62d914df4b9f39faeb6873aba07ecb2c1dad.doc": {
+    "error": "corrupt"
+  },
+  "32673d3d9d34d5006d0300497c2bf84795a57636dbe5bc33e617f32f5b0b14e4.doc": {
+    "sha256": "48ffeaedc5ac526d0a54510078f6f4d1dd0909ab100278a45c9b8c0ad2756ab8",
+    "warnings": []
+  },
+  "32bbf167de8684be934e4cc0ca5b2357ceffa12ff7c44d14ce975fc5519b8b44.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": [
+      "the list definitions are invalid (the list table declares 65535 lists); list formatting was omitted"
+    ]
+  },
+  "35321e2ea0b85b3b90ce0aac77dccc715830dcf0e561ecae964d633b07233ea7.doc": {
+    "error": "corrupt"
+  },
+  "35af0bfd65f105234a257a400fcf9214a284d160d3a355e830d64cf6c9c11ad1.doc": {
+    "sha256": "dd960c01aa1877295c1ba847187b41cc2f8568569f666294e0af32f51f2fdf32",
+    "warnings": []
+  },
+  "35b319d5771cb70c279dbb90f0d7e478fb47a4d44ce1bd82a8144ee458e1e790.doc": {
+    "sha256": "a427855d1a009580cc63edee997ef0e3cf992e1ece283ae84e57af24a9e68276",
+    "warnings": []
+  },
+  "35c664be0b88c19ce3dc122ee906ab0747439a2a63b0950fb89d586255ae24ab.doc": {
+    "error": "corrupt"
+  },
+  "35c83dbee44fb36c310f16e829096819b396892b418028851a97e33caf7c1afc.doc": {
+    "sha256": "a9af30d835f34a4bf84f0a3089c38fbfd1e1f074f0500264028e8b008801b19d",
+    "warnings": []
+  },
+  "35e3385b45ccbda84c054968e2729d48928d3195ba7022dbda1a1eaf48f2606c.doc": {
+    "sha256": "f8a3d7eaa13e90b3030aa57e08e76da6052915d6b0f953ee392969547011429c",
+    "warnings": [
+      "the font table is invalid (its range lies outside the table stream); font names after that point are unknown"
+    ]
+  },
+  "37340cf0440a155f400bf869cec9f6fe345fa75fc4e422362fed853ea9a0237f.doc": {
+    "error": "corrupt"
+  },
+  "386ff6082e8fb242fdfacf37334dc4fe88ff0191bbbe6404ee123d41caada829.doc": {
+    "error": "corrupt"
+  },
+  "389c6430e75a56845fca16204a829efabc7b9402d215b3f1a59c115e489c36e1.doc": {
+    "error": "corrupt"
+  },
+  "3917e960f3bbf4e1391b67ce3447f1a667bdcf23f2cb79ee81920705aad64011.doc": {
+    "error": "bad_stsh"
+  },
+  "393f05b875fe9d0c53ccc99306c2ff4369e0c59f965a81ae4da3a18c781dde78.doc": {
+    "sha256": "a7f31bd9226e43991bb4cae52f7d4be247117946f27f47b5d3520f9c557a5a08",
+    "warnings": []
+  },
+  "3b267780afba849a3e550a5d5d4133436920e346e2eb8bcecfd798af0a8a158e.doc": {
+    "sha256": "f8f1cd68b8a00412ad7f1a112da64a03397a5ea75a0c3d5d07fbeed869403d5e",
+    "warnings": [
+      "paragraph and character styles are not resolved yet (stage 3b); the text is imported with direct formatting only"
+    ]
+  },
+  "3b83530e5d0774f4e008b4a263d0aa48bf281009d752f4b2651cda05e1f4bd3d.doc": {
+    "error": "truncated"
+  },
+  "3ce1e9acac487c9c641715e42e530d2bca678e26f101d9058ea35a76f3c18360.doc": {
+    "sha256": "a0083b95d4e5dbec79c375b9f015b4830e6391a3abd4a0c2cc01b49988c801cd",
+    "warnings": []
+  },
+  "3d461a5465e1f8a31446a87b113ad633124a2de0c528b07b067846cb7445958d.doc": {
+    "sha256": "e8cd1edc1659f2d15dcae9384e418ff741670bb9aeb0d9961841593f854bd4ae",
+    "warnings": []
+  },
+  "3d73febebf67a7a8a26642915d8dba3b944e14cdfddc89640446194156916607.doc": {
+    "sha256": "d184b1fa84531774b00e554373fc97ab5099ace0cb1d5c9f5ff22f0f7ade1a9e",
+    "warnings": []
+  },
+  "3e339af398b705fbac620e7605c705836d8272c50e1f25a5a39de8271c0be23a.doc": {
+    "sha256": "05c005c177d2dd819fb33ce9d41d76eb878bb002bf8ca9b8236fdd09cf0f6d69",
+    "warnings": []
+  },
+  "3e5acbfa79abdea95fd8c9e02f0f694a3980589a0dec5a29ec497eba871245f9.doc": {
+    "sha256": "57acb4f3873d6550f5a959a87faccae40df9c626dd1b73977b6fca62be8658f5",
+    "warnings": []
+  },
+  "3e64b07b18b99558fc1c6993cca208da8d3b21b72a47373ebfb4206de0f102a4.doc": {
+    "sha256": "222f77cc704920a901d831192321ce6b7c93c758a0a2eb23de8b9ff738c03456",
+    "warnings": [
+      "the document declares body text box text but has no text box table; those text boxes are omitted"
+    ]
+  },
+  "409374a5b58f5edb1075e00004d5b456c0929d2ca93204cde14dfb0932ea696a.doc": {
+    "error": "corrupt"
+  },
+  "41035479304d8996ef74f20a68ef1516d50e8249c0f2e6e4b440b1099de54d0f.doc": {
+    "error": "corrupt"
+  },
+  "41db54458b6fea7bc52efe5b6466dd7380f12dae5c4f2760a7df3442e403c15e.doc": {
+    "error": "bad_sprm"
+  },
+  "427d20cef8674b1e2caacce511e3db5430667884ff947292588f78fedd72a3e5.doc": {
+    "sha256": "a0e93f530e669167fd3fd3a740c211bfc7de0776829b9c180fef86388bd85981",
+    "warnings": []
+  },
+  "436044441ff01393e903e4e2d1ed3f747b756f18ea5a5099bd450db46e311fae.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "466c83d9c2a0d5fb3d8b271cbfa6616eb3228e749adfa93138dfc251d71be78c.doc": {
+    "sha256": "b4ac03ee02c22a49a6136176e52e6aaccad11e66a47d64a1f52b41b22f85bfd7",
+    "warnings": []
+  },
+  "46983e81df77de740f89aa0ee838256aed1c859c3e1f7b7a32587cb8d9ba145b.doc": {
+    "sha256": "e04229432746b66151f8b4f28d5d0e17c85bc66e337e53fec75c811523418082",
+    "warnings": []
+  },
+  "46dc150fb924497dfcbfa83727a176562eeefb929b14e50c24232c2844fbccd1.doc": {
+    "sha256": "2b385c74cbd09e5bcada534fa94109049e209673fe62e24156de05e4a460d409",
+    "warnings": []
+  },
+  "48894a35a9746ff274dece6c5eada6b10757b65fb533174c81e47737a8539ace.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": []
+  },
+  "4ae0060ce45967a2134fa23133ce67f9e62f8847b99e7f963c19dad76159fff1.doc": {
+    "sha256": "6b7c171a4d23eea914086f72ac4b311843178a1b687ac4db82e9d22045ac47cb",
+    "warnings": []
+  },
+  "4b75091ca2d73785705e8919d760cfe85d6c4e4a4cff64cbb0f126095a69bf87.doc": {
+    "sha256": "b75d6315c222f9cfefb9f811e478a5fd09c63e3b03b960e598b8a6537db2bcf8",
+    "warnings": []
+  },
+  "4be2f74d420950ae112762ad015a2c66b45fe4da68ed6f8372b048283a9b3991.doc": {
+    "error": "bad_fkp"
+  },
+  "4bf8323b3856a8eb183e2d9be9f488d348fc0aa88e1a23e69937bf594acf4641.doc": {
+    "error": "corrupt"
+  },
+  "4c242ab06ff3ee841c3d2da2e6ab147f4409c8dc9ebd993add545cc18c53325f.doc": {
+    "sha256": "5af9b702286d951ac6abc8d6ecc36f533de35983c3177b60eea976b83b319dcd",
+    "warnings": []
+  },
+  "4d0407dde59eb28831e2faf9800d09228a10be88d9f93b8776967357b27d7a98.doc": {
+    "sha256": "d7778f1c31c89f863053fc5acb7f66061a6232c4bb753e2277f17beb9931ce1a",
+    "warnings": []
+  },
+  "4db0a4c855b5deb753b2c52bee6fabd63b1f667b12fcca2b48b7ae8945f7ded0.doc": {
+    "error": "not_cfb"
+  },
+  "4fe817df5413f866f79002fd1dc43748ad13110df41dadee147d0bfd9cc72217.doc": {
+    "error": "bad_fib"
+  },
+  "50c7246106c7195271c7a2c3f25f8bd34c236ce7755a8421cc2fe7cfe0642e64.doc": {
+    "sha256": "321a13f56fdca210d82aeb514a1972b300ba566492b54f0ec31be7ddc256bb05",
+    "warnings": []
+  },
+  "51fb6c09701b758869be9826f4915ab3a8b6c956e2af5439af54a0b6e4ed0893.doc": {
+    "sha256": "22005ca8b14b48a2f8ac18b4022705c111d59e0ad5b12dec1473870af7f4a33e",
+    "warnings": []
+  },
+  "53c7fc13a2aae0544368979ecd27890e6be4dfeff6b98042913ab1dd5e573811.doc": {
+    "sha256": "16bc245ee8bdddabb5251e13df4174afda5cf9e2a41eff6d2345982afacda3d0",
+    "warnings": [
+      "a paragraph property record is truncated (sprm 0xd607 needs 1 operand byte(s) but the grpprl ends after 0); the properties after that point were ignored",
+      "the table properties of row 0 are truncated (sprm 0xd607 needs 1 operand byte(s) but the grpprl ends after 0); the properties after that point were ignored"
+    ]
+  },
+  "5442d586d94a5ae367cae2420b1b801ec29430388bf5764ab8f716e900d983b9.doc": {
+    "sha256": "2b4a0af7d98bfa7121e7c0e061da487234aec106f505ce6a88d9d9441fd5e514",
+    "warnings": []
+  },
+  "54aab87bd0be22d0d12265d602732702d29cf34fa288b4764e3f5bed44d5be4b.doc": {
+    "error": "corrupt"
+  },
+  "55041b8067f5cb8fa6189b19217588d2c9252ddbcef425dc04f5ea2729dd06e3.doc": {
+    "sha256": "417f9560f7af3f9b27bdc16ef3a63e5463cfedc2294fedd6e26ae07e13c1e1da",
+    "warnings": []
+  },
+  "55c9c003244ce13a07786f48a2f766cb547ee173b3723bc42ec9e97d545f4ba6.doc": {
+    "error": "corrupt"
+  },
+  "562c35c3209ca10e8390902cbac6985d576ef981ca35e449ff45684c1da0bac6.doc": {
+    "error": "bad_piece_table"
+  },
+  "5662eeec51c5cb798d2576539e7f40d834f4ef3bd10516481d2d74efe22ca5f1.doc": {
+    "sha256": "f8f1cd68b8a00412ad7f1a112da64a03397a5ea75a0c3d5d07fbeed869403d5e",
+    "warnings": []
+  },
+  "5694160610884da8fecd17a73266a66440d705f33f708417fd699af1e1130d3a.doc": {
+    "sha256": "97ef297ea700f9ab428dfb29c9c01f5e17b18c143caf435852314cc799c9b368",
+    "warnings": []
+  },
+  "5708b167fe270c56d2b78f4392ecd312abd4ed638215cbe64f828e77765037a4.doc": {
+    "error": "bad_fkp"
+  },
+  "571826576f5c0b92e0a59df2556e79085f523500d1376e03bcf1e11de8821f0c.doc": {
+    "sha256": "486efe4c0f3fd1b366acec23d6bef4ca45f36e14805ffeaa045e91fd12393daf",
+    "warnings": []
+  },
+  "58cef32cda6c611ae78799340735a018235f4ac82fc045371d33b06743904dc3.doc": {
+    "sha256": "4339360841fd0723ae6fea14fd1edaaa20220eea1ff1b3b05a1846bb377c6d35",
+    "warnings": [
+      "the document declares comment text but has no comment table; comments are omitted"
+    ]
+  },
+  "599ead3df15c62f8915d50ae899b8127dc5cc43d4d6dd2c3bba29bd156dddb28.doc": {
+    "sha256": "54e31269c02d950a37e674978f5d27650a84f8a195595b0c9098d616a71ce275",
+    "warnings": []
+  },
+  "5a1e26b6e19aceb2ea0e31f7b9cb6d6f1306dbb30deb50e23004e57f23df121e.doc": {
+    "sha256": "f41bb4a65f2b652cadf7ac215f8199e35278dfea7cc2fe136723e5345fa9fe26",
+    "warnings": []
+  },
+  "5a2898609311bfcfea1e6d72e3207650e719a5ea116c7282c08fe119ee8dd966.doc": {
+    "sha256": "80adfd999ca24c0c25493fd3a94abc499768b6c1bfe113f5a510d7fed3981b7f",
+    "warnings": []
+  },
+  "5ae521470eeaf56c7148a3585b2726cc5dd6007aa46fc827962ffabbd7ce82be.doc": {
+    "error": "corrupt"
+  },
+  "5b74605bb01c4912268ee6f2ef5f7d61b4e6f93096045659530d3061eacc4a81.doc": {
+    "sha256": "82d638341f977c7d5a63ccf1f5fc9b05bd0c639bd04675a46b77dfe906c6d29c",
+    "warnings": [
+      "a run character style refers to style index 50, which is not in the stylesheet; it was ignored"
+    ]
+  },
+  "5bcdd4b8584a1fb086f4fa7b1e7ec8c118f207cfd2381313d45571c4c49db0ca.doc": {
+    "error": "corrupt"
+  },
+  "5bedd95ff586d3b0f8726cc0f940dbf1d4210a396035a5dbe21dc0c3ec0f6d14.doc": {
+    "sha256": "5e9f5b3cec7cfd2dcdb9d046dd7a5eed548d245f9e91b5c41d47ae4bd2dd8573",
+    "warnings": []
+  },
+  "5c75501007b9cde1021caeea7a9500180c1cefa16a3f24500c06159da6539333.doc": {
+    "error": "not_cfb"
+  },
+  "5d05a09d03d34d1917142c484da3d0c8cda8ab42e6dcae63a21dc510daa4480a.doc": {
+    "sha256": "3eecc6f925de305585827a552538ab6dc5d921a1a734a94f2781459db0bea084",
+    "warnings": []
+  },
+  "5dcd5732f60182d7216ed7837dc4d93c14e0ef5a2884c6ccb02bd388f7d881e0.doc": {
+    "error": "corrupt"
+  },
+  "5e756bc6304a5004f7b83e222f7fecef5a331a00363b018cb5aa27f6d73bf351.doc": {
+    "sha256": "214a4d3e41524886165bb31901e19a5d41161cc5c326fc58caa9fddf53119b4e",
+    "warnings": []
+  },
+  "5f50a31928ece5adbffec9c0b7ad3dc94114b92b6685b5fd43c7d4fb0609a3a2.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "5fb418645452f2cf12b29dff1d351b1f670863335906ac3afa317c7be56a75d6.doc": {
+    "sha256": "e479dc1c62bcc622fb3e13da035285e6fe24064d2ac99d90f5215f02d3588d5e",
+    "warnings": []
+  },
+  "5fb8fef5fa09a8d13ac3876c5aa971080ee697ffc9c5e0b3ca2158588882d25a.doc": {
+    "sha256": "6815677f5f162b5c45873c2e31b8bb2c0bcd7d8e979fe9ab2aeb1f302b7179b7",
+    "warnings": []
+  },
+  "5fe6866e9f15ffd5da0687274323c4289946f304269b6ca9fdd9ae05479f7a0e.doc": {
+    "sha256": "cd732fc02925b747678b8105864312a10761f5affac711a2fa968a8f715b0860",
+    "warnings": [
+      "a linked text box continues another box; its text stays in the first box"
+    ]
+  },
+  "604dacfc49230b6cd9ebf1fa595d172589c848026eeff6d8aa69ddc0cf7cd7db.doc": {
+    "error": "corrupt"
+  },
+  "60bb6d4425ea575017dc89363a354e60280e392caa9a36e5979bcf54b7748151.doc": {
+    "sha256": "5f9831b98082f005e2609aedd637bc44e502db8500df7609e372effd740a7223",
+    "warnings": []
+  },
+  "60d3cf5d94e137b53437aaa9192a2817892f4212aefe088f7a3f71a3e25e53bc.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "60e88be6818f069b25b5f8751a81cb5033efeb935f232ceba91d4bf6243166d0.doc": {
+    "error": "not_cfb"
+  },
+  "615f7ac955dea452101e8d73dcf47832d9bfd58ffa919b4b42d0f9f46ff12a2e.doc": {
+    "sha256": "14af7f5944fbb1db5726c9f9fbd0680701c89d424ef0938bb482ef1be17e0c1a",
+    "warnings": [
+      "tables are flattened to paragraphs (stage 3a); cell structure is not preserved",
+      "a table row could not be reconstructed (the TDefTable of row 0 needs 5 bytes for 1 cell boundaries but has 3); its text was imported as plain paragraphs"
+    ]
+  },
+  "621b433dad9084e17dfd7201be7b73dd315d2355163f26c85052ccb4e3582931.doc": {
+    "sha256": "bff917ea31f65a320fd2bbe1bb1ca7ee65edc882c1df40a0647d132474681db9",
+    "warnings": []
+  },
+  "629f0f83f24d063fc5691b9b6cc22ba47192fd01c08124decb9d80432e55138e.doc": {
+    "error": "corrupt"
+  },
+  "63f51bf79ff3d51cd4903b9a7ce051635beb3d128d807594787607004e7965ae.doc": {
+    "error": "corrupt"
+  },
+  "6425e9a9b29c4536fbe74a2ad5aaaed95c949ef9d2629ca0363e93000caf3b8f.doc": {
+    "error": "truncated"
+  },
+  "6433ad5a98d90a70020f0d7ab5d54a6e48bf3fcf30673f7bb343b969295ab4cb.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": [
+      "the document declares header/footer text but has no header table; headers and footers are omitted",
+      "headers are not converted yet; their text is omitted"
+    ]
+  },
+  "6441e61be823a6c9b473e787fb66e7677ecdaec19a98aaf14775ce1b91016afd.doc": {
+    "error": "bad_hdd"
+  },
+  "6447dbcf4140601efb0100fcda9c54afc64d89f9d6f0cf2745687f3a269d34b4.doc": {
+    "sha256": "52571faea2f88cd55230087ab5ec228fea82a1034a499d6d53b787ebb058e744",
+    "warnings": []
+  },
+  "672612026fdee0bec60d54f098ac357ac577b1190f89a72c9cef890b4482ea7b.doc": {
+    "error": "truncated"
+  },
+  "67b54ef74f7e10efd647cf59d220d60d182dabbf36302841190e0fe6b79b250f.doc": {
+    "error": "corrupt"
+  },
+  "67d3d3f943a3f62a4addfcc9d17e3460988fab45f74c4711545c7a659ab3bdda.doc": {
+    "error": "corrupt"
+  },
+  "694469741f59aa9264e7cc7d5c88172feef1f8287c45a245e499d38a03fe8e23.doc": {
+    "sha256": "9d4f0dd7e4c4b31e5700856a2b35a114737f1879b2ddf3275950a456c3e8e9c5",
+    "warnings": []
+  },
+  "6aa3ae8d854e5c670dd795425cf4782d82548b4eb5f01e513efa8e1edb1ca239.doc": {
+    "sha256": "86458bdb9d19bc0b0663b6de2439605ffb621055d9e7168ac96bc7b4c2650751",
+    "warnings": []
+  },
+  "6ab834f6284b850d1ad904a732a07cffc30e6dd68fb0d3c1d0ee8089afc13c93.doc": {
+    "sha256": "2a0e7f92b00221cd124997a9bf91d6fa0c8df1e0733f9db421694664b9257520",
+    "warnings": []
+  },
+  "6bcbcb737e30ca7573a937e863dc75443a51e0654b89449b85c16b8da3579fe0.doc": {
+    "sha256": "8c421f5493dca0bd2aa2596279f856dc76f49008dd6d0ac13c17c24f41ab6df8",
+    "warnings": []
+  },
+  "6d1a9d2d1fedb08f5e4672b853b1bc7f11fbbcd033df5830a64e6b7cfc8d2b21.doc": {
+    "sha256": "8653e59b52f1b1aa08ac669400445d43d31838e9dcf72a9c962d6dba594a9438",
+    "warnings": []
+  },
+  "6e30d3eae0830294c778f1b950ba9c0b92279d83c7cb61486b9dec83546ca009.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "6eee47f8110bbb2d9e964814d4cf619be54d8f6c96ed9d18ccc2d4051d08ff0c.doc": {
+    "sha256": "314d5636a77989c86911bf2e4b6e3e21a3e5d80ec121f1635528cafa1b00b924",
+    "warnings": []
+  },
+  "710a26abb0069165b09568a12630acd60ccbb64be3cfc3dfb3df349aed02ce51.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": [
+      "sprmPHugePapx points outside the Data stream; the extra paragraph properties were ignored"
+    ]
+  },
+  "719c05a646e4dfa5938845403fd762336713ec82a996c6a36142dfeb5193b64d.doc": {
+    "error": "corrupt"
+  },
+  "7303458cd8c56aa6fe06b7a3f989f29ccd8efe0eb53db55b7fd24f1fa7213885.doc": {
+    "sha256": "a6a75c77604eb8d55374035539f88bf672e5c6b10bc9265f3653f9ff69b65c5b",
+    "warnings": []
+  },
+  "7394948d569c2ebc6bcb4e39b9016860b2264f8d4b0d6b4ad22036d447214995.doc": {
+    "sha256": "1d5ae8e6f152a99082ad83496b538253c36d759be86c839bbbd0b1b47b8d88f4",
+    "warnings": []
+  },
+  "742d09f34620aac47a810bcb8a39fb83972df70f7c1420c735491fe29bfb5360.doc": {
+    "error": "corrupt"
+  },
+  "7499d56e6756a448848a526c625614ddd1e047f21711bf960d7200b6355a0966.doc": {
+    "sha256": "df124df70f6acc7626eaab9515d7b9b6339adc5346e6e30c16ab26f4af3c8556",
+    "warnings": []
+  },
+  "75f4624b6f0c0a9b561ec3e821cc3acaa2d7e72f4145e34a84eb13fc83120ffa.doc": {
+    "sha256": "628df871cc3043937a9a7d2f6cfc9fd471c6c5180b1357ad1ce647e0110349d6",
+    "warnings": [
+      "floating shapes other than pictures and text boxes are not converted"
+    ]
+  },
+  "76cae2bb7ff4b33be260ca5031b85af23593e0a836b76ee6d815e33abca4a852.doc": {
+    "sha256": "6a7b36f4756185218a4e4bad3acad2095cd3e570b865c1c0235f4084054f0b2a",
+    "warnings": []
+  },
+  "77c35939de5cb9e64af765eb797c2d7a853ac4b38e4ae4b1ac45bda618d41858.doc": {
+    "sha256": "ef7da8a3848ec3ab13104fc658710e0998318d9e1b837cbd2577946dd17cf4bf",
+    "warnings": [
+      "the paragraph style (index 50) refers to style index 50, which is not in the stylesheet; it was ignored"
+    ]
+  },
+  "7a8afeace6e39244e74465b9cbc1db9c6e380baafd6f65f026c4e969e419af75.doc": {
+    "error": "corrupt"
+  },
+  "7ac8c2a7c11bcff641e7ff29b690338c53b079c2c1dde9a638ea6c760ea49bf9.doc": {
+    "error": "corrupt"
+  },
+  "7af8c10338c254d880a6df07a478f652072e1f8b94550600f2f5f019e1bf07a1.doc": {
+    "sha256": "584a7af875ce3375ce021f8b55c116f079508677ca4dcb2acb657a7fc8f41b19",
+    "warnings": []
+  },
+  "7bfb36ba2811dd5b82de71cadee215c38ea6341f1c265edd5f4d2c3b264d9529.doc": {
+    "sha256": "01342c304624a15d2a4cb0f95588a443f794f416d319c37977738b1a619b0a6e",
+    "warnings": []
+  },
+  "7cc5bb1faacfa2af07dc9ebf556de9b5b5bec15c2a12f57c1e0cd5cfea14566a.doc": {
+    "error": "corrupt"
+  },
+  "7cd6e14f0fa3037cbd0d918200d93b6690873e0d7674fc166262243f7114a2fe.doc": {
+    "sha256": "0b8ada5326694f687c059093bd95d6d4314e5e704a756a55d7c3dd620fd02bb0",
+    "warnings": [
+      "tables are flattened to paragraphs (stage 3a); cell structure is not preserved"
+    ]
+  },
+  "7cf3a32ade961ca5fc785b8620a643a17fc753446189deed2de9cdfdb63b408c.doc": {
+    "sha256": "14af7f5944fbb1db5726c9f9fbd0680701c89d424ef0938bb482ef1be17e0c1a",
+    "warnings": [
+      "tables are flattened to paragraphs (stage 3a); cell structure is not preserved",
+      "a table row could not be reconstructed (the TDefTable of row 0 has unordered cell boundaries (500 >= 100)); its text was imported as plain paragraphs"
+    ]
+  },
+  "7d59a132af97400d06582e8bbdefa5ee8c4e7dbf2e720a57aa5edf7c12637c36.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": [
+      "a paragraph stores extra properties in the Data stream, which this file does not have; they were ignored"
+    ]
+  },
+  "7db86246152aa8b8a630f5bc65a5b7140e24cc291df5a74eb249add7ab2549e9.doc": {
+    "sha256": "14af7f5944fbb1db5726c9f9fbd0680701c89d424ef0938bb482ef1be17e0c1a",
+    "warnings": [
+      "tables are flattened to paragraphs (stage 3a); cell structure is not preserved",
+      "a table row could not be reconstructed (row 0 has 1 cells but its TDefTable declares 2); its text was imported as plain paragraphs"
+    ]
+  },
+  "8009be9c4670db9cabbb427f671b211027865a94e94160a200dd944245b07fab.doc": {
+    "sha256": "525cf7d8e70dbd01f82a938b5f6a77c319bbf7586b189673c772dfd139b21866",
+    "warnings": []
+  },
+  "80cc6ab2242e7093ce46c797e21a6bfe2cb1f8472023648b7a23dc0b62c722e5.doc": {
+    "sha256": "a11f13be50110072151efd7db998c03d9f0df04317299c441b66b5d3cdba3a99",
+    "warnings": []
+  },
+  "838a9c8860670cc380eb02ca6eecbe3059a1618b4f5b8eaae9a0adf94988161e.doc": {
+    "error": "missing_stream"
+  },
+  "84380e35330d3e9365ee982b6245bfbc770ce71caeae3da7b03881401ddd5bf3.doc": {
+    "sha256": "8ca3c854f8138e1cf1dc4e4f084c0aed3262a2688a3487bb210d5d6d4dca1d7e",
+    "warnings": []
+  },
+  "8490f266f6954b1bc2f346ce4d89b1beb842126f391a33f41208de7360de42c7.doc": {
+    "sha256": "b72e81a36aaf5424eecbb5a6263893ec2f6add36dd7444269b773fcfdde8618e",
+    "warnings": []
+  },
+  "84a7c825295653c8ff26e4c06bae6e8daa5ce6de2a7368150e5b8a478ffdc32b.doc": {
+    "sha256": "f396fe418fc31b1c7c39436bf617fe2a13d12f3ba98fdc3a1c6b4162da5adc3c",
+    "warnings": []
+  },
+  "85d253121d6a45a9c0e25d0f7ac89c3d22a3b03d8751be69cd0d0d650c4d7755.doc": {
+    "error": "corrupt"
+  },
+  "87b7aba9c7203d9d571e5e32e6a1ede2be1a87c64189eb15c8253ea27382f126.doc": {
+    "sha256": "02dd2671af36ed8882c1e8ba4bda6984ea5531a8fc33fd6c0e19c7a89eea9911",
+    "warnings": []
+  },
+  "889191baa02da849614ffedbf04f1a1ca8d73bef125695f22df4f2eb2fd43619.doc": {
+    "sha256": "2f398e86a5145a8caeac15ddb2f0dcec39b44a8208fe7978f2a1bcb03db45bb7",
+    "warnings": []
+  },
+  "88bf6c03c9969178538e745b18d38d60197b495cdc3614b38534155e5dcdde17.doc": {
+    "error": "bad_stsh"
+  },
+  "8917722b1e2e03f1475d817083d33712af36d8da9ea418d729075665368d888b.doc": {
+    "sha256": "79ac867d5f5cb39e26033d076b233a90b9041fae0a2c835311e6f3879ffdf4fd",
+    "warnings": []
+  },
+  "89eb1d1075fc3c9b1ce2fd48853b909e19a7690dd22e27b72695d1b89a92e9bb.doc": {
+    "error": "corrupt"
+  },
+  "8a6c87b2e9013090f451fae4cd03059868e610a151bf3130f129bd5e66f1cec5.doc": {
+    "sha256": "a9f1b26d3e3eaf3f10ee896960964c3f0e2f4bbb4861ba6d036840d7002916d8",
+    "warnings": []
+  },
+  "8a95570eaecaac189c2a10f6c32d93b5afe89c2b2f7f2d6fee5b88fb95fef862.doc": {
+    "sha256": "441900ce4640cba9e5cc67ee66d0a40d81a2cec2bb36af015cfe06cd8432418e",
+    "warnings": [
+      "a text box story has no shape anchor; its text is omitted"
+    ]
+  },
+  "8b09998c9beb0f239810b99db7070fd5b45c2f4c1807c5dc6aa56794be5f6c59.doc": {
+    "sha256": "32ef77fd8f13daed841c04bdc7c98e583fdd5c0e45bebf706f70cf47671772f7",
+    "warnings": []
+  },
+  "8b2d10d7ee74da23f38ba8781599ffe0c97605822f24363eed0f59455429f58f.doc": {
+    "sha256": "a41345d6748f0c0bc528b9d53706d0e91104474ca11079279988e36829d349f3",
+    "warnings": []
+  },
+  "8badd6fd0a64d21df41551e70fcf47144c9f21cba88339043430ec2c6150c04e.doc": {
+    "sha256": "ee296d12c1be4af4dec3560cc482ebb0fa0f1b97f0dfd88913c2a532cdeb2f8f",
+    "warnings": []
+  },
+  "8c5d46d00e7e47c034441ab0ae678a802175a5c02fcd2f751468c21c3e79057d.doc": {
+    "sha256": "8c3f22b3464a9e4d7ca3dad796b778027c7fc78fcfb14e6267d3a9851c034cb8",
+    "warnings": []
+  },
+  "8c824cc8b51dc87d0c245ba54a63fecae6375d9626ba4fa1812c651c9d183e18.doc": {
+    "error": "corrupt"
+  },
+  "8d0430dfe5547ba28dfa99edf211dc4094d536087e8078ff902bc3c638204f53.doc": {
+    "sha256": "6a820a615a4c92b8395ff2d394b252c6b5fd9e51f223d340a034c8ba36814434",
+    "warnings": []
+  },
+  "8d48e797a3f8176fd6a8559935ac115a08c69efb9742aeefee8ed1565d7643c5.doc": {
+    "error": "corrupt"
+  },
+  "8f05d861c0bec11c18384c0dc839103adc0aa8b887b00033d4cdc9843d1941a4.doc": {
+    "error": "bad_piece_table"
+  },
+  "8fa3a443eaed624fc4fd553e9fa7a9f38cd839e01167253366de90b3a38bfcf8.doc": {
+    "sha256": "cb9cde8c6d9bc830e4400bc0631e9f12dd31bde8aecef110b0facf23ab7dc2c7",
+    "warnings": []
+  },
+  "8fcb17a5429826ed1fc15458eeeec263a2477fba2cfc2824b9e431ea0ed2ac3a.doc": {
+    "sha256": "18ec96f55b9f7b29733a7a601ed74e3f673a7b6c6e4a7dae42f3d7140e472e88",
+    "warnings": []
+  },
+  "925cee4795c81b946b8cf64f0ecfb8a0e11d5fb4c3d63425a4442a29c1f46ef3.doc": {
+    "sha256": "914578c51fcb24ed98111c93747f8a9af381fc06ce08542a0027c1da16fee5ee",
+    "warnings": []
+  },
+  "9411a431c9ff78cda740ae5ed201a46fa7c95156030b50cc7f74f581af581073.doc": {
+    "sha256": "bfa0b0f307c566ad7623609bac2855c24152588a0f7d0f6121badf15a7b094cf",
+    "warnings": []
+  },
+  "949459627a31be448a5e0f0b12b3b6e649846509e883013d703e63028797ce82.doc": {
+    "sha256": "67816a12f230236eb5031689a4c11ac32128e286b577d7cfd96a6e8f5e81e597",
+    "warnings": []
+  },
+  "95bac33ea861828cb88ed66e5f3df584b01aef3dd0fd877cecc13b35f0554417.doc": {
+    "sha256": "f6ba8c8774ffd6f690a6cd306bebf1b700fc53dd6d07407d430da50ceed1f7e2",
+    "warnings": []
+  },
+  "95be671cc08556cfdaedbfd1c73457f87ca7debba51e1d51cd6af4c23a1ee18c.doc": {
+    "sha256": "32a5b6036ca01a90453ad55a03641142f30d618d9d4933fd19d71eae75d538c1",
+    "warnings": []
+  },
+  "96039f618c71a46ac3cd533b3f51a8fa436ba1cd79373f0ddb34178b2b76072f.doc": {
+    "error": "bad_clx"
+  },
+  "96591ddb51fca0a6284b4df8dfb3807d2fd4e62d0762b0cafa1b47ac475690bf.doc": {
+    "sha256": "3796dad6a351b79d30d2401e6866e590ea25241499976165aa4b0878531c114e",
+    "warnings": []
+  },
+  "96c2b575945891ab8c71df9b2222bc3e9b686bd674ddd1021f0f1b92d4f55b94.doc": {
+    "sha256": "2c2318c536faa29b10852a8fb59d2ecbb9ae62b5baf6086299c2ee19fd01befd",
+    "warnings": []
+  },
+  "972231ead4b2413cf22563b685bcb95d420734b909e5fa7ed94695d774e17a5e.doc": {
+    "sha256": "1c25dadadf15a4b7c43b5b2a9ecd6be9099aa3c2248ac1e07d489de3641f79b0",
+    "warnings": []
+  },
+  "972ea97fd59f8e5541d9c4b775f3fc4c5efe93ed1ca47f0c463a7efedecce1c6.doc": {
+    "sha256": "d49ced578e02d6e4278b8fb0954f295dae52460364b27f7cdb98e14811129c6c",
+    "warnings": []
+  },
+  "99ec578f9874654d58f2193a85874ddc4d09563a1e15de05043d3a625a378a21.doc": {
+    "sha256": "6c5d86f06ff016bb2c2f951ba7a922fe6a9d4ea4e1472a95e3932c8db5ef3a84",
+    "warnings": []
+  },
+  "9af318e373e475be699556ea38bacb682281a7d51f089f8f323fef5f4d903a4c.doc": {
+    "sha256": "06d80ca5132fd18d3f60ad1f49a47685915fe92fca8f62f96d3f0d69e35d895e",
+    "warnings": []
+  },
+  "9ba1fe7195392d821a2ad11a53973c28305395e309002b7b44a154c1b7ac0a80.doc": {
+    "sha256": "6defb8c057661e6dff2fe7e2200755cf66a1c6c3ad2826419eda8d7a6dda0945",
+    "warnings": []
+  },
+  "9c7756061962f412ba5ae0670b7d95cc3c703cc51fa3fbdab07e6a37239ebac6.doc": {
+    "sha256": "b5305771bc5915fc798e587bfadb25645b93f0bde8dc9bd44c66d9493f77c1d8",
+    "warnings": [
+      "the paragraph properties of the level 0 of list 0 are invalid (sprm 0x845e needs 2 operand byte(s) but the grpprl ends after 1); the properties after that point were ignored"
+    ]
+  },
+  "9ce74c745e657dcecda64909fde4744e051c48edbcd9465575cc145e4fddbe78.doc": {
+    "sha256": "0c4d6e073996bf1018c989d96dfe828e744b78c81d55e440bc485ea62f88a461",
+    "warnings": [
+      "the font table is invalid (font 2 overruns the table); font names after that point are unknown"
+    ]
+  },
+  "9e18bfa58a0f27849bcb65e4b0c9a61c78253cb591e9f06cc4e5c3e0c89410c0.doc": {
+    "sha256": "b72e81a36aaf5424eecbb5a6263893ec2f6add36dd7444269b773fcfdde8618e",
+    "warnings": []
+  },
+  "9e4d37faa635af19cf184a96fb3103989d43b1d5f3e74da240ef167ff9be88bc.doc": {
+    "error": "corrupt"
+  },
+  "9e6f93ef6666ca0c258977b1e2721eee9701f71e13dad7801428419d1b3d2815.doc": {
+    "sha256": "cd73e42ec4988cd11ce525bcb448df46a9ee248650155444e03b500011eb43cb",
+    "warnings": []
+  },
+  "9ec057849e65836a1394049497c4609c7fdf9fbefacd061e65654a51b96b0a70.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "9f0fe2f7200c6753993190577b39d995283afa44dfc99c72819d82e4e279748b.doc": {
+    "error": "corrupt"
+  },
+  "9f4ac946dc9f755268ede0ac1ff324359c459f8d3782983f8bfe6d62e34dc53e.doc": {
+    "sha256": "2f398e86a5145a8caeac15ddb2f0dcec39b44a8208fe7978f2a1bcb03db45bb7",
+    "warnings": []
+  },
+  "9f5973c5e4187ad5e06a3712d88fe61d5c7ac9648369b3ce1219baf968932772.doc": {
+    "sha256": "7d7fdba38db622b2c468b4f6b4f9527112fc844a2ce107143c575da867e95dcb",
+    "warnings": []
+  },
+  "9f7efa474a5f4a2f695d9babc4a297c6bb8e18c3200bdbda506e10ca8f85fedd.doc": {
+    "error": "corrupt"
+  },
+  "a04faae3481b7ca0f41f0cdbb09477de070a3375f54f78858d8c53071d4cdd31.doc": {
+    "sha256": "585df697ee9a880c03e03392f633a78a24bf6f6cea632602911b426fba14ef1d",
+    "warnings": []
+  },
+  "a0d578f6973823b5af92aa260d407e2a90d3ebe70cf053b3f2be87e00fd7a788.doc": {
+    "sha256": "b0e8648f3490774f749d2c971356b3c7b58df6f790b85b5b8f402d59b3670bd1",
+    "warnings": []
+  },
+  "a2e8f6dc2624f669f8641afca13518e68020e14e61c5995163eca641c6b68a27.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": [
+      "the level 0 of list 0 is truncated (no LVLF); this list and the list definitions after it were dropped"
+    ]
+  },
+  "a34c32a1997be5125786028c1cc2435ba669cf6735e6d6191e86dcdf77bb2f85.doc": {
+    "error": "corrupt"
+  },
+  "a3c733d70818d04e308d8470e9109e9b1f887adeead6385328c6f390ef7918bb.doc": {
+    "sha256": "f8f1cd68b8a00412ad7f1a112da64a03397a5ea75a0c3d5d07fbeed869403d5e",
+    "warnings": []
+  },
+  "a3d925b2e31fb364fb77989cb560d49e94be88a3728ecafb1851293d8d34c0e9.doc": {
+    "sha256": "cfe2847549149602e4fa7ce4ddee0b032738d30abe78a02dc9c5f07b1846cc23",
+    "warnings": []
+  },
+  "a494f41f2fd016790b1639722890be04495447eaeaeb855533ca32925bc7eb1a.doc": {
+    "passthrough": true,
+    "warnings": [
+      "the file is already Office Open XML; it was kept as is"
+    ]
+  },
+  "a51a38396d35412ff8580d23d5dcc237142ffbd9462ca137d019dca6adca8558.doc": {
+    "sha256": "b72e81a36aaf5424eecbb5a6263893ec2f6add36dd7444269b773fcfdde8618e",
+    "warnings": []
+  },
+  "a530003be734f67b8c6c1838b32b7754dbdd5488df1299bb2be1fa5be922b073.doc": {
+    "sha256": "07e572de709e614cab430f79cac76ede83999b0f52ee57cb7c21a9b8a8907200",
+    "warnings": []
+  },
+  "a562d8e666ecb1393dd3ef1758beea254271c5c413ad60b5ffb545a5d0d40cce.doc": {
+    "passthrough": true,
+    "warnings": [
+      "the file is already Office Open XML; it was kept as is"
+    ]
+  },
+  "a5f011e87425b619801ef85b2468d52b47bb6e23f8bdf0dc59856c1b0d0ba9f2.doc": {
+    "sha256": "a011a14dc360a54f38333ae8a7866ad50a779e05147ae44212546a5760282dcb",
+    "warnings": []
+  },
+  "a69a26ec962921cd7d2c6326445b2149b5bc02c50d9bac33aaeb8039d5daaf8c.doc": {
+    "sha256": "b0c9b1cc2c2452919cb17de6721fdf615ea2f65667af3637e9f70fab226d6f1e",
+    "warnings": []
+  },
+  "a804547704015ad3c803cfa0761292b9e3e485ab029b299e6793de67b6971ba7.doc": {
+    "sha256": "16e3157d35c450aba26cad5ebbddaae2ea193f383342e58e66481e62da836541",
+    "warnings": [
+      "a linked text box continues another box; its text stays in the first box"
+    ]
+  },
+  "a86eeeaf7feb1c7c679145f42c5c24a92b316ed8dd4e6d718a5b4ab1d0ee032c.doc": {
+    "error": "encrypted"
+  },
+  "a8ce42e56b2216c0fdba23606917d70359c883a7caad3ecf8a4f43698c568761.doc": {
+    "sha256": "5681522d92acb6ee6558cffe9d2a901632963af0e6219609e9eaa7719757df09",
+    "warnings": []
+  },
+  "a92d107fbb9c4ac118493831e076a149938395b1095702c95368eab0163ca245.doc": {
+    "error": "unsupported_version"
+  },
+  "aa30144713575e7d8eec63228abfa28dce803c86269891ca31c496199ecd3f78.doc": {
+    "sha256": "9b8aaaffebe093cdd8301ed04e4298e588d4981ab9946c2c53d5e6d17fc1c448",
+    "warnings": []
+  },
+  "ab6ec45d426c0da5abac37d272b6335027df97791c3d219d7965d0d7436030ca.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "ac0cf0d6a1aafebab21c73fbb0b3313846c40a7064e94b52ae44e398436377d2.doc": {
+    "sha256": "14af7f5944fbb1db5726c9f9fbd0680701c89d424ef0938bb482ef1be17e0c1a",
+    "warnings": [
+      "tables are flattened to paragraphs (stage 3a); cell structure is not preserved",
+      "a table row could not be reconstructed (the row end of row 0 has no TDefTable); its text was imported as plain paragraphs"
+    ]
+  },
+  "ac71a1c131ab0c3663c5c3fd1034434720e2ae9861713967b6fde098b2e03062.doc": {
+    "sha256": "c71276b6fedb7b28b504078745b80e9c2b3784163de4cc2e13bbb9cf68adc7f9",
+    "warnings": []
+  },
+  "ac7487e0143af32bb94b98c2450857c703c61a86a863511b86c69363a20f0600.doc": {
+    "error": "truncated"
+  },
+  "ac878d16064dfac99fe41eee26cbabdd9c23847a504b031d91ff8a2aefac92b2.doc": {
+    "error": "corrupt"
+  },
+  "acda10685a7b1ea8774c924f59439e51b614979d260c8326d499d20faa065e3e.doc": {
+    "error": "corrupt"
+  },
+  "acf027de1339241ebaeb40835b32dfdc55de6bc9822d6807a97982cdfb87fbbb.doc": {
+    "sha256": "483ec85ee52456f43ab637313cea95391d1c861ca003dbf15b8a90ca1dfe6dfe",
+    "warnings": []
+  },
+  "adbc4a48f95529f155ed175ff0726ff86ccb71165bced7a910ebc2fde0b3134f.doc": {
+    "error": "bad_fkp"
+  },
+  "aef9ccefd6a7c92fcffa6e521159e03c0ef312c2a04375f5985ca2a16bc877f2.doc": {
+    "sha256": "e135986c584940e640e506d208bb408dc4f4fc2c57d783de105dedba1341266d",
+    "warnings": []
+  },
+  "af60bd2f55129f7dccdd3371527ef9db504ea789e266887caf549a529da9bbd2.doc": {
+    "sha256": "5f7555c72d3d52f72e7003db95349446207506b8b304e97c761d76da63332315",
+    "warnings": []
+  },
+  "af992fcd4f02bcfcaa0d38eb94e23507d3abffdfde105d1ea7e38261969e323d.doc": {
+    "error": "corrupt"
+  },
+  "afb77a8bedc041c0468172494984f4d4413e7632b2b9afa401942ffdaacb6d5a.doc": {
+    "error": "unsupported_version"
+  },
+  "b011793f6e43b32a6c29e46d6ff3e149cee84a7a3032e315473c7267c4858b45.doc": {
+    "sha256": "9d85dece9e21f6942164af01500498699a7e999b505df22788631da51108ec93",
+    "warnings": []
+  },
+  "b13cec9d7253a1206fd40d78407e2a21d538864cad41e393bda51d4b67b65498.doc": {
+    "sha256": "cc7f97df9a622f375f6fd0c95839dbe11c2a519cd1a57cc04fed6d3d38546996",
+    "warnings": []
+  },
+  "b20e2326830f4f2850cbf1205cfc3c052a0de8643447b0ca5a8f9d493b6ac999.doc": {
+    "error": "corrupt"
+  },
+  "b2a2da6b38520efb25316b463513f72dfe0632a8d4ff60161b81bfcfc912ab87.doc": {
+    "sha256": "a5e57f132fc6af5973f75073ecfa2ed1df7fccc7ea96f038f437842826b400ee",
+    "warnings": []
+  },
+  "b3add9ce698d08a984958cc88afd5e21b00363c7090b92c61f80715b8cd52a81.doc": {
+    "error": "truncated"
+  },
+  "b41bbeae6ef57c60add6786dbf5f8dac6dd3ccaaee63db55ca58b4b8e26953df.doc": {
+    "sha256": "4add29373de3dcf342cb859659d53a22962e77884ec94fae5498658103947fc1",
+    "warnings": []
+  },
+  "b4674bab01aff9e5ce77c46cf307fa31a7097c7974bef40e7aea7e87858d7739.doc": {
+    "sha256": "53aa63699d6c5552097a4b04e0a8209206a13ab0796a3253c7a8807cf22bcfef",
+    "warnings": [
+      "the paragraph style (index 1) style chain contains a cycle at style index 1; the remaining base styles were ignored",
+      "the paragraph style (index 0) style chain contains a cycle at style index 0; the remaining base styles were ignored"
+    ]
+  },
+  "b47ee33a60db2c54ab66e12b3afacbf1b026171457c21b1176a0497afb8c99db.doc": {
+    "error": "bad_stsh"
+  },
+  "b6e5217fbf8059018f7dd2789243d7ff165d7fbfcb6062640fd95b3a0fdd2cf6.doc": {
+    "error": "bad_clx"
+  },
+  "b766c05674dd367a48869d1dc2691f29fddc469056c3c09fb6a87a1ebc2ae02f.doc": {
+    "sha256": "949456c7b01a7fc9cbe0140b5f335577bcd351de201e635e5097df4bd9a7314d",
+    "warnings": []
+  },
+  "b8c4d89a34110c8165631f5711c18a11a9b5b4a9efa6c363e1f823e3b7b61955.doc": {
+    "sha256": "03481bd955faaaedbffaa38bdf624916099d7a5d49cb163316e0bdf43ec1f8cb",
+    "warnings": []
+  },
+  "b91da32be75f6b9f8e04a410f6e648c64a734c9a251ac57a6f20fc476be5e244.doc": {
+    "error": "corrupt"
+  },
+  "b950fb308256301cbe1729bbee9b01907298dd3d847bed0cb208025fd9f70a2e.doc": {
+    "sha256": "2edf5f12a03fd4c20be67ffbf85c14ec850986b8a3e16f1643db3a520552a30c",
+    "warnings": []
+  },
+  "b96e425f27cd8836ef4ccbffc01d984a7490c7623d8ac5aac003aeefb6bb0425.doc": {
+    "error": "corrupt"
+  },
+  "ba065bd76e6528a28fc758e146f827e9c0a8d30415f99c6cd3c556fae4a4ee3e.doc": {
+    "sha256": "4b97725d95ff4c637b9bd6b19c11f47b8abc1353828303d8135dc18f13d07fb3",
+    "warnings": [
+      "a paragraph references a list (ilfo 9) that is missing; list formatting was omitted"
+    ]
+  },
+  "ba6782112293eda8a53dd188c1039dcaa34a46d278903cb8161f479cfed5d0ce.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": [
+      "the level 0 of list 1 is truncated (no LVLF); this list and the list definitions after it were dropped"
+    ]
+  },
+  "bb32e5aa58655b97f6196403496f5aeb736d8a435109fa6e03cdbb42bbd945f5.doc": {
+    "error": "corrupt"
+  },
+  "bbdb49842af454ea1b96ed0e9baad906937d6ae1843f4cf2f655c11ee9a59976.doc": {
+    "error": "bad_picture"
+  },
+  "bd1473730f7e39e1a9a9ccb2c3c9dc489a8b89044a746df0f8348df1962369bd.doc": {
+    "sha256": "95eaeaacf36db67d48648b802533078ef9634658a677e186c5a04aef83aca5b3",
+    "warnings": []
+  },
+  "bd47e9109035667a5078233c9b167dc2d3bee48a595f846e2803817af8682323.doc": {
+    "sha256": "d015d591875dc502a126cfed2e3165a7b4995e57f0778848cc0cef9dff8ab957",
+    "warnings": []
+  },
+  "bec696dcc707de398f1387944b12b3711a58d481da414373a4d22ee109ac0ae5.doc": {
+    "sha256": "68b2cf0f53dd8098833cc543da528fe2bd2b8a1ff42aaec1fa1735f9e70d1762",
+    "warnings": []
+  },
+  "bf327a33c72020d99cf02c867206d58b5f264e26456f77d333926312970c3350.doc": {
+    "error": "corrupt"
+  },
+  "bf786591b49a20b8ef2e3bc3984ea56d50fba2df226ad9f6e688a35cc0244785.doc": {
+    "sha256": "32a5b6036ca01a90453ad55a03641142f30d618d9d4933fd19d71eae75d538c1",
+    "warnings": []
+  },
+  "c19e4c6cf07bb0fae4ea11d516cae9f960c84c39cdf079a93f7da600ae0c235a.doc": {
+    "sha256": "8ca3c854f8138e1cf1dc4e4f084c0aed3262a2688a3487bb210d5d6d4dca1d7e",
+    "warnings": []
+  },
+  "c24b4544426394179f93f2c06dd381a3b105850bb5ee9a595525964cd844432d.doc": {
+    "error": "corrupt"
+  },
+  "c29927534d86183660f3b374ed701c435c34ed5b81606160e9efe01745923bc4.doc": {
+    "sha256": "37d8fc0ca4a5196a831d93e3538dc535f89ffb58095645ce377b0c4997e5d1c6",
+    "warnings": []
+  },
+  "c2ee369640845abc3c540bfb01685d172c8712a0eb611040d97105e7d06c868b.doc": {
+    "error": "corrupt"
+  },
+  "c3c6a0b4c88e8e6d4efcca8488a90611fd0d21ef0a478fc1ed3cb17307cd5285.doc": {
+    "sha256": "c07e43447ef7768a4d18205a43eb3560e47cca031704d563cf4b5f8a6edaa420",
+    "warnings": []
+  },
+  "c4a39a2faf83c6590f68ad2c51edc23d45023a98d2e0cbd64952c668334ef3fd.doc": {
+    "sha256": "5b2443ccfe7696e7e7fe5ad694ac82ea49309256ed04c69286c0aad09f78f3d7",
+    "warnings": []
+  },
+  "c51ac0978f942dd594de2bc2dacb36b981c586df431921c72c52c26d36982e34.doc": {
+    "sha256": "0511d3975519984ef11dad78aef777c1a1ad01097af2f950863e73ed5bc8e190",
+    "warnings": []
+  },
+  "c595fcba992fb8aab490cf745275c66fc6de9cb3b6c37ed9eaf42e3d41dcb416.doc": {
+    "error": "bad_fib"
+  },
+  "c685058bcd1e3923bfb305b7802304d78bd7ffbcfc984401f060ee02e2022570.doc": {
+    "error": "corrupt"
+  },
+  "c728f5a3cb3aff0180a0774d64fd85b47c311b7ccdec0e1c66672aebc6be202b.doc": {
+    "sha256": "bdf5f6420053c4c440143cffa4611bb2ca1ff28ecb8bf1f5712a2a9f1663320f",
+    "warnings": []
+  },
+  "c740190a824efd4a4ab5294e4dcdc1564b7b16c051abc967014fdeb51a05f1bb.doc": {
+    "error": "corrupt"
+  },
+  "c793d946eb70ea42efd5e9d078d08c0bc1d94110d916c614c7ccbfeb3c4dc8a8.doc": {
+    "error": "corrupt"
+  },
+  "c8147aa3d6f3534c17ba61ff25506da29690e083967d77f230ebf1704a25c507.doc": {
+    "sha256": "fb2795046a76612b53c6add408d958cd8cc9d9014b8a0199f73b4132940e80c1",
+    "warnings": []
+  },
+  "c8473d29d8154b9032a9b7e592a35897ae90ebbc87dd0b06ad04dc006757cb83.doc": {
+    "error": "missing_stream"
+  },
+  "c851fc8629e25468a7311024fb07edb85ca76c20966dcc870c00cc1090c9c32c.doc": {
+    "error": "corrupt"
+  },
+  "c99b5593a984fa1e88595daaa2ac10b625ac94c42da2e164ac1df37e3c8d03cb.doc": {
+    "error": "corrupt"
+  },
+  "cb9ad0a6d45636704218f6f2e3d71dd29a89cf0ad2cc43acc9f7907ef1ce90a4.doc": {
+    "sha256": "bea1c849949013f146d3fc73e25d515c30daa8f133d2d79209cf134eeeeee3ac",
+    "warnings": []
+  },
+  "cbdfe05ee022c2ea6bf899626ca60e79f97a3be58f53ed3e78905f12eb7eba01.doc": {
+    "sha256": "48ff9dfd0d99e24f046150788613a7ebab6f483364016afcb9828ab7e52081e5",
+    "warnings": []
+  },
+  "cc3fef001fb858a81c79bf953329b722df69f30e73403a28c50efa55c119c5e5.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": []
+  },
+  "cce25598452984e15671eaa1831979de80d16b973417079c007e5a1c8eb6af37.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": []
+  },
+  "ce171c77f647e13ced427131553cacdccf2693f8dae9bd9af1f15898358a8bc2.doc": {
+    "sha256": "7d7fdba38db622b2c468b4f6b4f9527112fc844a2ce107143c575da867e95dcb",
+    "warnings": []
+  },
+  "ce1fa8c4b49938a35b188b879d02ed39d354e419aca0bf74d98bc5ecb2dcc87b.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "ceff3009ad3294e75d7f29f573f7598d4be7206c54d28d86ce7b66ff3231c018.doc": {
+    "sha256": "417d0a215ec831f93f8c1f5ed7dd59537cb257f42b70d11a0b139d4fd722ff5f",
+    "warnings": []
+  },
+  "d02f9c96ec31ef6ea042c424e966fbf037f344df665bc61530d28ae6b3c82df6.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "d0a84100be6096275b754199798539f865fcc01a9666aeb678c34f73c12e72db.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": [
+      "paragraph and character styles are not resolved yet (stage 3b); the text is imported with direct formatting only"
+    ]
+  },
+  "d0e29690b1934202a21e0e6fc97fe16dcaf8dfe3157a03b77a3aac9b7775f879.doc": {
+    "sha256": "af0cede91640bd6956d8ccab8bf66dfff5b93ae45ae12ce1aae43921e48d9c79",
+    "warnings": []
+  },
+  "d10b58b445f9eff30863ce830e70188d825793db8b002800023d14bb733f7df2.doc": {
+    "sha256": "918cbe7c27e5bf1d8b40a2e039b50e68a5022e886c7d53de6af530a28a6c0575",
+    "warnings": []
+  },
+  "d1219bcaab739df26f69875e33ec5a68dd091115bd72c2307bfd5887662e1d54.doc": {
+    "sha256": "ca52f03543959a3c5420a2b322f26b0fd3288b7c3f3a3888920e455ce934ed15",
+    "warnings": []
+  },
+  "d276c4d5bf46144dda4c16cec12dad48e0786e2294b1d3eee3b6a7dbadda9ed3.doc": {
+    "sha256": "203acd6b094c8c6afd24a1a1f9ae1b6e5a4f32909f86075af0efba685e6b249f",
+    "warnings": []
+  },
+  "d3c77bf3ff60dd5f64bb3d71565f8363a5a4527597dcd833a788c734c6485dc1.doc": {
+    "error": "bad_picture"
+  },
+  "d41e06e450b415caf0768fa35f58007c970b4ce9e0a13caa2890396300447857.doc": {
+    "error": "bad_note"
+  },
+  "d6461bc887b7e6a21cc0752acfc025cdfae9aecab17511edfa7f3c112731c257.doc": {
+    "sha256": "4eb4838c34e73b53507c03a30a23b97bffa220177351b2ddba12cd3bf3529a66",
+    "warnings": []
+  },
+  "d71529d295cd8a027530e8a8485038f1b55ee8d3ecddc547de8e2f29c2d12361.doc": {
+    "sha256": "f541b53c6c5d7ad9ad414648f58f5aecec16e77884d4ee3d1a5bb5d80e49a588",
+    "warnings": []
+  },
+  "d77be8849f4725e0480a3db7e9175800d49ee2e7c6377d5324ed89f9e2cfdb2a.doc": {
+    "sha256": "ad4848a74bf4348cd603cb3d767860ee53630992a38f05f57dd7f62dd227f610",
+    "warnings": []
+  },
+  "d8ec773bfed5043605cf12ccc3e0deed1779ca6fd35a26480dbafab3d9ed68d5.doc": {
+    "error": "corrupt"
+  },
+  "d95ca707913fe77d4fb91d1ce3a2949b2db7284584619bda0c419a996d2fe87c.doc": {
+    "sha256": "fad92f15c0766a11357fd01495d68fdd1bc24d2a2f8f7a8e9f13ddb5a1ee15f7",
+    "warnings": [
+      "a compressed metafile picture expands past the import limit and was omitted"
+    ]
+  },
+  "da470a1e5a58e5c65172021773e661210e042a897827eefea444b3ce0801ebc7.doc": {
+    "error": "corrupt"
+  },
+  "da6a5faafbd89bef53117143da6285f2369d72e39ca8f68d28f280f23d25e35d.doc": {
+    "sha256": "cf64c1639bef19c492719e5ab75e72efe16a1023b45d20289d4cdd261aa37f81",
+    "warnings": []
+  },
+  "dcc692e626e1aaf2379b5b14bd5cb2b0fc94acc98eb160b646dea1df234dcaaf.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "dd2045d16e8e876dfdb72ee48a902c7ee9a5b0d2bc04cb420a26da0d6916a00b.doc": {
+    "sha256": "5708a729db3591e59ceaef8008aa2d8e85c3466bc9c580abd0543489831c1730",
+    "warnings": []
+  },
+  "e0ae011091e91653416d6842d1b006cf3ae6fd95e82d609c4abf93d4620b9f09.doc": {
+    "sha256": "ba0982d777734f63e42b8a79ba1a38c79bb72fa3f2af754c19880d49d45b9dc5",
+    "warnings": []
+  },
+  "e15f2df474cfe99c9102dee03dac5665a84235edf3c864d9ab0bba5deded9112.doc": {
+    "error": "bad_fkp"
+  },
+  "e17e8b14b9d1b1096da85367d7a62af4aefc7fb1dbb9ce9e0dc285308598c7a4.doc": {
+    "error": "bad_section"
+  },
+  "e1b3a6907b31e20e01b405c9d25cc1704a03f373f660d74a38f388de020254a8.doc": {
+    "error": "corrupt"
+  },
+  "e3429557633cc6054aacce932d68293590723d0f3e8f79b63b33704415ebf807.doc": {
+    "sha256": "710e977aa89ffe2594afe2bb9499759ea27aff34b9078c7a3edb6724b0d5bcc9",
+    "warnings": []
+  },
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.doc": {
+    "error": "not_cfb"
+  },
+  "e6fc5d602107668b1000bda360e255da2dbbb541eafb16b4996af0117e7bf999.doc": {
+    "error": "corrupt"
+  },
+  "e7089017262658bb3cdeb6fd73bdda25ad9e7926c7a2c6dc57919c176e73b127.doc": {
+    "error": "bad_section"
+  },
+  "e76ce88dbf975dcaa91cdf67156c070b807b4aa39545fb5eab5754657c699a08.doc": {
+    "sha256": "5b75f61c68b4816b3124c78d61663171ced810df577c2c9612a7bfcaf18a512f",
+    "warnings": []
+  },
+  "e889c8c875866b3ebc6a24647e6179363ab261466775060b161779bbb3594cdf.doc": {
+    "error": "corrupt"
+  },
+  "e8a2dac4f8c3d78303608ef4790f321ad0b1551446c9aa389e6c5ad29136bda9.doc": {
+    "error": "bad_fkp"
+  },
+  "e9464a1cd2c1a3b3d1a47843fdd41d1164446a2810af8a8e18d6c1624d500760.doc": {
+    "error": "corrupt"
+  },
+  "e9df1b6f184c1de7abd8d746fa788970f44de74e6f2c90b849b714f7c5f92271.doc": {
+    "error": "corrupt"
+  },
+  "e9f974c67c64e68c82f27d1d7b561525e320ca09cd2c8f6191405b8ca1f5a4dd.doc": {
+    "error": "corrupt"
+  },
+  "ec346bb3467f508088a5cd8e79e029db46f6836b547dd591665e52c7a6341158.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "ec595ff5c12189682979d46e5bc4856b8f37a688e7e7997d152988d98f1e5b82.doc": {
+    "sha256": "e3b8feacf19d36453b68ef4210c283a1c2f18740ba4c7a303f77adf0352becf7",
+    "warnings": []
+  },
+  "ee5cada887ecac1b4f9107dc9b8a013e1f337e8fb5b7b05268d8e4bfe00cf5ce.doc": {
+    "sha256": "12fc3375e9313e2f4e41e1fe7732363b007055244d01cd38b23a846c80d7fe86",
+    "warnings": []
+  },
+  "eed0984ab83adab8980e983b822558ec30880e9099e59a7574e1e7377fe272b4.doc": {
+    "sha256": "9666966229f67e4dfbbf8fe448ad8d4b12e0011854cc820609ba763969ec5256",
+    "warnings": []
+  },
+  "eee6b31eae0a3c985c9a7e4e82e01d62fe3e4dafd66db785c122f99bd3c436b3.doc": {
+    "sha256": "4339360841fd0723ae6fea14fd1edaaa20220eea1ff1b3b05a1846bb377c6d35",
+    "warnings": [
+      "1 comment(s) anchored in headers, footers or footnotes are not converted yet; they were omitted"
+    ]
+  },
+  "effdba96f3cb567a401a7d4688d95a013ed87ba3ef02b9cbead2c5e18a69453b.doc": {
+    "sha256": "32a5b6036ca01a90453ad55a03641142f30d618d9d4933fd19d71eae75d538c1",
+    "warnings": []
+  },
+  "f00c37472676fd7b8a76f66cb865c51c5b2c87671a8aa845e954ed661f043e6b.doc": {
+    "error": "corrupt"
+  },
+  "f100bac7e76750883798dd5656d671e7add804ce599aaf2ed5dc92ae578ec291.doc": {
+    "sha256": "68c070ec0d5ab178e26aa55a98dfd3c8646bd67bfe5c68570e9d9edc0f775d8a",
+    "warnings": []
+  },
+  "f1317d9245e6bcb78e21e8ea5989884a701192b07e80b07a861d4f3d26c38c6f.doc": {
+    "sha256": "4ce02e76a0c0ebd352f137857f62989fa714f34fcff4171223aaf8160c58f782",
+    "warnings": []
+  },
+  "f20900bdf2ec8ce78b710863b67e742ab0af691179a581955e6d6ae993bfc820.doc": {
+    "sha256": "30a22e7c0281779bd8a6b78f6d698d8796fc4cdb50eac21acf48ced57b5191fe",
+    "warnings": []
+  },
+  "f2de280e7f6f60b39848cce4ade2b9afb54ff36f677668edff01b8dc05018aa1.doc": {
+    "error": "corrupt"
+  },
+  "f41f554f6d415021f2765af14fa45b402812b48348b03fae997731caf3df4da1.doc": {
+    "error": "corrupt"
+  },
+  "f4cd363253363ee0cf9b6ebddff0ff5b1d370d9ce9233b0afcb631beb988a54e.doc": {
+    "sha256": "46129064b6f1fbf415a66fd549944ff2e9bbb2b8843501a0d0337e4f88f16122",
+    "warnings": []
+  },
+  "f58dfe9c3965cdab009db1aedba6a9540f70b68b41bc2ec1564614f571c5befb.doc": {
+    "sha256": "5710091550fc0b10ab11eea1bd1535b0faf11ae3dc1a7f55163ceaffd7dd66c8",
+    "warnings": []
+  },
+  "f6055dc6b94863524d8a0c3b52adc36019452c70e73e5eef6d334024406b23c8.doc": {
+    "sha256": "1ff42d4fd2688d56be85f2781e6426d6cec5fc3314a04be698d9beb52d739080",
+    "warnings": []
+  },
+  "f63a2cfae1b7f8561cee2979c6fea113eaf5344c1ee5f131d1a3610a37770fd4.doc": {
+    "sha256": "9eaa2ce37441eb43df64c8510d0d58d9105e8e7a91c752211704edff10617c7a",
+    "warnings": [
+      "a table row could not be reconstructed (the row end of row 1 has no TDefTable); its text was imported as plain paragraphs"
+    ]
+  },
+  "f6cb628998d2b1d64a8f06ba3ad50fbd245707b4a56e0448828198194056b63c.doc": {
+    "error": "corrupt"
+  },
+  "f7c338c213e8331a1b4fbd013d7f8938d4cbafcd6b0fe0146b5f70881e2df4e2.doc": {
+    "sha256": "77e25a86dccf771752e3900b9fc72fd351d0bd1bdf00ea65e98119da0367ff46",
+    "warnings": []
+  },
+  "f89234657ba3bee032d7c97f0edf5f99416f867397a54706635f2f295129a2ab.doc": {
+    "sha256": "38bbea330c644850a68afab68b2e8587f4f87227b4bd5db535ef19519418d8ad",
+    "warnings": []
+  },
+  "f8df2e9184bf999e50dc6ab44a13fe32181da4cd8a12ece00c4ab1acf8fbe99c.doc": {
+    "error": "bad_hdd"
+  },
+  "f91806a147c2b2e961dff64843af096760805bdfd32b398278b5feefb6c9a46a.doc": {
+    "error": "bad_stsh"
+  },
+  "fa703836d6fbb429d8e1122f20a397479778c875ccab5994989043905a51fdcc.doc": {
+    "sha256": "7d7fdba38db622b2c468b4f6b4f9527112fc844a2ce107143c575da867e95dcb",
+    "warnings": []
+  },
+  "fa9259fa72fecc6c427f76e6fcb69f39a33954571ca110fd2796fa6393efcfe5.doc": {
+    "error": "corrupt"
+  },
+  "fb21207dd9a8983ae7b2bc50933ecf25ff5ae48335de1a930960884894eb2788.doc": {
+    "sha256": "3d78837b75abe38a7b45971d6139b6f7580fa122906b7588cf23cf9645d0cca6",
+    "warnings": []
+  },
+  "fb2579878ba2e0535e4ac1a122f71aebe2636f21c05a0cb6c27f2e424aad2ab8.doc": {
+    "sha256": "9bdf89055bf8a556cf736c32ceed6516d0c13f0afa25a8d7dd7fe4ffba51e562",
+    "warnings": []
+  },
+  "fb6ec9553ec0096f2d867eebf398966349388630f780af4f8b64322f0f81e711.doc": {
+    "sha256": "e325dc3877fc098d3fdf10d831730a810096a97abe621ccea865f3db02995d85",
+    "warnings": []
+  },
+  "fde0e76973ab7c3352029a62af9cbd0e1075ac306873b1a2e8f477ab281c15c5.doc": {
+    "error": "corrupt"
+  },
+  "ff42df1b0107ea1bcc0fc1d14d1b7b3f84bacbd3f5a05f7b8f3b9eb17ddd18e6.doc": {
+    "sha256": "fa1fdc2a5b2439327d65f6d6ba1c7b1e28e6ddb65bdde009ef2cee78a6333de7",
+    "warnings": []
+  },
+  "ff68e9caa84d44cffd048f6d8ccecc979fa97d567107bea3ce45ce3945f22738.doc": {
+    "sha256": "95eaeaacf36db67d48648b802533078ef9634658a677e186c5a04aef83aca5b3",
+    "warnings": []
+  },
+  "ff819ac55f1c2922fecfcd1ab840e212fa25bb11802a21863481e9b880b2fbef.doc": {
+    "sha256": "f8f1cd68b8a00412ad7f1a112da64a03397a5ea75a0c3d5d07fbeed869403d5e",
+    "warnings": [
+      "paragraph and character styles are not resolved yet (stage 3b); the text is imported with direct formatting only"
+    ]
+  },
+  "packages/cli/tests/fixtures/legacy.doc": {
+    "sha256": "2b385c74cbd09e5bcada534fa94109049e209673fe62e24156de05e4a460d409",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/formatting.doc": {
+    "sha256": "63ff4a91a10ed64f6c5c076ff2c272113c63eac47bc667ecee2ced3befdc334f",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/header-footer.doc": {
+    "sha256": "cf64c1639bef19c492719e5ab75e72efe16a1023b45d20289d4cdd261aa37f81",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/image.doc": {
+    "sha256": "cc7f97df9a622f375f6fd0c95839dbe11c2a519cd1a57cc04fed6d3d38546996",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/lists-link.doc": {
+    "sha256": "2b385c74cbd09e5bcada534fa94109049e209673fe62e24156de05e4a460d409",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/page-setup.doc": {
+    "sha256": "a427855d1a009580cc63edee997ef0e3cf992e1ece283ae84e57af24a9e68276",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/rich.doc": {
+    "sha256": "b72e81a36aaf5424eecbb5a6263893ec2f6add36dd7444269b773fcfdde8618e",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/styles.doc": {
+    "sha256": "a011a14dc360a54f38333ae8a7866ad50a779e05147ae44212546a5760282dcb",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/table.doc": {
+    "sha256": "9666966229f67e4dfbbf8fe448ad8d4b12e0011854cc820609ba763969ec5256",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/text-basic.doc": {
+    "sha256": "5b75f61c68b4816b3124c78d61663171ced810df577c2c9612a7bfcaf18a512f",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/text-long.doc": {
+    "sha256": "57374162fcabf452ae11eaa498b96eafcbc575c55590782f6eed1e8a6fd391e5",
+    "warnings": []
+  },
+  "packages/doc2docx/tests/fixtures/word97-sample.doc": {
+    "sha256": "cfe2847549149602e4fa7ce4ddee0b032738d30abe78a02dc9c5f07b1846cc23",
+    "warnings": []
+  },
+  "packages/file-parse/tests/fixtures/legacy-sample.doc": {
+    "sha256": "cfe2847549149602e4fa7ce4ddee0b032738d30abe78a02dc9c5f07b1846cc23",
+    "warnings": []
+  }
+}

@@ -5,6 +5,7 @@ members = [
   "ooxml-xml",
   "ooxml-pkg",
   "docx-engine",
+  "doc-converter",
   "odt-engine",
   "pptx-engine",
   "mtx",
@@ -47,6 +48,7 @@ ooxml-xml = { path = "ooxml-xml" }
 ooxml-pkg = { path = "ooxml-pkg" }
 # without icu-collation: each member names it, so the wasm build can leave it out
 docx-engine = { path = "docx-engine", default-features = false }
+doc-converter = { path = "doc-converter" }
 pptx-engine = { path = "pptx-engine" }
 odt-engine = { path = "odt-engine" }
 mtx = { path = "mtx" }

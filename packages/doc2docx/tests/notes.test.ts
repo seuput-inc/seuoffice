@@ -1,12 +1,7 @@
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { parseDocx } from '@seuoffice/docx-engine'
-import {
-  LegacyDocError,
-  convertLegacyDocToDocx,
-  readLegacyDocBody,
-  readLegacyDocLayout,
-} from '../src/index'
+import { LegacyDocError, convertLegacyDocToDocx } from '../src/index'
 import {
   SYNTHETIC_TEXT_OFFSET,
   buildSyntheticDoc,
@@ -48,26 +43,6 @@ describe('footnotes', () => {
     pieces: [{ text: 'Hello\u0002 world\r' }],
     footnotes: [{ cp: 5, text: '\u0002Note one' }],
     headerStories: [undefined, 'Head'],
-  })
-
-  it('reads the reference mark and the note text alongside the header story', () => {
-    const body = readLegacyDocBody(bytes)
-    expect(body.warnings).toEqual([])
-    expect(body.notes?.marks).toEqual([
-      { cp: 5, kind: 'footnote', id: 1, role: 'reference', custom: false },
-    ])
-    const note = body.notes!.footnotes[0]!
-    expect(note.custom).toBe(false)
-    expect(note.paragraphs.map((paragraph) => paragraph.text)).toEqual(['Note one'])
-    expect(note.paragraphs[0]!.runs[0]!.note?.role).toBe('self')
-    const block = body.blocks[0]!
-    if (block.type !== 'paragraph') throw new Error('expected a paragraph')
-    expect(block.paragraph.runs.map((run) => [run.text, run.note?.id])).toEqual([
-      ['Hello', undefined],
-      ['', 1],
-      [' world', undefined],
-    ])
-    expect(readLegacyDocLayout(bytes).headerFooter[0]?.oddHeader?.text).toBe('Head')
   })
 
   it('writes footnotes.xml, the reference run, the relationship and the styles', async () => {
@@ -221,7 +196,6 @@ describe('endnotes', () => {
     )
     expect(parts['word/settings.xml']).toContain('<w:endnotePr>')
     expect(parts['word/footnotes.xml']).toBeUndefined()
-    expect(readLegacyDocLayout(bytes).headerFooter[0]?.oddHeader?.text).toBe('Head')
     const parsed = await parseDocx(docx)
     expect(parsed.endnotes.map((note) => [note.id, note.text])).toEqual([['1', 'End note']])
   })

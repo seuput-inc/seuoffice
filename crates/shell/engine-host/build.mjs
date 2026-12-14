@@ -75,7 +75,6 @@ const browserZlib = {
   name: 'document-browser-zlib',
   setup(builder) {
     const callers = new Set([
-      resolve(root, 'packages/doc2docx/src/drawings.ts'),
       resolve(root, 'packages/html2docx/src/generate/page-settings.ts'),
       resolve(root, 'packages/pdf2docx/src/extract/png.ts'),
     ])
@@ -106,7 +105,6 @@ await mkdir(outdir, { recursive: true })
 await build({
   entryPoints: {
     main: resolve(here, 'main.ts'),
-    'legacy-doc-worker': resolve(here, 'legacy-doc-worker.ts'),
     'diagram-open-worker': resolve(here, 'diagram-open-worker.ts'),
     'docs-vendor/hwp-worker': resolve(here, 'docs-vendor/hwp-worker.ts'),
     'docs-vendor/html-worker': resolve(here, 'docs-vendor/html-worker.ts'),

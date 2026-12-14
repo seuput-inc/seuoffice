@@ -722,6 +722,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "doc-converter"
+version = "0.1.0"
+dependencies = [
+ "docx-engine",
+ "file-parse",
+ "flate2",
+ "ooxml-pkg",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "docx-engine"
 version = "0.1.0"
 dependencies = [
@@ -2038,6 +2050,7 @@ dependencies = [
 name = "office-wasm"
 version = "0.1.0"
 dependencies = [
+ "doc-converter",
  "docx-engine",
  "epub-engine",
  "file-parse",

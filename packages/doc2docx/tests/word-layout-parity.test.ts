@@ -1,6 +1,6 @@
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
-import { convertLegacyDocToDocx, readLegacyDocBody } from '../src/index'
+import { convertLegacyDocToDocx } from '../src/index'
 import {
   SYNTHETIC_TEXT_OFFSET,
   buildSyntheticDoc,
@@ -116,21 +116,6 @@ describe('list level indents outrank style indents', () => {
         },
       ],
     })
-    const body = readLegacyDocBody(bytes)
-    const indents = body.blocks.flatMap((block) =>
-      block.type === 'paragraph' && block.paragraph.text !== ''
-        ? [
-            [
-              block.paragraph.formatting.indentLeftTwips,
-              block.paragraph.formatting.indentFirstLineTwips,
-            ],
-          ]
-        : [],
-    )
-    expect(indents).toEqual([
-      [720, -360],
-      [200, -360],
-    ])
     const xml = (await zipText((await convertLegacyDocToDocx(bytes)).docx, 'word/document.xml'))!
     expect(xml).toContain('<w:ind w:left="720" w:hanging="360"/>')
     expect(xml).toContain('<w:ind w:left="200" w:hanging="360"/>')

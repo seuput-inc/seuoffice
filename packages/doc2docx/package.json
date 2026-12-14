@@ -4,10 +4,12 @@
   "license": "FSL-1.1-ALv2",
   "private": true,
   "type": "module",
-  "description": "Legacy Word 97-2003 import: parse .doc (OLE2/CFB + FIB/piece table) and rebuild it as .docx; staged as text foundation, then formatting, then styles/tables/images",
+  "description": "Word 97-2003 import through the shared Rust DOC converter",
   "exports": {
-    ".": "./src/index.ts",
-    "./compound": "./src/compound.ts"
+    ".": {
+      "node": "./src/node.ts",
+      "default": "./src/index.ts"
+    }
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -15,13 +17,13 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@seuoffice/compound-file": "*",
-    "@seuoffice/docx-engine": "*",
-    "cfb": "^1.2.2",
-    "jszip": "^3.10.1"
+    "@seuoffice/engine-wasm": "*"
   },
   "devDependencies": {
+    "@seuoffice/docx-engine": "*",
     "@types/node": "^24.10.1",
+    "cfb": "^1.2.2",
+    "jszip": "^3.10.1",
     "typescript": "^5.9.3",
     "vitest": "^4.1.12"
   }

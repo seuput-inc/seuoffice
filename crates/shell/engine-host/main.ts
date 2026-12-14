@@ -3,7 +3,6 @@ import { markupSteps } from './markup'
 import { runDiagramOpen } from './diagram-open-runner'
 import { openMindmap } from './xmind'
 import { parseWorkbookSchema } from './sheets'
-import { runLegacyDoc } from './legacy-doc-runner'
 import { shortDatePattern } from './locale'
 import { runHwp } from './docs-vendor'
 import { runHtml } from './docs-vendor/html-runner'
@@ -104,7 +103,6 @@ export async function answer(
         throw new TypeError('invalid HTML table width option')
       return { ok: await runHtml(naturalTableWidth, signal, callback) }
     }
-    if (name === 'legacy-doc.convert') return { ok: await runLegacyDoc(input, signal) }
     if (name === 'reader.pdf' || name === 'reader.xmind') {
       return { ok: await readDocument(name, input) }
     }

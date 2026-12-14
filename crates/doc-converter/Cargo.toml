@@ -1,0 +1,20 @@
+[package]
+name = "doc-converter"
+description = "Word 97-2003 binary document import into DOCX"
+version.workspace = true
+edition.workspace = true
+license = "FSL-1.1-ALv2"
+publish.workspace = true
+
+[dependencies]
+file-parse = { workspace = true, features = ["compound-gate"] }
+docx-engine.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+ooxml-pkg.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+docx-engine = { workspace = true, features = ["icu-collation"] }
+
+[dev-dependencies]
+sha2.workspace = true

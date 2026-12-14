@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 docx-engine.workspace = true
+doc-converter.workspace = true
 pptx-engine.workspace = true
 mtx.workspace = true
 epub-engine = { workspace = true, features = ["primitives", "ranges", "package", "pure", "xml", "book", "book-translate"] }
