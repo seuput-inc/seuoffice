@@ -3,11 +3,13 @@ import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { crateGraph, ENGINES } from '../../tools/fault-reach.mjs'
 import { planShards, readCosts } from '../../tools/fault-shards.mjs'
 import {
   CAPS,
   COST_FILES,
   affectedFaults,
+  changeMode,
   inlineFaults,
   outputs,
   plan,
@@ -95,18 +97,38 @@ test('every shard of the full plan holds faults, and every fault one shard', () 
   assert.equal(out.docx_only, '{}')
 })
 
-const engines = { docx: { crate: 'docx-engine' }, pptx: { crate: 'pptx-engine' } }
-const ctx = {
-  engines,
-  graph: {
-    dirs: new Map([
-      ['docx-engine', 'crates/docx-engine'],
-      ['pptx-engine', 'crates/pptx-engine'],
-      ['jscompat', 'crates/jscompat'],
-      ['office-wasm', 'crates/office-wasm'],
-    ]),
-    closure: () => new Set(),
+// Include an indirect dependency through pptx-engine and one unrelated engine.
+const dependencies = {
+  'docx-engine': ['pptx-engine', 'omml'],
+  'pptx-engine': ['jscompat', 'ooxml-xml', 'ooxml-pkg', 'mtx'],
+  'odt-engine': ['docx-engine'],
+  'file-parse': ['saxes'],
+  'epub-engine': ['saxes'],
+  'office-wasm': [],
+  jscompat: [],
+  'ooxml-xml': [],
+  'ooxml-pkg': [],
+  mtx: [],
+  omml: [],
+  saxes: [],
+}
+const graph = crateGraph({
+  packages: Object.keys(dependencies).map((name) => ({
+    name,
+    id: name,
+    source: null,
+    manifest_path: resolve(root, 'crates', name, 'Cargo.toml'),
+  })),
+  resolve: {
+    nodes: Object.entries(dependencies).map(([id, deps]) => ({
+      id,
+      deps: deps.map((pkg) => ({ pkg, dep_kinds: [{ kind: null }] })),
+    })),
   },
+})
+const ctx = {
+  engines: { docx: ENGINES.docx, pptx: ENGINES.pptx },
+  graph,
   programs: {
     docx: {
       files: new Set(['tools/docx-diff/calls-only.ts', 'packages/docx-engine/src/index.ts']),
@@ -135,10 +157,9 @@ test('a change of the comparisons, their corpus or the own wasm calls runs every
     assert.deepEqual(ids([file]), ['a', 'b', 'c'], file)
 })
 
-test('a change of crate code runs the faults of that crate only', () => {
+test('a change of the engine itself selects its own crate faults', () => {
   assert.deepEqual(ids(['crates/docx-engine/src/other.rs']), ['a', 'b'])
   assert.deepEqual(ids(['crates/docx-engine/Cargo.toml']), ['a', 'b'])
-  assert.deepEqual(ids(['crates/jscompat/src/lib.rs']), ['c'])
   assert.deepEqual(ids(['crates/docx-engine/tests/x.rs', 'crates/jscompat/src/lib.rs']), [
     'a',
     'b',
@@ -146,14 +167,73 @@ test('a change of crate code runs the faults of that crate only', () => {
   ])
 })
 
-test('manifests, shared files and files of no rule run no fault in a pull request', () => {
+const reachedEngines = (file) =>
+  Object.keys(ENGINES).filter((engine) => {
+    const faults = [{ id: 'probe', file: `crates/${ENGINES[engine].crate}/src/lib.rs` }]
+    return affectedFaults(engine, faults, [file], { graph, engines: ENGINES }).ids.length > 0
+  })
+
+test('shared crates reach all direct and transitive consumers, including other engines', () => {
+  for (const name of ['jscompat', 'ooxml-xml', 'ooxml-pkg', 'mtx']) {
+    const file = `crates/${name}/src/lib.rs`
+    assert.deepEqual(reachedEngines(file), ['docx', 'pptx', 'odt'], file)
+    assert.deepEqual(ids([file]), ['a', 'b', 'c'], file)
+  }
+  assert.deepEqual(reachedEngines('crates/omml/Cargo.toml'), ['docx', 'odt'])
+  assert.deepEqual(reachedEngines('crates/saxes/src/lib.rs'), ['fileparse', 'epub'])
+  assert.deepEqual(reachedEngines('crates/pptx-engine/src/scan.rs'), ['docx', 'pptx', 'odt'])
+})
+
+test('engine-specific wasm changes reach only their engine', () => {
+  const pptxWasm = [{ id: 'pptx', file: 'crates/office-wasm/src/calls/pptx_parse.rs' }]
+  assert.deepEqual(
+    affectedFaults('pptx', pptxWasm, ['crates/office-wasm/src/epub.rs'], ctx).ids,
+    [],
+  )
+  for (const [path, engine] of [
+    ['file_parse.rs', 'fileparse'],
+    ['file_parse_hwp.rs', 'fileparse'],
+    ['file_parse_legacy.rs', 'fileparse'],
+    ['calls/parse.rs', 'docx'],
+    ['calls/parse_text.rs', 'docx'],
+    ['calls/parse/drawings.rs', 'docx'],
+    ['calls/save.rs', 'docx'],
+    ['calls/save_parts.rs', 'docx'],
+    ['calls/save/features.rs', 'docx'],
+    ['calls/pptx_parse.rs', 'pptx'],
+    ['calls/odt_table.rs', 'odt'],
+    ['epub_xml.rs', 'epub'],
+  ]) {
+    const file = `crates/office-wasm/src/${path}`
+    assert.deepEqual(reachedEngines(file), [engine], file)
+    assert.equal(changeMode([file]), 'affected', file)
+  }
+})
+
+test('shared build inputs and unclassified wasm changes force a full PR run', () => {
   for (const file of [
     'crates/Cargo.lock',
     'crates/Cargo.toml',
-    'crates/deny.toml',
+    'scripts/ci/fault-plan.mjs',
+    'scripts/ci/prebuilt-wasm/cargo',
+    '.github/workflows/seuoffice-rust.yml',
+    'crates/office-wasm/Cargo.toml',
     'crates/office-wasm/src/lib.rs',
+    'crates/office-wasm/src/invoke/file_parse.rs',
+    'crates/office-wasm/src/invoke/pptx.rs',
+    'crates/office-wasm/src/calls/mod.rs',
+    'crates/office-wasm/src/unknown.rs',
+  ]) {
+    assert.deepEqual(ids([file]), ['a', 'b', 'c'], file)
+    assert.equal(changeMode(['crates/office-wasm/src/epub.rs', file]), 'all', file)
+  }
+})
+
+test('unrelated files run no DOCX fault in a pull request', () => {
+  for (const file of [
+    'crates/deny.toml',
     'crates/office-wasm/src/calls/pptx_parse.rs',
-    'crates/pptx-engine/src/scan.rs',
+    'crates/saxes/src/lib.rs',
     'apps/shell/src/main/index.ts',
     '.github/workflows/ci.yml',
     'docs/seuoffice/로드맵.md',

@@ -8,16 +8,12 @@
  * GITHUB_EVENT_NAME, GITHUB_REF, ALL_FAULTS, DOCX_FAULTS, ODT_FAULTS):
  *
  *   all       every fault of every engine: a main push, the nightly run, an
- *             untargeted manual main run, `full` or `all_faults`
- *   affected  a pull request or a branch run. Of each engine, the faults a
- *             changed file can move: every fault of an engine whose
- *             comparisons, runner, catalogs or corpus changed outside crates/
- *             (tools/fault-reach.mjs's path rule), or whose own office-wasm
- *             calls changed; otherwise the faults whose mutated file lies in a
- *             crate a changed file (its manifest included) is in. The
- *             workspace's own manifest and lock file, a file of crates/ in no
- *             crate and a file no rule names reach no fault here: the full run
- *             of main takes those.
+ *             untargeted manual main run, `full` or `all_faults`, or changes
+ *             to shared build inputs or unclassified office-wasm files
+ *   affected  a pull request or a branch run. Run every fault of an engine
+ *             if its comparisons, runner, catalogs, corpus, office-wasm calls
+ *             or a direct or transitive dependency changed. Otherwise select
+ *             faults by the crate containing the mutated file.
  *
  * DOCX_FAULTS (a catalog) and ODT_FAULTS (ids) still pick their faults alone,
  * as before.
@@ -128,6 +124,29 @@ export function shardCount(seconds, { target = TARGET_SECONDS, cap }) {
   return Math.max(1, Math.min(cap, seconds.length, Math.ceil(total / target)))
 }
 
+// A shared input, or a wasm file without a single known owner, requires every engine.
+function sharedOrWasmScope(file) {
+  if (
+    file === 'crates/Cargo.toml' ||
+    file === 'crates/Cargo.lock' ||
+    file.startsWith('scripts/ci/') ||
+    file === '.github/workflows/seuoffice-rust.yml'
+  )
+    return 'all'
+  if (!file.startsWith('crates/office-wasm/')) return undefined
+
+  const path = file.slice('crates/office-wasm/'.length)
+  if (/^src\/calls\/(?:parse|save)(?:[_/][a-z0-9_]+)?\.rs$/.test(path)) return 'docx'
+  const match =
+    /^src\/(?:calls\/)?(docx|pptx|odt|file_parse|fileparse|epub)(?:_[a-z0-9_]+)?\.rs$/.exec(path)
+  if (!match) return 'all'
+  return match[1] === 'file_parse' ? 'fileparse' : match[1]
+}
+
+export function changeMode(changed) {
+  return changed.some((file) => sharedOrWasmScope(file) === 'all') ? 'all' : 'affected'
+}
+
 /**
  * The faults of one engine a pull request can move (the `affected` rule of
  * the header). `ctx` is tools/fault-reach.mjs's: engines, graph, programs.
@@ -137,27 +156,32 @@ export function shardCount(seconds, { target = TARGET_SECONDS, cap }) {
 export function affectedFaults(engine, faults, changed, ctx) {
   const crateDirs = [...ctx.graph.dirs].sort(([, a], [, b]) => b.length - a.length)
   const ownerCrate = (file) => crateDirs.find(([, dir]) => file.startsWith(`${dir}/`))?.[0]
-  const ownWasm = new RegExp(`^crates/office-wasm/src/(?:calls/)?${engine}(?:_[a-z0-9_]+)?\\.rs$`)
-  const why = { gate: [], wasm: [], crate: [] }
+  const engineCrate = ctx.engines[engine].crate
+  const dependencies = ctx.graph.closure(engineCrate)
+  const why = { gate: [], wasm: [], dependency: [], crate: [] }
   const crates = new Set()
   for (const file of changed) {
-    // a file of crates/ by its crate alone: the runners name crates/ as a build
-    // output, a manifest and a corpus filter, which would make every crate file
-    // reach every engine
-    if (!file.startsWith('crates/')) {
+    const scope = sharedOrWasmScope(file)
+    if (scope === 'all') why.gate.push(file)
+    else if (scope === engine) why.wasm.push(file)
+    else if (scope !== undefined) continue
+    else if (!file.startsWith('crates/')) {
+      // Gate programs name crates/ as an output path, not a source dependency.
       if (gatePathReach(file, ctx).includes(engine)) why.gate.push(file)
-    } else if (ownWasm.test(file)) why.wasm.push(file)
-    else {
+    } else {
       const crate = ownerCrate(file)
-      if (crate !== undefined) {
+      if (crate === undefined) continue
+      if (crate !== engineCrate && dependencies.has(crate)) why.dependency.push(file)
+      else {
         crates.add(crate)
         why.crate.push(file)
       }
     }
   }
-  if (why.gate.length > 0 || why.wasm.length > 0) return { ids: faults.map((f) => f.id), why }
+  if (why.gate.length || why.wasm.length || why.dependency.length)
+    return { ids: faults.map((f) => f.id), why }
   const ids = faults.filter((f) => crates.has(ownerCrate(f.file))).map((f) => f.id)
-  return { ids, why: ids.length > 0 ? why : { gate: [], wasm: [], crate: [] } }
+  return { ids, why: ids.length > 0 ? why : { gate: [], wasm: [], dependency: [], crate: [] } }
 }
 
 /**
@@ -261,7 +285,7 @@ function main(args) {
     return at >= 0 ? args[at + 1] : undefined
   }
   const env = process.env
-  const mode = faultMode({
+  let mode = faultMode({
     eventName: env.GITHUB_EVENT_NAME,
     ref: env.GITHUB_REF,
     allFaults: env.ALL_FAULTS === 'true',
@@ -275,6 +299,18 @@ function main(args) {
   )
   const selection = {}
   const reasons = {}
+  const run = (program, list) =>
+    execFileSync(program, list, { cwd: root, encoding: 'utf8', maxBuffer: 256 << 20 })
+  let changed = []
+  if (mode === 'affected' && !env.DOCX_FAULTS && !env.ODT_FAULTS) {
+    const base = option('--base')
+    if (!base) throw new Error('affected mode needs --base <ref>')
+    changed = run('git', ['diff', '--name-only', '-z', '--no-renames', base, 'HEAD'])
+      .split('\0')
+      .filter(Boolean)
+    mode = changeMode(changed)
+    console.log(`${changed.length} changed files since ${base}`)
+  }
   if (env.DOCX_FAULTS || env.ODT_FAULTS) {
     // a targeted run: the named catalog or ids, every fault of them
     if (env.DOCX_FAULTS) {
@@ -293,13 +329,6 @@ function main(args) {
     )
     for (const engine of Object.keys(ENGINES)) reasons[engine] = 'all faults'
   } else {
-    const base = option('--base')
-    if (!base) throw new Error('affected mode needs --base <ref>')
-    const run = (program, list) =>
-      execFileSync(program, list, { cwd: root, encoding: 'utf8', maxBuffer: 256 << 20 })
-    const changed = run('git', ['diff', '--name-only', '--no-renames', base, 'HEAD'])
-      .split('\n')
-      .filter(Boolean)
     const metadata = JSON.parse(
       run('cargo', [
         'metadata',
@@ -327,7 +356,6 @@ function main(args) {
       }
     }
     if (Object.keys(catalogs).length > 0) selection.docx = catalogs
-    console.log(`${changed.length} changed files since ${base}`)
   }
   const planned = plan({ faults, costs, selection, target })
   const table = summary(mode, planned, reasons)
