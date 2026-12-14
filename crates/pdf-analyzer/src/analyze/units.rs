@@ -4,9 +4,10 @@ use super::super::ir::PdfChar;
 use super::super::lines::{RawLine, space};
 use super::super::words::{group_into_words, letter_spaced, median_char_gap, space_gap_threshold};
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineUnit {
+    #[serde(skip_serializing, default)]
     pub id: usize,
     pub chars: Vec<PdfChar>,
     #[serde(rename = "box")]
@@ -16,7 +17,7 @@ pub struct LineUnit {
     pub font_size: f64,
 }
 #[derive(Debug, Clone)]
-pub(super) struct UnitRow {
+pub struct UnitRow {
     pub units: Vec<LineUnit>,
     pub bounds: Rect,
     pub baseline: f64,
@@ -43,10 +44,10 @@ fn unit(chars: Vec<PdfChar>, id: usize) -> LineUnit {
         font_size: if size == 0.0 { 12.0 } else { size },
     }
 }
-pub(super) fn column_gap_threshold(size: f64, gap: f64) -> f64 {
+pub fn column_gap_threshold(size: f64, gap: f64) -> f64 {
     (2.0 * space_gap_threshold(size, gap)).max(0.9 * size)
 }
-pub(super) fn split_into_units(lines: &[RawLine]) -> Vec<LineUnit> {
+pub fn split_into_units(lines: &[RawLine]) -> Vec<LineUnit> {
     let mut units = Vec::new();
     for raw in lines {
         let mut sorted = raw.chars.clone();
@@ -97,7 +98,7 @@ pub(super) fn split_into_units(lines: &[RawLine]) -> Vec<LineUnit> {
     }
     units
 }
-pub(super) fn cluster_unit_rows(units: &[LineUnit]) -> Vec<UnitRow> {
+pub fn cluster_unit_rows(units: &[LineUnit]) -> Vec<UnitRow> {
     let mut sorted = units.to_vec();
     sorted.sort_by(|a, b| b.baseline.total_cmp(&a.baseline));
     let mut rows: Vec<UnitRow> = Vec::new();

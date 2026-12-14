@@ -1,8 +1,7 @@
-/** Floating vs inline image classification unit tests: no wasm. */
+/** Floating vs inline image classification unit tests. */
 import { describe, expect, it } from 'vitest'
 import { classifyFloatImages, suppressTextShadowImages } from '../src/analyze/floats'
-import { clusterCombiningMarks, groupIntoLines } from '../src/analyze/lines'
-import { splitIntoUnits } from '../src/analyze/units'
+import { clusterCombiningMarks, groupIntoLines, splitIntoUnits } from '../src/analyze'
 import type { ImageBlock, PdfChar } from '../src/ir'
 import { mkText } from './helpers/chars'
 

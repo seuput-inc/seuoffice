@@ -1,8 +1,7 @@
-/** Checkbox form-table detection unit tests: hand-built chars + strokes, no wasm. */
+/** Checkbox form-table detection unit tests: hand-built chars + strokes. */
 import { describe, expect, it } from 'vitest'
 import { detectCheckboxSquares, detectFormTables } from '../src/analyze/form'
-import { clusterCombiningMarks, groupIntoLines } from '../src/analyze/lines'
-import { splitIntoUnits } from '../src/analyze/units'
+import { clusterCombiningMarks, groupIntoLines, splitIntoUnits } from '../src/analyze'
 import type { PageShapes, PdfChar, Stroke, TableBlock } from '../src/ir'
 import { mkText } from './helpers/chars'
 

@@ -1,8 +1,12 @@
-/** Stream (borderless) table detection unit tests: hand-built chars, no wasm. */
+/** Stream (borderless) table detection unit tests: hand-built chars. */
 import { describe, expect, it } from 'vitest'
-import { clusterCombiningMarks, groupIntoLines } from '../src/analyze/lines'
+import {
+  clusterCombiningMarks,
+  groupIntoLines,
+  clusterUnitRows,
+  splitIntoUnits,
+} from '../src/analyze'
 import { detectStreamTables } from '../src/analyze/stream'
-import { clusterUnitRows, splitIntoUnits } from '../src/analyze/units'
 import type { Fill, PageShapes, PdfChar, Stroke, TableBlock } from '../src/ir'
 import { mkChar, mkText } from './helpers/chars'
 

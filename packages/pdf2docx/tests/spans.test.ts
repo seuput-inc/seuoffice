@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildSpans, groupIntoWords } from '../src/analyze'
+import { buildSpans, groupIntoWords, isBoldChar } from '../src/analyze'
 import type { PdfChar } from '../src/ir'
 import { mkChar, mkText } from './helpers/chars'
 
@@ -43,6 +43,8 @@ describe('span building', () => {
   it('splits on bold style change', () => {
     const normal = mkText('normal ', 72)
     const bold = mkText('bold', normal.endX, { fontWeight: 700 })
+    expect(isBoldChar(normal.chars[0]!)).toBe(false)
+    expect(isBoldChar(bold.chars[0]!)).toBe(true)
     const spans = spansOf([...normal.chars, ...bold.chars])
     expect(spans.map((s) => s.text)).toEqual(['normal ', 'bold'])
     expect(spans[0]!.bold).toBe(false)

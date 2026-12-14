@@ -108,6 +108,17 @@ describe('applyDecorBorders', () => {
     expect(bar.border?.indentRightPt).toBeCloseTo(100)
   })
 
+  it('retains distinct bars when a shorter rule is inserted before a longer one', () => {
+    const far = block({ x0: 54, y0: 100, x1: 400, y1: 112 })
+    const sections = [section([far], COL)]
+    const lower = hStroke(100, 500, 400)
+    const upper = hStroke(150, 450, 600)
+    applyDecorBorders(sections, [lower, upper], [], new Set())
+    const blocks = sections[0]!.columns[0]!.blocks
+    expect(blocks.map((b) => b.box)).toEqual([upper.box, lower.box, far.box])
+    expect(blocks[2]).toBe(far)
+  })
+
   it('counts vertical decorative strays and skips short/thick lines', () => {
     const para = block({ x0: 54, y0: 700, x1: 400, y1: 712 })
     const vertical: Stroke = {

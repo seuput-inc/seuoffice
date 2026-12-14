@@ -3,11 +3,15 @@
 use crate::invoke::{Args, InvokeEnv};
 use pdf_analyzer::{
     analyze::{
-        self, blocks, canvas, cards, confidence, floats, form, furniture, panels, pictures, shapes,
-        stream, table, units::LineUnit, vector, zones,
+        self, blocks, canvas, cards, columns, confidence, decor, floats, footnotes, form, frames,
+        furniture, lists, panels, pictures, shapes, spacing, stream, styling, table, toc,
+        units::{self, LineUnit},
+        vector, zones,
     },
     chars,
-    ir::{ExtractedPage, IrPage, PageBlock, PageShapes, PdfChar, Stroke, TableBlock},
+    geometry::Rect,
+    ir::{ExtractedPage, IrPage, PageBlock, PageSection, PageShapes, PdfChar, Stroke, TableBlock},
+    lines, rtl, spans, words,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -70,6 +74,170 @@ pub fn invoke(
             json!({"page":page,"seq":seq,"counts":counts,"pixels":pixels,"chars":glyph_updates(&raw.chars)})
         }
 
+        "cluster" => text_reply(
+            env,
+            &lines::cluster_combining_marks(&read::<Vec<_>>(args, 0)?),
+        )?,
+        "lines" => text_reply(env, &lines::group_into_lines(&read::<Vec<_>>(args, 0)?))?,
+        "words" => {
+            let mut glyphs = read::<Vec<PdfChar>>(args, 0)?;
+            mark_sources(&mut glyphs);
+            let words = words::group_into_words(&glyphs, read(args, 1)?);
+            let result: Vec<_> = words
+                .iter()
+                .map(|w| {
+                    let text: String = w.chars.iter().map(|c| c.text.as_str()).collect();
+                    let bounds = w.chars.iter().map(|c| c.bounds).reduce(Rect::union);
+                    let indices: Vec<_> = w.chars.iter().map(|c| c.source_index).collect();
+                    json!({
+                        "chars": indices,
+                        "text": text,
+                        "box": bounds,
+                        "spaceBefore": w.space_before,
+                        "spaceAdvancePt": w.space_advance_pt
+                    })
+                })
+                .collect();
+            text_reply(env, &result)?
+        }
+        "spaceGap" => json!(words::space_gap_threshold(read(args, 0)?, read(args, 1)?)),
+        "letterSpaced" => json!(words::letter_spaced(&read::<Vec<_>>(args, 0)?)),
+        "medianGap" => json!(words::median_char_gap(&read::<Vec<_>>(args, 0)?)),
+        "spans" => text_reply(env, &spans::build_spans(&read::<Vec<_>>(args, 0)?))?,
+        "bold" => json!(spans::bold(&read(args, 0)?)),
+        "arabic" => text_reply(env, &rtl::normalize_arabic_forms(&read::<Vec<_>>(args, 0)?))?,
+        "logical" => text_reply(
+            env,
+            &rtl::reorder_visual_to_logical(&read::<Vec<_>>(args, 0)?),
+        )?,
+        "rtl" => json!(rtl::has_rtl(&read::<Vec<_>>(args, 0)?)),
+        "direction" => json!(rtl::first_strong_dir(&read::<Vec<_>>(args, 0)?)),
+        "columnGap" => json!(units::column_gap_threshold(read(args, 0)?, read(args, 1)?)),
+        "units" => {
+            let lines = read::<Vec<lines::RawLine>>(args, 0)?;
+            let groups: Vec<_> = lines
+                .iter()
+                .map(|line| units::split_into_units(std::slice::from_ref(line)))
+                .collect();
+            text_reply(env, &groups)?
+        }
+        "rows" => {
+            let rows = units::cluster_unit_rows(&read::<Vec<_>>(args, 0)?);
+            let result: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let units: Vec<_> = row.units.iter().map(|u| u.id).collect();
+                    json!({"box": row.bounds, "baseline": row.baseline, "units": units})
+                })
+                .collect();
+            text_reply(env, &result)?
+        }
+        "sections" => {
+            #[derive(serde::Deserialize)]
+            struct Element {
+                #[serde(rename = "box")]
+                bounds: Rect,
+                unit: Option<LineUnit>,
+                block: Option<PageBlock>,
+            }
+            let source = read::<Vec<Element>>(args, 0)?;
+            let elements: Vec<_> = source
+                .iter()
+                .enumerate()
+                .map(|(source, e)| columns::SectionElement {
+                    source,
+                    bounds: e.bounds,
+                    unit: e.unit.as_ref(),
+                    block: e.block.as_ref(),
+                })
+                .collect();
+            text_reply(
+                env,
+                &columns::detect_sections(&elements, read(args, 1)?, read(args, 2)?),
+            )?
+        }
+        "mergeSections" => text_reply(
+            env,
+            &columns::merge_twin_sections(&read::<Vec<_>>(args, 0)?),
+        )?,
+        "marker" => json!(lists::parse(&read(args, 0)?)),
+        "lists" => {
+            let mut seq = read(args, 1)?;
+            let blocks = lists::detect_list_blocks(read(args, 0)?, &mut seq, read(args, 2)?);
+            text_reply(env, &(blocks, seq))?
+        }
+        "toc" => text_reply(env, &toc::detect_toc_blocks(read(args, 0)?))?,
+        "leader" => json!(toc::has_dot_leader_run(&read::<Vec<_>>(args, 0)?)),
+        "tocRows" => {
+            let (blocks, units) = toc::detect_toc_rows(&read::<Vec<_>>(args, 0)?);
+            text_reply(
+                env,
+                &(blocks, units.iter().map(|u| u.id).collect::<Vec<_>>()),
+            )?
+        }
+        "styles" => {
+            let styled = styling::apply(
+                &read::<Vec<_>>(args, 0)?,
+                &read(args, 1)?,
+                &read::<Vec<_>>(args, 2)?,
+                read(args, 3)?,
+            );
+            text_reply(
+                env,
+                &(styled.chars, styled.warnings, styled.consumed_strokes),
+            )?
+        }
+        "footnotes" => {
+            let notes = footnotes::detect_footnotes(
+                &read::<Vec<_>>(args, 0)?,
+                &mut read(args, 1)?,
+                read(args, 2)?,
+                read(args, 3)?,
+                read(args, 4)?,
+            )?;
+            text_reply(env, &(notes.body_chars, notes.footnotes, notes.separator))?
+        }
+        "emptyFrames" => text_reply(
+            env,
+            &frames::detect_empty_frames(
+                &read::<Vec<_>>(args, 0)?,
+                &read::<Vec<_>>(args, 1)?,
+                &read::<Vec<_>>(args, 2)?,
+            ),
+        )?,
+        "spacing" => {
+            let mut sections = read::<Vec<PageSection>>(args, 0)?;
+            let warnings = spacing::apply(&mut sections);
+            let gaps: Vec<_> = sections
+                .iter()
+                .flat_map(|s| &s.columns)
+                .flat_map(|c| &c.blocks)
+                .map(|b| match b {
+                    PageBlock::Text(t) => t.spacing_before_pt,
+                    PageBlock::Image(i) => i.spacing_before_pt,
+                    PageBlock::Table(t) => t.spacing_before_pt,
+                })
+                .collect();
+            text_reply(env, &(warnings, gaps))?
+        }
+        "decor" => {
+            let mut sections = read::<Vec<PageSection>>(args, 0)?;
+            let result = decor::apply_decor_borders(
+                &mut sections,
+                &read::<Vec<_>>(args, 1)?,
+                &read::<Vec<_>>(args, 2)?,
+                &read(args, 3)?,
+            );
+            text_reply(
+                env,
+                &(
+                    sections,
+                    result.inserted,
+                    result.ignored_vertical,
+                    result.dropped_bars,
+                ),
+            )?
+        }
         "chars" => text_reply(env, &chars::analyze_chars(&read::<Vec<_>>(args, 0)?))?,
         "fontSizes" | "dedupe" | "fonts" | "dashes" => {
             let mut glyphs = read::<Vec<PdfChar>>(args, 0)?;

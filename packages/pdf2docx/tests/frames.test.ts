@@ -1,4 +1,4 @@
-/** Empty stroke-frame extraction (P16 K): hand-built strokes, no wasm. */
+/** Empty stroke-frame extraction (P16 K): hand-built strokes. */
 import { describe, expect, it } from 'vitest'
 import { extractEmptyFrames, frameImage } from '../src/analyze'
 import type { Stroke } from '../src/ir'
@@ -31,13 +31,15 @@ const charAt = (x: number, y: number) => ({
 
 describe('extractEmptyFrames (P16 K)', () => {
   it('lifts an empty 4-stroke rectangle out of the pool as a frame', () => {
-    const strokes = [...frameStrokes(), h(72, 522, 800)] // plus an unrelated rule
+    const rule = h(72, 522, 800)
+    const strokes = [...frameStrokes(), rule]
     const frames = extractEmptyFrames(strokes, [], [])
     expect(frames).toHaveLength(1)
     expect(frames[0]!.box.x0).toBeCloseTo(70.5, 0)
     expect(frames[0]!.box.y1).toBeCloseTo(367.5, 0)
     // the frame's strokes leave the pool; the rule stays
     expect(strokes).toHaveLength(1)
+    expect(strokes[0]).toBe(rule)
     expect(strokes[0]!.box.y0).toBeCloseTo(799.5)
   })
 

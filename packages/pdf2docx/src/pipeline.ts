@@ -7,7 +7,7 @@
 import { analyzePage, PAGE_CONFIDENCE_MIN } from './analyze'
 import { classifyPages } from './analyze/canvas'
 import { detectFurniture, type FurnitureHf, type FurnitureResult } from './analyze/furniture'
-import type { ListSeq } from './analyze/lists'
+import type { ListSeq } from './analyze/passes'
 import {
   extractPage,
   PdfLoadError,

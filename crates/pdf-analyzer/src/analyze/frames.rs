@@ -6,7 +6,10 @@ use super::super::{
 use super::table::group_strokes;
 use std::collections::HashSet;
 
-pub(super) struct EmptyFrame {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptyFrame {
+    #[serde(rename = "box")]
     pub bounds: Rect,
     pub color: String,
     pub width_pt: f64,
@@ -14,11 +17,25 @@ pub(super) struct EmptyFrame {
 fn inside(b: Rect, r: Rect) -> bool {
     b.center_x() >= r.x0 && b.center_x() <= r.x1 && b.center_y() >= r.y0 && b.center_y() <= r.y1
 }
-pub(super) fn extract_empty_frames(
+pub fn extract_empty_frames(
     strokes: &mut Vec<Stroke>,
     chars: &[PdfChar],
     grid_boxes: &[Rect],
 ) -> Vec<EmptyFrame> {
+    let (frames, consumed) = detect_empty_frames(strokes, chars, grid_boxes);
+    let mut i = 0;
+    strokes.retain(|_| {
+        let keep = !consumed.contains(&i);
+        i += 1;
+        keep
+    });
+    frames
+}
+pub fn detect_empty_frames(
+    strokes: &[Stroke],
+    chars: &[PdfChar],
+    grid_boxes: &[Rect],
+) -> (Vec<EmptyFrame>, HashSet<usize>) {
     let mut frames = Vec::new();
     let mut consumed = HashSet::new();
     for group in group_strokes(strokes) {
@@ -65,13 +82,7 @@ pub(super) fn extract_empty_frames(
         });
         consumed.extend(group);
     }
-    let mut i = 0;
-    strokes.retain(|_| {
-        let keep = !consumed.contains(&i);
-        i += 1;
-        keep
-    });
-    frames
+    (frames, consumed)
 }
 #[cfg(test)]
 mod tests {

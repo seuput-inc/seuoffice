@@ -30,7 +30,7 @@ pub struct Rect {
     #[serde(deserialize_with = "coordinate")]
     pub y1: f64,
 }
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Interval {
     pub lo: f64,
     pub hi: f64,

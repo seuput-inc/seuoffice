@@ -2,18 +2,9 @@ import type { Rect } from '../geometry'
 import type { ImageBlock, IrPage, CardRegion } from '../ir'
 import { encodeRgbaPng } from '../extract/png'
 import { analyze } from './engine'
+export * from './passes'
 export { analyzePage, type AnalyzeOptions } from './engine'
 export { analyzeChars, dedupeDoubleDrawnChars, normalizeRegionalFontArtifacts } from './chars'
-export { clusterCombiningMarks, groupIntoLines, type RawLine } from './lines'
-export {
-  groupIntoWords,
-  isLetterSpacedLine,
-  spaceGapThreshold,
-  medianCharGap,
-  type Word,
-  type WordOptions,
-} from './words'
-export { buildSpans, isBoldChar } from './spans'
 export { groupIntoBlocks, bodyContextOf, type BodyContext } from './blocks'
 export {
   extractBackgroundPanels,
@@ -37,31 +28,10 @@ export {
   type CellLayout,
   type DetectedTables,
 } from './table'
-export { firstStrongDir, lineHasRtl, normalizeArabicForms, reorderVisualToLogical } from './rtl'
-export {
-  splitIntoUnits,
-  clusterUnitRows,
-  columnGapThreshold,
-  type LineUnit,
-  type UnitRow,
-} from './units'
 export { detectStreamTables, type DetectedStreamTables } from './stream'
-export {
-  detectSections,
-  type SectionElement,
-  type LayoutColumn,
-  type LayoutSection,
-} from './columns'
-export { applySpacingChain } from './spacing'
 export { classifyFloatImages, suppressTextShadowImages, type ClassifiedImages } from './floats'
-export { applyTextShapeStyles, type StyledChars } from './styling'
 export { detectFormTables, detectCheckboxSquares, type DetectedFormTables } from './form'
-export { detectFootnotes, type DetectedFootnotes } from './footnotes'
-export { extractEmptyFrames, type EmptyFrame } from './frames'
 export { detectFurniture, type FurniturePage, type FurnitureResult } from './furniture'
-export { applyDecorBorders, type DecorResult } from './decor'
-export { detectListBlocks, parseListMarker, type ListSeq } from './lists'
-export { detectTocBlocks, detectTocRows } from './toc'
 export { detectVectorRegions } from './vector'
 export { pageConfidence, PAGE_CONFIDENCE_MIN, type ConfidenceSignals } from './confidence'
 export {

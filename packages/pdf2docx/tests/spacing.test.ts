@@ -1,6 +1,6 @@
-/** before_space chain unit tests: hand-built sections, no wasm. */
+/** before_space chain unit tests: hand-built sections. */
 import { describe, expect, it } from 'vitest'
-import { applySpacingChain } from '../src/analyze/spacing'
+import { applySpacingChain } from '../src/analyze'
 import type { Line, PageColumn, PageSection, Span, TextBlock } from '../src/ir'
 
 function span(text: string, x0 = 72, x1 = 300): Span {

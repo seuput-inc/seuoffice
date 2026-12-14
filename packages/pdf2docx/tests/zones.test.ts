@@ -1,7 +1,6 @@
-/** Rule-separated side-by-side zone detection (P22 A): hand-built units, no wasm. */
+/** Rule-separated side-by-side zone detection (P22 A): hand-built units. */
 import { describe, expect, it } from 'vitest'
-import { clusterCombiningMarks, groupIntoLines } from '../src/analyze/lines'
-import { splitIntoUnits } from '../src/analyze/units'
+import { clusterCombiningMarks, groupIntoLines, splitIntoUnits } from '../src/analyze'
 import { detectRuleSeparatedZones } from '../src/analyze/zones'
 import type { Fill, PageShapes, PdfChar, Stroke } from '../src/ir'
 import { mkText } from './helpers/chars'

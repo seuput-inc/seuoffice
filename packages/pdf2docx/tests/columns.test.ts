@@ -1,14 +1,15 @@
-/** XY-Cut section/column detection unit tests: hand-built chars, no wasm. */
+/** XY-Cut section/column detection unit tests: hand-built chars. */
 import { describe, expect, it } from 'vitest'
-import { analyzePage } from '../src/analyze'
 import {
+  analyzePage,
   detectSections,
   mergeTwinSections,
   type LayoutSection,
   type SectionElement,
-} from '../src/analyze/columns'
-import { clusterCombiningMarks, groupIntoLines } from '../src/analyze/lines'
-import { splitIntoUnits } from '../src/analyze/units'
+  clusterCombiningMarks,
+  groupIntoLines,
+  splitIntoUnits,
+} from '../src/analyze'
 import type { ExtractedPage } from '../src/extract'
 import type { Rect } from '../src/geometry'
 import type { PdfChar } from '../src/ir'
@@ -108,6 +109,7 @@ describe('detectSections: table-anchored columns (P16 E)', () => {
     const sections = detectSections([...elementsOf(proseChars), table], 540, 960)
     expect(sections).toHaveLength(1)
     expect(sections[0]!.columns).toHaveLength(2)
+    expect(sections[0]!.columns[0]!.elements).toContain(table)
     expect(sections[0]!.columns[0]!.elements.some((e) => e.block?.kind === 'table')).toBe(true)
   })
 })

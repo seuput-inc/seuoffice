@@ -1,6 +1,6 @@
-/** Footnote detection unit tests: hand-built chars + separator strokes (no wasm). */
+/** Footnote detection unit tests: hand-built chars + separator strokes. */
 import { describe, expect, it } from 'vitest'
-import { detectFootnotes } from '../src/analyze/footnotes'
+import { detectFootnotes } from '../src/analyze'
 import type { PageShapes, PdfChar, Stroke } from '../src/ir'
 import { mkChar, mkText } from './helpers/chars'
 

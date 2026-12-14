@@ -5,8 +5,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { convertPdfToDocx } from '../src'
-import { buildSpans } from '../src/analyze/spans'
-import type { Word } from '../src/analyze/words'
+import { buildSpans, type Word } from '../src/analyze'
 import type { PdfChar } from '../src/ir'
 import { tinyPng } from './helpers/fixtures'
 import { loadPdfium } from './helpers/wasm'

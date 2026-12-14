@@ -16,12 +16,18 @@
  * earliest-crashing stage (classifyFloatImages) directly.
  */
 import { describe, expect, it } from 'vitest'
-import { analyzePage, bodyContextOf, groupIntoBlocks } from '../src/analyze'
-import { detectSections, type SectionElement } from '../src/analyze/columns'
+import {
+  analyzePage,
+  bodyContextOf,
+  groupIntoBlocks,
+  detectSections,
+  type SectionElement,
+  clusterCombiningMarks,
+  groupIntoLines,
+  splitIntoUnits,
+} from '../src/analyze'
 import { analyzeChars } from '../src/analyze/chars'
 import { classifyFloatImages, suppressTextShadowImages } from '../src/analyze/floats'
-import { clusterCombiningMarks, groupIntoLines } from '../src/analyze/lines'
-import { splitIntoUnits } from '../src/analyze/units'
 import type { ExtractedPage } from '../src/extract'
 import { maxOf, minOf, type Rect } from '../src/geometry'
 import type { ImageBlock, PdfChar } from '../src/ir'

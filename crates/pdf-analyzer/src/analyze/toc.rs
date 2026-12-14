@@ -64,7 +64,7 @@ fn leader_match(s: &str) -> Option<(String, String)> {
     }
     Some((title.into(), number.into()))
 }
-pub(super) fn has_dot_leader_run(chars: &[PdfChar]) -> bool {
+pub fn has_dot_leader_run(chars: &[PdfChar]) -> bool {
     let is_alnum = |c: &PdfChar| {
         c.text
             .as_bytes()
@@ -136,7 +136,7 @@ fn make_block(lines: Vec<Line>, bounds: Rect, level: usize, num: String) -> Text
         ..Default::default()
     }
 }
-pub(super) fn detect_toc_blocks(blocks: Vec<TextBlock>) -> Vec<TextBlock> {
+pub fn detect_toc_blocks(blocks: Vec<TextBlock>) -> Vec<TextBlock> {
     let min_x = blocks
         .iter()
         .filter(|b| b.list.is_none())
@@ -215,7 +215,7 @@ struct Cand {
     roman: bool,
     value: i64,
 }
-pub(super) fn detect_toc_rows(units: &[LineUnit]) -> (Vec<TextBlock>, Vec<LineUnit>) {
+pub fn detect_toc_rows(units: &[LineUnit]) -> (Vec<TextBlock>, Vec<LineUnit>) {
     let rows = cluster_unit_rows(units);
     let mut cands: Vec<Option<Cand>> = Vec::new();
     for row in rows {
