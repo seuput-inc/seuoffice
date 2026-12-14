@@ -47,6 +47,30 @@ pub fn call_host(_slot: u32, _args: &Value) -> Result<Value, String> {
     Err("the host refused the callback".to_owned())
 }
 
+/// Calls the host callback `slot` with `input`; its answer as text, not read
+/// as JSON: a workbook part crosses once, without being escaped.
+#[cfg(target_arch = "wasm32")]
+pub fn call_host_text(slot: u32, input: &str) -> Result<String, String> {
+    // SAFETY: as in `call_host`.
+    let packed = unsafe { import::host_callback(slot, input.as_ptr(), input.len() as u32) };
+    if packed == u64::MAX {
+        return Err("the host refused the callback".to_owned());
+    }
+    let (pointer, length) = ((packed >> 32) as u32, packed as u32);
+    // SAFETY: as in `call_host`: memory from `seu_alloc`, ours until `seu_free`.
+    let answer =
+        unsafe { std::slice::from_raw_parts(pointer as *const u8, length as usize) }.to_vec();
+    // SAFETY: as in `call_host`.
+    unsafe { crate::seu_free(pointer as *mut u8, length) };
+    String::from_utf8(answer).map_err(|error| error.to_string())
+}
+
+/// There is no host outside the wasm build.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn call_host_text(_slot: u32, _input: &str) -> Result<String, String> {
+    Err("the host refused the callback".to_owned())
+}
+
 /// What the host answered for a conversion of an earlier pass.
 #[derive(Debug, Clone)]
 pub enum Resolved {

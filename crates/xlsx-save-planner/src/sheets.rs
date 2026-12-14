@@ -488,11 +488,9 @@ pub(super) fn apply_sheet_plan_to_workbook(
         let (s, e) = span_in(&result, view.xml);
         result.replace_range(s..e, &updated);
     }
-    if !additions.is_empty()
-        && !result.contains("xmlns:r=")
-        && let Some(at) = result.find("<workbook")
-    {
-        result.insert_str(at + "<workbook".len(), &format!(" xmlns:r=\"{REL_NS}\""));
+    if !additions.is_empty() {
+        // the root binds r: a binding on one <sheet> does not reach the new one
+        result = super::xml::ensure_root_xmlns_r(&result, REL_NS)?;
     }
     Ok(result)
 }
@@ -912,6 +910,25 @@ mod tests {
         assert_eq!(format_sheet_qualifier("A12"), "'A12'");
         assert_eq!(format_sheet_qualifier("R1C2"), "'R1C2'");
         assert_eq!(format_sheet_qualifier("Owner's"), "'Owner''s'");
+    }
+    #[test]
+    fn an_added_sheet_binds_r_on_the_root_when_only_a_sheet_binds_it() {
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let xml = format!(
+            "<workbook xmlns=\"m\"><sheets><sheet xmlns:r=\"{rel}\" name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+        );
+        let plan = serde_json::json!({"renames":[],"removals":[],"additions":[{"name":"Out"}],"order":["Data","Out"]});
+        let added = [crate::state::SheetAllocation {
+            name: "Out".into(),
+            path: "xl/worksheets/sheet2.xml".into(),
+            sheet_id: 2,
+            relationship_id: "rId2".into(),
+        }];
+        let result = apply_sheet_plan_to_workbook(&xml, &plan, &added).unwrap();
+        assert!(
+            result.starts_with(&format!("<workbook xmlns:r=\"{rel}\" xmlns=\"m\">")),
+            "{result}"
+        );
     }
     #[test]
     fn workbook_reorders_scopes_and_clamps_active_tab() {

@@ -50,7 +50,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: binary
         with:
-          key: sidecar-jammy-x64-${{ steps.compiler.outputs.rust }}-${{ hashFiles('apps/sheets/native/xlsx-engine/**', 'apps/sheets/package.json') }}
+          key: sidecar-jammy-x64-${{ steps.compiler.outputs.rust }}-${{ hashFiles('apps/sheets/native/xlsx-engine/**', 'crates/xlsx-shared-formula/**', 'apps/sheets/package.json') }}
           path: apps/sheets/native/xlsx-engine/target/release/xlsx-sidecar
       - if: steps.binary.outputs.cache-hit != 'true'
         uses: ./.github/actions/fetch-cargo

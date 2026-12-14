@@ -82,7 +82,7 @@ file-parse = { path = "../file-parse", features = ["dispatch"] }
 seu-host = { path = "../seu-host" }
 docx-engine = { path = "../docx-engine" }
 omml = { path = "../omml" }
-sheet-native = { package = "xlsx-sidecar", path = "../../apps/sheets/native/xlsx-engine" }
+xlsx-save-planner = { path = "../xlsx-save-planner" }
 pptx-engine = { path = "../pptx-engine" }
 odt-engine = { path = "../odt-engine" }
 ooxml-pkg = { path = "../ooxml-pkg" }

@@ -173,10 +173,7 @@ impl Parser<'_> {
     }
 }
 
-pub(in crate::host::d1::workbook_save_planner) fn normalize(
-    formula: &str,
-    fields: &[String],
-) -> Result<String, String> {
+pub(crate) fn normalize(formula: &str, fields: &[String]) -> Result<String, String> {
     let input = formula.trim_start_matches(jscompat::is_js_space);
     let input = input.strip_prefix('=').unwrap_or(formula);
     let mut parser = Parser {

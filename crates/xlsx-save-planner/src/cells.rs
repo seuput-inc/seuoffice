@@ -6,7 +6,7 @@ use super::styles::{StylesheetEditor, attr};
 pub(super) use super::xml::escape_text as xml_text;
 use super::xml::{
     JsonExt, column_letters, encode_xlsx_escapes, escape, insert_at, open_non_empty, parse_a1,
-    span_in, splice,
+    span_in, splice, start_tag_end,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -270,7 +270,7 @@ fn edit_row(
         .into_iter()
         .next()
         .ok_or("Malformed worksheet row.")?;
-    let open_end = row_xml.find('>').ok_or("Malformed worksheet row.")? + 1;
+    let open_end = start_tag_end(row_xml).ok_or("Malformed worksheet row.")? + 1;
     let mut open = open_non_empty(&row_xml[..open_end]);
     if attr(&open, "r").is_none() {
         open = set_attribute(&open, "r", Some(&row.to_string()));
@@ -439,7 +439,7 @@ fn materialize_shared_formulas(
             row - master_row,
             column - master_column,
         ) {
-            let open_end = fragment.xml.find('>').unwrap_or(fragment.xml.len());
+            let open_end = start_tag_end(fragment.xml).unwrap_or(fragment.xml.len());
             let mut open = open_non_empty(
                 &fragment.xml[..open_end + usize::from(open_end < fragment.xml.len())],
             );
@@ -472,7 +472,7 @@ pub(super) fn infer_addresses(xml: &str) -> Result<String, String> {
         body.push_str(&data.inner[cursor..start]);
         let row_number = explicit_row(row.xml).unwrap_or(previous_row + 1);
         previous_row = row_number;
-        let open_end = row.xml.find('>').ok_or("Malformed worksheet row.")? + 1;
+        let open_end = start_tag_end(row.xml).ok_or("Malformed worksheet row.")? + 1;
         let open = if attr(row.xml, "r").is_none() {
             set_attribute(&row.xml[..open_end], "r", Some(&row_number.to_string()))
         } else {
@@ -633,16 +633,12 @@ pub(super) fn transform_cells<'a>(
     let normalized = materialize_shared_formulas(
         &normalized,
         &mutations,
-        sheet_native::translate_shared_formula,
+        xlsx_shared_formula::translate_shared_formula,
     )?;
     let xml = normalized.as_str();
     let (_, data) = sheet_data(xml).ok_or("Worksheet has no sheetData element.")?;
     let (start, data_end) = span_in(xml, data.xml);
-    let open_end = data
-        .xml
-        .find('>')
-        .ok_or("Worksheet has no sheetData element.")?
-        + 1;
+    let open_end = start_tag_end(data.xml).ok_or("Worksheet has no sheetData element.")? + 1;
     let mut output = String::with_capacity(xml.len());
     output.push_str(&xml[..start]);
     output.push_str(&open_non_empty(&data.xml[..open_end]));
@@ -707,7 +703,7 @@ pub(super) fn mark_spill_anchors<'a>(
                 continue;
             }
             let at = span_in(xml, cell.xml).0;
-            let open_end = cell.xml.find('>').ok_or("Malformed worksheet cell.")?;
+            let open_end = start_tag_end(cell.xml).ok_or("Malformed worksheet cell.")?;
             let insert = if cell.xml[..open_end].ends_with('/') {
                 open_end - 1
             } else {
@@ -901,6 +897,39 @@ mod tests {
             )
             .unwrap(),
             "<c r=\"A1\"><f t=\"array\" ref=\"A1:A5\">_xlfn._xlws.SORT(B1:B5)</f></c>"
+        );
+    }
+    #[test]
+    fn a_tag_whose_attribute_holds_a_closing_bracket_keeps_its_whole_start_tag() {
+        // `/>` and `>` inside a quoted attribute value end nothing
+        let x = "x=\"a/>b>c\"";
+        let xml = format!(
+            "<worksheet><sheetData><row {x} r = '1'><c {x} r = 'A1'><v {x}>1</v></c></row><row {x}><c {x}><v>2</v></c></row></sheetData></worksheet>"
+        );
+        let edits = [json!({"row":2,"column":0,"writeValue":true,"cell":{"value":3}})];
+        let output = transform_cells(&xml, &edits, &[], None).unwrap();
+        assert!(
+            output.contains(&format!(
+                "<row {x} r = '1'><c {x} r = 'A1'><v {x}>1</v></c></row>"
+            )),
+            "{output}"
+        );
+        assert!(
+            output.contains(&format!(
+                "<row r=\"2\" {x}><c r=\"A2\" {x}><v>2</v></c></row>"
+            )),
+            "{output}"
+        );
+        assert!(
+            output.contains("<row r=\"3\"><c r=\"A3\"><v>3</v></c></row>"),
+            "{output}"
+        );
+        // an edited cell is written anew inside the row's whole start tag
+        let edits = [json!({"row":0,"column":0,"writeValue":true,"cell":{"value":4}})];
+        let output = transform_cells(&xml, &edits, &[], None).unwrap();
+        assert!(
+            output.contains(&format!("<row {x} r = '1'><c r=\"A1\"><v>4</v></c></row>")),
+            "{output}"
         );
     }
     #[test]

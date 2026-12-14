@@ -13,9 +13,18 @@ const RELS: &str = "xl/_rels/workbook.xml.rels";
 const TYPES: &str = "[Content_Types].xml";
 const REL_TYPE: &str = "https://schemas.genspark.ai/genoffice/2026/relationships/redactions";
 
+/// A coordinate of a mark: a whole number, which the record reader answers
+/// as a float (`1.0`) and a caller's state as an integer.
 fn integer(value: &Value, key: &str) -> Result<i64, String> {
     value
         .i64_f(key)
+        .or_else(|| {
+            value
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|number| number.fract() == 0.0 && number.abs() < 9_007_199_254_740_992.0)
+                .map(|number| number as i64)
+        })
         .ok_or_else(|| format!("Invalid redaction coordinate {key}."))
 }
 fn moved_mark(mark: &Value, ops: &[Value]) -> Result<Option<Value>, String> {
@@ -229,6 +238,25 @@ fn serialize(states: &[Value]) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The record readers of file-parse answer coordinates as floats (`2.0`);
+/// JSON.stringify writes a whole number without its fraction (`2`), and so
+/// must a record written back.
+fn whole_numbers(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            if let Some(float) = number.as_f64().filter(|_| number.is_f64())
+                && float.fract() == 0.0
+                && float.abs() < 9_007_199_254_740_992.0
+            {
+                *value = Value::from(float as i64);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(whole_numbers),
+        Value::Object(map) => map.values_mut().for_each(whole_numbers),
+        _ => {}
+    }
+}
+
 /// Read an existing record or its defined-name mirror; damaged records fail closed.
 pub(super) fn recorded(
     pkg: &mut PackageEditor<'_>,
@@ -240,7 +268,8 @@ pub(super) fn recorded(
             .read_text(PART)
             .and_then(|text| file_parse::xlsx::workbook_redaction_part(&text))
         {
-            Ok(Value::Array(states)) => {
+            Ok(Value::Array(mut states)) => {
+                states.iter_mut().for_each(whole_numbers);
                 return Ok(states
                     .iter()
                     .any(|s| s.opt_arr("marks").is_ok_and(|m| !m.is_empty()))
@@ -257,6 +286,8 @@ pub(super) fn recorded(
         Ok(_) => Err(damage.unwrap_or_else(|| "Invalid redaction mirror.".into())),
         Err(error) => Err(error),
     }.map_err(|error| format!("The record of the cells hidden from AI cannot be read, so this save cannot move rows, columns or sheets: the hidden cells would no longer be covered. Undo the row, column and sheet changes and save again. ({error})"))?;
+    let mut result = result;
+    result.iter_mut().for_each(whole_numbers);
     Ok(result
         .iter()
         .any(|s| s.opt_arr("marks").is_ok_and(|m| !m.is_empty()))
@@ -374,6 +405,35 @@ pub(super) fn apply_mirror(
 mod tests {
     use super::super::package::MemSource;
     use super::*;
+    #[test]
+    fn a_recorded_mark_keeps_whole_coordinates_whole() {
+        let record = r#"{"version":1,"sheets":[{"name":"S","marks":[{"startRow":1,"endRow":3,"startColumn":2,"endColumn":2,"label":"l"}]}]}"#;
+        let mut source = MemSource::new([(PART, record)]);
+        let mut pkg = PackageEditor::new(&mut source);
+        let states = recorded(&mut pkg, "<workbook><sheets/></workbook>")
+            .unwrap()
+            .unwrap();
+        // JSON.stringify writes the column 2 as 2: a record the planner did not
+        // move keeps its bytes
+        assert_eq!(
+            serde_json::to_string(&states[0]["marks"][0]).unwrap(),
+            r#"{"startRow":1,"endRow":3,"startColumn":2,"endColumn":2,"label":"l"}"#
+        );
+    }
+    #[test]
+    fn a_recorded_mark_moves_with_an_inserted_row() {
+        // the record reader of file-parse answers its coordinates as numbers
+        // with a fraction part, as JSON.parse does: 1.0 is the row 1
+        let record = r#"{"version":1,"sheets":[{"name":"S","marks":[{"startRow":1,"endRow":3,"startColumn":2,"endColumn":2,"label":"l"}]}]}"#;
+        let states = file_parse::xlsx::workbook_redaction_part(record).unwrap();
+        let marks = states[0]["marks"].as_array().unwrap();
+        let structural = [
+            json!({ "sheetName": "S", "ops": [{ "kind": "insert-rows", "index": 0, "count": 2 }] }),
+        ];
+        let moved = moved_marks(marks, "S", &structural).unwrap();
+        assert_eq!(moved[0]["startRow"], json!(3));
+        assert_eq!(moved[0]["endRow"], json!(5));
+    }
     #[test]
     fn clearing_last_mark_removes_part_and_only_its_declarations() {
         let rels = format!(

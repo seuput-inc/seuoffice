@@ -577,7 +577,7 @@ pub(super) fn materialize_broken_shared_formulas(
                 - as_i64(master.row, "Shared formula row is too large.")?;
             let col = as_i64(fragment.column, "Shared formula column is too large.")?;
             let col_delta = col - as_i64(master.column, "Shared formula column is too large.")?;
-            let translated = sheet_native::translate_shared_formula(
+            let translated = xlsx_shared_formula::translate_shared_formula(
                 &decode_xml(master.body),
                 row_delta,
                 col_delta,

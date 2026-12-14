@@ -2,6 +2,8 @@
 // entries against the engine's copy of the workbook, and the engine's
 // save_archive writes the new package with untouched entries raw-copied.
 // Mirrors saveWorkbookViaSidecar (xlsx-package-io), which needs Node's file system.
+import { initDocxEngine } from '@seuoffice/docx-engine/init'
+import engineUrl from '@seuoffice/docx-engine/engine-url'
 import { planCellEditsToXlsx, type EntrySource } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
 import {
   assertManifestPreserved,
@@ -27,6 +29,8 @@ export async function saveWorkbook(
   save: ResolvedWorkbookSave,
 ): Promise<SavedWorkbook> {
   const sourcePath = `/work/${source}`
+  // the planner is Rust in the document engine (crates/office-wasm), started on the first save
+  await initDocxEngine(engineUrl)
   try {
     const { entries: manifest } = (await engine.command('archive_manifest', {
       path: sourcePath,

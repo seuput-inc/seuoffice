@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub(in crate::host::d1) trait EntrySource {
+pub trait EntrySource {
     fn paths(&mut self) -> Result<Vec<String>, String>;
     fn read_text(&mut self, path: &str) -> Result<Arc<String>, String>;
     fn can_patch(&mut self, path: &str) -> Result<bool, String>;
@@ -15,7 +15,7 @@ pub(in crate::host::d1) trait EntrySource {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(in crate::host::d1) struct MutationPlan {
+pub struct MutationPlan {
     pub replaced: Vec<(String, String)>,
     pub added: Vec<(String, String)>,
     pub added_binary: Vec<(String, Vec<u8>)>,

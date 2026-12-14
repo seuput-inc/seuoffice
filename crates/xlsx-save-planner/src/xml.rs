@@ -52,6 +52,9 @@ pub(super) fn escape(value: &str) -> String {
     escape_quot(value).replace('\'', "&apos;")
 }
 pub(super) fn decode_basic(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_owned();
+    }
     value
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
@@ -270,24 +273,26 @@ pub(super) fn decode_xlsx_escapes(text: &str) -> String {
     }
     out
 }
-pub(super) fn find_attr_span(xml: &str, name: &str) -> Option<(usize, usize, usize, usize)> {
+/// The index of the `>` that ends the start tag `xml` begins with: a `>` or
+/// `/>` inside a quoted attribute value ends nothing.
+pub(super) fn start_tag_end(xml: &str) -> Option<usize> {
     let mut quote = 0u8;
-    let end = xml
-        .bytes()
-        .position(|b| {
-            if quote != 0 {
-                if b == quote {
-                    quote = 0;
-                }
-                false
-            } else if b == b'\'' || b == b'"' {
-                quote = b;
-                false
-            } else {
-                b == b'>'
+    xml.bytes().position(|b| {
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
             }
-        })
-        .unwrap_or(xml.len());
+            false
+        } else if b == b'\'' || b == b'"' {
+            quote = b;
+            false
+        } else {
+            b == b'>'
+        }
+    })
+}
+pub(super) fn find_attr_span(xml: &str, name: &str) -> Option<(usize, usize, usize, usize)> {
+    let end = start_tag_end(xml).unwrap_or(xml.len());
     let opening = &xml[..end];
     let bytes = opening.as_bytes();
     let mut at = opening.find(char::is_whitespace)?;
@@ -347,9 +352,15 @@ pub(super) fn rels_path(path: &str) -> String {
         None => format!("_rels/{path}.rels"),
     }
 }
+/// Removes the relationship `id` and the whitespace after it, as the
+/// gateway's `removeRelationshipById` (`…/>\s*`) does.
 pub(super) fn remove_rel_by_id(xml: &str, id: &str) -> Result<String, String> {
     Ok(match parse_rels(xml)?.into_iter().find(|r| r.id == id) {
-        Some(r) => splice(xml, r.start, r.end, ""),
+        Some(r) => {
+            let rest = &xml[r.end..];
+            let end = r.end + rest.len() - rest.trim_start_matches(jscompat::is_js_space).len();
+            splice(xml, r.start, end, "")
+        }
         None => xml.to_owned(),
     })
 }
@@ -431,22 +442,46 @@ pub(super) struct RelEntry {
     pub start: usize,
     pub end: usize,
 }
+/// The `<Relationship>` elements of a relationships part, as the gateway's
+/// `/<Relationship\b[^>]*?(?:\/>|>[\s\S]*?<\/Relationship>)/g` finds them, with
+/// the `Id`, `Type`, `Target` and `TargetMode` attributes its attribute pattern
+/// reads. A hand scan: a regex engine takes most of a second on a part with a
+/// hundred thousand relationships, and a save reads the part more than once.
 pub(super) fn parse_rels(xml: &str) -> Result<Vec<RelEntry>, String> {
-    let rows = regex_flags(r"<Relationship\b[^>]*?(?:/>|>[\s\S]*?</Relationship>)", "g")?;
-    let attr = regex_flags(r#"([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#, "g")?;
+    const OPEN: &str = "<Relationship";
+    const CLOSE: &str = "</Relationship>";
+    let bytes = xml.as_bytes();
     let mut result = Vec::new();
-    for row in rows.try_find_iter(xml) {
-        let row = row.map_err(|e| e.to_string())?;
+    let mut from = 0;
+    while let Some(found) = xml[from..].find(OPEN) {
+        let start = from + found;
+        from = start + 1;
+        let mut at = start + OPEN.len();
+        // \b: the name ends here, not in a longer word
+        if bytes
+            .get(at)
+            .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        // [^>]*? then `/>`, or `>` and the nearest `</Relationship>`
+        let end = loop {
+            match bytes.get(at) {
+                None => break None,
+                Some(b'/') if bytes.get(at + 1) == Some(&b'>') => break Some(at + 2),
+                Some(b'>') => break xml[at + 1..].find(CLOSE).map(|i| at + 1 + i + CLOSE.len()),
+                Some(_) => at += 1,
+            }
+        };
+        let Some(end) = end else { continue };
         let (mut id, mut kind, mut target, mut external) =
             (String::new(), String::new(), String::new(), false);
-        for a in attr.try_find_iter(row.as_str()) {
-            let a = a.map_err(|e| e.to_string())?;
-            let val = a.get(2).or_else(|| a.get(3)).unwrap_or("");
-            match a.get(1).unwrap_or("") {
-                "Id" => id = decode_basic(val),
-                "Type" => kind = decode_basic(val),
-                "Target" => target = decode_basic(val),
-                "TargetMode" => external = val == "External",
+        for (name, value) in attributes(&xml[start..end]) {
+            match name {
+                "Id" => id = decode_basic(value),
+                "Type" => kind = decode_basic(value),
+                "Target" => target = decode_basic(value),
+                "TargetMode" => external = value == "External",
                 _ => {}
             }
         }
@@ -455,12 +490,63 @@ pub(super) fn parse_rels(xml: &str) -> Result<Vec<RelEntry>, String> {
             kind,
             target,
             external,
-            start: row.start(),
-            end: row.end(),
+            start,
+            end,
         });
+        from = end;
     }
     Ok(result)
 }
+
+/// What `/([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g` matches in
+/// `row`, as (name, value) pairs.
+fn attributes(row: &str) -> Vec<(&str, &str)> {
+    let bytes = row.as_bytes();
+    let name_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-');
+    let skip_space = |mut at: usize| {
+        while let Some(c) = row[at..]
+            .chars()
+            .next()
+            .filter(|&c| jscompat::is_js_space(c))
+        {
+            at += c.len_utf8();
+        }
+        at
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if !(b.is_ascii_alphabetic() || b == b'_') {
+            at += 1;
+            continue;
+        }
+        let name_end = at
+            + 1
+            + bytes[at + 1..]
+                .iter()
+                .take_while(|&&b| name_char(b))
+                .count();
+        let eq = skip_space(name_end);
+        let value = (bytes.get(eq) == Some(&b'='))
+            .then(|| skip_space(eq + 1))
+            .and_then(|open| {
+                let quote = *bytes.get(open).filter(|&&q| q == b'"' || q == b'\'')?;
+                let close = open + 1 + row[open + 1..].find(quote as char)?;
+                Some((open + 1, close))
+            });
+        match value {
+            Some((from, close)) => {
+                out.push((&row[at..name_end], &row[from..close]));
+                at = close + 1;
+            }
+            // a later start inside this name has the same tail, so fails the same way
+            None => at = name_end,
+        }
+    }
+    out
+}
+
 pub(super) fn owner_for_rels(path: &str) -> String {
     if path == "_rels/.rels" {
         return String::new();
@@ -766,6 +852,82 @@ pub(super) fn append_to_root(
 
 #[cfg(test)]
 mod tests {
+    /// The gateway's two patterns, run by the regex engine: what the scan must find.
+    fn rels_by_regex(xml: &str) -> Vec<(String, String, String, bool, usize, usize)> {
+        let rows = super::regex_flags(r"<Relationship\b[^>]*?(?:/>|>[\s\S]*?</Relationship>)", "g")
+            .unwrap();
+        let attr = super::regex_flags(r#"([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#, "g")
+            .unwrap();
+        let mut out = Vec::new();
+        for row in rows.try_find_iter(xml) {
+            let row = row.unwrap();
+            let (mut id, mut kind, mut target, mut external) =
+                (String::new(), String::new(), String::new(), false);
+            for a in attr.try_find_iter(row.as_str()) {
+                let a = a.unwrap();
+                let val = a.get(2).or_else(|| a.get(3)).unwrap_or("");
+                match a.get(1).unwrap_or("") {
+                    "Id" => id = super::decode_basic(val),
+                    "Type" => kind = super::decode_basic(val),
+                    "Target" => target = super::decode_basic(val),
+                    "TargetMode" => external = val == "External",
+                    _ => {}
+                }
+            }
+            out.push((id, kind, target, external, row.start(), row.end()));
+        }
+        out
+    }
+
+    #[test]
+    fn the_relationship_scan_finds_what_the_gateways_patterns_find() {
+        let pieces = [
+            "<Relationship Id=\"rId1\" Type=\"t\" Target=\"a\"/>",
+            "<Relationship Id='rId2' Target = 'b&amp;c' TargetMode=\"External\"/>",
+            "<Relationships xmlns=\"x\">",
+            "</Relationships>",
+            "<Relationship Id=\"rId3\">body</Relationship>",
+            "<Relationship Id=\"rId4\">open",
+            "<RelationshipX Id=\"rId5\"/>",
+            "<Relationship Id=\"a>b\"/>",
+            "<Relationship x:Id=\"rId6\" Id\u{a0}=\u{2028}\"rId7\" 9Id=\"n\" Id=\"unterminated/>",
+            "<Relationship Id=rId8 Target=\"c\"/>",
+            "<Relationship/ Id=\"rId9\"/>",
+            "<Relationship",
+            "\u{d55c}<Relationship Id=\"\u{d55c}\"/>",
+            "</Relationship>",
+            " \n",
+            "<Relationship Type=\"t\" Id=\"rId10\" Id=\"rId11\"/>",
+        ];
+        // every ordered pair and triple of pieces
+        let mut cases = Vec::new();
+        for a in pieces {
+            for b in pieces {
+                cases.push(format!("{a}{b}"));
+                for c in pieces {
+                    cases.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        for xml in &cases {
+            let scanned: Vec<_> = super::parse_rels(xml)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.id, r.kind, r.target, r.external, r.start, r.end))
+                .collect();
+            assert_eq!(scanned, rels_by_regex(xml), "{xml}");
+        }
+    }
+
+    #[test]
+    fn a_removed_relationship_takes_its_trailing_whitespace() {
+        let xml = "<Relationships>\n  <Relationship Id=\"rId1\" Type=\"t\" Target=\"a\"/>\n  <Relationship Id=\"rId2\" Type=\"t\" Target=\"b\"/>\n</Relationships>";
+        assert_eq!(
+            remove_rel_by_id(xml, "rId1").unwrap(),
+            "<Relationships>\n  <Relationship Id=\"rId2\" Type=\"t\" Target=\"b\"/>\n</Relationships>"
+        );
+    }
+
     use super::*;
     #[test]
     fn ignores_comments_and_handles_greater_than_in_attribute() {

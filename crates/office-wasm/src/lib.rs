@@ -37,6 +37,7 @@ mod odt;
 mod package;
 mod props;
 mod saxes_calls;
+mod xlsx_save;
 
 const PROTOCOL_VERSION: u8 = 1;
 
@@ -622,13 +623,14 @@ fn invoke_command(
         invoke::host::RecordingHost::new(resolved_of(resolved, blobs)?, alt_chunk_converter);
     let mut env = invoke::InvokeEnv::new(blobs, callbacks, now_ms, media);
     // the product's calls: a model value read as the TypeScript reads it (wire.rs)
-    // `fileParse.<name>`, `pptx.<name>` and `odt.<name>`: the other engines' exports besides their commands
+    // `fileParse.<name>`, `pptx.<name>`, `odt.<name>` and `xlsxSave.<name>`: the other engines' exports besides their commands
     let result = jscompat::reading_leniently(|| match function.split_once('.') {
         Some(("fileParse", name)) => args
             .resolved()
             .and_then(|values| invoke::file_parse::invoke(&mut env, name, &values)),
         Some(("pptx", name)) => invoke::pptx_table::invoke(&mut env, name, args),
         Some(("odt", name)) => odt::invoke(name, &args.resolved()?),
+        Some(("xlsxSave", name)) => xlsx_save::invoke(&mut env, name, args),
         _ => invoke::table::invoke(&mut env, function, args),
     });
     let warnings = docx_engine::warnings::take();

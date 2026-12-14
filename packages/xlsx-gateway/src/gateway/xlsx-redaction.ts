@@ -34,7 +34,7 @@ import { shiftCellArea, type StructuralOp } from './xlsx-structure'
 /// entry it was not told to replace byte-for-byte (`archive.rs:209`), and
 /// `readArchiveEntryText` reads any entry back, so no engine API was needed.
 
-import { nextFreeRelationshipId, parseSheetElements, type SheetEditPlan } from './xlsx-sheets'
+import { nextFreeRelationshipId, parseSheetElements } from './xlsx-sheets'
 import { appendDefinedNames, escapeXmlText } from './xlsx-defined-names'
 import { elementText, prefixOf, rootNamespaceElements, type XmlElement } from './xlsx-xml-scan'
 
@@ -328,29 +328,6 @@ export async function readRedactionRecord(
   )
   if (damage !== null && mirrored.length === 0) throw new RedactionError(damage)
   return mirrored
-}
-
-/**
- * Whether a save moves cells, or changes which sheet a name or a tab position
- * stands for. A mark is recorded by exactly those: a rectangle, a sheet name
- * in the part, a tab position in the defined names. Cell values, sizes,
- * visibility and formats leave all three alone.
- */
-export function saveMovesRedactions(
-  structuralOps: readonly { readonly ops: readonly StructuralOp[] }[],
-  sheetPlan: SheetEditPlan | undefined,
-  fileSheetNames: readonly string[],
-): boolean {
-  // the ops shiftCellArea moves a rectangle through
-  if (structuralOps.some(({ ops }) => ops.some((op) => 'index' in op))) return true
-  if (sheetPlan === undefined) return false
-  return (
-    sheetPlan.renames.length > 0 ||
-    sheetPlan.removals.length > 0 ||
-    sheetPlan.additions.length > 0 ||
-    sheetPlan.order.length !== fileSheetNames.length ||
-    sheetPlan.order.some((name, index) => name !== fileSheetNames[index])
-  )
 }
 
 /**

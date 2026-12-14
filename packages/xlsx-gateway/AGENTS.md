@@ -4,7 +4,7 @@
 
 xlsx 파일에 대한 쓰기 관문과 통합 문서 도메인 로직을 맡는다.
 
-- `src/gateway/`: 편집 내용을 zip 항목 단위의 변경 계획(`MutationPlan`)으로 바꾸는 OOXML 패치. 셀 값과 수식, 행·열 삽입·삭제와 그에 따른 참조 이동, 시트 추가·삭제·이름 변경, 스타일, 조건부 서식, 유효성 검사, 표, 피벗, 차트·도형·그림, 메모, 하이퍼링크, 보호, 페이지 설정, CSV 가져오기, HTML 표 가져오기.
+- `src/gateway/`: 저장의 자바스크립트 쪽 경계, 조립과 원자적 쓰기, CSV 가져오기, HTML 표 가져오기. 편집 내용을 zip 항목 단위의 변경 계획(`MutationPlan`)으로 바꾸는 계획기 자체(셀 값과 수식, 행·열 삽입·삭제와 그에 따른 참조 이동, 시트 추가·삭제·이름 변경, 스타일, 조건부 서식, 유효성 검사, 표, 피벗, 차트·도형·그림, 메모, 하이퍼링크, 보호, 페이지 설정)는 Rust `crates/xlsx-save-planner`이고, 데스크톱 셸과 같은 코드를 wasm 엔진으로 부른다(결정 0044).
 - `src/domain/`: AI와 명령줄 도구가 쓰는 통합 문서 명령 언어(`workbook-dsl`)와 그 실행 모델, 피벗 계산, 차트 추천, 수식 참조 이동.
 - `src/shared/`: 렌더러와 함께 쓰는 편집 스키마(zod)와 격자 한계.
 
@@ -33,6 +33,9 @@ Sheets 앱(메인과 렌더러)과 명령줄 도구(`packages/cli`)가 쓴다.
 
 ## 이 모듈의 방식
 
+- 계획기는 Rust 하나다(결정 0044). `planCellEditsToXlsx`는 서명만 TypeScript이고 본문은 `gateway/xlsx-save-engine.ts`의 `planWorkbookSave`가 wasm 엔진(`crates/office-wasm`의 `xlsxSave.plan`)에 넘긴다. 계획 규칙을 바꾸거나 결함을 고칠 때는 `crates/xlsx-save-planner`를 고친다. TypeScript에 같은 규칙을 다시 쓰지 않는다. TypeScript에 남는 것은 `EntrySource` 읽기와 그 답의 기억, 엔진이 묻는 지역 시간의 달, 엔진의 거부를 호출자가 아는 오류 형식으로 바꾸는 표(`gateway/xlsx-save-errors.ts`), 조립과 쓰기다.
+- 엔진은 비동기 읽기를 기다릴 수 없다. 읽기 콜백(칸 1)은 이미 가져온 것만 답하고, 없는 것은 모아 `{ need }`로 돌려준다. 경계가 그것을 가져와 다시 부르고, 빠진 것 없이 끝난 회차가 계획이다. 보통 두 번 돈다. 저장 전에 호스트가 엔진을 시작해야 한다(Electron 메인과 CLI의 `engine-init.ts`, 웹 `apps/sheets/src/web/xlsx-save.ts`, 기록 렌더러 `byte-engine.mjs`). 시작하지 않았으면 저장이 실패한다.
+- 엔진의 거부는 단계 이름과 문구로 온다. 문구는 예전 TypeScript가 던지던 그대로라 `SAVE_ERROR_PATTERNS`가 그대로 먹는다. 오류 클래스는 `xlsx-save-errors.ts`가 문구 패턴으로 고르고, 같은 문구를 여러 클래스가 쓰면 단계로 가른다. 새 거부 문구를 Rust에 더하면 이 표에도 더한다. `EntrySource`가 던진 오류는 그 오류 그대로 다시 던진다.
 - 계획과 조립이 나뉘어 있다. `planCellEditsToXlsx(EntrySource, …)`는 항목을 어떻게 읽는지 모르는 채로 `MutationPlan`을 만든다. 조립은 둘 중 하나다. `assembleWithJsZip`은 메모리에서 모든 항목을 다시 압축하므로 전체 크기 한도에 묶인다. `saveWorkbookViaSidecar`는 고친 항목만 임시 파일로 넘기고 나머지는 사이드카가 압축된 바이트 그대로 복사한다. 큰 파일은 이 경로로 간다.
 - 계획 단계들은 `PackageEditor`를 통해 읽는다. 원본 위에 대기 중인 수정을 덧씌운 뷰라서 뒤 단계가 앞 단계의 결과를 본다. 원본 `EntrySource`를 직접 읽으면 앞선 수정을 잃는다.
 - 사이드카 원본에서 500 MiB를 넘는 항목은 읽을 수 없다. 그런 항목을 고쳐야 하는 단계는 `canPatch`로 먼저 묻고, 건너뛰어도 되는지는 `containsText`로 참조 여부를 확인한 뒤 정한다. 참조가 있으면 실패시킨다.
@@ -60,7 +63,8 @@ Sheets 앱(메인과 렌더러)과 명령줄 도구(`packages/cli`)가 쓴다.
 
 ## 테스트
 
-- `npm run test -w @seuoffice/xlsx-gateway`, 또는 패키지 폴더에서 `npx vitest run`. 타임아웃은 20초다. 테스트는 통합 문서를 코드로 만들어 쓰고, 사이드카 바이너리나 Rust 빌드가 필요 없다. `npm run fixtures`도 필요 없다.
+- `npm run test -w @seuoffice/xlsx-gateway`, 또는 패키지 폴더에서 `npx vitest run`. 타임아웃은 20초다. 테스트는 통합 문서를 코드로 만들어 쓴다. 저장 계획을 거치는 테스트는 wasm 엔진 빌드(`crates/target/wasm32-wasip1/release/office_wasm.wasm`, `npm run build:wasm`, 또는 `SEUOFFICE_WASM`)가 있어야 하고, 러너에서는 CI가 만든 것을 받는다. 사이드카 바이너리와 `npm run fixtures`는 필요 없다.
+- `src/gateway/`에는 제품이 더는 부르지 않고 단위 시험만 부르는 옛 TypeScript 계획 함수가 남아 있다(`applyStructuralOps`, `applyCfRules`, `applyDvRules`, `StylesheetEditor`, `shift*` 등). 제품 동작의 증거가 아니다. 저장 동작은 `planCellEditsToXlsx`나 `applyCellEditsToXlsx`를 거치는 시험으로 보이고, 이 함수들은 시험을 Rust 경로로 옮기면서 지운다.
 - 저장 경로를 건드리면 왕복으로 증명한다. 아무것도 바꾸지 않은 저장에서 손대지 않은 항목이 바이트 동일한지(`tests/csv-roundtrip.test.ts`에 그 형태가 있다), 편집한 저장에서 신고한 항목만 달라지는지를 본다.
 - HTML 표 가져오기는 `tests/html-import.test.ts`가 값·병합·줄바꿈·숫자·시트 이름·charset을 덮는다. 여러 시트를 쓰는 최소 통합 문서(`xlsxBufferFromSheets`)를 고치면 CSV 가져오기 시험도 함께 본다.
 - 패치 정규식을 바꾸면 생성기마다 다른 표기를 사례로 넣는다. 자기 닫힘 `<c/>`·`<row/>`, 속성 순서가 다른 요소, 접두사가 붙은 이름공간이 실제로 문제를 일으켰던 것들이다.

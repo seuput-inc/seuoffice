@@ -39,7 +39,8 @@ mod workbook_readers;
 mod workbook_redactions;
 mod workbook_rpc;
 mod workbook_save;
-mod workbook_save_planner;
+// the save planner the JavaScript hosts run through crates/office-wasm
+use xlsx_save_planner as workbook_save_planner;
 mod workbook_schema;
 mod workbook_temp;
 mod workbook_xml;
