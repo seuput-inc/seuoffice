@@ -14,6 +14,8 @@ single-thread = []
 base64 = "0.22.1"
 calamine = "0.38.0"
 cfb = "0.15"
+# the reference shift of shared formulas, which the xlsx save planner uses too
+xlsx-shared-formula = { path = "../../../../crates/xlsx-shared-formula" }
 ironcalc = "0.9.1"
 quick-xml = { version = "0.38", features = ["encoding"] }
 roxmltree = "0.21.1"

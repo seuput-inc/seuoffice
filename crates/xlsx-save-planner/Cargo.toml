@@ -1,0 +1,16 @@
+[package]
+name = "xlsx-save-planner"
+description = "The xlsx save planner: turns a resolved workbook save into the entries to replace, add and remove, for the desktop shell and the JavaScript hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jscompat.workspace = true
+serde_json.workspace = true
+file-parse = { workspace = true, features = ["xlsx"] }
+xlsx-shared-formula.workspace = true
+percent-encoding = "2"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

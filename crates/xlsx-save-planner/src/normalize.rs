@@ -115,7 +115,7 @@ fn first_utf16_prefix(input: &str, count: usize) -> &str {
     input
 }
 /// The TS normalization may reject a regex search exceeding its bounded memory.
-pub(in crate::host::d1) fn normalize_ooxml_part_prefix(raw: &str) -> Result<String, String> {
+pub fn normalize_ooxml_part_prefix(raw: &str) -> Result<String, String> {
     let xml = if is_match(
         first_utf16_prefix(raw, 4096),
         r"<(?![?!])(?:[\w.-]+:)?(?:workbook|Relationships|Types)[\s>]",

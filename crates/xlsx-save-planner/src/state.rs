@@ -124,10 +124,7 @@ impl PlannerState {
         Ok(())
     }
 }
-pub(in crate::host::d1) fn resolve_rel_target(
-    from_part: &str,
-    target: &str,
-) -> Result<String, String> {
+pub fn resolve_rel_target(from_part: &str, target: &str) -> Result<String, String> {
     let raw = target
         .trim_matches(jscompat::is_js_space)
         .split('#')
@@ -196,10 +193,7 @@ pub(in crate::host::d1) fn resolve_rel_target(
 /// percent-encoded name is looked up first as written, then decoded as
 /// `resolve_rel_target` reads it. Callers that must not take a malformed
 /// target for a missing part use this.
-pub(in crate::host::d1) fn resolve_part_name_targets(
-    from_part: &str,
-    target: &str,
-) -> Result<Vec<String>, String> {
+pub fn resolve_part_name_targets(from_part: &str, target: &str) -> Result<Vec<String>, String> {
     let invalid = || Err("Invalid OPC relationship target.".to_string());
     let lower = target.to_ascii_lowercase();
     if target.is_empty()

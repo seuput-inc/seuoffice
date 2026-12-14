@@ -921,6 +921,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xlsx-shared-formula"
+version = "0.1.0"
+
+[[package]]
 name = "xlsx-sidecar"
 version = "0.1.0"
 dependencies = [
@@ -934,6 +938,7 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+ "xlsx-shared-formula",
  "zip",
 ]
 

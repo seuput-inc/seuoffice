@@ -4236,6 +4236,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "xlsx-save-planner"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "file-parse",
+ "jscompat",
+ "percent-encoding",
+ "serde_json",
+ "xlsx-shared-formula",
+]
+
+[[package]]
+name = "xlsx-shared-formula"
+version = "0.1.0"
+
+[[package]]
 name = "xml5ever"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

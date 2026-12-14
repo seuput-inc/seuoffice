@@ -633,7 +633,7 @@ pub(super) fn transform_cells<'a>(
     let normalized = materialize_shared_formulas(
         &normalized,
         &mutations,
-        sheet_native::translate_shared_formula,
+        xlsx_shared_formula::translate_shared_formula,
     )?;
     let xml = normalized.as_str();
     let (_, data) = sheet_data(xml).ok_or("Worksheet has no sheetData element.")?;

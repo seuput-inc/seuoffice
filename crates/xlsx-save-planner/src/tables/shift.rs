@@ -6,13 +6,13 @@ use super::{Area, parse_ref};
 use serde_json::Value;
 
 #[derive(Clone, Debug)]
-pub(in crate::host::d1) struct InsertedTableColumn {
+pub struct InsertedTableColumn {
     pub column: i64,
     pub id: u64,
     pub name: String,
 }
 #[derive(Clone, Debug)]
-pub(in crate::host::d1) struct TableColumnInsertion {
+pub struct TableColumnInsertion {
     pub header_row: Option<i64>,
     pub columns: Vec<InsertedTableColumn>,
 }
@@ -256,7 +256,7 @@ fn shift_refs(text: &str, axis: Axis, shift: Shift) -> Result<String, String> {
     }
     Ok(result)
 }
-pub(in crate::host::d1) fn shift_table_part(
+pub fn shift_table_part(
     text: &str,
     ops: &[Value],
 ) -> Result<(String, Vec<TableColumnInsertion>), String> {

@@ -1,4 +1,8 @@
-//! Workbook mutation planning over the streaming sidecar's package entries.
+//! Workbook mutation planning over a workbook package's entries: the save
+//! planner shared by the desktop shell (native) and the JavaScript hosts
+//! (through crates/office-wasm). It reads parts through [`EntrySource`] and
+//! returns the replaced, added and removed entries as a [`MutationPlan`]; it
+//! never writes a package itself.
 mod calculation;
 mod cells;
 mod charts;
@@ -32,11 +36,11 @@ mod theme;
 mod validation;
 mod xml;
 
-pub(super) use normalize::normalize_ooxml_part_prefix;
-pub(super) use package::{EntrySource, MutationPlan};
-pub(super) use state::resolve_rel_target;
+pub use normalize::normalize_ooxml_part_prefix;
+pub use package::{EntrySource, MutationPlan};
+pub use state::resolve_rel_target;
 
-pub(super) fn validate_pivot_formula(formula: &str, fields: &[String]) -> Result<String, String> {
+pub fn validate_pivot_formula(formula: &str, fields: &[String]) -> Result<String, String> {
     pivots::formula::normalize(formula, fields)
 }
 
@@ -149,7 +153,7 @@ fn dynamic_array_metadata(
 }
 
 /// Plan the same ordered workbook mutations used by the XLSX gateway.
-pub(super) fn plan(
+pub fn plan(
     source: &mut dyn EntrySource,
     request: &serde_json::Value,
 ) -> Result<MutationPlan, String> {
