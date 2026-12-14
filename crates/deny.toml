@@ -69,3 +69,8 @@ allow = ["CDLA-Permissive-2.0"]
 [[licenses.exceptions]]
 crate = "xlsx-sidecar"
 allow = ["FSL-1.1-ALv2"]
+
+# The in-tree DOC converter carries the project licence (decision 0031).
+[[licenses.exceptions]]
+crate = "doc-converter"
+allow = ["FSL-1.1-ALv2"]
