@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@seuoffice/docx-engine": "*",
+    "@seuoffice/engine-wasm": "*",
     "@rhwp/core": "file:../../vendor/rhwp-core"
   },
   "devDependencies": {

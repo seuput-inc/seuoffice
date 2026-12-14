@@ -1,9 +1,10 @@
+import { EngineError } from '@seuoffice/engine-wasm'
 import { parseDocx } from '@seuoffice/docx-engine'
 import type { HwpDocument } from '@rhwp/core'
 import { call, exportDocument, withNewDocument, withOpenedDocument, type HwpEngine } from './engine'
 import { lowerDocument } from './lower'
 import { LossLedger, type Loss } from './losses'
-import { writePlan } from './write'
+import { writePrepared } from './write'
 
 export type HwpFormat = 'hwp' | 'hwpx'
 
@@ -17,6 +18,7 @@ export interface HwpConversion {
 export type Docx2HwpErrorCode =
   /** the bytes are not a Word document docx-engine reads */
   | 'not-docx'
+  | 'limits_exceeded'
   /** .hwp only: the engine reading its own .hwp back lays it out differently */
   | 'hwp-readback'
   | 'failed'
@@ -48,17 +50,22 @@ export async function convert(
   engine: HwpEngine,
   options: { batch: boolean },
 ): Promise<HwpConversion> {
+  if (docx.byteLength > 256 * 1024 * 1024) {
+    throw new Docx2HwpError('limits_exceeded', 'limits_exceeded')
+  }
   let parsed: Awaited<ReturnType<typeof parseDocx>>
   try {
     parsed = await parseDocx(docx)
   } catch (err) {
+    if (err instanceof EngineError && err.code === 'limits_exceeded')
+      throw new Docx2HwpError('limits_exceeded', err.message, { cause: err })
     throw new Docx2HwpError('not-docx', messageOf(err), { cause: err })
   }
   const ledger = new LossLedger()
-  const plan = lowerDocument(parsed, ledger)
   try {
+    const plan = lowerDocument(parsed, ledger, true)
     const bytes = withNewDocument(engine, (doc) => {
-      const write = () => writePlan(doc, plan, ledger)
+      const write = () => writePrepared(doc, plan, ledger)
       if (options.batch) inBatch(doc, write)
       else write()
       if (format === 'hwp') assertHwpReadsBack(doc)
@@ -71,6 +78,8 @@ export async function convert(
     })
     return { bytes, losses: ledger.list() }
   } catch (err) {
+    if (err instanceof EngineError && err.code === 'limits_exceeded')
+      throw new Docx2HwpError('limits_exceeded', err.message, { cause: err })
     if (err instanceof Docx2HwpError) throw err
     throw new Docx2HwpError('failed', messageOf(err), { cause: err })
   }

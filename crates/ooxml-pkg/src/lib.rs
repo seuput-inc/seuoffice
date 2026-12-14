@@ -20,7 +20,8 @@ pub use gate::{
 };
 pub use jszip::{CompressedData, RawRecord};
 pub use load::{
-    LoadFailure, load_docx_package, load_package, load_zip_package, load_zip_package_staged,
+    LoadFailure, load_docx_package, load_hwpx_package, load_package, load_zip_package,
+    load_zip_package_staged,
 };
 pub use normalize::{
     canonical_xml_syntax, dedupe_style_refs, has_duplicate_style_refs, has_universal_measures,

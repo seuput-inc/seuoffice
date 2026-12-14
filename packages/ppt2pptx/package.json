@@ -14,13 +14,13 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@seuoffice/compound-file": "*",
-    "cfb": "^1.2.2",
-    "jszip": "^3.10.1"
+    "@seuoffice/engine-wasm": "*"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "cfb": "^1.2.2",
+    "jszip": "^3.10.1"
   }
 }

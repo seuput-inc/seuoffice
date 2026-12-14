@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+doc-converter.workspace = true
 jscompat.workspace = true
 file-commit.workspace = true
 # JSZip: the skill zip of packages/cli_agent_skills, and loadAsync of the MCP

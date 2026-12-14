@@ -79,6 +79,7 @@ fn total_too_large(total: f64, limits: &ZipLimits) -> String {
 struct ScannedPart {
     /// Latin-1, so a name that is not UTF-8 still names the rejection.
     name: String,
+    crc: u32,
     method: u64,
     csize: u64,
     declared: u64,
@@ -100,6 +101,10 @@ const CORRUPT_DIRECTORY: &str = "zip: corrupt central directory";
 /// past what a part claims catches a liar at `declared + 1` bytes, and an
 /// oversized declaration is rejected before anything is inflated.
 pub fn assert_zip_inflates_within_limits(bytes: &[u8], limits: &ZipLimits) -> Result<(), String> {
+    check_archive(bytes, limits, false)
+}
+
+pub(crate) fn check_archive(bytes: &[u8], limits: &ZipLimits, hwpx: bool) -> Result<(), String> {
     let parts = scan_parts(bytes)?;
     if parts.len() > limits.max_parts {
         return Err(too_many_parts(parts.len(), limits));
@@ -109,7 +114,7 @@ pub fn assert_zip_inflates_within_limits(bytes: &[u8], limits: &ZipLimits) -> Re
         if part.declared as f64 > limits.max_part_bytes {
             return Err(part_too_large(&part.name, part.declared as f64, limits));
         }
-        total += verified_size(bytes, part)? as f64;
+        total += verified_size(bytes, part, hwpx)? as f64;
         if total > limits.max_total_bytes {
             return Err(total_too_large(total, limits));
         }
@@ -183,6 +188,7 @@ fn scan_parts(bytes: &[u8]) -> Result<Vec<ScannedPart>, String> {
                 .iter()
                 .map(|byte| char::from(*byte))
                 .collect(),
+            crc: at(bytes, pos + 16, 4) as u32,
             method: at(bytes, pos + 10, 2),
             csize: at(bytes, pos + 20, 4),
             declared: at(bytes, pos + 24, 4),
@@ -213,7 +219,7 @@ fn scan_parts(bytes: &[u8]) -> Result<Vec<ScannedPart>, String> {
 }
 
 /// The part's real length, refusing to inflate past what it declared.
-fn verified_size(bytes: &[u8], part: &ScannedPart) -> Result<u64, String> {
+fn verified_size(bytes: &[u8], part: &ScannedPart, hwpx: bool) -> Result<u64, String> {
     let raw = &bytes[part.data_start as usize..(part.data_start + part.csize) as usize];
     if part.method == 0 {
         if part.csize > part.declared {
@@ -227,7 +233,7 @@ fn verified_size(bytes: &[u8], part: &ScannedPart) -> Result<u64, String> {
             part.method, part.name
         ));
     }
-    inflate_raw_bounded(raw, part)
+    inflate_raw_bounded(raw, part, hwpx && part.name.starts_with("BinData/"))
 }
 
 /// What the TypeScript gate appends after "cannot be inflated: ". There it is
@@ -250,7 +256,7 @@ pub const INFLATE_TRAILING: &str = "bytes follow the end of the deflate data";
 /// Streams standard has it and as the product's hosts do (Chromium); the
 /// gate's own host, Node 22, ignores it, which is a listed divergence. What
 /// the stream held is counted against the claim first.
-fn inflate_raw_bounded(raw: &[u8], part: &ScannedPart) -> Result<u64, String> {
+fn inflate_raw_bounded(raw: &[u8], part: &ScannedPart, check_footer: bool) -> Result<u64, String> {
     const INPUT_SLICE: usize = 64 * 1024;
     const OUTPUT_BUFFER: usize = 16 * 1024;
     let refused = |why: &str| format!("zip rejected: part {} cannot be inflated: {why}", part.name);
@@ -258,6 +264,7 @@ fn inflate_raw_bounded(raw: &[u8], part: &ScannedPart) -> Result<u64, String> {
     let mut inflater = Decompress::new(false);
     let mut buffer = vec![0u8; OUTPUT_BUFFER];
     let mut buffered = 0;
+    let mut crc = flate2::Crc::new();
     let mut seen = 0u64;
     for slice in raw.chunks(INPUT_SLICE) {
         let mut input = slice;
@@ -273,6 +280,9 @@ fn inflate_raw_bounded(raw: &[u8], part: &ScannedPart) -> Result<u64, String> {
             if seen > part.declared {
                 return Err(under_declared(part));
             }
+            if check_footer {
+                crc.update(&buffer[buffered..buffered + produced]);
+            }
             buffered += produced;
             let buffer_was_filled = buffered == OUTPUT_BUFFER;
             if buffer_was_filled {
@@ -280,7 +290,19 @@ fn inflate_raw_bounded(raw: &[u8], part: &ScannedPart) -> Result<u64, String> {
             }
             if status == Status::StreamEnd {
                 if inflater.total_in() < raw.len() as u64 {
-                    return Err(refused(INFLATE_TRAILING));
+                    // rhwp retains the original gzip footer on some embedded
+                    // HWP images. Verify both fields against the actual stream
+                    // and the directory. Ordinary ZIP readers remain strict.
+                    let tail = &raw[inflater.total_in() as usize..];
+                    if !(check_footer
+                        && tail.len() == 8
+                        && seen == part.declared
+                        && crc.sum() == part.crc
+                        && tail[..4] == part.crc.to_le_bytes()
+                        && tail[4..] == (seen as u32).to_le_bytes())
+                    {
+                        return Err(refused(INFLATE_TRAILING));
+                    }
                 }
                 return Ok(seen);
             }
@@ -299,4 +321,35 @@ fn under_declared(part: &ScannedPart) -> String {
         "zip rejected: part {} declares {} uncompressed bytes but inflates past that",
         part.name, part.declared
     )
+}
+
+#[cfg(test)]
+mod hwpx_tests {
+    use super::*;
+
+    #[test]
+    fn only_accepts_an_exact_verified_image_footer() {
+        // A final, uncompressed DEFLATE block containing "abc", followed
+        // by its little-endian gzip CRC32 and uncompressed size.
+        let mut bytes = [
+            1, 3, 0, 252, 255, 97, 98, 99, 0xc2, 0x41, 0x24, 0x35, 3, 0, 0, 0,
+        ];
+        let mut part = ScannedPart {
+            name: "BinData/image.bmp".to_owned(),
+            crc: 0x352441c2,
+            method: 8,
+            csize: bytes.len() as u64,
+            declared: 3,
+            data_start: 0,
+        };
+        assert!(verified_size(&bytes, &part, false).is_err());
+        assert_eq!(verified_size(&bytes, &part, true), Ok(3));
+        for i in [5, 8, 12] {
+            bytes[i] ^= 1;
+            assert!(verified_size(&bytes, &part, true).is_err());
+            bytes[i] ^= 1;
+        }
+        part.name = "Contents/header.xml".to_owned();
+        assert!(verified_size(&bytes, &part, true).is_err());
+    }
 }
