@@ -16,7 +16,7 @@
  * migration reads.
  */
 import type { TranslationBlockKey } from './keys'
-import { normalizeLabelName } from '../highlight/run-id'
+import { structure } from '../structure'
 
 // ── entry types ──
 
@@ -112,141 +112,21 @@ export interface InsightsEntry {
 
 // ── shape checks ──
 
-const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/
-const SUGGESTION_STATES: readonly string[] = ['pending', 'accepted', 'dismissed']
-
-export const isSegment = (v: unknown): v is string => typeof v === 'string' && SEGMENT.test(v)
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v)
-const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
-const isStr = (v: unknown): v is string => typeof v === 'string'
-const isPage = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 1
-const isUnit = (v: unknown): v is number => isNum(v) && v >= 0 && v <= 1
-
-/** a card as written or read, or null when it does not have the shape */
+export const isSegment = (v: unknown): v is string =>
+  typeof v === 'string' && structure<boolean>('store.segment', v)
 export function asPassageCard(raw: unknown): PassageCard | null {
-  if (!isRecord(raw)) return null
-  const r = raw
-  if (!isSegment(r.id) || (r.kind !== 'explain' && r.kind !== 'translate')) return null
-  if (!isPage(r.page) || !isSegment(r.pageFingerprint)) return null
-  if (!Array.isArray(r.quads) || !r.quads.every((q) => Array.isArray(q) && q.every(isNum))) {
-    return null
-  }
-  if (!isStr(r.excerpt) || !isStr(r.passageHash) || !isStr(r.text)) return null
-  if (!isStr(r.provider) || !isStr(r.model) || !isNum(r.createdAt) || !isNum(r.savedAt)) {
-    return null
-  }
-  if (r.kind === 'translate' ? !isSegment(r.lang) : r.lang !== undefined && !isSegment(r.lang)) {
-    return null
-  }
-  if (r.savedAsNote !== undefined && r.savedAsNote !== true) return null
-  const card: PassageCard = {
-    id: r.id,
-    kind: r.kind,
-    page: r.page,
-    pageFingerprint: r.pageFingerprint,
-    quads: (r.quads as number[][]).map((q) => [...q]),
-    excerpt: r.excerpt,
-    passageHash: r.passageHash,
-    text: r.text,
-    provider: r.provider,
-    model: r.model,
-    createdAt: r.createdAt,
-    savedAt: r.savedAt,
-  }
-  if (isStr(r.lang)) card.lang = r.lang
-  if (r.savedAsNote === true) card.savedAsNote = true
-  return card
+  return structure('store.passage', { raw })
 }
-
-/** a run as written or read, or null when it does not have the shape */
 export function asHighlightRun(raw: unknown): HighlightRun | null {
-  if (!isRecord(raw)) return null
-  const r = raw
-  if (!isSegment(r.runId)) return null
-  if (!(HIGHLIGHT_PRESET_IDS as readonly unknown[]).includes(r.presetId)) return null
-  if (!Array.isArray(r.labels) || r.labels.length < 1 || r.labels.length > HIGHLIGHT_MAX_LABELS) {
-    return null
-  }
-  const labels: HighlightLabel[] = []
-  const names = new Set<string>()
-  for (const l of r.labels as unknown[]) {
-    if (!isRecord(l) || !isStr(l.id) || l.id === '' || !isStr(l.name)) return null
-    if (!Array.isArray(l.color) || l.color.length !== 3 || !l.color.every(isUnit)) return null
-    // a name counts as the run id counts it; an empty or repeated one is no category
-    const name = normalizeLabelName(l.name)
-    if (name === '' || names.has(name)) return null
-    names.add(name)
-    labels.push({ id: l.id, name: l.name, color: [l.color[0], l.color[1], l.color[2]] })
-  }
-  if (!Array.isArray(r.pages) || !r.pages.every(isPage)) return null
-  if (!isStr(r.provider) || !isStr(r.model) || !isNum(r.createdAt)) return null
-  return {
-    runId: r.runId,
-    presetId: r.presetId as HighlightPresetId,
-    labels,
-    pages: [...(r.pages as number[])],
-    provider: r.provider,
-    model: r.model,
-    createdAt: r.createdAt,
-  }
+  return structure('store.run', { raw })
 }
-
-const sameKey = (k: unknown, expect: TranslationBlockKey): boolean =>
-  isRecord(k) &&
-  k.pageFingerprint === expect.pageFingerprint &&
-  k.textHash === expect.textHash &&
-  k.occurrence === expect.occurrence
-
-/** a highlight block stored under `expect`, or null when it does not have the shape */
 export function asHighlightBlock(
   raw: unknown,
-  expect: TranslationBlockKey,
+  key: TranslationBlockKey,
+  states?: Readonly<Record<string, HighlightSuggestionState>>,
 ): HighlightBlockEntry | null {
-  if (!isRecord(raw) || !sameKey(raw.key, expect) || !isNum(raw.savedAt)) return null
-  if (raw.status !== 'done' && raw.status !== 'failed') return null
-  if (!Array.isArray(raw.suggestions)) return null
-  const suggestions: HighlightSuggestion[] = []
-  for (const s of raw.suggestions as unknown[]) {
-    if (!isRecord(s) || !isStr(s.id) || !isStr(s.labelId) || !isStr(s.quote)) return null
-    if (!SUGGESTION_STATES.includes(s.state as string)) return null
-    suggestions.push({
-      id: s.id,
-      labelId: s.labelId,
-      quote: s.quote,
-      state: s.state as HighlightSuggestionState,
-    })
-  }
-  return { key: { ...expect }, status: raw.status, suggestions, savedAt: raw.savedAt }
+  return structure('store.highlight', { raw, key, states })
 }
-
-/** an insights entry as written or read, or null when it does not have the shape */
 export function asInsights(raw: unknown): InsightsEntry | null {
-  if (!isRecord(raw)) return null
-  const r = raw
-  if (!isSegment(r.lang) || !isStr(r.summary)) return null
-  if (!Array.isArray(r.summary3) || r.summary3.length !== 3 || !r.summary3.every(isStr)) {
-    return null
-  }
-  if (!Array.isArray(r.terms)) return null
-  const terms: InsightsEntry['terms'] = []
-  for (const term of r.terms as unknown[]) {
-    if (!isRecord(term) || !isStr(term.term) || !isStr(term.meaning) || !isPage(term.page)) {
-      return null
-    }
-    terms.push({ term: term.term, meaning: term.meaning, page: term.page })
-  }
-  if (!isStr(r.provider) || !isStr(r.model) || !isNum(r.createdAt)) return null
-  if (!Array.isArray(r.pageFingerprints) || !r.pageFingerprints.every(isSegment)) return null
-  const [a, b, c] = r.summary3 as string[]
-  return {
-    lang: r.lang,
-    summary3: [a!, b!, c!],
-    summary: r.summary,
-    terms,
-    provider: r.provider,
-    model: r.model,
-    createdAt: r.createdAt,
-    pageFingerprints: [...(r.pageFingerprints as string[])],
-  }
+  return structure('store.insights', { raw })
 }

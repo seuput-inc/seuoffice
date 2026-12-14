@@ -17,6 +17,7 @@ members = [
   "seu-host",
   "pdf-analyzer",
   "xlsx-pivot",
+  "pdf-structure",
   "xlsx-save-planner",
   "xlsx-shared-formula",
   "main-core",
@@ -60,6 +61,7 @@ saxes = { path = "saxes" }
 seu-host = { path = "seu-host" }
 pdf-analyzer = { path = "pdf-analyzer" }
 xlsx-pivot = { path = "xlsx-pivot" }
+pdf-structure = { path = "pdf-structure" }
 xlsx-save-planner = { path = "xlsx-save-planner" }
 xlsx-shared-formula = { path = "xlsx-shared-formula" }
 # the decoders of the Encoding Standard, which TextDecoder follows

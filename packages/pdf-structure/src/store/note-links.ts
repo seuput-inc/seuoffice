@@ -11,7 +11,7 @@
  * main process opens only paths read from this file.
  */
 import { resolve } from 'node:path'
-import { isSegment } from './reading'
+import { structure } from '../structure'
 
 export const NOTE_LINKS_FILE = 'note-links.json'
 
@@ -43,19 +43,7 @@ export function noteLinkKey(pdfPath: string, platform: NodeJS.Platform = process
   return platform === 'win32' ? full.toLowerCase() : full
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v)
-
-/** the readable links of a parsed file; anything else counts as no links */
 export function asNoteLinks(raw: unknown): NoteLinks {
-  // no prototype: a path key such as `__proto__` stays an ordinary entry
-  const out: NoteLinks = { version: 1, links: Object.create(null) as NoteLinks['links'] }
-  if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.links)) return out
-  for (const [key, link] of Object.entries(raw.links)) {
-    if (!isRecord(link) || typeof link.notePath !== 'string' || link.notePath === '') continue
-    if (!isSegment(link.docHash)) continue
-    if (typeof link.updatedAt !== 'number' || !Number.isFinite(link.updatedAt)) continue
-    out.links[key] = { notePath: link.notePath, docHash: link.docHash, updatedAt: link.updatedAt }
-  }
-  return out
+  const entries = structure<NoteLinks['links']>('store.links', raw)
+  return { version: 1, links: Object.assign(Object.create(null) as NoteLinks['links'], entries) }
 }

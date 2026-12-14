@@ -2068,6 +2068,7 @@ dependencies = [
  "ooxml-pkg",
  "ooxml-xml",
  "pdf-analyzer",
+ "pdf-structure",
  "pptx-engine",
  "saxes",
  "serde",
@@ -2243,6 +2244,19 @@ dependencies = [
  "serde",
  "unicode-bidi",
  "unicode-bidi-mirroring",
+]
+
+[[package]]
+name = "pdf-structure"
+version = "0.1.0"
+dependencies = [
+ "epub-engine",
+ "icu_normalizer",
+ "jscompat",
+ "regress",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -6,7 +6,10 @@
   "type": "module",
   "description": "PDF document tree on top of the pdf2docx IR: reflow outputs (Markdown, EPUB), embedded images, AI page reading, translation and the result store",
   "exports": {
-    ".": "./src/index.ts",
+    ".": {
+      "node": "./src/node.ts",
+      "default": "./src/index.ts"
+    },
     "./store": "./src/store/index.ts"
   },
   "scripts": {

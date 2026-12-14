@@ -25,6 +25,7 @@ import type { DocumentInfo, DocumentTree } from './types'
 
 /** pixels per point of a drawing's picture, as for page-image fallbacks (pdf2docx) */
 const DEFAULT_RENDER_SCALE = 2
+const MAX_PAGES = 100_000
 
 export interface ExtractTreeOptions {
   /** initialized @embedpdf/pdfium module (the caller owns wasm setup) */
@@ -76,6 +77,7 @@ const checkAbort = (signal: AbortSignal | undefined): void => {
 }
 
 function normalizeRange(pages: number[], pageCount: number): number[] {
+  if (pages.length > MAX_PAGES) throw new PageRangeError(pageCount, 'range too long')
   if (pages.length === 0) throw new PageRangeError(pageCount, 'empty range')
   const bad = pages.filter((p) => !Number.isInteger(p) || p < 1 || p > pageCount)
   if (bad.length > 0) throw new PageRangeError(pageCount, `page ${bad.join(', ')}`)
@@ -103,6 +105,7 @@ export async function extractDocumentTree(
 ): Promise<ExtractTreeResult> {
   const { signal } = opts
   checkAbort(signal)
+  if (pdf.byteLength > 512 << 20) throw new RangeError('PDF input too large')
   const m = opts.pdfium as TreePdfium
 
   const facts = withPdfDocument(
@@ -117,6 +120,7 @@ export async function extractDocumentTree(
   )
 
   // a document exposing no pages is unreadable (pdf2docx P27 rule)
+  if (facts.pageCount > MAX_PAGES && !opts.pages) throw new RangeError('PDF page count limit')
   if (facts.pageCount <= 0) throw new PdfLoadError('corrupt', 0)
 
   // the analyzed bytes: the source itself, or an in-memory copy of the range

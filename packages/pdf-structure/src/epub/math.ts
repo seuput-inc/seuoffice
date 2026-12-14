@@ -1,6 +1,6 @@
 /** LaTeX → MathML through KaTeX (spec §5); failures keep the LaTeX as code. */
 import katex from 'katex'
-import { escapeAttr, escapeText, xmlClean } from './xml'
+import { escapeAttr, xmlClean } from './xml'
 
 const KATEX_WRAPPER = /^<span class="katex">(<math[\s\S]*<\/math>)<\/span>$/
 
@@ -22,20 +22,4 @@ export function latexToMathMl(latex: string, display: boolean): string | null {
   } catch {
     return null
   }
-}
-
-/** inline formula: MathML, else the source as `<code>` */
-export function inlineMath(latex: string): { xml: string; mathml: boolean } {
-  const mathml = latexToMathMl(latex, false)
-  return mathml
-    ? { xml: mathml, mathml: true }
-    : { xml: `<code class="math-tex">${escapeText(latex)}</code>`, mathml: false }
-}
-
-/** display formula: MathML in a block, else the source as a code block */
-export function blockMath(latex: string): { xml: string; mathml: boolean } {
-  const mathml = latexToMathMl(latex, true)
-  return mathml
-    ? { xml: `<div class="math">${mathml}</div>\n`, mathml: true }
-    : { xml: `<pre class="math-tex"><code>${escapeText(latex)}</code></pre>\n`, mathml: false }
 }

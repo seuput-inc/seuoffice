@@ -16,6 +16,7 @@
  * lock file beside it; the lock also tells a reader that finds the entry
  * missing in that instant to look again.
  */
+import { structure } from '../structure'
 import { randomBytes } from 'node:crypto'
 import type { FileHandle } from 'node:fs/promises'
 import { link, mkdir, open, readFile, readdir, rename, rm, stat, unlink } from 'node:fs/promises'
@@ -63,6 +64,9 @@ const codeOf = (e: unknown): string => (e as NodeJS.ErrnoException | undefined)?
 const backoff = (attempt: number) => sleep(Math.min(5 * 2 ** attempt, 250) * (0.5 + Math.random()))
 const lockBackoff = (attempt: number) =>
   sleep(Math.min(2 * 2 ** attempt, 50) * (0.5 + Math.random()))
+// Reserve room for the operation envelope and key fields on a read.
+const MAX_ENTRY_BYTES = 60 << 20
+
 const uniqueSuffix = () => `${process.pid}.${randomBytes(6).toString('hex')}`
 
 /** the write lock of an entry: a dot file beside it */
@@ -74,6 +78,7 @@ export async function writeJsonAtomic(path: string, value: unknown): Promise<voi
   const tmp = join(dir, `.${basename(path)}.${uniqueSuffix()}.tmp`)
   let created = false
   try {
+    if (Buffer.byteLength(data) > MAX_ENTRY_BYTES) throw new RangeError('Store entry too large')
     await mkdir(dir, { recursive: true })
     const handle = await open(tmp, 'wx')
     created = true
@@ -270,7 +275,13 @@ export async function readJson(path: string): Promise<unknown> {
   let lookedAgain = false
   for (let refused = 0; ;) {
     try {
-      return JSON.parse(await readFile(path, 'utf8')) as unknown
+      const file = await open(path, 'r')
+      try {
+        if ((await file.stat()).size > MAX_ENTRY_BYTES) return undefined
+        return structure('store.decode', await file.readFile('utf8'))
+      } finally {
+        await file.close()
+      }
     } catch (e) {
       const code = codeOf(e)
       // a file being replaced can refuse an open for a moment on Windows

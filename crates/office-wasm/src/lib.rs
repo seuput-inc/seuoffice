@@ -654,6 +654,25 @@ fn invoke_command(
             .and_then(|values| invoke::file_parse::invoke(&mut env, name, &values)),
         Some(("pptx", name)) => invoke::pptx_table::invoke(&mut env, name, args),
         Some(("odt", name)) => odt::invoke(name, &args.resolved()?),
+        Some(("pdfStructure", "hash")) => {
+            let data = env.blob(args.get(0).ok_or("missing PDF bytes")?)?;
+            Ok(Some(Value::String(pdf_structure::hash(data)?)))
+        }
+        Some(("pdfStructure", "samples")) => {
+            let data = env.blob(args.get(0).ok_or("missing PDF pixels")?)?;
+            let metadata = args
+                .text(1)?
+                .or_else(|| args.get(1).and_then(Value::as_str))
+                .ok_or("missing PDF sample regions")?;
+            Ok(Some(env.put_blob(pdf_structure::samples(data, metadata)?)))
+        }
+        Some(("pdfStructure", name)) => {
+            let input = args
+                .text(0)?
+                .or_else(|| args.get(0).and_then(Value::as_str))
+                .ok_or("missing PDF structure argument")?;
+            Ok(Some(env.put_blob(pdf_structure::invoke(name, input)?)))
+        }
         Some(("pdfAnalyze", name)) => pdf_analyze::invoke(&mut env, name, &args),
         Some(("xlsxSave", name)) => xlsx_save::invoke(&mut env, name, args),
         Some(("xlsxPivot", name)) => xlsx_pivot::invoke(name, args),

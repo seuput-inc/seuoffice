@@ -1,0 +1,576 @@
+[
+  {
+    "op": "tree.derive",
+    "args": {
+      "tree": {
+        "version": 1,
+        "variant": "original",
+        "pages": [],
+        "blocks": [
+          {
+            "kind": "paragraph",
+            "page": 1,
+            "id": "p",
+            "source": "pdf",
+            "pageFingerprint": "fp",
+            "runs": [
+              {
+                "kind": "text",
+                "text": "old",
+                "bold": true
+              }
+            ]
+          }
+        ],
+        "footnotes": [],
+        "outline": [],
+        "toc": [],
+        "footnoteLinkFailedPages": [],
+        "warnings": [],
+        "info": {},
+        "sourcePageCount": 1
+      },
+      "lang": "ko",
+      "translations": {
+        "p": [
+          {
+            "kind": "text",
+            "text": "번역"
+          }
+        ]
+      },
+      "bilingual": true
+    },
+    "expected": {
+      "version": 1,
+      "variant": "bilingual",
+      "pages": [],
+      "blocks": [
+        {
+          "kind": "paragraph",
+          "page": 1,
+          "id": "p",
+          "source": "pdf",
+          "pageFingerprint": "fp",
+          "runs": [
+            {
+              "kind": "text",
+              "text": "old",
+              "bold": true
+            }
+          ]
+        },
+        {
+          "kind": "paragraph",
+          "page": 1,
+          "id": "p@ko",
+          "source": "pdf",
+          "pageFingerprint": "fp",
+          "runs": [
+            {
+              "kind": "text",
+              "text": "번역"
+            }
+          ],
+          "translationOf": "p",
+          "lang": "ko"
+        }
+      ],
+      "footnotes": [],
+      "outline": [],
+      "toc": [],
+      "footnoteLinkFailedPages": [],
+      "warnings": [],
+      "info": {},
+      "sourcePageCount": 1,
+      "targetLanguage": "ko"
+    }
+  },
+  {
+    "op": "tree.units",
+    "args": {
+      "version": 1,
+      "variant": "original",
+      "pages": [],
+      "blocks": [
+        {
+          "kind": "paragraph",
+          "page": 1,
+          "id": "p",
+          "source": "pdf",
+          "pageFingerprint": "fp",
+          "runs": [
+            {
+              "kind": "text",
+              "text": "old",
+              "bold": true
+            }
+          ]
+        }
+      ],
+      "footnotes": [],
+      "outline": [],
+      "toc": [],
+      "footnoteLinkFailedPages": [],
+      "warnings": [],
+      "info": {},
+      "sourcePageCount": 1
+    },
+    "expected": [
+      {
+        "key": "p",
+        "runs": [
+          {
+            "kind": "text",
+            "text": "old",
+            "bold": true
+          }
+        ],
+        "blockId": "p",
+        "page": 1,
+        "pageFingerprint": "fp"
+      }
+    ]
+  },
+  {
+    "op": "export.markdown",
+    "args": {
+      "version": 1,
+      "variant": "bilingual",
+      "pages": [],
+      "blocks": [
+        {
+          "kind": "paragraph",
+          "page": 1,
+          "id": "p",
+          "source": "pdf",
+          "pageFingerprint": "fp",
+          "runs": [
+            {
+              "kind": "text",
+              "text": "old",
+              "bold": true
+            }
+          ]
+        },
+        {
+          "kind": "paragraph",
+          "page": 1,
+          "id": "p@ko",
+          "source": "pdf",
+          "pageFingerprint": "fp",
+          "runs": [
+            {
+              "kind": "text",
+              "text": "번역"
+            }
+          ],
+          "translationOf": "p",
+          "lang": "ko"
+        }
+      ],
+      "footnotes": [],
+      "outline": [],
+      "toc": [],
+      "footnoteLinkFailedPages": [],
+      "warnings": [],
+      "info": {},
+      "sourcePageCount": 1,
+      "targetLanguage": "ko"
+    },
+    "expected": {
+      "markdown": "**old**\n\n번역\n",
+      "assets": [],
+      "manifestEntries": [],
+      "warnings": []
+    }
+  },
+  {
+    "op": "export.guess",
+    "args": {
+      "text": "This example is long enough to identify the language."
+    },
+    "expected": "en"
+  },
+  {
+    "op": "writeback.place",
+    "args": {
+      "blocks": [
+        {
+          "key": "k",
+          "text": "aaa aaa aaa",
+          "boxes": [
+            {
+              "x0": 10,
+              "x1": 70,
+              "y0": 10,
+              "y1": 46
+            }
+          ],
+          "pages": [1],
+          "size": 10,
+          "lineHeight": 1.2,
+          "align": "left",
+          "group": "g",
+          "expandable": false,
+          "font": 0
+        }
+      ],
+      "spaces": [],
+      "fonts": [
+        {
+          "ascent": 0.8,
+          "descent": 0.2,
+          "widths": {
+            "a": 0.6,
+            " ": 0.4
+          }
+        }
+      ],
+      "floor": 0.6
+    },
+    "expected": [
+      {
+        "layout": {
+          "size": 10,
+          "lines": [
+            {
+              "box": 0,
+              "text": "aaa aaa",
+              "x": 10,
+              "y": 38
+            },
+            {
+              "box": 0,
+              "text": "aaa",
+              "x": 10,
+              "y": 26
+            }
+          ],
+          "overflowed": false,
+          "overflowBox": 0
+        },
+        "boxes": [
+          {
+            "x0": 10,
+            "x1": 70,
+            "y0": 10,
+            "y1": 46
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "op": "structured.tree",
+    "args": {
+      "pages": [
+        {
+          "page": 3
+        },
+        {
+          "page": 1
+        }
+      ],
+      "blocks": [
+        {
+          "kind": "listItem",
+          "runs": [
+            {
+              "kind": "text",
+              "text": " é  \t 0 | \n\n z"
+            },
+            {
+              "kind": "footnoteRef",
+              "id": "n",
+              "marker": "*"
+            },
+            {
+              "kind": "lineBreak"
+            },
+            {
+              "kind": "math",
+              "latex": "x\r\n y"
+            }
+          ],
+          "level": 0,
+          "ordered": false,
+          "page": 2,
+          "marker": "(2)"
+        },
+        {
+          "kind": "listItem",
+          "runs": [
+            {
+              "kind": "text",
+              "text": " é  \t 0 | \n\n z"
+            },
+            {
+              "kind": "footnoteRef",
+              "id": "n",
+              "marker": "*"
+            },
+            {
+              "kind": "lineBreak"
+            },
+            {
+              "kind": "math",
+              "latex": "x\r\n y"
+            }
+          ],
+          "level": 0,
+          "ordered": false,
+          "page": 2
+        },
+        {
+          "kind": "listItem",
+          "runs": [
+            {
+              "kind": "text",
+              "text": " é  \t 0 | \n\n z"
+            },
+            {
+              "kind": "footnoteRef",
+              "id": "n",
+              "marker": "*"
+            },
+            {
+              "kind": "lineBreak"
+            },
+            {
+              "kind": "math",
+              "latex": "x\r\n y"
+            }
+          ],
+          "level": 0,
+          "ordered": false,
+          "page": 2
+        },
+        {
+          "kind": "table",
+          "page": 1,
+          "table": {
+            "rowCount": 2,
+            "colCount": 2,
+            "cells": [
+              {
+                "row": 0,
+                "col": 0,
+                "paragraphs": [
+                  [
+                    {
+                      "kind": "text",
+                      "text": " é  \t 0 | \n\n z"
+                    },
+                    {
+                      "kind": "footnoteRef",
+                      "id": "n",
+                      "marker": "*"
+                    },
+                    {
+                      "kind": "lineBreak"
+                    },
+                    {
+                      "kind": "math",
+                      "latex": "x\r\n y"
+                    }
+                  ]
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "footnotes": [
+        {
+          "id": "n",
+          "marker": "",
+          "page": 1,
+          "blocks": [
+            {
+              "runs": [
+                {
+                  "kind": "text",
+                  "text": " é  \t 0 | \n\n z"
+                },
+                {
+                  "kind": "footnoteRef",
+                  "id": "n",
+                  "marker": "*"
+                },
+                {
+                  "kind": "lineBreak"
+                },
+                {
+                  "kind": "math",
+                  "latex": "x\r\n y"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "toc": [
+        {
+          "tocPage": 2,
+          "title": " Intro ",
+          "level": 2,
+          "pageLabel": " i "
+        }
+      ]
+    },
+    "expected": [
+      {
+        "page": 1,
+        "text": "| é  \t 0 \\| z[^*]<br>$x y$ |  |\n| --- | --- |\n|  |  |\n\nFootnotes:\n[^*] é  \t 0 | z[^*] $x y$"
+      },
+      {
+        "page": 2,
+        "text": "- é  \t 0 | z[^*]\n  $x y$\n- é  \t 0 | z[^*]\n  $x y$\n- é  \t 0 | z[^*]\n  $x y$\n\nTable of contents:\n  - Intro … i"
+      },
+      {
+        "page": 3,
+        "text": ""
+      }
+    ]
+  },
+  {
+    "op": "store.keys",
+    "args": [
+      {
+        "pageFingerprint": "fp1",
+        "runs": [
+          {
+            "kind": "text",
+            "text": " é  \t 0 | \n\n z"
+          },
+          {
+            "kind": "footnoteRef",
+            "id": "n",
+            "marker": "*"
+          },
+          {
+            "kind": "lineBreak"
+          },
+          {
+            "kind": "math",
+            "latex": "x\r\n y"
+          }
+        ]
+      },
+      {
+        "pageFingerprint": "fp1",
+        "runs": [
+          {
+            "kind": "text",
+            "text": " é  \t 0 | \n\n z"
+          },
+          {
+            "kind": "footnoteRef",
+            "id": "n",
+            "marker": "*"
+          },
+          {
+            "kind": "lineBreak"
+          },
+          {
+            "kind": "math",
+            "latex": "x\r\n y"
+          }
+        ]
+      },
+      {
+        "pageFingerprint": "fp2",
+        "runs": [
+          {
+            "kind": "text",
+            "text": " é  \t 0 | \n\n z"
+          },
+          {
+            "kind": "footnoteRef",
+            "id": "n",
+            "marker": "*"
+          },
+          {
+            "kind": "lineBreak"
+          },
+          {
+            "kind": "math",
+            "latex": "x\r\n y"
+          }
+        ]
+      }
+    ],
+    "expected": [
+      {
+        "pageFingerprint": "fp1",
+        "textHash": "728a5b32940d03c303810c58e45f6507b133d06a68eaeeca27239a28565d1028",
+        "occurrence": 0
+      },
+      {
+        "pageFingerprint": "fp1",
+        "textHash": "728a5b32940d03c303810c58e45f6507b133d06a68eaeeca27239a28565d1028",
+        "occurrence": 1
+      },
+      {
+        "pageFingerprint": "fp2",
+        "textHash": "728a5b32940d03c303810c58e45f6507b133d06a68eaeeca27239a28565d1028",
+        "occurrence": 0
+      }
+    ]
+  },
+  {
+    "op": "store.run",
+    "args": {
+      "raw": {
+        "runId": "x",
+        "presetId": "custom",
+        "labels": [
+          {
+            "name": "é",
+            "id": "id0",
+            "color": [0, 1, 0]
+          },
+          {
+            "name": "A",
+            "id": "id1",
+            "color": [0, 1, 0]
+          }
+        ],
+        "pages": [1, 2],
+        "provider": "p",
+        "model": "m",
+        "createdAt": 0
+      }
+    },
+    "expected": {
+      "runId": "x",
+      "presetId": "custom",
+      "labels": [
+        {
+          "id": "id0",
+          "name": "é",
+          "color": [0, 1, 0]
+        },
+        {
+          "id": "id1",
+          "name": "A",
+          "color": [0, 1, 0]
+        }
+      ],
+      "pages": [1, 2],
+      "provider": "p",
+      "model": "m",
+      "createdAt": 0
+    }
+  },
+  {
+    "op": "store.pair",
+    "args": {
+      "sourceSentenceEnds": [1, 1],
+      "sentenceEnds": [0, 2],
+      "translatedLength": 2
+    },
+    "expected": null
+  }
+]

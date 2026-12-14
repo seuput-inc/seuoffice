@@ -1,3 +1,4 @@
+import { structure } from '../structure'
 /**
  * Sentence boundaries kept beside a translated block (spec §6.1). Pure code:
  * the store checks entries with it and the bilingual view may import it
@@ -24,13 +25,7 @@ export interface SentenceEnds {
  * offsets point into).
  */
 export function validSentenceEnds(ends: unknown, length?: number): ends is number[] {
-  if (!Array.isArray(ends) || ends.length < 2) return false
-  let previous = 0
-  for (const end of ends) {
-    if (!Number.isSafeInteger(end) || (end as number) <= previous) return false
-    previous = end as number
-  }
-  return length === undefined || previous === length
+  return structure('store.ends', { ends, length })
 }
 
 /**
@@ -44,12 +39,5 @@ export function sentenceEndsPair(
   sentenceEnds: unknown,
   translatedLength: number,
 ): SentenceEnds | null {
-  if (
-    !validSentenceEnds(sourceSentenceEnds) ||
-    !validSentenceEnds(sentenceEnds, translatedLength)
-  ) {
-    return null
-  }
-  if (sourceSentenceEnds.length !== sentenceEnds.length) return null
-  return { sourceSentenceEnds: [...sourceSentenceEnds], sentenceEnds: [...sentenceEnds] }
+  return structure('store.pair', { sourceSentenceEnds, sentenceEnds, translatedLength })
 }

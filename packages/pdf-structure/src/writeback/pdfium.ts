@@ -73,6 +73,7 @@ export function asWritebackPdfium(m: PdfiumModule): WritebackPdfium {
 /** NUL-terminated UTF-16LE copy of `text` on the wasm heap (caller frees) */
 export function utf16Ptr(m: PdfiumModule, text: string): number {
   const ptr = m._malloc((text.length + 1) * 2)
+  if (!ptr) throw new Error('PDFium text allocation failed')
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i)
     m.HEAPU8[ptr + i * 2] = c & 0xff
@@ -85,9 +86,11 @@ export function utf16Ptr(m: PdfiumModule, text: string): number {
 
 export function saveDocument(m: WritebackPdfium, doc: number): Uint8Array {
   const writer = m._PDFiumExt_OpenFileWriter()
+  if (!writer) throw new Error('PDFium file writer failed')
   try {
     if (!m._PDFiumExt_SaveAsCopy(doc, writer)) throw new Error('PDFium could not save the document')
     const size = m._PDFiumExt_GetFileWriterSize(writer)
+    if (size <= 0 || size > 512 << 20) throw new RangeError('PDF output size limit exceeded')
     return withAlloc(m, size, (buf) => {
       m._PDFiumExt_GetFileWriterData(writer, buf, size)
       return Uint8Array.from(m.HEAPU8.subarray(buf, buf + size))
@@ -252,6 +255,7 @@ export function renderPageBitmap(
 ): PageBitmap | null {
   const width = Math.max(1, Math.round(frame.widthPt * scale))
   const height = Math.max(1, Math.round(frame.heightPt * scale))
+  if (!Number.isSafeInteger(width * height) || width * height > 16 * 1024 * 1024) return null
   const bitmap = m._FPDFBitmap_Create(width, height, 0)
   if (!bitmap) return null
   try {
@@ -291,82 +295,4 @@ export function renderPageBitmap(
   } finally {
     m._FPDFBitmap_Destroy(bitmap)
   }
-}
-
-/** pixel rectangle [x0, y0, x1, y1) of a display rect, clipped to the bitmap */
-function pixelRect(b: PageBitmap, r: Rect): [number, number, number, number] {
-  const clamp = (v: number, hi: number) => Math.max(0, Math.min(hi, v))
-  return [
-    clamp(Math.floor(r.x0 * b.scale), b.width),
-    clamp(Math.floor((b.heightPt - r.y1) * b.scale), b.height),
-    clamp(Math.ceil(r.x1 * b.scale), b.width),
-    clamp(Math.ceil((b.heightPt - r.y0) * b.scale), b.height),
-  ]
-}
-
-const median = (values: number[]): number => {
-  if (values.length === 0) return 255
-  values.sort((a, b) => a - b)
-  return values[values.length >> 1]!
-}
-
-/** most common surroundings of a box: per-channel median of a ring just outside it */
-export function sampleBackground(b: PageBitmap, box: Rect): Rgb {
-  const h = box.y1 - box.y0
-  const pad = Math.max(2 / b.scale, h * 0.2)
-  const [ox0, oy0, ox1, oy1] = pixelRect(b, {
-    x0: box.x0 - pad,
-    y0: box.y0 - pad,
-    x1: box.x1 + pad,
-    y1: box.y1 + pad,
-  })
-  const [ix0, iy0, ix1, iy1] = pixelRect(b, box)
-  const ch: [number[], number[], number[]] = [[], [], []]
-  // a sparse grid keeps big boxes cheap
-  const step = Math.max(1, Math.floor(Math.max(ox1 - ox0, oy1 - oy0) / 200))
-  for (let y = oy0; y < oy1; y += 1) {
-    const inRow = y >= iy0 && y < iy1
-    for (let x = ox0; x < ox1; x += inRow ? 1 : step) {
-      if (inRow && x >= ix0 && x < ix1) {
-        x = ix1 - 1
-        continue
-      }
-      const i = (y * b.width + x) * 4
-      ch[0].push(b.rgba[i]!)
-      ch[1].push(b.rgba[i + 1]!)
-      ch[2].push(b.rgba[i + 2]!)
-    }
-  }
-  return [median(ch[0]), median(ch[1]), median(ch[2])]
-}
-
-/** ink color inside a box: median of its darkest tenth of pixels */
-export function sampleInk(b: PageBitmap, box: Rect): Rgb {
-  const [x0, y0, x1, y1] = pixelRect(b, box)
-  const px: [number, number, number, number][] = []
-  for (let y = y0; y < y1; y++) {
-    for (let x = x0; x < x1; x++) {
-      const i = (y * b.width + x) * 4
-      const r = b.rgba[i]!
-      const g = b.rgba[i + 1]!
-      const bl = b.rgba[i + 2]!
-      px.push([r * 0.299 + g * 0.587 + bl * 0.114, r, g, bl])
-    }
-  }
-  if (px.length === 0) return [0, 0, 0]
-  px.sort((a, c) => a[0] - c[0])
-  const dark = px.slice(0, Math.max(1, Math.floor(px.length / 10)))
-  const pick = dark[dark.length >> 1]!
-  return [pick[1], pick[2], pick[3]]
-}
-
-const luminance = (c: Rgb): number => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
-
-/** least luminance gap between drawn text and the paint below it */
-const MIN_INK_CONTRAST = 80
-
-/** the sampled ink, or black / white when it would not stand out from the background */
-export function readableInk(ink: Rgb, background: Rgb): Rgb {
-  if (Math.abs(luminance(ink) - luminance(background)) >= MIN_INK_CONTRAST) return ink
-  return luminance(background) > 128 ? [0, 0, 0] : [255, 255, 255]
 }
