@@ -13,10 +13,11 @@
  *       copies every resource of crates/shell/bundle/macos.conf.json that is built here and is
  *       not in the bundle yet into its Contents/Resources (the bundle was made before the
  *       renderer bundles came); the caller signs the bundle again
- *   node scripts/ci/native-host.mjs merge <out> <share> ...
+ *   node scripts/ci/native-host.mjs merge [--expect <a,b,...>] <out> <share> ...
  *       the records of every share below <out> and one receipts.json of them all, as
  *       native-host-check.mjs writes it for one job: same OS and commit, receipts and results
- *       of every share in share order
+ *       of every share in share order. With --expect, a spec of the list that left no records
+ *       (its share did not run) fails the merge after the rest is written.
  */
 import {
   cpSync,
@@ -139,7 +140,9 @@ async function main([command, ...args]) {
       console.error(`staged ${destination}`)
     }
   } else if (command === 'merge') {
-    const [out, ...shares] = args
+    // --expect a,b: the specs every share together ran; one without records fails the merge
+    const expect = args[0] === '--expect' ? args[1].split(',').filter(Boolean) : null
+    const [out, ...shares] = expect ? args.slice(2) : args
     const reports = []
     const seen = new Set()
     for (const share of shares) {
@@ -162,9 +165,14 @@ async function main([command, ...args]) {
     console.log(
       `${report.os} ${report.head_sha}: ${seen.size} specs, ${report.receipts.length} receipts`,
     )
+    const missing = (expect ?? []).filter((name) => !seen.has(name))
+    if (missing.length > 0) {
+      console.error(`::error::no records of ${missing.length} specs: ${missing.join(', ')}`)
+      process.exitCode = 1
+    }
   } else {
     console.error(
-      'usage: native-host.mjs shard <i>/<n> | stage-mac <app> | merge <out> <share> ...',
+      'usage: native-host.mjs shard <i>/<n> | stage-mac <app> | merge [--expect a,b] <out> <share> ...',
     )
     process.exitCode = 64
   }

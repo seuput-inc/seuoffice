@@ -86,7 +86,7 @@ test('staging copies only what is built here and not in the bundle yet', () => {
   }
 })
 
-test('merge puts every share back under one receipts.json and refuses a spec twice', () => {
+test('merge puts every share back under one receipts.json, refuses a spec twice and names a missing one', () => {
   const scratch = mkdtempSync(join(tmpdir(), 'native-host-'))
   try {
     const share = (name, spec) => {
@@ -115,6 +115,18 @@ test('merge puts every share back under one receipts.json and refuses a spec twi
       { encoding: 'utf8' },
     )
     assert.notEqual(twice.status, 0)
+    // a share that did not run its specs: what came is kept, and the merge fails naming the rest
+    const out2 = join(scratch, 'partial')
+    const partial = spawnSync(
+      process.execPath,
+      [script, 'merge', '--expect', 'one,two,three', out2, share('s4', 'one')],
+      { encoding: 'utf8' },
+    )
+    assert.equal(partial.status, 1)
+    assert.match(partial.stderr, /two, three/)
+    assert.deepEqual(JSON.parse(readFileSync(join(out2, 'receipts.json'), 'utf8')).receipts, [
+      { spec: 'one' },
+    ])
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }

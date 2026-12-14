@@ -334,12 +334,15 @@ jobs:
         with:
           pattern: native-host-${{ matrix.os }}-*
           path: ${{ runner.temp }}/shares
+      # every spec must have left records; what did is uploaded either way, and the IPC
+      # comparison reports the rest as pending
       - name: one receipts.json of every share
         run: |
           shares=()
           for dir in "$RUNNER_TEMP"/shares/*/; do shares+=("$dir"); done
-          node scripts/ci/native-host.mjs merge "$RUNNER_TEMP/merged/e2e/native-host" "${shares[@]}"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+          node scripts/ci/native-host.mjs merge --expect "$(node scripts/ci/native-host.mjs shard 0/1)" "$RUNNER_TEMP/merged/e2e/native-host" "${shares[@]}"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: e2e-${{ matrix.os }}
           path: ${{ runner.temp }}/merged/
