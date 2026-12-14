@@ -35,6 +35,7 @@ mod file_parse_legacy;
 mod invoke;
 mod odt;
 mod package;
+mod pdf_analyze;
 mod props;
 mod saxes_calls;
 mod xlsx_save;
@@ -630,6 +631,7 @@ fn invoke_command(
             .and_then(|values| invoke::file_parse::invoke(&mut env, name, &values)),
         Some(("pptx", name)) => invoke::pptx_table::invoke(&mut env, name, args),
         Some(("odt", name)) => odt::invoke(name, &args.resolved()?),
+        Some(("pdfAnalyze", name)) => pdf_analyze::invoke(&mut env, name, &args),
         Some(("xlsxSave", name)) => xlsx_save::invoke(&mut env, name, args),
         _ => invoke::table::invoke(&mut env, function, args),
     });

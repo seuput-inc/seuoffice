@@ -4,10 +4,12 @@ use super::super::ir::PdfChar;
 use super::super::lines::{RawLine, space};
 use super::super::words::{group_into_words, letter_spaced, median_char_gap, space_gap_threshold};
 
-#[derive(Debug, Clone)]
-pub(super) struct LineUnit {
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineUnit {
     pub id: usize,
     pub chars: Vec<PdfChar>,
+    #[serde(rename = "box")]
     pub bounds: Rect,
     pub baseline: f64,
     pub word_count: usize,

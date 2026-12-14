@@ -4956,6 +4956,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdf-analyzer"
+version = "0.1.0"
+dependencies = [
+ "icu_normalizer",
+ "image",
+ "jscompat",
+ "serde",
+ "unicode-bidi",
+ "unicode-bidi-mirroring",
+]
+
+[[package]]
 name = "pdf-writer"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6422,6 +6434,7 @@ dependencies = [
  "openssl",
  "openssl-src",
  "openssl-sys",
+ "pdf-analyzer",
  "percent-encoding",
  "pipewire",
  "pollster 1.0.1",
@@ -6451,8 +6464,6 @@ dependencies = [
  "tokio",
  "trash",
  "ttf-parser",
- "unicode-bidi",
- "unicode-bidi-mirroring",
  "unicode-general-category",
  "unicode-normalization",
  "unicode-segmentation",

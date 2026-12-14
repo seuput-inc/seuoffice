@@ -1,15 +1,37 @@
 //! Page-space geometry shared by extraction, analysis and Office rebuilding.
 use jscompat::{math_max, math_min};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(super) struct Rect {
+// JSON turns non-finite coordinates into null. The JS binding spells
+// them out so an invalid frame can still use the bounded bitmap fallback.
+fn coordinate<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Coordinate<'a> {
+        Number(f64),
+        Special(&'a str),
+    }
+    match <Coordinate as serde::Deserialize>::deserialize(d)? {
+        Coordinate::Number(n) => Ok(n),
+        Coordinate::Special("NaN") => Ok(f64::NAN),
+        Coordinate::Special("Infinity") => Ok(f64::INFINITY),
+        Coordinate::Special("-Infinity") => Ok(f64::NEG_INFINITY),
+        _ => Err(serde::de::Error::custom("invalid PDF coordinate")),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Rect {
+    #[serde(deserialize_with = "coordinate")]
     pub x0: f64,
+    #[serde(deserialize_with = "coordinate")]
     pub y0: f64,
+    #[serde(deserialize_with = "coordinate")]
     pub x1: f64,
+    #[serde(deserialize_with = "coordinate")]
     pub y1: f64,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Interval {
+pub struct Interval {
     pub lo: f64,
     pub hi: f64,
 }
@@ -18,21 +40,21 @@ impl Interval {
         Self { lo, hi }
     }
 }
-pub(super) fn min_f64(values: impl IntoIterator<Item = f64>) -> f64 {
+pub fn min_f64(values: impl IntoIterator<Item = f64>) -> f64 {
     values.into_iter().fold(f64::INFINITY, f64::min)
 }
-pub(super) fn max_f64(values: impl IntoIterator<Item = f64>) -> f64 {
+pub fn max_f64(values: impl IntoIterator<Item = f64>) -> f64 {
     values.into_iter().fold(f64::NEG_INFINITY, f64::max)
 }
-pub(super) fn median_of(values: impl IntoIterator<Item = f64>) -> f64 {
+pub fn median_of(values: impl IntoIterator<Item = f64>) -> f64 {
     median(&values.into_iter().collect::<Vec<_>>())
 }
-pub(super) fn median_or(values: impl IntoIterator<Item = f64>, fallback: f64) -> f64 {
+pub fn median_or(values: impl IntoIterator<Item = f64>, fallback: f64) -> f64 {
     let m = median_of(values);
     if m == 0.0 { fallback } else { m }
 }
 
-pub(super) fn approx_eq(a: f64, b: f64, tolerance: f64) -> bool {
+pub fn approx_eq(a: f64, b: f64, tolerance: f64) -> bool {
     (a - b).abs() <= tolerance
 }
 impl Rect {
@@ -104,14 +126,14 @@ impl Rect {
         other.x1 > self.x0 && other.x0 < self.x1 && other.y1 > self.y0 && other.y0 < self.y1
     }
 }
-pub(super) fn rect_union_all(rects: &[Rect]) -> Rect {
+pub fn rect_union_all(rects: &[Rect]) -> Rect {
     rects
         .iter()
         .copied()
         .reduce(Rect::union)
         .unwrap_or_default()
 }
-pub(super) fn bbox_of_points(points: &[(f64, f64)]) -> Rect {
+pub fn bbox_of_points(points: &[(f64, f64)]) -> Rect {
     let mut r = Rect {
         x0: f64::INFINITY,
         y0: f64::INFINITY,
@@ -134,7 +156,7 @@ pub(super) fn bbox_of_points(points: &[(f64, f64)]) -> Rect {
     }
     r
 }
-pub(super) fn merge_intervals(intervals: &[Interval], min_gap: f64) -> Vec<Interval> {
+pub fn merge_intervals(intervals: &[Interval], min_gap: f64) -> Vec<Interval> {
     let mut sorted = intervals.to_vec();
     sorted.sort_by(|a, b| a.lo.partial_cmp(&b.lo).unwrap_or(std::cmp::Ordering::Equal));
     let mut out: Vec<Interval> = Vec::new();
@@ -149,7 +171,7 @@ pub(super) fn merge_intervals(intervals: &[Interval], min_gap: f64) -> Vec<Inter
     }
     out
 }
-pub(super) fn intersect_intervals(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
+pub fn intersect_intervals(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
     let mut out = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -166,7 +188,7 @@ pub(super) fn intersect_intervals(a: &[Interval], b: &[Interval]) -> Vec<Interva
     }
     out
 }
-pub(super) fn complement_intervals(covered: &[Interval], lo: f64, hi: f64) -> Vec<Interval> {
+pub fn complement_intervals(covered: &[Interval], lo: f64, hi: f64) -> Vec<Interval> {
     let mut out = Vec::new();
     let mut cursor = lo;
     for iv in covered {
@@ -187,7 +209,7 @@ pub(super) fn complement_intervals(covered: &[Interval], lo: f64, hi: f64) -> Ve
     out.retain(|iv| iv.hi > iv.lo);
     out
 }
-pub(super) fn median(values: &[f64]) -> f64 {
+pub fn median(values: &[f64]) -> f64 {
     let mut v: Vec<_> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if v.is_empty() {
         return 0.0;
@@ -200,7 +222,7 @@ pub(super) fn median(values: &[f64]) -> f64 {
         (v[mid - 1] + v[mid]) / 2.0
     }
 }
-pub(super) fn coverage_ratio(boxes: &[Rect], width: f64, height: f64) -> f64 {
+pub fn coverage_ratio(boxes: &[Rect], width: f64, height: f64) -> f64 {
     if width <= 0.0 || height <= 0.0 {
         return 0.0;
     }
@@ -226,12 +248,7 @@ pub(super) fn coverage_ratio(boxes: &[Rect], width: f64, height: f64) -> f64 {
     }
     grid.iter().filter(|&&v| v).count() as f64 / (N * N) as f64
 }
-pub(super) fn print_content_box(
-    candidate: Rect,
-    ink: &[Rect],
-    width: f64,
-    height: f64,
-) -> Option<Rect> {
+pub fn print_content_box(candidate: Rect, ink: &[Rect], width: f64, height: f64) -> Option<Rect> {
     if ink.is_empty() || width <= 0.0 || height <= 0.0 {
         return None;
     }

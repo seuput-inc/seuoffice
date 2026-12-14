@@ -1,9 +1,9 @@
 //! Page confidence scores and flow-only warning classification.
-pub(super) const PAGE_CONFIDENCE_MIN: f64 = 0.5;
-pub(super) fn is_flow_only_warning(warning: &str) -> bool {
+pub const PAGE_CONFIDENCE_MIN: f64 = 0.5;
+pub fn is_flow_only_warning(warning: &str) -> bool {
     warning.starts_with("overlapping blocks")
 }
-pub(super) fn page_confidence(
+pub fn page_confidence(
     bad_unicode_ratio: f64,
     stream_confidences: &[f64],
     warning_count: usize,

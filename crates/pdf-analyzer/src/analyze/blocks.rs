@@ -6,13 +6,14 @@ use super::super::{
     script,
 };
 use jscompat::TryJsRegex;
-#[derive(Clone, Copy)]
-pub(super) struct BodyContext {
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BodyContext {
     pub body_left: f64,
     pub body_right: f64,
 }
 #[derive(Clone, Copy, Default)]
-pub(super) struct BlockOptions {
+pub struct BlockOptions {
     pub pin_open_leaded_breaks: bool,
 }
 fn med(v: impl Iterator<Item = f64>) -> f64 {
@@ -38,7 +39,7 @@ fn lower(l: &Line) -> Result<bool, String> {
     let t = c.to_string();
     Ok(re(r"^\p{Ll}$", &t)? && re(r"\p{Script=Latin}", &t)?)
 }
-pub(super) fn body_context_of(lines: &[Line]) -> BodyContext {
+pub fn body_context_of(lines: &[Line]) -> BodyContext {
     if lines.is_empty() {
         return BodyContext {
             body_left: 0.,
@@ -174,7 +175,7 @@ fn verse(lines: &[Line]) -> Result<bool, String> {
     }
     Ok(punct as f64 / (lines.len() - 1) as f64 >= 0.8)
 }
-pub(super) fn is_verse_stack(lines: &[Line]) -> Result<bool, String> {
+pub fn is_verse_stack(lines: &[Line]) -> Result<bool, String> {
     if lines.len() < 3 || !lines.windows(2).all(|w| verse_chain(&w[0], &w[1])) {
         return Ok(false);
     }
@@ -327,7 +328,7 @@ fn hard_breaks(group: &mut [Line], align: Alignment, left: f64, right: f64, pin:
         }
     }
 }
-pub(super) fn group_into_blocks(
+pub fn group_into_blocks(
     raw: &[Line],
     body: Option<BodyContext>,
     options: BlockOptions,

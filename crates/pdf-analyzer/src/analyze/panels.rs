@@ -143,7 +143,7 @@ fn merge_group(group: &[&TableBlock]) -> Option<TableBlock> {
         ..Default::default()
     })
 }
-pub(super) fn merge_side_by_side_panels(tables: Vec<TableBlock>) -> (Vec<TableBlock>, Vec<String>) {
+pub fn merge_side_by_side_panels(tables: Vec<TableBlock>) -> (Vec<TableBlock>, Vec<String>) {
     let mut sorted: Vec<_> = tables
         .iter()
         .enumerate()

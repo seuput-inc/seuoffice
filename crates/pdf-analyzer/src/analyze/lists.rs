@@ -13,8 +13,22 @@ list_structs! {
     #[derive(Clone, Debug)] struct Marker { kind: &'static str, weak: bool, value: Option<i64>, values: Option<Vec<i64>>, style: Option<&'static str>, text: String }
     #[derive(Clone)] struct Item { src: usize, lines: Vec<Line>, marker: Marker, x: f64, font: f64, hanging: bool }
     struct Exploded { block: TextBlock, prefix: Vec<Line>, items: Vec<usize> }
-    #[derive(Clone, Debug, PartialEq)] pub(super) struct LastOrdered { pub value: i64, pub style: String, pub level: usize, pub sequence_id: usize, pub start: i64 }
-    #[derive(Default)] pub(super) struct ListSeq { pub next: usize, pub last_ordered: Option<LastOrdered> }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LastOrdered {
+    pub value: i64,
+    pub style: String,
+    pub level: usize,
+    #[serde(rename = "seqId")]
+    pub sequence_id: usize,
+    pub start: i64,
+}
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct ListSeq {
+    pub next: usize,
+    #[serde(rename = "lastOrdered", skip_serializing_if = "Option::is_none")]
+    pub last_ordered: Option<LastOrdered>,
 }
 fn parse(line: &Line) -> Option<Marker> {
     let text = line.text();

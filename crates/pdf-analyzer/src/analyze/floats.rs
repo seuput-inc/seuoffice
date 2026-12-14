@@ -3,10 +3,7 @@ use super::super::geometry::Rect;
 use super::super::ir::{FloatPlacement, ImageBlock};
 use super::units::LineUnit;
 
-pub(super) fn suppress_text_shadow_images(
-    images: &[ImageBlock],
-    units: &[LineUnit],
-) -> Vec<ImageBlock> {
+pub fn suppress_text_shadow_images(images: &[ImageBlock], units: &[LineUnit]) -> Vec<ImageBlock> {
     let chars: Vec<_> = units
         .iter()
         .flat_map(|u| &u.chars)
@@ -55,7 +52,7 @@ pub(super) fn suppress_text_shadow_images(
         .cloned()
         .collect()
 }
-pub(super) fn classify(
+pub fn classify(
     images: &[ImageBlock],
     all_units: &[LineUnit],
     page_area: Option<f64>,
@@ -150,7 +147,10 @@ pub(super) fn classify(
         };
         let mut img = img.clone();
         if let Some(wrap) = wrap {
-            img.float = Some(FloatPlacement { wrap: wrap.into() });
+            img.float = Some(FloatPlacement {
+                x_offset_pt: (img.bounds.x0 - left).max(0.),
+                wrap: wrap.into(),
+            });
             floats.push(img);
         } else {
             inline.push(img);
@@ -171,6 +171,7 @@ pub(super) fn classify(
     for (mut img, is_gallery) in inline.into_iter().zip(gallery) {
         if is_gallery {
             img.float = Some(FloatPlacement {
+                x_offset_pt: (img.bounds.x0 - left).max(0.),
                 wrap: "behind".into(),
             });
             floats.push(img);

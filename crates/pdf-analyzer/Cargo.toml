@@ -1,0 +1,17 @@
+[package]
+name = "pdf-analyzer"
+description = "Geometry-based analysis of extracted PDF pages for editable Office conversion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jscompat.workspace = true
+serde.workspace = true
+icu_normalizer = "2"
+unicode-bidi = "=0.3.18"
+unicode-bidi-mirroring = "=0.4.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

@@ -11,7 +11,7 @@ struct RuleBand {
     double: bool,
 }
 
-pub(super) struct DetectedZones {
+pub struct DetectedZones {
     pub tables: Vec<TableBlock>,
     pub remaining_units: Vec<LineUnit>,
     pub consumed_strokes: HashSet<usize>,
@@ -83,7 +83,7 @@ fn y_coverage(band: &RuleBand, shapes: &PageShapes) -> f64 {
     if height > 0.0 { covered / height } else { 0.0 }
 }
 
-pub(super) fn build_stack_cell(
+pub fn build_stack_cell(
     units: &[LineUnit],
     bounds: Rect,
     zone_height: f64,
@@ -139,7 +139,7 @@ pub(super) fn build_stack_cell(
     }
 }
 
-pub(super) fn detect_rule_separated_zones(
+pub fn detect_rule_separated_zones(
     units: &[LineUnit],
     shapes: &PageShapes,
     claimed: &[Rect],

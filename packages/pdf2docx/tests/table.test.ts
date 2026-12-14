@@ -829,6 +829,7 @@ describe('detectTables: shaded borderless columns (P30)', () => {
     const { tables } = detectTables(shapesOf(shadedGrid(), fills()), chars, 792)
     expect(tables).toHaveLength(1)
     expect(tables[0]!.colWidthsPt).toHaveLength(3)
+    expect(tables[0]!.rows[1]!.map((c) => c.fill)).toEqual(['F9FAFB', 'F9FAFB', 'F9FAFB'])
     expect(tables[0]!.rows[0]!.map((c) => c.blocks.length > 0)).toEqual([true, true, true])
   })
 

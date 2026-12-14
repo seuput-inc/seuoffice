@@ -19,7 +19,7 @@ stream_structs! {
     #[derive(Clone)] struct Entry { units: Vec<LineUnit>, bounds: Rect }
     #[derive(Clone)] struct Candidate { rows: Vec<UnitRow>, bounds: Rect, columns: Vec<Interval>, entries: Vec<Vec<Option<Entry>>>, font_size: f64 }
     #[derive(Clone, Copy)] struct PassOptions { absorb: bool, strong_grid: bool, max_gap: f64, strong_only: bool, relax_kv: bool }
-    pub(super) struct DetectedStreamTables { pub tables: Vec<TableBlock>, pub remaining_units: Vec<LineUnit> }
+    pub struct DetectedStreamTables { pub tables: Vec<TableBlock>, pub remaining_units: Vec<LineUnit> }
 }
 
 fn x_intervals<'a>(units: impl IntoIterator<Item = &'a LineUnit>, gap: f64) -> Vec<Interval> {
@@ -686,7 +686,7 @@ fn region_pass(
     a.remaining_units.extend(b.remaining_units);
     Ok(a)
 }
-pub(super) fn detect_stream_tables(
+pub fn detect_stream_tables(
     units: &[LineUnit],
     shapes: &PageShapes,
     exclusions: &[Rect],

@@ -2,14 +2,16 @@
 use super::super::geometry::Rect;
 use super::super::ir::{CardRegion, IrPage, PageBlock};
 use super::shapes::hex_luminance;
-#[derive(Clone)]
-pub(super) struct Candidate {
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Candidate {
     pub panel_index: usize,
+    #[serde(rename = "box")]
     pub bounds: Rect,
     pub color: String,
     pub rounded: bool,
 }
-pub(super) fn detect(page: &mut IrPage, candidates: &[Candidate]) {
+pub fn detect(page: &mut IrPage, candidates: &[Candidate]) {
     let mut candidates = candidates.to_vec();
     candidates.sort_by(|a, b| a.bounds.area().total_cmp(&b.bounds.area()));
     for c in candidates {
@@ -77,6 +79,10 @@ pub(super) fn detect(page: &mut IrPage, candidates: &[Candidate]) {
             bounds: c.bounds,
             color: c.color,
             rounded: c.rounded,
+            z: page
+                .background_panels
+                .get(c.panel_index)
+                .and_then(|img| img.z),
         });
         if let Some(panel) = page.background_panels.get_mut(c.panel_index) {
             panel.card_id = Some(id);

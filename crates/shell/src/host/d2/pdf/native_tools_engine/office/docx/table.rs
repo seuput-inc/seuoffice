@@ -6,8 +6,8 @@ use jscompat::math_round;
 use serde_json::{Map, Value, json};
 
 use super::super::{
-    geometry::Rect,
-    ir::{Line, TableBlock, TableCell},
+    analyze::cell_alignment,
+    ir::{TableBlock, TableCell},
 };
 use super::{
     fit::preflight_fit_block,
@@ -89,36 +89,6 @@ fn squeeze(table: &TableBlock, height_scale: f64) -> f64 {
         1.0
     } else {
         (box_twips / emitted).max(0.55)
-    }
-}
-
-fn cell_alignment(bounds: Rect, lines: &[Line]) -> Option<&'static str> {
-    if lines.is_empty() {
-        return None;
-    }
-    let width = bounds.width();
-    let tolerance = 1.5_f64.max(width * 0.04);
-    let center = bounds.center_x();
-    let mut widest = 0.0_f64;
-    let mut centered = true;
-    let mut righted = true;
-    for line in lines {
-        widest = widest.max(line.bounds.width());
-        if (line.bounds.center_x() - center).abs() >= tolerance {
-            centered = false;
-        }
-        if bounds.x1 - line.bounds.x1 >= tolerance || line.bounds.x0 - bounds.x0 < tolerance {
-            righted = false;
-        }
-    }
-    if width <= widest * 1.15 {
-        None
-    } else if centered {
-        Some("center")
-    } else if righted {
-        Some("right")
-    } else {
-        None
     }
 }
 
@@ -294,6 +264,7 @@ pub(super) fn table(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pdf_analyzer::geometry::Rect;
 
     fn merged_table() -> TableBlock {
         let bounds = Rect::new(0.0, 0.0, 100.0, 20.0);

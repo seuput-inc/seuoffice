@@ -7,12 +7,12 @@ use super::table::group_strokes;
 use super::units::{LineUnit, UnitRow, cluster_unit_rows};
 use std::collections::HashSet;
 
-pub(super) struct DetectedFormTables {
+pub struct DetectedFormTables {
     pub tables: Vec<TableBlock>,
     pub remaining_units: Vec<LineUnit>,
 }
 
-pub(super) fn detect_checkbox_squares(strokes: &[Stroke]) -> Vec<Rect> {
+pub fn detect_checkbox_squares(strokes: &[Stroke]) -> Vec<Rect> {
     group_strokes(strokes)
         .into_iter()
         .filter_map(|group| {
@@ -165,7 +165,7 @@ fn build_table(
     })
 }
 
-pub(super) fn detect_form_tables(
+pub fn detect_form_tables(
     units: &[LineUnit],
     shapes: &PageShapes,
     excluded: &[Rect],

@@ -82,6 +82,7 @@ file-parse = { path = "../file-parse", features = ["dispatch"] }
 seu-host = { path = "../seu-host" }
 docx-engine = { path = "../docx-engine" }
 omml = { path = "../omml" }
+pdf-analyzer = { path = "../pdf-analyzer" }
 xlsx-save-planner = { path = "../xlsx-save-planner" }
 pptx-engine = { path = "../pptx-engine" }
 odt-engine = { path = "../odt-engine" }
@@ -109,8 +110,6 @@ ttf-parser = "=0.25.1"
 rustybuzz = "=0.20.1"
 unicode-segmentation = "=1.13.3"
 unicode-general-category = "=1.1.0"
-unicode-bidi = "=0.3.18"
-unicode-bidi-mirroring = "=0.4.0"
 # NFKC of font family names in the PDF to Office font map (native_tools_engine/office/docx/fontmap.rs)
 unicode-normalization = "=0.1.26"
 encoding_rs = "0.8"

@@ -4,19 +4,19 @@ use super::ir::PdfChar;
 use super::script::combining;
 
 #[derive(Debug, Clone)]
-pub(super) struct RawLine {
+pub struct RawLine {
     pub chars: Vec<PdfChar>,
     pub baseline: f64,
     pub bounds: Rect,
     pub ends_with_hyphen: bool,
 }
-pub(super) fn space(code: u32) -> bool {
+pub fn space(code: u32) -> bool {
     matches!(code, 0x20 | 0xa0 | 0x09 | 0x3000)
 }
 fn visible(c: &PdfChar) -> bool {
     !space(c.code) && c.code > 0x1f
 }
-pub(super) fn cluster_combining_marks(chars: &[PdfChar]) -> Vec<PdfChar> {
+pub fn cluster_combining_marks(chars: &[PdfChar]) -> Vec<PdfChar> {
     let mut out: Vec<PdfChar> = Vec::new();
     for c in chars {
         if let Some(prev) = out.last_mut()
@@ -164,7 +164,7 @@ fn group_lines_raw(chars: &[PdfChar]) -> Vec<(RawLine, Vec<usize>)> {
     }
     lines
 }
-pub(super) fn group_into_lines(chars: &[PdfChar]) -> Vec<RawLine> {
+pub fn group_into_lines(chars: &[PdfChar]) -> Vec<RawLine> {
     group_lines_raw(chars)
         .into_iter()
         .map(|(line, _)| line)
@@ -173,13 +173,13 @@ pub(super) fn group_into_lines(chars: &[PdfChar]) -> Vec<RawLine> {
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
-pub(super) struct IndexedRawLine {
+pub struct IndexedRawLine {
     pub indices: Vec<usize>,
     pub baseline: f64,
     pub bounds: Rect,
     pub ends_with_hyphen: bool,
 }
-pub(super) fn group_into_indexed_lines(chars: &[PdfChar]) -> Vec<IndexedRawLine> {
+pub fn group_into_indexed_lines(chars: &[PdfChar]) -> Vec<IndexedRawLine> {
     group_lines_raw(chars)
         .into_iter()
         .map(|(line, indices)| IndexedRawLine {

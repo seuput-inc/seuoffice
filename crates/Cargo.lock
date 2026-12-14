@@ -2047,6 +2047,7 @@ dependencies = [
  "omml",
  "ooxml-pkg",
  "ooxml-xml",
+ "pdf-analyzer",
  "pptx-engine",
  "saxes",
  "serde",
@@ -2209,6 +2210,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dffa08d8cdb97709f15a9cf1bc0edd439a96e8c1d05687272b430b7a3cd8a64b"
 dependencies = [
  "byteorder",
+]
+
+[[package]]
+name = "pdf-analyzer"
+version = "0.1.0"
+dependencies = [
+ "icu_normalizer",
+ "image",
+ "jscompat",
+ "serde",
+ "unicode-bidi",
+ "unicode-bidi-mirroring",
 ]
 
 [[package]]

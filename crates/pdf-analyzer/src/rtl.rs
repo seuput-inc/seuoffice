@@ -4,14 +4,16 @@ use super::lines::space;
 use super::script::{Script, rtl};
 use super::words::{median_char_gap, space_gap_threshold};
 
-pub(super) fn normalize_arabic_forms(chars: &[PdfChar]) -> Vec<PdfChar> {
+pub fn normalize_arabic_forms(chars: &[PdfChar]) -> Vec<PdfChar> {
     chars
         .iter()
         .map(|c| {
             if !matches!(c.code, 0xfb50..=0xfdff | 0xfe70..=0xfeff) {
                 return c.clone();
             }
-            let normalized = main_core::pdf::font_locate::nfkc(&c.text);
+            let normalized = icu_normalizer::ComposingNormalizerBorrowed::new_nfkc()
+                .normalize(&c.text)
+                .into_owned();
             let text = if normalized.chars().count() > 1 {
                 normalized.strip_prefix(' ').unwrap_or(&normalized)
             } else {
@@ -23,7 +25,7 @@ pub(super) fn normalize_arabic_forms(chars: &[PdfChar]) -> Vec<PdfChar> {
         })
         .collect()
 }
-pub(super) fn has_rtl(chars: &[PdfChar]) -> bool {
+pub fn has_rtl(chars: &[PdfChar]) -> bool {
     chars.iter().any(|c| rtl(c.script))
 }
 fn gap(a: &PdfChar, b: &PdfChar) -> f64 {
@@ -78,7 +80,7 @@ fn synthetic_space(x: f64, template: &PdfChar) -> PdfChar {
     c.script = Script::Common;
     c
 }
-pub(super) fn reorder_visual_to_logical(chars: &[PdfChar]) -> Vec<PdfChar> {
+pub fn reorder_visual_to_logical(chars: &[PdfChar]) -> Vec<PdfChar> {
     let mut visual: Vec<PdfChar> = Vec::new();
     for c in chars {
         if let Some(prev) = visual.last_mut()
@@ -158,7 +160,7 @@ pub(super) fn reorder_visual_to_logical(chars: &[PdfChar]) -> Vec<PdfChar> {
     }
     out
 }
-pub(super) fn first_strong_dir(lines: &[Line]) -> Direction {
+pub fn first_strong_dir(lines: &[Line]) -> Direction {
     for line in lines {
         for span in &line.spans {
             if rtl(span.script) {
