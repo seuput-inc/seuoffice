@@ -1094,6 +1094,126 @@ fn patch_row_attributes(row: &str, op: &Value) -> Result<String, String> {
     Ok(result)
 }
 
+/// Applies a run of consecutive row attribute ops (height, hidden, outline)
+/// in one pass over `sheetData`: one op at a time rewrites the whole sheet per
+/// op, which takes seconds for the thousands of single-row ops an undo
+/// journals (decision 0133). The bytes are those `apply_row_attributes` writes
+/// op by op; a sheet whose rows are not in strictly ascending order (or lack a
+/// readable `r`) is written op by op.
+pub(super) fn apply_row_attribute_run(xml: &str, ops: &[&Value]) -> Result<String, String> {
+    if ops.len() < 2 {
+        let mut result = xml.to_owned();
+        for op in ops {
+            result = apply_row_attributes(&result, op)?;
+        }
+        return Ok(result);
+    }
+    // the bounds each op reads, in order: the first invalid one fails as it would alone
+    let mut bounds = Vec::with_capacity(ops.len());
+    for op in ops {
+        let start = coordinate(op, "start")?;
+        let end = coordinate(op, "end")?.min(1_048_575);
+        bounds.push((start, end));
+    }
+    if bounds.iter().all(|(start, end)| start > end) {
+        return Ok(xml.to_owned());
+    }
+    let data = sheet_data_el(xml)?.ok_or("Worksheet has no sheetData element.")?;
+    let rows: Vec<_> = children(data.inner)
+        .into_iter()
+        .filter(|r| r.name == "row")
+        .collect();
+    let mut indexes = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let Some(index) = attr(row.xml, "r")
+            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+        else {
+            return sequential_row_attributes(xml, ops);
+        };
+        if indexes.last().is_some_and(|last| *last >= index) {
+            return sequential_row_attributes(xml, ops);
+        }
+        indexes.push(index);
+    }
+    let mut existing: Vec<Option<String>> = vec![None; rows.len()];
+    let mut created: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
+    for (op, &(start, end)) in ops.iter().zip(&bounds) {
+        if start > end {
+            continue;
+        }
+        let first = indexes.partition_point(|i| *i < start);
+        let last = indexes.partition_point(|i| *i <= end);
+        for slot in first..last {
+            let current = existing[slot]
+                .take()
+                .unwrap_or_else(|| rows[slot].xml.to_owned());
+            existing[slot] = Some(patch_row_attributes(&current, op)?);
+        }
+        let keys: Vec<usize> = created.range(start..=end).map(|(k, _)| *k).collect();
+        for key in keys {
+            if let Some(row) = created.get_mut(&key) {
+                *row = patch_row_attributes(row, op)?;
+            }
+        }
+        if op_sets_attrs(op, false) {
+            let mut next_existing = first;
+            for index in start..=end {
+                while next_existing < last && indexes[next_existing] < index {
+                    next_existing += 1;
+                }
+                if next_existing < last && indexes[next_existing] == index {
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) = created.entry(index) {
+                    slot.insert(patch_row_attributes(
+                        &format!("<row r=\"{}\"/>", index + 1),
+                        op,
+                    )?);
+                }
+            }
+        }
+    }
+    let mut body = String::new();
+    let mut cursor = 0;
+    let mut pending = created.into_iter().peekable();
+    for (slot, row) in rows.iter().enumerate() {
+        let (offset, row_end) = span_in(data.inner, row.xml);
+        body.push_str(&data.inner[cursor..offset]);
+        while let Some((_, text)) = pending.next_if(|(index, _)| *index < indexes[slot]) {
+            body.push_str(&text);
+        }
+        body.push_str(existing[slot].as_deref().unwrap_or(row.xml));
+        cursor = row_end;
+    }
+    body.push_str(&data.inner[cursor..]);
+    for (_, text) in pending {
+        body.push_str(&text);
+    }
+    if data.xml.ends_with("/>") && body.is_empty() {
+        return Ok(xml.to_owned());
+    }
+    let open_end = data
+        .xml
+        .find('>')
+        .ok_or("Worksheet has no sheetData element.")?
+        + 1;
+    let open = open_non_empty(&data.xml[..open_end]);
+    Ok(splice_slice(
+        xml,
+        data.xml,
+        &format!("{open}{body}</sheetData>"),
+    ))
+}
+
+fn sequential_row_attributes(xml: &str, ops: &[&Value]) -> Result<String, String> {
+    let mut result = xml.to_owned();
+    for op in ops {
+        result = apply_row_attributes(&result, op)?;
+    }
+    Ok(result)
+}
+
 pub(super) fn apply_row_attributes(xml: &str, op: &Value) -> Result<String, String> {
     let start = coordinate(op, "start")?;
     let end = coordinate(op, "end")?.min(1_048_575);
@@ -1643,12 +1763,29 @@ fn structural_sheet(
     }
     let mut xml = super::cells::infer_addresses(&super::normalize::canonical_xml_spelling(xml)?)?;
     let mut outline = false;
-    for op in ops {
+    let is_row_attribute = |op: &Value| {
+        matches!(
+            op.str_f("kind"),
+            Some("set-row-size" | "set-rows-hidden" | "set-rows-outline")
+        )
+    };
+    let mut at = 0;
+    while at < ops.len() {
+        let op = &ops[at];
         let kind = op.req_str("kind", "Structural operation has no kind.")?;
+        at += 1;
         match kind {
             "set-row-size" | "set-rows-hidden" | "set-rows-outline" => {
-                outline |= kind == "set-rows-outline";
-                xml = apply_row_attributes(&xml, op)?;
+                // the run of row attribute ops starting here, written in one pass
+                let mut run = vec![op];
+                while let Some(next) = ops.get(at).filter(|next| is_row_attribute(next)) {
+                    run.push(next);
+                    at += 1;
+                }
+                outline |= run
+                    .iter()
+                    .any(|op| op.str_f("kind") == Some("set-rows-outline"));
+                xml = apply_row_attribute_run(&xml, &run)?;
             }
             "set-col-size" | "set-cols-hidden" | "set-cols-outline" | "set-col-style" => {
                 outline |= kind == "set-cols-outline";
@@ -2125,6 +2262,88 @@ pub(super) fn sync_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic pseudo-random source so a failure reproduces.
+    fn random(seed: u64) -> impl FnMut() -> f64 {
+        let mut state = seed;
+        move || {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
+            state as f64 / 2_147_483_648.0
+        }
+    }
+
+    #[test]
+    fn a_run_of_row_attribute_ops_writes_what_they_write_one_at_a_time() {
+        for seed in 1..=300 {
+            let mut next = random(seed);
+            let mut rows = String::new();
+            for row in 1..=30 {
+                if next() < 0.4 {
+                    continue;
+                }
+                let mut attrs = String::new();
+                if next() < 0.4 {
+                    attrs.push_str(&format!(" ht=\"{}\"", 15 + (next() * 10.0) as u32));
+                }
+                if next() < 0.2 {
+                    attrs.push_str(" hidden=\"1\"");
+                }
+                if next() < 0.2 {
+                    attrs.push_str(&format!(" outlineLevel=\"{}\"", 1 + (next() * 3.0) as u32));
+                }
+                if next() < 0.3 {
+                    rows.push_str(&format!("<row r=\"{row}\"{attrs}/>"));
+                } else {
+                    rows.push_str(&format!(
+                        "<row r=\"{row}\"{attrs}><c r=\"A{row}\"><v>{row}</v></c></row>"
+                    ));
+                }
+                if next() < 0.2 {
+                    rows.push('\n');
+                }
+            }
+            let xml = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+            let ops: Vec<Value> = (0..1 + (next() * 12.0) as usize)
+                .map(|_| {
+                    let start = (next() * 30.0) as u64;
+                    let end = (start + (next() * 6.0) as u64).min(35);
+                    let pick = next();
+                    if pick < 0.45 {
+                        let size = if next() < 0.25 {
+                            Value::Null
+                        } else {
+                            serde_json::json!(12 + (next() * 20.0) as u64)
+                        };
+                        serde_json::json!({"kind":"set-row-size","start":start,"end":end,"size":size})
+                    } else if pick < 0.75 {
+                        serde_json::json!({"kind":"set-rows-hidden","start":start,"end":end,"hidden":next() < 0.6})
+                    } else {
+                        serde_json::json!({"kind":"set-rows-outline","start":start,"end":end,"level":(next() * 4.0) as u64})
+                    }
+                })
+                .collect();
+            let run: Vec<&Value> = ops.iter().collect();
+            assert_eq!(
+                apply_row_attribute_run(&xml, &run).unwrap(),
+                sequential_row_attributes(&xml, &run).unwrap(),
+                "seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_out_of_order_are_written_one_op_at_a_time() {
+        let xml = r#"<worksheet><sheetData><row r="3"/><row r="1"/></sheetData></worksheet>"#;
+        let ops = [
+            serde_json::json!({"kind":"set-row-size","start":1,"end":1,"size":20}),
+            serde_json::json!({"kind":"set-rows-hidden","start":0,"end":2,"hidden":true}),
+        ];
+        let run: Vec<&Value> = ops.iter().collect();
+        assert_eq!(
+            apply_row_attribute_run(xml, &run).unwrap(),
+            sequential_row_attributes(xml, &run).unwrap()
+        );
+    }
 
     #[test]
     fn cross_sheet_shift_leaves_a_hyperlink_it_does_not_move_byte_for_byte() {
