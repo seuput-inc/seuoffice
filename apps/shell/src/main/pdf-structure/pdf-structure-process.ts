@@ -7,6 +7,8 @@
  */
 // first: variables set under the old prefix are taken over before anything reads its own
 import '@seuoffice/i18n/old-names-env'
+// The utility process inherits the main process's engine path, but needs its own instance.
+import '@seuoffice/engine-wasm/node'
 import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import type { OcrEngine, PdfiumModule } from '../../../../../packages/pdf2docx/src'
