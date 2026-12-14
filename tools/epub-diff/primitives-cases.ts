@@ -1,8 +1,4 @@
-import {
-  decodeEntryText,
-  encodeEntryText,
-  type EpubTextEncoding,
-} from '../../packages/epub-engine/src/encoding'
+import { decodeEntryText, encodeEntryText, type EpubTextEncoding } from './reference/encoding'
 import {
   ADOBE_FONT_OBFUSCATION,
   deobfuscateFont,
@@ -12,15 +8,15 @@ import {
   obfuscateFont,
   obfuscateFontWithKey,
   type FontObfuscationAlgorithm,
-} from '../../packages/epub-engine/src/fonts'
+} from './reference/fonts'
 import {
   directoryOf,
   fileNameOf,
   hasUrlScheme,
   normalizeZipPath,
   resolveHref,
-} from '../../packages/epub-engine/src/paths'
-import { sha1 } from '../../packages/epub-engine/src/sha1'
+} from './reference/paths'
+import { sha1 } from './reference/sha1'
 import type { Input, Spec } from '../fileparse-diff/spec'
 
 // Bytes leave as arrays of numbers: JSON.stringify writes a Uint8Array as an object keyed by index.

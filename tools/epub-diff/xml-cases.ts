@@ -3,31 +3,25 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import JSZip from 'jszip'
-import { openEpub } from '../../packages/epub-engine/src/open'
+import { openEpub } from './reference/open'
 import {
   formatModifiedTimestamp,
   maskUndefinedEntities,
   modifiedReplacements,
   saveEpub,
-} from '../../packages/epub-engine/src/save'
-import { extractChapterText } from '../../packages/epub-engine/src/text'
+} from './reference/save'
+import { extractChapterText } from './reference/text'
 import {
   batchEpubTranslationItems,
   createEpubTranslationModelCall,
-} from '../../packages/epub-engine/src/translate/call'
-import { epubBlockKeyString } from '../../packages/epub-engine/src/translate/keys'
-import {
-  buildTranslatedEpub,
-  type EpubTranslationOutcome,
-} from '../../packages/epub-engine/src/translate/output'
-import {
-  epubTranslationUnits,
-  type EpubTranslationUnit,
-} from '../../packages/epub-engine/src/translate/units'
-import type { EpubBook } from '../../packages/epub-engine/src/types'
+} from './reference/translate/call'
+import { epubBlockKeyString } from './reference/translate/keys'
+import { buildTranslatedEpub, type EpubTranslationOutcome } from './reference/translate/output'
+import { epubTranslationUnits, type EpubTranslationUnit } from './reference/translate/units'
+import type { EpubBook } from './reference/types'
 import { estimateTokens } from '../../packages/pdf-structure/src/translate/batch'
 import { parseTranslationOutput } from '../../packages/pdf-structure/src/translate/prompt'
-import { parseHtml, parseXml } from '../../packages/epub-engine/src/xml'
+import { parseHtml, parseXml } from './reference/xml'
 import {
   checkWellFormed,
   decodeCharacterData,
@@ -36,7 +30,7 @@ import {
   textRawOffset,
   type XmlElement as PositionsElement,
   type XmlText,
-} from '../../packages/epub-engine/src/xml-positions'
+} from './reference/xml-positions'
 import { repoRoot } from '../docx-diff/harness'
 import {
   SOURCE_FRAGMENT_TEXT,
@@ -843,7 +837,7 @@ export const MASK_TEXTS: Array<[string, string]> = [
 
 /** A host step that copies TypeScript must still be that code: the gate fails once the original changes. */
 function assertCopied(file: string, ...copies: string[]): void {
-  const source = readFileSync(resolve(repoRoot, 'packages/epub-engine/src', file), 'utf8')
+  const source = readFileSync(resolve(repoRoot, 'tools/epub-diff/reference', file), 'utf8')
   for (const copy of copies) {
     if (!source.includes(copy))
       throw new Error(
