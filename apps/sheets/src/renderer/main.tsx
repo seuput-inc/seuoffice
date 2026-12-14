@@ -27,6 +27,7 @@ import {
 } from './cell-font-fallback'
 import { setDocumentLocale } from './document-locale'
 import { LocaleProvider, setModuleLang } from './i18n/locale'
+import { installPivotEngineHost } from './pivot-engine-host'
 import { registerTemplateFonts } from './template-fonts'
 import type { DocTheme, UiTheme } from '../shared/desktop-api'
 import './styles.css'
@@ -44,6 +45,7 @@ const root = document.getElementById('root')
 if (!root) throw new Error('Missing application root.')
 
 installScreenTips()
+installPivotEngineHost()
 installCanvasFontFallback()
 // URL-backed faces: no file is read until text first uses its family
 registerTemplateFonts()

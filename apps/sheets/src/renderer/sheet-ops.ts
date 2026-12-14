@@ -21,9 +21,9 @@ function start(): SheetOpsExports {
   return instance.exports as unknown as SheetOpsExports
 }
 
-/** Native sheet operations are synchronous to stay inside the clipboard event. */
+/** Native sheet operations are synchronous to stay inside the clipboard event (and the pivot handlers). */
 export function sheetOps<T>(
-  operation: 'duplicate' | 'clipboard' | 'rows' | 'move',
+  operation: 'duplicate' | 'clipboard' | 'rows' | 'move' | 'pivot',
   request: unknown,
 ): T {
   const bytes = encoder.encode(JSON.stringify([operation, request]))
