@@ -2447,6 +2447,20 @@ mod tests {
         ));
     }
     #[test]
+    fn a_column_style_without_a_stylesheet_is_refused() {
+        // a save hands the stylesheet in (creating one when the workbook has
+        // none); without it the op fails closed instead of writing a style
+        // index that resolves to nothing
+        let xml = "<worksheet><sheetData/></worksheet>";
+        let ops = [
+            serde_json::json!({"kind":"set-col-style","start":0,"end":3,"style":{"fontFamily":"Calibri"}}),
+        ];
+        assert_eq!(
+            structural_sheet(xml, "Data", &ops, None).unwrap_err(),
+            "Column style edit has no stylesheet."
+        );
+    }
+    #[test]
     fn structural_replay_moves_cells_and_formula_ranges_together() {
         let xml = "<worksheet><dimension ref=\"A1:B2\"/><sheetData><row r=\"1\"><c r=\"A1\"><f>SUM(B1:B2)</f><v>3</v></c></row><row r=\"2\"><c r=\"B2\"><v>2</v></c></row></sheetData><mergeCells count=\"1\"><mergeCell ref=\"A1:A2\"/></mergeCells></worksheet>";
         let ops = [serde_json::json!({"kind":"insert-rows","index":1,"count":2})];

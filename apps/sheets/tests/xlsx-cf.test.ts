@@ -1,33 +1,62 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  applyCfRules,
   buildDxfXml,
   cfRuleUnsaveableReason,
   iconSetSaveable,
+  type CfWireRule,
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-cf'
+import { resolvedStyleEntries } from '@seuoffice/xlsx-gateway/gateway/xlsx-style-entries'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 
 const SHEET =
   '<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' +
   '<conditionalFormatting sqref="A1:A5"><cfRule type="cellIs" dxfId="0" priority="1" operator="lessThan"><formula>0</formula></cfRule></conditionalFormatting>' +
   '<pageMargins left="0.7"/></worksheet>'
 
-class FakeDxfs {
-  readonly entries: string[] = []
-  internDxf(dxfXml: string): number {
-    const existing = this.entries.indexOf(dxfXml)
-    if (existing !== -1) return existing
-    this.entries.push(dxfXml)
-    return this.entries.length - 1
+/// The differential formats of the stylesheet: the ones the book starts
+/// with, and after a save `entries` holds what the saved stylesheet lists.
+class SavedDxfs {
+  entries: string[]
+  constructor(readonly initial: readonly string[] = []) {
+    this.entries = [...initial]
   }
+}
+
+const STYLES_WITH_DXFS = (dxfs: readonly string[]): string =>
+  '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+  '<fonts count="1"><font><sz val="11"/></font></fonts>' +
+  '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+  '<borders count="1"><border/></borders>' +
+  '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs>' +
+  `<dxfs count="${dxfs.length}">${dxfs.join('')}</dxfs></styleSheet>`
+
+/// The worksheet a save writes when it sets the conditional formats of the
+/// sheet `xml` to `rules` (or appends them); `dxfs` sees the saved dxfs.
+async function applyCfRules(
+  xml: string,
+  rules: readonly unknown[],
+  dxfs = new SavedDxfs(),
+  options: { readonly append?: boolean } = {},
+): Promise<string> {
+  const saved = await save(
+    book({
+      sheets: xml,
+      ...(dxfs.initial.length === 0 ? {} : { styles: STYLES_WITH_DXFS(dxfs.initial) }),
+    }),
+    { cfStates: [{ sheetName: 'Sheet1', rules: rules as CfWireRule[], ...options }] },
+  )
+  const section = /<dxfs\b[^>]*>([\s\S]*?)<\/dxfs>/.exec(saved.maybeText('xl/styles.xml') ?? '')
+  dxfs.entries = section ? resolvedStyleEntries(section[1]!, 'dxf') : []
+  return saved.sheet()
 }
 
 const range = { startRow: 0, endRow: 4, startColumn: 0, endColumn: 0 }
 
-describe('applyCfRules', () => {
-  it('appends after the existing sections with a free priority', () => {
-    const dxfs = new FakeDxfs()
-    const xml = applyCfRules(
+describe('conditional format save', () => {
+  it('appends after the existing sections with a free priority', async () => {
+    const dxfs = new SavedDxfs()
+    const xml = await applyCfRules(
       SHEET,
       [
         {
@@ -52,9 +81,9 @@ describe('applyCfRules', () => {
     expect(xml.indexOf('</conditionalFormatting><pageMargins')).toBeGreaterThan(0)
   })
 
-  it('replaces every existing section with the snapshot', () => {
-    const dxfs = new FakeDxfs()
-    const xml = applyCfRules(
+  it('replaces every existing section with the snapshot', async () => {
+    const dxfs = new SavedDxfs()
+    const xml = await applyCfRules(
       SHEET,
       [
         {
@@ -80,15 +109,15 @@ describe('applyCfRules', () => {
     )
   })
 
-  it('removes all sections when the snapshot is empty', () => {
-    const xml = applyCfRules(SHEET, [], new FakeDxfs())
+  it('removes all sections when the snapshot is empty', async () => {
+    const xml = await applyCfRules(SHEET, [], new SavedDxfs())
     expect(xml).not.toContain('conditionalFormatting')
   })
 
-  it('serializes text, dedup, rank, average, and expression rules', () => {
-    const dxfs = new FakeDxfs()
+  it('serializes text, dedup, rank, average, and expression rules', async () => {
+    const dxfs = new SavedDxfs()
     const style = { cl: { rgb: '#C00000' }, bl: 1 }
-    const xml = applyCfRules(
+    const xml = await applyCfRules(
       SHEET,
       [
         {
@@ -149,9 +178,9 @@ describe('applyCfRules', () => {
     expect(dxfs.entries[0]).toBe('<dxf><font><b/><color rgb="FFC00000"/></font></dxf>')
   })
 
-  it('serializes color scales, data bars, and icon sets', () => {
-    const dxfs = new FakeDxfs()
-    const xml = applyCfRules(
+  it('serializes color scales, data bars, and icon sets', async () => {
+    const dxfs = new SavedDxfs()
+    const xml = await applyCfRules(
       SHEET,
       [
         {
@@ -224,8 +253,8 @@ describe('applyCfRules', () => {
     )
   })
 
-  it('maps the worst-first rating sets and strict thresholds', () => {
-    const xml = applyCfRules(
+  it('maps the worst-first rating sets and strict thresholds', async () => {
+    const xml = await applyCfRules(
       SHEET,
       [
         {
@@ -263,7 +292,7 @@ describe('applyCfRules', () => {
           },
         },
       ],
-      new FakeDxfs(),
+      new SavedDxfs(),
     )
     expect(xml).toContain(
       '<iconSet iconSet="4Rating"><cfvo type="percent" val="0"/><cfvo type="percent" val="25" gte="0"/>' +
@@ -295,8 +324,8 @@ describe('applyCfRules', () => {
     ).toBe(false)
   })
 
-  it('fails closed on Univer-only icon sets and time periods', () => {
-    expect(() =>
+  it('fails closed on Univer-only icon sets and time periods', async () => {
+    await expect(
       applyCfRules(
         SHEET,
         [
@@ -312,10 +341,10 @@ describe('applyCfRules', () => {
             },
           },
         ],
-        new FakeDxfs(),
+        new SavedDxfs(),
       ),
-    ).toThrow(/icon set/)
-    expect(() =>
+    ).rejects.toThrow(/icon set/)
+    await expect(
       applyCfRules(
         SHEET,
         [
@@ -325,9 +354,9 @@ describe('applyCfRules', () => {
             rule: { type: 'highlightCell', subType: 'timePeriod', operator: 'today', style: {} },
           },
         ],
-        new FakeDxfs(),
+        new SavedDxfs(),
       ),
-    ).toThrow(/Date-occurring/)
+    ).rejects.toThrow(/Date-occurring/)
   })
 })
 
@@ -372,32 +401,32 @@ const highlight = (ranges: (typeof range)[]) => ({
   },
 })
 
-describe('applyCfRules with x14 extensions', () => {
-  it('edits plain rules and keeps the x14 extLst byte-identical', () => {
-    const xml = applyCfRules(X14_SHEET, [highlight([range])], new FakeDxfs())
+describe('conditional format save with x14 extensions', () => {
+  it('edits plain rules and keeps the x14 extLst byte-identical', async () => {
+    const xml = await applyCfRules(X14_SHEET, [highlight([range])], new SavedDxfs())
     expect(xml).toContain(X14_EXT)
     expect(xml).not.toContain('operator="lessThan"')
     expect(xml).toContain('<cfRule type="cellIs" dxfId="0" priority="4" operator="greaterThan">')
-    const removedAll = applyCfRules(X14_SHEET, [], new FakeDxfs())
+    const removedAll = await applyCfRules(X14_SHEET, [], new SavedDxfs())
     expect(removedAll).toContain(X14_EXT)
     expect(removedAll).not.toContain('<conditionalFormatting ')
   })
 
-  it('assigns priorities around the values x14 rules occupy', () => {
-    const xml = applyCfRules(
+  it('assigns priorities around the values x14 rules occupy', async () => {
+    const xml = await applyCfRules(
       X14_SHEET,
       [highlight([range]), highlight([{ ...range, startColumn: 3, endColumn: 3 }])],
-      new FakeDxfs(),
+      new SavedDxfs(),
     )
     expect(xml).toContain('priority="4" operator="greaterThan"')
     expect(xml).toContain('priority="5" operator="greaterThan"')
     expect(xml).not.toMatch(/<cfRule type="cellIs"[^>]* priority="[123]"/)
   })
 
-  it('passes an unchanged x14-linked data bar through verbatim and avoids its priority', () => {
+  it('passes an unchanged x14-linked data bar through verbatim and avoids its priority', async () => {
     const sheet = X14_SHEET.replace('<pageMargins', `${LINKED_BAR}<pageMargins`)
-    const dxfs = new FakeDxfs()
-    const xml = applyCfRules(sheet, [barRule, highlight([range])], dxfs)
+    const dxfs = new SavedDxfs()
+    const xml = await applyCfRules(sheet, [barRule, highlight([range])], dxfs)
     expect(xml).toContain(LINKED_BAR)
     expect(xml).toContain(X14_EXT)
     // 1 and 3 are x14, 2 is the preserved bar — the new rule gets 4.
@@ -405,35 +434,35 @@ describe('applyCfRules with x14 extensions', () => {
     expect(xml.split('<conditionalFormatting sqref="C1:C5">')).toHaveLength(2)
   })
 
-  it('rejects modifying or retyping the x14-linked data bar rule', () => {
+  it('rejects modifying or retyping the x14-linked data bar rule', async () => {
     const sheet = X14_SHEET.replace('<pageMargins', `${LINKED_BAR}<pageMargins`)
     const recolored = {
       ...barRule,
       rule: { ...barRule.rule, config: { ...barRule.rule.config, positiveColor: '#FF0000' } },
     }
-    expect(() => applyCfRules(sheet, [recolored], new FakeDxfs())).toThrow(
+    await expect(applyCfRules(sheet, [recolored], new SavedDxfs())).rejects.toThrow(
       /data-bar extension format/,
     )
-    expect(() => applyCfRules(sheet, [highlight([barRange])], new FakeDxfs())).toThrow(
+    await expect(applyCfRules(sheet, [highlight([barRange])], new SavedDxfs())).rejects.toThrow(
       /data-bar extension format/,
     )
   })
 
-  it('allows deleting the x14-linked data bar and keeps unrelated x14', () => {
+  it('allows deleting the x14-linked data bar and keeps unrelated x14', async () => {
     const sheet = X14_SHEET.replace('<pageMargins', `${LINKED_BAR}<pageMargins`)
     // A snapshot that no longer carries C1:C5 has deleted the bar: the base
     // block goes, the unrelated x14 icon-set extension stays verbatim.
-    const cleared = applyCfRules(sheet, [], new FakeDxfs())
+    const cleared = await applyCfRules(sheet, [], new SavedDxfs())
     expect(cleared).not.toContain(LINKED_BAR)
     expect(cleared).not.toContain('sqref="C1:C5"')
     expect(cleared).toContain(X14_EXT)
-    const replaced = applyCfRules(sheet, [highlight([range])], new FakeDxfs())
+    const replaced = await applyCfRules(sheet, [highlight([range])], new SavedDxfs())
     expect(replaced).not.toContain(LINKED_BAR)
     expect(replaced).toContain(X14_EXT)
     expect(replaced).toContain('operator="greaterThan"')
   })
 
-  it('removes the twin when a linked bar is deleted (issue #2510)', () => {
+  it('removes the twin when a linked bar is deleted (issue #2510)', async () => {
     const twin =
       '<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}"' +
       ' xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">' +
@@ -444,7 +473,7 @@ describe('applyCfRules with x14 extensions', () => {
       '<xm:sqref>C1:C5</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>'
     const linkedSheet =
       '<worksheet><sheetData/>' + LINKED_BAR + '<pageMargins left="0.7"/>' + twin + '</worksheet>'
-    const cleared = applyCfRules(linkedSheet, [], new FakeDxfs())
+    const cleared = await applyCfRules(linkedSheet, [], new SavedDxfs())
     expect(cleared).not.toContain(LINKED_BAR)
     expect(cleared).not.toContain('{DATA-BAR-GUID}')
     expect(cleared).not.toContain('78C0D931')
@@ -452,10 +481,9 @@ describe('applyCfRules with x14 extensions', () => {
     expect(cleared).toContain('<sheetData/>')
   })
 
-  it('appends new dxfs without disturbing entries x14 rules may reference', () => {
-    const dxfs = new FakeDxfs()
-    dxfs.entries.push('<dxf><font><b/></font></dxf>', '<dxf><fill/></dxf>')
-    const xml = applyCfRules(X14_SHEET, [highlight([range])], dxfs)
+  it('appends new dxfs without disturbing entries x14 rules may reference', async () => {
+    const dxfs = new SavedDxfs(['<dxf><font><b/></font></dxf>', '<dxf><fill/></dxf>'])
+    const xml = await applyCfRules(X14_SHEET, [highlight([range])], dxfs)
     expect(dxfs.entries.slice(0, 2)).toEqual(['<dxf><font><b/></font></dxf>', '<dxf><fill/></dxf>'])
     expect(xml).toContain('dxfId="2"')
   })

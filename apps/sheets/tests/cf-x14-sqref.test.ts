@@ -1,12 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyCfRules } from '@seuoffice/xlsx-gateway/gateway/xlsx-cf'
-
-class FakeDxfs {
-  internDxf(): number {
-    return 0
-  }
-}
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 
 const DOLLAR_BAR =
   '<conditionalFormatting sqref="$C$1:$C$5">' +
@@ -22,21 +16,24 @@ const SHEET =
   `${DOLLAR_BAR}<pageMargins left="0.7"/></worksheet>`
 
 describe('cf x14 sqref normalize', () => {
-  it('matches dollarized sqref to the unchanged rule', () => {
-    const xml = applyCfRules(
-      SHEET,
-      [
+  it('matches dollarized sqref to the unchanged rule', async () => {
+    const saved = await save(book({ sheets: SHEET }), {
+      cfStates: [
         {
-          ranges: [{ startRow: 0, endRow: 4, startColumn: 2, endColumn: 2 }],
-          stopIfTrue: false,
-          rule: {
-            type: 'dataBar',
-            config: { min: { type: 'min' }, max: { type: 'max' }, positiveColor: '#638EC6' },
-          },
+          sheetName: 'Sheet1',
+          rules: [
+            {
+              ranges: [{ startRow: 0, endRow: 4, startColumn: 2, endColumn: 2 }],
+              stopIfTrue: false,
+              rule: {
+                type: 'dataBar',
+                config: { min: { type: 'min' }, max: { type: 'max' }, positiveColor: '#638EC6' },
+              },
+            },
+          ],
         },
       ],
-      new FakeDxfs(),
-    )
-    expect(xml).toContain(DOLLAR_BAR)
+    })
+    expect(saved.sheet()).toContain(DOLLAR_BAR)
   })
 })

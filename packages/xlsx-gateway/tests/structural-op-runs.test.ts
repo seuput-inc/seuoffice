@@ -1,8 +1,23 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyStructuralOps, type StructuralOp } from '../src/gateway/xlsx-structure'
+import type { StructuralOp } from '../src/gateway/xlsx-structure'
+import { book, save } from './helpers/save-harness'
 
 const SHEET = 'Data'
+
+/// The worksheet a save of `ops` on sheet `sheetName` writes, the sheet's
+/// part holding `xml` before the save (the Rust planner, through
+/// planCellEditsToXlsx).
+async function applyStructuralOps(
+  xml: string,
+  ops: readonly StructuralOp[],
+  sheetName: string,
+): Promise<string> {
+  const saved = await save(book({ sheets: [{ name: sheetName, xml }] }), {
+    structuralOps: [{ sheetName, ops }],
+  })
+  return saved.sheet()
+}
 
 /// A column op whose span is empty: it leaves a sheet without <cols>
 /// byte-identical, and sitting between two ops it stops them forming a run —
@@ -10,7 +25,7 @@ const SHEET = 'Data'
 /// runs were batched.
 const BREAK: StructuralOp = { kind: 'set-col-size', start: 5, end: 4, size: null }
 
-function sequential(xml: string, ops: readonly StructuralOp[]): string {
+function sequential(xml: string, ops: readonly StructuralOp[]): Promise<string> {
   return applyStructuralOps(
     xml,
     ops.flatMap((op) => [op, BREAK]),
@@ -76,29 +91,31 @@ function rowOp(next: () => number, rows: number): StructuralOp {
 }
 
 describe('runs of row attribute ops', () => {
-  it('match the one-op-at-a-time result byte for byte', () => {
+  it('match the one-op-at-a-time result byte for byte', async () => {
     for (let seed = 1; seed <= 300; seed += 1) {
       const next = random(seed)
       const rowCount = 5 + Math.floor(next() * 30)
       const xml = worksheet(sparseRows(next, rowCount))
       const ops = Array.from({ length: 2 + Math.floor(next() * 12) }, () => rowOp(next, rowCount))
-      expect(applyStructuralOps(xml, ops, SHEET), `seed ${seed}`).toBe(sequential(xml, ops))
+      expect(await applyStructuralOps(xml, ops, SHEET), `seed ${seed}`).toBe(
+        await sequential(xml, ops),
+      )
     }
   })
 
-  it('match it on an empty <sheetData/> and past the last row', () => {
+  it('match it on an empty <sheetData/> and past the last row', async () => {
     const ops: StructuralOp[] = [
       { kind: 'set-row-size', start: 8, end: 9, size: 30 },
       { kind: 'set-rows-hidden', start: 2, end: 3, hidden: true },
       { kind: 'set-row-size', start: 3, end: 3, size: null },
     ]
     const empty = worksheet('').replace('<sheetData></sheetData>', '<sheetData/>')
-    expect(applyStructuralOps(empty, ops, SHEET)).toBe(sequential(empty, ops))
+    expect(await applyStructuralOps(empty, ops, SHEET)).toBe(await sequential(empty, ops))
     const short = worksheet('<row r="1"><c r="A1"><v>1</v></c></row>')
-    expect(applyStructuralOps(short, ops, SHEET)).toBe(sequential(short, ops))
+    expect(await applyStructuralOps(short, ops, SHEET)).toBe(await sequential(short, ops))
   })
 
-  it('fall back to the sequential pass on rows out of order', () => {
+  it('fall back to the sequential pass on rows out of order', async () => {
     const xml = worksheet(
       '<row r="5"><c r="A5"><v>5</v></c></row><row r="2"><c r="A2"><v>2</v></c></row>',
     )
@@ -106,10 +123,10 @@ describe('runs of row attribute ops', () => {
       { kind: 'set-row-size', start: 0, end: 6, size: 20 },
       { kind: 'set-rows-hidden', start: 3, end: 3, hidden: true },
     ]
-    expect(applyStructuralOps(xml, ops, SHEET)).toBe(sequential(xml, ops))
+    expect(await applyStructuralOps(xml, ops, SHEET)).toBe(await sequential(xml, ops))
   })
 
-  it('collapse an undo that restores every line separately', () => {
+  it('collapse an undo that restores every line separately', async () => {
     // Undoing a 3,000-row height change journals one op per row.
     let rows = ''
     for (let row = 1; row <= 3000; row += 1) {
@@ -123,7 +140,7 @@ describe('runs of row attribute ops', () => {
       size: 15 + ((row + 1) % 7),
     }))
     const started = performance.now()
-    const result = applyStructuralOps(xml, ops, SHEET)
+    const result = await applyStructuralOps(xml, ops, SHEET)
     expect(performance.now() - started).toBeLessThan(2_000)
     expect(result).toContain('<row r="3000" ht="19" customHeight="1">')
     expect(result.match(/customHeight="1"/g)).toHaveLength(3000)
@@ -140,7 +157,7 @@ describe('runs of merge and unmerge ops', () => {
     endColumn: column,
   })
 
-  it('unmerging every region matches the one-op-at-a-time result', () => {
+  it('unmerging every region matches the one-op-at-a-time result', async () => {
     const xml = worksheet('<row r="1"/>', merges(['A1:A2', 'B1:B2', 'A3:A4', 'A1:A2']))
     const all: StructuralOp[] = [
       { kind: 'unmerge-cells', range: area(0, 1, 0) },
@@ -148,32 +165,34 @@ describe('runs of merge and unmerge ops', () => {
       { kind: 'unmerge-cells', range: area(0, 1, 0) },
       { kind: 'unmerge-cells', range: area(0, 1, 1) },
     ]
-    expect(applyStructuralOps(xml, all, SHEET)).toBe(sequential(xml, all))
-    expect(applyStructuralOps(xml, all, SHEET)).not.toContain('mergeCell')
+    expect(await applyStructuralOps(xml, all, SHEET)).toBe(await sequential(xml, all))
+    expect(await applyStructuralOps(xml, all, SHEET)).not.toContain('mergeCell')
     const some = all.slice(0, 2)
-    expect(applyStructuralOps(xml, some, SHEET)).toBe(sequential(xml, some))
+    expect(await applyStructuralOps(xml, some, SHEET)).toBe(await sequential(xml, some))
     const missing: StructuralOp[] = [
       { kind: 'unmerge-cells', range: area(9, 10, 3) },
       { kind: 'unmerge-cells', range: area(0, 1, 1) },
     ]
-    expect(applyStructuralOps(xml, missing, SHEET)).toBe(sequential(xml, missing))
+    expect(await applyStructuralOps(xml, missing, SHEET)).toBe(await sequential(xml, missing))
   })
 
-  it('merging many regions matches it, with or without an existing section', () => {
+  it('merging many regions matches it, with or without an existing section', async () => {
     const ops: StructuralOp[] = [
       { kind: 'merge-cells', range: area(0, 1, 0) },
       { kind: 'merge-cells', range: area(0, 1, 1) },
       { kind: 'merge-cells', range: area(4, 6, 2) },
     ]
     const bare = worksheet('<row r="1"/>')
-    expect(applyStructuralOps(bare, ops, SHEET)).toBe(sequential(bare, ops))
+    expect(await applyStructuralOps(bare, ops, SHEET)).toBe(await sequential(bare, ops))
     const filtered = worksheet('<row r="1"/>', '<autoFilter ref="A1:D9"/>')
-    expect(applyStructuralOps(filtered, ops, SHEET)).toBe(sequential(filtered, ops))
+    expect(await applyStructuralOps(filtered, ops, SHEET)).toBe(await sequential(filtered, ops))
     const withSection = worksheet('<row r="1"/>', merges(['D1:D2']))
-    expect(applyStructuralOps(withSection, ops, SHEET)).toBe(sequential(withSection, ops))
+    expect(await applyStructuralOps(withSection, ops, SHEET)).toBe(
+      await sequential(withSection, ops),
+    )
   })
 
-  it('unmerging thousands of regions stays fast', () => {
+  it('unmerging thousands of regions stays fast', async () => {
     const refs: string[] = []
     const ops: StructuralOp[] = []
     for (let row = 0; row < 6000; row += 2) {
@@ -182,7 +201,7 @@ describe('runs of merge and unmerge ops', () => {
     }
     const xml = worksheet('<row r="1"/>', merges(refs))
     const started = performance.now()
-    const result = applyStructuralOps(xml, ops, SHEET)
+    const result = await applyStructuralOps(xml, ops, SHEET)
     expect(performance.now() - started).toBeLessThan(2_000)
     expect(result).not.toContain('<mergeCell')
   })

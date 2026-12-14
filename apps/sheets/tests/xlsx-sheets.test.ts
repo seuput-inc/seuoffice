@@ -7,20 +7,19 @@ import {
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
 import { relsPathFor, resolveRelTarget } from '@seuoffice/xlsx-gateway/gateway/xlsx-drawing-add'
 import {
-  classifyRemovedSheetRels,
-  definedNamesUseToken,
-  formatSheetQualifier,
-  partPathForRels,
-  pivotCacheReadsFromSheet,
-  prepareClonedSheetRels,
-  renameSheetInFormula,
-  renameSheetInPivotCacheSource,
-  sanitizeClonedWorksheetXml,
   SheetEditError,
-  stripPageSetupRelIds,
   tableDisplayName,
   validateSheetName,
+  type SheetEditPlan,
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-sheets'
+import {
+  book,
+  entriesOf,
+  relsPart,
+  save,
+  worksheet,
+  type SavedBook,
+} from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 import {
   buildCompatibilityFixture,
   buildSatelliteSheetFixture,
@@ -32,6 +31,57 @@ async function entryText(buffer: Buffer, path: string): Promise<string> {
   return zip.file(path)?.async('text') ?? ''
 }
 
+const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+
+const unescapeXml = (text: string): string =>
+  text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+const escapeXml = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+/// Renames sheet `from` to `to` in a workbook whose sheet `Host` holds
+/// `formulas` (one per cell of row 1), and returns those formulas as saved.
+async function formulasAfterRename(
+  formulas: readonly string[],
+  from: string,
+  to: string,
+): Promise<string[]> {
+  const cells = formulas
+    .map(
+      (formula, index) =>
+        `<c r="${String.fromCharCode(65 + index)}1"><f>${escapeXml(formula)}</f></c>`,
+    )
+    .join('')
+  const saved = await save(
+    book({
+      sheets: [
+        { name: from },
+        { name: 'Host', xml: worksheet(`<sheetData><row r="1">${cells}</row></sheetData>`) },
+      ],
+    }),
+    {
+      sheetPlan: {
+        renames: [{ sheetName: from, newName: to }],
+        additions: [],
+        removals: [],
+        order: [to, 'Host'],
+      },
+    },
+  )
+  return [...saved.sheet(1).matchAll(/<f>([^<]*)<\/f>/g)].map((match) => unescapeXml(match[1]!))
+}
+
+const plan = (fields: Partial<SheetEditPlan> & Pick<SheetEditPlan, 'order'>): SheetEditPlan => ({
+  renames: [],
+  additions: [],
+  removals: [],
+  ...fields,
+})
+
 describe('sheet name rules', () => {
   it('accepts ordinary names and rejects forbidden shapes', () => {
     expect(() => validateSheetName('Budget 2026')).not.toThrow()
@@ -42,24 +92,25 @@ describe('sheet name rules', () => {
     expect(() => validateSheetName("'edge")).toThrow(SheetEditError)
   })
 
-  it('quotes qualifiers only when Excel requires it', () => {
-    expect(formatSheetQualifier('Data')).toBe('Data')
-    expect(formatSheetQualifier('My Sheet')).toBe("'My Sheet'")
-    expect(formatSheetQualifier('A1')).toBe("'A1'")
-    expect(formatSheetQualifier('TRUE')).toBe("'TRUE'")
-    expect(formatSheetQualifier("O'Brien")).toBe("'O''Brien'")
+  it('quotes qualifiers only when Excel requires it', async () => {
+    const qualifier = async (name: string) =>
+      (await formulasAfterRename(['Src!A1'], 'Src', name))[0]
+    expect(await qualifier('Data')).toBe('Data!A1')
+    expect(await qualifier('My Sheet')).toBe("'My Sheet'!A1")
+    expect(await qualifier('A1')).toBe("'A1'!A1")
+    expect(await qualifier('TRUE')).toBe("'TRUE'!A1")
+    expect(await qualifier("O'Brien")).toBe("'O''Brien'!A1")
   })
 })
 
 describe('renameSheetInFormula', () => {
-  it('rewrites qualified references and leaves the rest alone', () => {
-    expect(renameSheetInFormula('Data!A1+SUM(Data!B1:B9)+A1', 'Data', 'Numbers')).toBe(
-      'Numbers!A1+SUM(Numbers!B1:B9)+A1',
+  it('rewrites qualified references and leaves the rest alone', async () => {
+    expect(
+      await formulasAfterRename(['Data!A1+SUM(Data!B1:B9)+A1', 'Other!A1'], 'Data', 'Numbers'),
+    ).toEqual(['Numbers!A1+SUM(Numbers!B1:B9)+A1', 'Other!A1'])
+    expect(await formulasAfterRename(['\'My Sheet\'!$A$1&"Data!A1"'], 'My Sheet', 'Plain')).toEqual(
+      ['Plain!$A$1&"Data!A1"'],
     )
-    expect(renameSheetInFormula('\'My Sheet\'!$A$1&"Data!A1"', 'My Sheet', 'Plain')).toBe(
-      'Plain!$A$1&"Data!A1"',
-    )
-    expect(renameSheetInFormula('Other!A1', 'Data', 'Numbers')).toBe('Other!A1')
   })
 })
 
@@ -250,7 +301,29 @@ describe('sheet remove save', () => {
     ).rejects.toThrow('visible sheet')
   })
 
-  it('classifies removed-sheet relationships into owned, ignorable, and blocking', () => {
+  it('classifies removed-sheet relationships into owned, ignorable, and blocking', async () => {
+    /** the sheets fixture with `rels` on "Other" (and the parts they own), saved without "Other" */
+    const removeOther = async (rels: string): Promise<SavedBook> => {
+      const entries = await entriesOf(await buildSheetsFixture())
+      entries.set('xl/worksheets/_rels/sheet2.xml.rels', rels)
+      entries.set(
+        'xl/drawings/drawing1.xml',
+        '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>',
+      )
+      entries.set(
+        'xl/comments1.xml',
+        '<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+      )
+      entries.set('xl/printerSettings/printerSettings1.bin', new Uint8Array([1, 2, 3]))
+      entries.set(
+        'xl/pivotTables/pivotTable1.xml',
+        '<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+      )
+      entries.set('xl/slicers/slicer1.xml', '<slicers/>')
+      return save(entries, {
+        sheetPlan: plan({ removals: ['Other'], order: ['Data', 'My Sheet'] }),
+      })
+    }
     const rels =
       '<Relationships>' +
       '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>' +
@@ -258,19 +331,25 @@ describe('sheet remove save', () => {
       '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>' +
       '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/printerSettings" Target="../printerSettings/printerSettings1.bin"/>' +
       '</Relationships>'
-    expect(classifyRemovedSheetRels(rels, 'Data')).toEqual([
-      '../drawings/drawing1.xml',
-      '../comments1.xml',
+    // the drawing and the comments die with the sheet; the hyperlink and the printer settings are not owned parts
+    const saved = await removeOther(rels)
+    expect([...saved.plan.removedEntries].sort()).toEqual([
+      'xl/calcChain.xml',
+      'xl/comments1.xml',
+      'xl/drawings/drawing1.xml',
+      'xl/worksheets/_rels/sheet2.xml.rels',
+      'xl/worksheets/sheet2.xml',
     ])
+    expect(saved.has('xl/printerSettings/printerSettings1.bin')).toBe(true)
     const pivotRels =
       '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/></Relationships>'
-    expect(() => classifyRemovedSheetRels(pivotRels, 'Data')).toThrow(/pivot table/)
+    await expect(removeOther(pivotRels)).rejects.toThrow(/pivot table/)
     const slicerRels =
       '<Relationships><Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2007/relationships/slicer" Target="../slicers/slicer1.xml"/></Relationships>'
-    expect(() => classifyRemovedSheetRels(slicerRels, 'Data')).toThrow(SheetEditError)
+    await expect(removeOther(slicerRels)).rejects.toThrow(SheetEditError)
   })
 
-  it('rel-path helpers resolve targets and rels locations', () => {
+  it('rel-path helpers resolve targets and rels locations', async () => {
     expect(resolveRelTarget('xl/worksheets/sheet2.xml', '../drawings/drawing1.xml')).toBe(
       'xl/drawings/drawing1.xml',
     )
@@ -281,60 +360,121 @@ describe('sheet remove save', () => {
     expect(resolveRelTarget('xl/workbook.xml', 'worksheets/sheet%201.xml')).toBe(
       'xl/worksheets/sheet 1.xml',
     )
-    expect(resolveRelTarget('xl/worksheets/sheet2.xml', '../media/image%20\u4e00.png')).toBe(
-      'xl/media/image \u4e00.png',
+    expect(resolveRelTarget('xl/worksheets/sheet2.xml', '../media/image%20一.png')).toBe(
+      'xl/media/image 一.png',
     )
     expect(() => resolveRelTarget('xl/workbook.xml', 'worksheets/%ZZ.xml')).toThrow()
     expect(() => resolveRelTarget('xl/workbook.xml', '../../outside.xml')).toThrow()
     expect(relsPathFor('xl/drawings/drawing1.xml')).toBe('xl/drawings/_rels/drawing1.xml.rels')
-    expect(partPathForRels('xl/drawings/_rels/drawing1.xml.rels')).toBe('xl/drawings/drawing1.xml')
-    expect(partPathForRels('_rels/.rels')).toBe('')
+    // A removal keeps a part another .rels still targets, reading each .rels
+    // relative to the part it belongs to: xl/drawings/_rels/drawing2.xml.rels
+    // is xl/drawings/drawing2.xml's (its ../media target is xl/media), and
+    // _rels/.rels is the package root's (its xl/media target is xl/media).
+    const shared = await save(
+      await entriesOf(await buildSatelliteSheetFixture({ sharedImage: true })),
+      {
+        sheetPlan: plan({ removals: ['Deco'], order: ['Keep'] }),
+      },
+    )
+    expect(shared.plan.removedEntries).toContain('xl/drawings/drawing1.xml')
+    expect(shared.plan.removedEntries).not.toContain('xl/media/image1.png')
+    const rooted = await entriesOf(await buildSatelliteSheetFixture())
+    const packageRels = rooted.get('_rels/.rels') as string
+    rooted.set(
+      '_rels/.rels',
+      packageRels.replace(
+        '</Relationships>',
+        `<Relationship Id="rIdThumb" Type="${REL}/image" Target="xl/media/image1.png"/></Relationships>`,
+      ),
+    )
+    const kept = await save(rooted, { sheetPlan: plan({ removals: ['Deco'], order: ['Keep'] }) })
+    expect(kept.plan.removedEntries).toContain('xl/drawings/drawing1.xml')
+    expect(kept.plan.removedEntries).not.toContain('xl/media/image1.png')
     expect(tableDisplayName('<table id="1" name="T1" displayName="DecoTable" ref="A1:A2"/>')).toBe(
       'DecoTable',
     )
   })
 
-  it('definedNamesUseToken sees surviving names and skips names scoped to removed sheets', () => {
-    const scoped =
-      '<workbook><definedNames>' +
-      '<definedName name="Scoped" localSheetId="1">SUM(DecoTable[Amt])</definedName>' +
-      '</definedNames></workbook>'
-    expect(definedNamesUseToken(scoped, 'DecoTable[', new Set([1]))).toBe(false)
-    expect(definedNamesUseToken(scoped, 'DecoTable[', new Set())).toBe(true)
-    const global =
-      '<workbook><definedNames>' +
-      '<definedName name="Global">SUM(DecoTable[Amt])</definedName>' +
-      '</definedNames></workbook>'
-    expect(definedNamesUseToken(global, 'DecoTable[', new Set([1]))).toBe(true)
-    expect(definedNamesUseToken(global, 'OtherTable[', new Set())).toBe(false)
+  it('definedNamesUseToken sees surviving names and skips names scoped to removed sheets', async () => {
+    /** the satellite workbook holding `definedName`, saved without "Deco" (which owns DecoTable, tab 1) */
+    const removeDeco = async (definedName: string): Promise<SavedBook> => {
+      const entries = await entriesOf(await buildSatelliteSheetFixture())
+      const workbook = entries.get('xl/workbook.xml') as string
+      entries.set(
+        'xl/workbook.xml',
+        workbook.replace('</sheets>', `</sheets><definedNames>${definedName}</definedNames>`),
+      )
+      return save(entries, { sheetPlan: plan({ removals: ['Deco'], order: ['Keep'] }) })
+    }
+    const refused = /A workbook defined name uses table "DecoTable"/
+    // scoped to the removed sheet: it dies with it
+    await expect(
+      removeDeco('<definedName name="Scoped" localSheetId="1">SUM(DecoTable[Amt])</definedName>'),
+    ).resolves.toBeDefined()
+    // the same name scoped to the surviving sheet still reads the table
+    await expect(
+      removeDeco('<definedName name="Scoped" localSheetId="0">SUM(DecoTable[Amt])</definedName>'),
+    ).rejects.toThrow(refused)
+    await expect(
+      removeDeco('<definedName name="Global">SUM(DecoTable[Amt])</definedName>'),
+    ).rejects.toThrow(refused)
+    await expect(
+      removeDeco('<definedName name="Global">SUM(OtherTable[Amt])</definedName>'),
+    ).resolves.toBeDefined()
     // table names are case-insensitive in Excel
-    const cased =
-      '<workbook><definedNames>' +
-      '<definedName name="Global">SUM(decotable[Amt])</definedName>' +
-      '</definedNames></workbook>'
-    expect(definedNamesUseToken(cased, 'DecoTable[', new Set())).toBe(true)
+    await expect(
+      removeDeco('<definedName name="Global">SUM(decotable[Amt])</definedName>'),
+    ).rejects.toThrow(refused)
   })
 
-  it('pivotCacheReadsFromSheet matches the worksheetSource sheet case-insensitively', () => {
-    const cache =
+  it('pivotCacheReadsFromSheet matches the worksheetSource sheet case-insensitively', async () => {
+    const readsPL =
       '<pivotCacheDefinition><cacheSource type="worksheet">' +
       '<worksheetSource ref="A1:B9" sheet="P&amp;L Data"/>' +
       '</cacheSource></pivotCacheDefinition>'
-    expect(pivotCacheReadsFromSheet(cache, 'P&L Data')).toBe(true)
-    expect(pivotCacheReadsFromSheet(cache, 'p&l data')).toBe(true)
-    expect(pivotCacheReadsFromSheet(cache, 'Other')).toBe(false)
-    expect(pivotCacheReadsFromSheet('<pivotCacheDefinition/>', 'P&L Data')).toBe(false)
+    /** a workbook of Keep, `target` and Other with the pivot cache `cache`, saved without `removed` */
+    const remove = (target: string, removed: string, cache: string) =>
+      save(
+        book({
+          sheets: [{ name: 'Keep' }, { name: target }, { name: 'Other' }],
+          parts: { 'xl/pivotCache/pivotCacheDefinition1.xml': cache },
+        }),
+        {
+          sheetPlan: plan({
+            removals: [removed],
+            order: ['Keep', target, 'Other'].filter((name) => name !== removed),
+          }),
+        },
+      )
+    const refused = /A pivot table reads its source data from/
+    await expect(remove('P&L Data', 'P&L Data', readsPL)).rejects.toThrow(refused)
+    await expect(remove('p&l data', 'p&l data', readsPL)).rejects.toThrow(refused)
+    await expect(remove('P&L Data', 'Other', readsPL)).resolves.toBeDefined()
+    await expect(remove('P&L Data', 'P&L Data', '<pivotCacheDefinition/>')).resolves.toBeDefined()
   })
 
-  it('renameSheetInPivotCacheSource rewrites only matching sources and encodes the new name', () => {
+  it('renameSheetInPivotCacheSource rewrites only matching sources and encodes the new name', async () => {
     const cache =
       '<pivotCacheDefinition><cacheSource type="worksheet">' +
       '<worksheetSource ref="A1:B9" sheet="Data"/>' +
       '</cacheSource></pivotCacheDefinition>'
-    expect(renameSheetInPivotCacheSource(cache, 'Data', 'P&L Data')).toContain(
-      'sheet="P&amp;L Data"',
-    )
-    expect(renameSheetInPivotCacheSource(cache, 'Other', 'X')).toBe(cache)
+    const rename = (from: string, to: string) =>
+      save(
+        book({
+          sheets: [{ name: 'Data' }, { name: 'Other' }],
+          parts: { 'xl/pivotCache/pivotCacheDefinition1.xml': cache },
+        }),
+        {
+          sheetPlan: plan({
+            renames: [{ sheetName: from, newName: to }],
+            order: ['Data', 'Other'].map((name) => (name === from ? to : name)),
+          }),
+        },
+      )
+    expect(
+      (await rename('Data', 'P&L Data')).text('xl/pivotCache/pivotCacheDefinition1.xml'),
+    ).toContain('sheet="P&amp;L Data"')
+    expect((await rename('Other', 'X')).text('xl/pivotCache/pivotCacheDefinition1.xml')).toBe(cache)
   })
 
   it('cascade-removes the drawings, charts, images, comments, VML, and tables the sheet owns', async () => {
@@ -618,30 +758,60 @@ describe('sheet duplicate save', () => {
     ).rejects.toThrow('sheet-scoped defined names')
   })
 
-  it('clone helpers sanitize part-scoped state', () => {
-    expect(
-      sanitizeClonedWorksheetXml(
-        '<sheetViews><sheetView tabSelected="1" workbookViewId="0"/></sheetViews>',
-      ),
-    ).toBe('<sheetViews><sheetView workbookViewId="0"/></sheetViews>')
-    expect(
-      stripPageSetupRelIds('<pageSetup paperSize="9" r:id="rId3" orientation="portrait"/>'),
-    ).toBe('<pageSetup paperSize="9" orientation="portrait"/>')
+  it('clone helpers sanitize part-scoped state', async () => {
+    /** the sheets fixture with "Data" spelled `sheet` (and `rels`), saved with a copy of it */
+    const cloneData = async (sheet: string, rels?: string): Promise<SavedBook> => {
+      const entries = await entriesOf(await buildSheetsFixture())
+      entries.set('xl/worksheets/sheet1.xml', sheet)
+      if (rels !== undefined) entries.set('xl/worksheets/_rels/sheet1.xml.rels', rels)
+      entries.set('xl/printerSettings/printerSettings1.bin', new Uint8Array([1, 2, 3]))
+      entries.set(
+        'xl/comments1.xml',
+        '<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+      )
+      return save(entries, {
+        sheetPlan: plan({
+          additions: [{ name: 'Data Copy', sourceSheetName: 'Data' }],
+          order: ['Data', 'Data Copy', 'Other', 'My Sheet'],
+        }),
+      })
+    }
+    const NS = `xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${REL}"`
+    const selected = await cloneData(
+      `<worksheet ${NS}><sheetViews><sheetView tabSelected="1" workbookViewId="0"/></sheetViews><sheetData/></worksheet>`,
+    )
+    expect(selected.text('xl/worksheets/sheet4.xml')).toContain(
+      '<sheetViews><sheetView workbookViewId="0"/></sheetViews>',
+    )
+    const printerRels = relsPart(
+      `<Relationship Id="rId3" Type="${REL}/printerSettings" Target="../printerSettings/printerSettings1.bin"/>`,
+    )
+    const printed = await cloneData(
+      `<worksheet ${NS}><sheetData/><pageSetup paperSize="9" r:id="rId3" orientation="portrait"/></worksheet>`,
+      printerRels,
+    )
+    expect(printed.text('xl/worksheets/sheet4.xml')).toContain(
+      '<pageSetup paperSize="9" orientation="portrait"/>',
+    )
     const hyperlinkOnly =
       '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></Relationships>'
-    expect(prepareClonedSheetRels(hyperlinkOnly, 'Data')).toEqual({
-      relsXml: hyperlinkOnly,
-      droppedPrinterSettings: false,
-    })
+    const linked = await cloneData(`<worksheet ${NS}><sheetData/></worksheet>`, hyperlinkOnly)
+    expect(linked.text('xl/worksheets/_rels/sheet4.xml.rels')).toBe(hyperlinkOnly)
     const printerOnly =
       '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/printerSettings" Target="../printerSettings/printerSettings1.bin"/></Relationships>'
-    expect(prepareClonedSheetRels(printerOnly, 'Data')).toEqual({
-      relsXml: null,
-      droppedPrinterSettings: true,
-    })
+    const unprinted = await cloneData(
+      `<worksheet ${NS}><sheetData/><pageSetup orientation="landscape" r:id="rId1"/></worksheet>`,
+      printerOnly,
+    )
+    expect(unprinted.has('xl/worksheets/_rels/sheet4.xml.rels')).toBe(false)
+    expect(unprinted.text('xl/worksheets/sheet4.xml')).toContain(
+      '<pageSetup orientation="landscape"/>',
+    )
     const commentRels =
       '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/></Relationships>'
-    expect(() => prepareClonedSheetRels(commentRels, 'Data')).toThrow(SheetEditError)
+    await expect(
+      cloneData(`<worksheet ${NS}><sheetData/></worksheet>`, commentRels),
+    ).rejects.toThrow(SheetEditError)
   })
 })
 

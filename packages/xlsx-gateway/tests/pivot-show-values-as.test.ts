@@ -15,8 +15,8 @@ import { describe, expect, it } from 'vitest'
 import { recomputePivotData } from '../src/domain/pivot-engine'
 import { buildPivotLayout } from '../src/domain/pivot-layout'
 import { parsePivotDefinition } from '../src/gateway/xlsx-pivot'
-import { applyPivotAdditions, type PivotAddition } from '../src/gateway/xlsx-pivot-add'
-import type { MutablePackage } from '../src/gateway/xlsx-drawing-add'
+import type { SheetPivotAddition } from '../src/gateway/xlsx-gateway'
+import { book, save } from './helpers/save-harness'
 
 type Cell = string | number
 
@@ -377,39 +377,6 @@ describe('base field/item validation (bake)', () => {
 
 // ─── OOXML write + parse round trip ─────────────────────────────────────────
 
-const WORKBOOK = `<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
-</workbook>`
-
-const WORKBOOK_RELS = `<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>`
-
-const CONTENT_TYPES = `<?xml version="1.0" encoding="UTF-8"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-</Types>`
-
-function inMemoryPackage(entries: Record<string, string>): MutablePackage {
-  const files = new Map(Object.entries(entries))
-  return {
-    paths: async () => [...files.keys()],
-    has: async (path) => files.has(path),
-    readText: async (path) => {
-      const content = files.get(path)
-      if (content === undefined) throw new Error(`missing part: ${path}`)
-      return content
-    },
-    write: (path, content) => void files.set(path, content),
-    add: (path, content) => void files.set(path, content),
-    addBinary: (path, bytes) => void files.set(path, new TextDecoder().decode(bytes)),
-    remove: (path) => void files.delete(path),
-  }
-}
-
 function worksheetOf(grid: readonly (readonly Cell[])[]): string {
   const rows = grid
     .map((row, r) => {
@@ -433,8 +400,8 @@ async function writePivotPackage(
   op: BakeOp,
 ): Promise<{ table: string; cache: string }> {
   const layout = buildPivotLayout(grid, op)
-  const addition: PivotAddition = {
-    worksheetPath: 'xl/worksheets/sheet2.xml',
+  const addition = {
+    sheetName: 'Report',
     sourceSheetName: 'Data',
     sourceArea: {
       startRow: 0,
@@ -445,17 +412,16 @@ async function writePivotPackage(
     location: { startRow: 0, startColumn: 5, endRow: 4, endColumn: 7 },
     name: 'Pivot1',
     ...layout.definition,
-  } as PivotAddition
-  const pkg = inMemoryPackage({
-    '[Content_Types].xml': CONTENT_TYPES,
-    'xl/workbook.xml': WORKBOOK,
-    'xl/_rels/workbook.xml.rels': WORKBOOK_RELS,
-    'xl/worksheets/sheet1.xml': worksheetOf(grid),
-  })
-  await applyPivotAdditions(pkg, [addition], WORKBOOK, new Set())
+  } as SheetPivotAddition
+  const saved = await save(
+    book({
+      sheets: [{ name: 'Data', xml: worksheetOf(grid) }, { name: 'Report' }],
+    }),
+    { pivotAdditions: [addition] },
+  )
   return {
-    table: await pkg.readText('xl/pivotTables/pivotTable1.xml'),
-    cache: await pkg.readText('xl/pivotCache/pivotCacheDefinition1.xml'),
+    table: saved.text('xl/pivotTables/pivotTable1.xml'),
+    cache: saved.text('xl/pivotCache/pivotCacheDefinition1.xml'),
   }
 }
 

@@ -7,7 +7,14 @@ import {
   normalizeStyleColor,
   resolveStyleColor,
 } from '@seuoffice/xlsx-gateway/domain/style-color'
-import { StylesheetEditor } from '@seuoffice/xlsx-gateway/gateway/xlsx-styles'
+import type { WorkbookStyleEdit } from '@seuoffice/xlsx-gateway/shared/edit-schemas'
+import {
+  book,
+  save,
+  worksheet,
+  type SaveRequest,
+  type SavedBook,
+} from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 import { parseStylesheetFormats } from '@seuoffice/xlsx-gateway/gateway/xlsx-style-read'
 import { formatOpLabel } from '@seuoffice/xlsx-gateway/domain/workbook-dsl'
 import { fromNeutralStyle } from '../src/renderer/edit-journal'
@@ -74,15 +81,55 @@ describe('style colors', () => {
   })
 })
 
-describe('StylesheetEditor theme colors and fills', () => {
-  it('writes theme + tint on fonts, fills and borders instead of a baked rgb', () => {
-    const editor = new StylesheetEditor(STYLES)
-    editor.resolveStyle(0, {
+/// Styles one cell per request in a single save over a book using `styles`:
+/// the cell in row N starts in xf `base` and the save applies `style` to it.
+/// Returns each cell's xf index after the save and the saved stylesheet.
+async function styleCells(
+  styles: string,
+  requests: readonly { readonly base: number; readonly style: WorkbookStyleEdit }[],
+  extra: SaveRequest = {},
+): Promise<{ readonly indexes: number[]; readonly styles: string; readonly saved: SavedBook }> {
+  const rows = requests
+    .map(({ base }, index) => {
+      const ref = `A${index + 1}`
+      return `<row r="${index + 1}"><c r="${ref}"${base === 0 ? '' : ` s="${base}"`}><v>1</v></c></row>`
+    })
+    .join('')
+  const saved = await save(book({ sheets: worksheet(`<sheetData>${rows}</sheetData>`), styles }), {
+    ...extra,
+    edits: requests.map(({ style }, row) => ({
+      sheetName: 'Sheet1',
+      row,
+      column: 0,
+      writeValue: false,
+      cell: { value: null },
+      style,
+    })),
+  })
+  const sheet = saved.sheet()
+  const indexes = requests.map((_, index) =>
+    Number(new RegExp(`<c r="A${index + 1}"(?: s="(\\d+)")?`).exec(sheet)?.[1] ?? 0),
+  )
+  return { indexes, styles: saved.styles(), saved }
+}
+
+/// One style request: the cell's xf index after the save, and the stylesheet.
+async function resolveStyle(
+  styles: string,
+  base: number,
+  style: WorkbookStyleEdit,
+): Promise<{ readonly index: number; readonly styles: string }> {
+  const { indexes, styles: written } = await styleCells(styles, [{ base, style }])
+  return { index: indexes[0]!, styles: written }
+}
+
+describe('style save theme colors and fills', () => {
+  it('writes theme + tint on fonts, fills and borders instead of a baked rgb', async () => {
+    const { styles: xml } = await resolveStyle(STYLES, 0, {
       fontColor: { theme: 1 },
       fillColor: { theme: 4, tint: 0.4 },
       borderBottom: { style: 'thin', color: { theme: 3, tint: -0.25 } },
     })
-    const xml = editor.serialize()
     expect(xml).toContain('<font><color theme="1"/><sz val="11"/><name val="Calibri"/></font>')
     expect(xml).toContain(
       '<fill><patternFill patternType="solid"><fgColor theme="4" tint="0.4"/><bgColor indexed="64"/></patternFill></fill>',
@@ -91,16 +138,11 @@ describe('StylesheetEditor theme colors and fills', () => {
     expect(xml).not.toContain('rgb="FF8EA9DB"')
   })
 
-  it('writes pattern and gradient fills and dedupes them', () => {
-    const editor = new StylesheetEditor(STYLES)
-    const a = editor.resolveStyle(0, {
+  it('writes pattern and gradient fills and dedupes them', async () => {
+    const pattern: WorkbookStyleEdit = {
       fill: { pattern: 'lightGray', fg: '#FF0000', bg: { theme: 0 } },
-    })
-    const b = editor.resolveStyle(0, {
-      fill: { pattern: 'lightGray', fg: '#FF0000', bg: { theme: 0 } },
-    })
-    expect(b).toBe(a)
-    editor.resolveStyle(0, {
+    }
+    const linear: WorkbookStyleEdit = {
       fill: {
         gradient: {
           angle: 90,
@@ -110,8 +152,8 @@ describe('StylesheetEditor theme colors and fills', () => {
           ],
         },
       },
-    })
-    editor.resolveStyle(0, {
+    }
+    const path: WorkbookStyleEdit = {
       fill: {
         gradient: {
           type: 'path',
@@ -125,8 +167,17 @@ describe('StylesheetEditor theme colors and fills', () => {
           ],
         },
       },
-    })
-    const xml = editor.serialize()
+    }
+    const {
+      indexes: [a, b],
+      styles: xml,
+    } = await styleCells(STYLES, [
+      { base: 0, style: pattern },
+      { base: 0, style: pattern },
+      { base: 0, style: linear },
+      { base: 0, style: path },
+    ])
+    expect(b).toBe(a)
     expect(xml).toContain(
       '<fill><patternFill patternType="lightGray"><fgColor rgb="FFFF0000"/><bgColor theme="0"/></patternFill></fill>',
     )
@@ -139,23 +190,21 @@ describe('StylesheetEditor theme colors and fills', () => {
     expect(xml).toContain('<fills count="5">')
   })
 
-  it('fill wins over fillColor and null clears back to none', () => {
-    const editor = new StylesheetEditor(STYLES)
-    const index = editor.resolveStyle(0, { fillColor: '#00FF00', fill: null })
-    expect(editor.serialize()).toContain(`<cellXfs count="${index === 0 ? 1 : 2}">`)
-    expect(editor.serialize()).not.toContain('00FF00')
+  it('fill wins over fillColor and null clears back to none', async () => {
+    const { index, styles } = await resolveStyle(STYLES, 0, { fillColor: '#00FF00', fill: null })
+    expect(styles).toContain(`<cellXfs count="${index === 0 ? 1 : 2}">`)
+    expect(styles).not.toContain('00FF00')
   })
 
-  it('reads back what it wrote: theme slots, patterns and gradients', () => {
-    const editor = new StylesheetEditor(STYLES)
-    const themed = editor.resolveStyle(0, {
+  it('reads back what it wrote: theme slots, patterns and gradients', async () => {
+    const themedStyle: WorkbookStyleEdit = {
       fontColor: { theme: 4, tint: 0.4 },
       fillColor: { theme: 5 },
-    })
-    const patterned = editor.resolveStyle(0, {
+    }
+    const patternedStyle: WorkbookStyleEdit = {
       fill: { pattern: 'darkTrellis', fg: '#123456', bg: '#654321' },
-    })
-    const graded = editor.resolveStyle(0, {
+    }
+    const gradedStyle: WorkbookStyleEdit = {
       fill: {
         gradient: {
           angle: 45,
@@ -165,8 +214,14 @@ describe('StylesheetEditor theme colors and fills', () => {
           ],
         },
       },
-    })
-    const stored = parseStylesheetFormats(editor.serialize())
+    }
+    const { indexes, styles } = await styleCells(STYLES, [
+      { base: 0, style: themedStyle },
+      { base: 0, style: patternedStyle },
+      { base: 0, style: gradedStyle },
+    ])
+    const [themed, patterned, graded] = indexes as [number, number, number]
+    const stored = parseStylesheetFormats(styles)
     expect(stored.fontColors[stored.xfs[themed]!.fontId]).toEqual({ theme: 4, tint: 0.4 })
     expect(stored.fills[stored.xfs[themed]!.fillId]).toEqual({ pattern: 'solid', fg: { theme: 5 } })
     expect(stored.fills[stored.xfs[patterned]!.fillId]).toEqual({

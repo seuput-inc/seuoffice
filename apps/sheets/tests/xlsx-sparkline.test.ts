@@ -9,9 +9,10 @@ import {
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
 import type { SheetSparklineAddition } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
 import {
-  applySparklineAdditions,
   SparklineAddError,
+  type SparklineGroupAdd,
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-sparkline'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 import { buildEditFixture } from './fixture-builder'
 
 const X14_URI = '{05C60535-1F16-4fd2-B633-F4F36F0B64E0}'
@@ -29,9 +30,21 @@ function group(overrides: Partial<Omit<SheetSparklineAddition, 'sheetName'>> = {
   }
 }
 
+/// Saves `groups` on Sheet1 holding `worksheetXml` and returns the worksheet
+/// the save wrote.
+async function applySparklineAdditions(
+  worksheetXml: string,
+  groups: readonly SparklineGroupAdd[],
+): Promise<string> {
+  const saved = await save(book({ sheets: [{ name: 'Sheet1', xml: worksheetXml }] }), {
+    sparklineAdditions: groups.map((added) => ({ sheetName: 'Sheet1', ...added })),
+  })
+  return saved.sheet()
+}
+
 describe('applySparklineAdditions', () => {
-  it('creates extLst, the x14 ext, and a full group', () => {
-    const xml = applySparklineAdditions(bareWorksheet, [
+  it('creates extLst, the x14 ext, and a full group', async () => {
+    const xml = await applySparklineAdditions(bareWorksheet, [
       group({
         type: 'column',
         cells: [
@@ -59,15 +72,15 @@ describe('applySparklineAdditions', () => {
     expect(xml).toMatch(/<\/extLst><\/worksheet>$/)
   })
 
-  it('omits the type attribute for line groups and maps colors to ARGB', () => {
-    const xml = applySparklineAdditions(bareWorksheet, [group({ color: '#10b981' })])
+  it('omits the type attribute for line groups and maps colors to ARGB', async () => {
+    const xml = await applySparklineAdditions(bareWorksheet, [group({ color: '#10b981' })])
     expect(xml).toContain('<x14:sparklineGroup displayEmptyCellsAs="gap">')
     expect(xml).not.toContain('type="line"')
     expect(xml).toContain('<x14:colorSeries rgb="FF10B981"/>')
   })
 
-  it('writes stacked groups with their type and escapes source refs', () => {
-    const xml = applySparklineAdditions(bareWorksheet, [
+  it('writes stacked groups with their type and escapes source refs', async () => {
+    const xml = await applySparklineAdditions(bareWorksheet, [
       group({
         type: 'stacked',
         cells: [{ cell: 'B1', sourceRef: "'P&L'!A1:F1" }],
@@ -77,18 +90,18 @@ describe('applySparklineAdditions', () => {
     expect(xml).toContain("<xm:f>'P&amp;L'!A1:F1</xm:f>")
   })
 
-  it('appends the ext to an existing extLst with foreign exts intact', () => {
+  it('appends the ext to an existing extLst with foreign exts intact', async () => {
     const existing = bareWorksheet.replace(
       '</worksheet>',
       '<extLst><ext uri="{OTHER}"><foo/></ext></extLst></worksheet>',
     )
-    const xml = applySparklineAdditions(existing, [group()])
+    const xml = await applySparklineAdditions(existing, [group()])
     expect(xml).toContain('<ext uri="{OTHER}"><foo/></ext>')
     expect(xml).toMatch(/<foo\/><\/ext><ext uri="\{05C60535/)
     expect((xml.match(/<extLst>/g) ?? []).length).toBe(1)
   })
 
-  it('appends new groups inside an existing x14 sparkline ext', () => {
+  it('appends new groups inside an existing x14 sparkline ext', async () => {
     const existing = bareWorksheet.replace(
       '</worksheet>',
       `<extLst><ext uri="${X14_URI}"` +
@@ -99,7 +112,7 @@ describe('applySparklineAdditions', () => {
         '</x14:sparklines></x14:sparklineGroup>' +
         '</x14:sparklineGroups></ext></extLst></worksheet>',
     )
-    const xml = applySparklineAdditions(existing, [group()])
+    const xml = await applySparklineAdditions(existing, [group()])
     expect((xml.match(/<ext /g) ?? []).length).toBe(1)
     expect((xml.match(/<x14:sparklineGroups /g) ?? []).length).toBe(1)
     expect((xml.match(/<x14:sparklineGroup /g) ?? []).length).toBe(2)
@@ -107,38 +120,40 @@ describe('applySparklineAdditions', () => {
     expect(xml).toContain('<xm:sqref>D2</xm:sqref>')
   })
 
-  it('fails closed when the host cell already has a sparkline', () => {
-    const existing = applySparklineAdditions(bareWorksheet, [group()])
-    expect(() => applySparklineAdditions(existing, [group()])).toThrow(SparklineAddError)
-    expect(() => applySparklineAdditions(existing, [group()])).toThrow(/D2 already has a sparkline/)
+  it('fails closed when the host cell already has a sparkline', async () => {
+    const existing = await applySparklineAdditions(bareWorksheet, [group()])
+    await expect(applySparklineAdditions(existing, [group()])).rejects.toThrow(SparklineAddError)
+    await expect(applySparklineAdditions(existing, [group()])).rejects.toThrow(
+      /D2 already has a sparkline/,
+    )
     // D20 must not collide with D2.
-    expect(() =>
+    await expect(
       applySparklineAdditions(existing, [
         group({
           cells: [{ cell: 'D20', sourceRef: 'Sheet1!A20:F20' }],
         }),
       ]),
-    ).not.toThrow()
+    ).resolves.toBeTypeOf('string')
   })
 
-  it('rejects duplicate host cells within one save', () => {
-    expect(() =>
+  it('rejects duplicate host cells within one save', async () => {
+    await expect(
       applySparklineAdditions(bareWorksheet, [group(), group({ type: 'column' })]),
-    ).toThrow(/D2 already has a sparkline/)
+    ).rejects.toThrow(/D2 already has a sparkline/)
   })
 
-  it('rejects a host cell that is not an A1 grid address', () => {
+  it('rejects a host cell that is not an A1 grid address', async () => {
     // ZZZZ1 parses as a column but sits far past the 16384-column grid.
-    expect(() =>
+    await expect(
       applySparklineAdditions(bareWorksheet, [
         group({ cells: [{ cell: 'ZZZZ1', sourceRef: 'Sheet1!A2:F2' }] }),
       ]),
-    ).toThrow(SparklineAddError)
-    expect(() =>
+    ).rejects.toThrow(SparklineAddError)
+    await expect(
       applySparklineAdditions(bareWorksheet, [
         group({ cells: [{ cell: 'ZZZZ1', sourceRef: 'Sheet1!A2:F2' }] }),
       ]),
-    ).toThrow(/outside the worksheet grid/)
+    ).rejects.toThrow(/outside the worksheet grid/)
   })
 })
 

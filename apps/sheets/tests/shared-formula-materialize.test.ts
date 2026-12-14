@@ -2,36 +2,101 @@ import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 
 import { applyCellEditsToXlsx, type CellEdit } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
-import { translateSharedFormula } from '@seuoffice/xlsx-gateway/gateway/xlsx-structure'
+import { book, save, worksheet } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
+
+/// The letters of the zero-based column `index`.
+function columnToLetters(index: number): string {
+  let letters = ''
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
+    letters = String.fromCharCode(65 + ((n - 1) % 26)) + letters
+  }
+  return letters
+}
+
+const decodeXml = (text: string): string =>
+  text
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+const escapeXml = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+/// The formula a save writes for the follower `rowOffset` rows and
+/// `columnOffset` columns from the master of a shared group whose master body
+/// is `formula`, once the master is rewritten (the Rust planner, through
+/// planCellEditsToXlsx), or null when the follower degrades to its cached
+/// value because its translation leaves the sheet.
+async function translateSharedFormula(
+  formula: string,
+  rowOffset: number,
+  columnOffset: number,
+): Promise<string | null> {
+  const master = { row: 10, column: 10 }
+  const follower = { row: master.row + rowOffset, column: master.column + columnOffset }
+  const address = (cell: { row: number; column: number }): string =>
+    `${columnToLetters(cell.column)}${cell.row + 1}`
+  const [first, last] = [master, follower].sort((a, b) => a.row - b.row || a.column - b.column)
+  const ref = `${columnToLetters(Math.min(master.column, follower.column))}${first!.row + 1}:${columnToLetters(Math.max(master.column, follower.column))}${last!.row + 1}`
+  const masterCell = `<c r="${address(master)}"><f t="shared" ref="${ref}" si="0">${escapeXml(formula)}</f><v>1</v></c>`
+  const followerCell = `<c r="${address(follower)}"><f t="shared" si="0"/><v>2</v></c>`
+  const rows =
+    master.row === follower.row
+      ? `<row r="${master.row + 1}">${master.column < follower.column ? masterCell + followerCell : followerCell + masterCell}</row>`
+      : master.row < follower.row
+        ? `<row r="${master.row + 1}">${masterCell}</row><row r="${follower.row + 1}">${followerCell}</row>`
+        : `<row r="${follower.row + 1}">${followerCell}</row><row r="${master.row + 1}">${masterCell}</row>`
+  const saved = await save(book({ sheets: worksheet(`<sheetData>${rows}</sheetData>`) }), {
+    edits: [
+      {
+        sheetName: 'Sheet1',
+        row: master.row,
+        column: master.column,
+        writeValue: true,
+        cell: { value: null, formula: '=1' },
+      },
+    ],
+  })
+  const cell = new RegExp(`<c r="${address(follower)}"[^>]*>([\\s\\S]*?)</c>`).exec(
+    saved.sheet(),
+  )?.[1]
+  if (cell === undefined) throw new Error(`the save dropped ${address(follower)}`)
+  expect(cell).not.toContain('t="shared"')
+  const body = /<f>([\s\S]*)<\/f>/.exec(cell)?.[1]
+  if (body !== undefined) return decodeXml(body)
+  expect(cell).toBe('<v>2</v>')
+  return null
+}
 
 describe('translateSharedFormula', () => {
-  it('shifts relative references by the follower offset', () => {
-    expect(translateSharedFormula('SUM(F6:F10095)', 0, 7)).toBe('SUM(M6:M10095)')
-    expect(translateSharedFormula('D3+1', 2, 0)).toBe('D5+1')
+  it('shifts relative references by the follower offset', async () => {
+    expect(await translateSharedFormula('SUM(F6:F10095)', 0, 7)).toBe('SUM(M6:M10095)')
+    expect(await translateSharedFormula('D3+1', 2, 0)).toBe('D5+1')
   })
 
-  it('keeps $-anchored components in place', () => {
-    expect(translateSharedFormula('$A$1+B2', 3, 3)).toBe('$A$1+E5')
-    expect(translateSharedFormula('A$1+$B2', 3, 3)).toBe('D$1+$B5')
+  it('keeps $-anchored components in place', async () => {
+    expect(await translateSharedFormula('$A$1+B2', 3, 3)).toBe('$A$1+E5')
+    expect(await translateSharedFormula('A$1+$B2', 3, 3)).toBe('D$1+$B5')
   })
 
-  it('shifts whole-column and whole-row ranges', () => {
-    expect(translateSharedFormula('SUM(B:B)', 0, 2)).toBe('SUM(D:D)')
-    expect(translateSharedFormula('SUM(3:4)', 2, 0)).toBe('SUM(5:6)')
+  it('shifts whole-column and whole-row ranges', async () => {
+    expect(await translateSharedFormula('SUM(B:B)', 0, 2)).toBe('SUM(D:D)')
+    expect(await translateSharedFormula('SUM(3:4)', 2, 0)).toBe('SUM(5:6)')
   })
 
-  it('leaves string literals and function names alone', () => {
-    expect(translateSharedFormula('IF(A1="B2","C3",LOG10(D4))', 1, 0)).toBe(
+  it('leaves string literals and function names alone', async () => {
+    expect(await translateSharedFormula('IF(A1="B2","C3",LOG10(D4))', 1, 0)).toBe(
       'IF(A2="B2","C3",LOG10(D5))',
     )
   })
 
-  it('keeps sheet-qualified relative references moving', () => {
-    expect(translateSharedFormula('Other!C3*2', 1, 1)).toBe('Other!D4*2')
+  it('keeps sheet-qualified relative references moving', async () => {
+    expect(await translateSharedFormula('Other!C3*2', 1, 1)).toBe('Other!D4*2')
   })
 
-  it('returns null when a shifted reference leaves the sheet', () => {
-    expect(translateSharedFormula('A1+B1', -1, 0)).toBeNull()
+  it('returns null when a shifted reference leaves the sheet', async () => {
+    expect(await translateSharedFormula('A1+B1', -1, 0)).toBeNull()
   })
 })
 

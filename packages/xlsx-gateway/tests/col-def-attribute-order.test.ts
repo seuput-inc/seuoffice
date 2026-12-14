@@ -1,8 +1,23 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyStructuralOps, type StructuralOp } from '../src/gateway/xlsx-structure'
+import type { StructuralOp } from '../src/gateway/xlsx-structure'
+import { book, save } from './helpers/save-harness'
 
 const SHEET = 'Sheet1'
+
+/// The worksheet a save of `ops` on sheet `sheetName` writes, the sheet's
+/// part holding `xml` before the save (the Rust planner, through
+/// planCellEditsToXlsx).
+async function applyStructuralOps(
+  xml: string,
+  ops: readonly StructuralOp[],
+  sheetName: string,
+): Promise<string> {
+  const saved = await save(book({ sheets: [{ name: sheetName, xml }] }), {
+    structuralOps: [{ sheetName, ops }],
+  })
+  return saved.sheet()
+}
 
 function sheet(cols: string): string {
   // CT_Worksheet order: <cols> precedes <sheetData>.
@@ -23,30 +38,34 @@ function colsAfter(xml: string): string {
 }
 
 describe('column definition shifting', () => {
-  it('shifts a <col> written max before min', () => {
+  it('shifts a <col> written max before min', async () => {
     // Attribute order is not significant, so this is a valid <col>. The old
     // pattern required min first and skipped it entirely.
     const before = sheet('<col max="3" min="3" width="20"/>')
-    const after = applyStructuralOps(before, [INSERT_B], SHEET)
+    const after = await applyStructuralOps(before, [INSERT_B], SHEET)
     expect(colsAfter(after)).toBe('<col max="4" min="4" width="20"/>')
   })
 
-  it('shifts a <col> written in schema order too', () => {
+  it('shifts a <col> written in schema order too', async () => {
     const before = sheet('<col min="3" max="3" width="20"/>')
-    const after = applyStructuralOps(before, [INSERT_B], SHEET)
+    const after = await applyStructuralOps(before, [INSERT_B], SHEET)
     expect(colsAfter(after)).toBe('<col min="4" max="4" width="20"/>')
   })
 
-  it('shifts a range and keeps every other attribute in place', () => {
+  it('shifts a range and keeps every other attribute in place', async () => {
     const before = sheet('<col max="5" min="3" width="20" style="2" hidden="1"/>')
-    const after = applyStructuralOps(before, [INSERT_B], SHEET)
+    const after = await applyStructuralOps(before, [INSERT_B], SHEET)
     expect(colsAfter(after)).toBe('<col max="6" min="4" width="20" style="2" hidden="1"/>')
   })
 
-  it('drops a <col> the delete fully covers', () => {
+  it('drops a <col> the delete fully covers', async () => {
     // Column 2's <col> is deleted outright; column 3's takes its place at 2.
     const before = sheet('<col min="2" max="2" width="20"/><col min="3" max="3" width="8"/>')
-    const after = applyStructuralOps(before, [{ kind: 'remove-cols', index: 1, count: 1 }], SHEET)
+    const after = await applyStructuralOps(
+      before,
+      [{ kind: 'remove-cols', index: 1, count: 1 }],
+      SHEET,
+    )
     expect(colsAfter(after)).toBe('<col min="2" max="2" width="8"/>')
   })
 })

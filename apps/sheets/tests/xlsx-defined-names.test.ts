@@ -1,9 +1,17 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  applyDefinedNamesState,
   DefinedNameError,
+  type DefinedNamesState,
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-defined-names'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
+
+/** The workbook part a save writes when it sets the defined names of the workbook `xml`. */
+async function applyDefinedNamesState(xml: string, state: DefinedNamesState): Promise<string> {
+  return (
+    await save(book({ parts: { 'xl/workbook.xml': xml } }), { definedNamesState: state })
+  ).workbook()
+}
 
 const WORKBOOK =
   '<workbook><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>' +
@@ -13,9 +21,9 @@ const WORKBOOK =
   '<definedName name="Unparseable">EXOTIC(1)</definedName>' +
   '</definedNames><calcPr/></workbook>'
 
-describe('applyDefinedNamesState', () => {
-  it('rewrites modeled names, preserving built-ins and preserve-listed ones', () => {
-    const xml = applyDefinedNamesState(WORKBOOK, {
+describe('applyDefinedNamesState', async () => {
+  it('rewrites modeled names, preserving built-ins and preserve-listed ones', async () => {
+    const xml = await applyDefinedNamesState(WORKBOOK, {
       names: [
         { name: 'Revenue', formula: 'Data!$B$2:$B$9' },
         { name: 'LocalTotal', formula: 'Data!$C$1', sheetIndex: 0 },
@@ -29,20 +37,21 @@ describe('applyDefinedNamesState', () => {
     expect(xml).toContain('<definedName name="LocalTotal" localSheetId="0">Data!$C$1</definedName>')
   })
 
-  it('removes the section when nothing remains', () => {
+  it('removes the section when nothing remains', async () => {
     const bare =
       '<workbook><sheets><sheet name="D"/></sheets>' +
-      '<definedNames><definedName name="Gone">D!$A$1</definedName></definedNames></workbook>'
-    expect(applyDefinedNamesState(bare, { names: [], preserveNames: [] })).toBe(
-      '<workbook><sheets><sheet name="D"/></sheets></workbook>',
+      '<definedNames><definedName name="Gone">D!$A$1</definedName></definedNames>' +
+      '<calcPr fullCalcOnLoad="1"/></workbook>'
+    expect(await applyDefinedNamesState(bare, { names: [], preserveNames: [] })).toBe(
+      '<workbook><sheets><sheet name="D"/></sheets><calcPr fullCalcOnLoad="1"/></workbook>',
     )
   })
 
-  it('fills a self-closing <definedNames/> rather than appending after it', () => {
+  it('fills a self-closing <definedNames/> rather than appending after it', async () => {
     const exported =
       '<workbook><sheets><sheet name="D" sheetId="1" r:id="rId1"/></sheets>' +
-      '<definedNames/><calcPr/></workbook>'
-    const xml = applyDefinedNamesState(exported, {
+      '<definedNames/><calcPr fullCalcOnLoad="1"/></workbook>'
+    const xml = await applyDefinedNamesState(exported, {
       names: [{ name: 'N', formula: 'D!$A$1' }],
       preserveNames: [],
     })
@@ -50,36 +59,37 @@ describe('applyDefinedNamesState', () => {
     expect(xml).toBe(
       '<workbook><sheets><sheet name="D" sheetId="1" r:id="rId1"/></sheets>' +
         '<definedNames><definedName name="N">D!$A$1</definedName></definedNames>' +
-        '<calcPr/></workbook>',
+        '<calcPr fullCalcOnLoad="1"/></workbook>',
     )
   })
 
-  it('creates the section after sheets when absent, stripping a leading =', () => {
-    const bare = '<workbook><sheets><sheet name="D"/></sheets><calcPr/></workbook>'
+  it('creates the section after sheets when absent, stripping a leading =', async () => {
+    const bare =
+      '<workbook><sheets><sheet name="D"/></sheets><calcPr fullCalcOnLoad="1"/></workbook>'
     expect(
-      applyDefinedNamesState(bare, {
+      await applyDefinedNamesState(bare, {
         names: [{ name: 'N', formula: '=D!$A$1' }],
         preserveNames: [],
       }),
     ).toBe(
       '<workbook><sheets><sheet name="D"/></sheets>' +
         '<definedNames><definedName name="N">D!$A$1</definedName></definedNames>' +
-        '<calcPr/></workbook>',
+        '<calcPr fullCalcOnLoad="1"/></workbook>',
     )
   })
 
-  it('escapes XML in formulas', () => {
-    const xml = applyDefinedNamesState(WORKBOOK, {
+  it('escapes XML in formulas', async () => {
+    const xml = await applyDefinedNamesState(WORKBOOK, {
       names: [{ name: 'Cmp', formula: 'IF(A1<5,"a & b","c")' }],
       preserveNames: [],
     })
     expect(xml).toContain('<definedName name="Cmp">IF(A1&lt;5,"a &amp; b","c")</definedName>')
   })
 
-  it('accepts Unicode names the way Excel does', () => {
+  it('accepts Unicode names the way Excel does', async () => {
     // Create from Selection derives names from localized headers (like the
     // CJK header below); rejecting them here would fail the whole workbook save.
-    const xml = applyDefinedNamesState(WORKBOOK, {
+    const xml = await applyDefinedNamesState(WORKBOOK, {
       names: [
         { name: '销售额', formula: 'Data!$B$2:$B$9' },
         { name: 'Umsätze_2024', formula: 'Data!$C$2:$C$9' },
@@ -92,18 +102,18 @@ describe('applyDefinedNamesState', () => {
     expect(xml).toContain('<definedName name="_売上">Data!$D$2:$D$9</definedName>')
   })
 
-  it('fails closed on invalid, reserved, duplicate, or conflicting names', () => {
-    const save = (name: string) => () =>
+  it('fails closed on invalid, reserved, duplicate, or conflicting names', async () => {
+    const saveName = (name: string) =>
       applyDefinedNamesState(WORKBOOK, {
         names: [{ name, formula: 'Data!$A$1' }],
         preserveNames: [],
       })
-    expect(save('has space')).toThrow(DefinedNameError)
-    expect(save('A1')).toThrow(DefinedNameError)
-    expect(save('R1C1')).toThrow(DefinedNameError)
-    expect(save('true')).toThrow(DefinedNameError)
-    expect(save('_xlnm.Custom')).toThrow(DefinedNameError)
-    expect(() =>
+    await expect(saveName('has space')).rejects.toThrow(DefinedNameError)
+    await expect(saveName('A1')).rejects.toThrow(DefinedNameError)
+    await expect(saveName('R1C1')).rejects.toThrow(DefinedNameError)
+    await expect(saveName('true')).rejects.toThrow(DefinedNameError)
+    await expect(saveName('_xlnm.Custom')).rejects.toThrow(DefinedNameError)
+    await expect(
       applyDefinedNamesState(WORKBOOK, {
         names: [
           { name: 'Twice', formula: 'Data!$A$1' },
@@ -111,17 +121,17 @@ describe('applyDefinedNamesState', () => {
         ],
         preserveNames: [],
       }),
-    ).toThrow(/defined twice/)
-    expect(() =>
+    ).rejects.toThrow(/defined twice/)
+    await expect(
       applyDefinedNamesState(WORKBOOK, {
         names: [{ name: 'Unparseable', formula: 'Data!$A$1' }],
         preserveNames: ['Unparseable'],
       }),
-    ).toThrow(/duplicate/)
+    ).rejects.toThrow(/duplicate/)
   })
 
-  it('allows the same name in different scopes', () => {
-    const xml = applyDefinedNamesState(WORKBOOK, {
+  it('allows the same name in different scopes', async () => {
+    const xml = await applyDefinedNamesState(WORKBOOK, {
       names: [
         { name: 'Total', formula: 'Data!$A$1' },
         { name: 'Total', formula: 'Data!$B$1', sheetIndex: 0 },

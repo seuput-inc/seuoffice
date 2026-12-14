@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import type { MutablePackage } from '../src/gateway/xlsx-drawing-add'
-import { applyPivotAdditions, type PivotAddition } from '../src/gateway/xlsx-pivot-add'
+import type { SheetPivotAddition } from '../src/gateway/xlsx-gateway'
+import { book, save } from './helpers/save-harness'
 
 const WORKSHEET = `<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -11,42 +11,9 @@ const WORKSHEET = `<?xml version="1.0" encoding="UTF-8"?>
   </sheetData>
 </worksheet>`
 
-const WORKBOOK = `<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
-</workbook>`
-
-const WORKBOOK_RELS = `<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>`
-
-const CONTENT_TYPES = `<?xml version="1.0" encoding="UTF-8"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-</Types>`
-
-function inMemoryPackage(entries: Record<string, string>): MutablePackage {
-  const files = new Map(Object.entries(entries))
+function addition(): SheetPivotAddition {
   return {
-    paths: async () => [...files.keys()],
-    has: async (path) => files.has(path),
-    readText: async (path) => {
-      const content = files.get(path)
-      if (content === undefined) throw new Error(`missing part: ${path}`)
-      return content
-    },
-    write: (path, content) => void files.set(path, content),
-    add: (path, content) => void files.set(path, content),
-    addBinary: (path, bytes) => void files.set(path, new TextDecoder().decode(bytes)),
-    remove: (path) => void files.delete(path),
-  }
-}
-
-function addition(): PivotAddition {
-  return {
-    worksheetPath: 'xl/worksheets/sheet1.xml',
+    sheetName: 'Data',
     sourceSheetName: 'Data',
     sourceArea: { startRow: 0, startColumn: 0, endRow: 1, endColumn: 2 },
     location: { startRow: 0, startColumn: 4, endRow: 2, endColumn: 5 },
@@ -59,14 +26,10 @@ function addition(): PivotAddition {
 }
 
 async function cacheRecords(): Promise<string> {
-  const pkg = inMemoryPackage({
-    '[Content_Types].xml': CONTENT_TYPES,
-    'xl/workbook.xml': WORKBOOK,
-    'xl/_rels/workbook.xml.rels': WORKBOOK_RELS,
-    'xl/worksheets/sheet1.xml': WORKSHEET,
+  const saved = await save(book({ sheets: [{ name: 'Data', xml: WORKSHEET }] }), {
+    pivotAdditions: [addition()],
   })
-  await applyPivotAdditions(pkg, [addition()], WORKBOOK, new Set())
-  return pkg.readText('xl/pivotCache/pivotCacheRecords1.xml')
+  return saved.text('xl/pivotCache/pivotCacheRecords1.xml')
 }
 
 describe('pivot source cell reads', () => {

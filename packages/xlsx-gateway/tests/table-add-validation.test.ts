@@ -1,27 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import type { MutablePackage } from '../src/gateway/xlsx-drawing-add'
-import {
-  applyTableAdditions,
-  TableAddError,
-  type TableAddition,
-} from '../src/gateway/xlsx-table-add'
+import type { SheetTableAddition } from '../src/gateway/xlsx-gateway'
+import { TableAddError } from '../src/gateway/xlsx-table-add'
 import { MAX_GRID_COLUMNS, MAX_GRID_ROWS } from '../src/shared/grid-bounds'
+import { book, save } from './helpers/save-harness'
 
-const emptyPackage: MutablePackage = {
-  paths: async () => [],
-  has: async () => false,
-  readText: async () => {
-    throw new Error('validation must reject before any part is read')
-  },
-  write: () => {},
-  add: () => {},
-  addBinary: () => {},
-  remove: () => {},
-}
-
-function addition(overrides: Partial<TableAddition>): TableAddition {
+function addition(overrides: Partial<SheetTableAddition>): SheetTableAddition {
   return {
-    worksheetPath: 'xl/worksheets/sheet1.xml',
+    sheetName: 'Sheet1',
     area: { startRow: 0, startColumn: 0, endRow: 2, endColumn: 1 },
     name: 'Table1',
     columnNames: ['A', 'B'],
@@ -30,8 +15,8 @@ function addition(overrides: Partial<TableAddition>): TableAddition {
   }
 }
 
-async function reject(overrides: Partial<TableAddition>): Promise<void> {
-  await expect(applyTableAdditions(emptyPackage, [addition(overrides)], new Set())).rejects.toThrow(
+async function reject(overrides: Partial<SheetTableAddition>): Promise<void> {
+  await expect(save(book(), { tableAdditions: [addition(overrides)] })).rejects.toThrow(
     TableAddError,
   )
 }
