@@ -3,7 +3,7 @@ import type { RenderTextLayout } from './render-tree'
 import { HeuristicMetrics, type FontMetricsProvider } from './metrics'
 import type { Viewport } from './coords'
 import type { MediaResolver } from './fill'
-import { cacheKeyFor } from './image-dpi'
+import { imageHeader } from './image-dpi'
 import { renderCall } from './wasm'
 export { formatAutoNum } from './auto-num'
 
@@ -53,14 +53,14 @@ export function clearImageAspectCache(): void {
  * aspect, so the reserved advance depends on it.
  */
 export function imageAspect(dataUrl: string): number {
-  const key = cacheKeyFor(dataUrl)
+  const { key, url } = imageHeader(dataUrl, true)
   const cached = imageAspectCache.get(key)
   if (cached != null) {
     imageAspectCache.delete(key)
     imageAspectCache.set(key, cached)
     return cached
   }
-  const ratio = renderCall<number>('imageAspect', [dataUrl])
+  const ratio = renderCall<number>('imageAspect', [url])
   if (imageAspectCache.size >= IMAGE_ASPECT_CACHE_MAX) {
     const oldest = imageAspectCache.keys().next()
     if (!oldest.done) imageAspectCache.delete(oldest.value)

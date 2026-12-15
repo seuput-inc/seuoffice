@@ -3,6 +3,9 @@ use crate::wire::{Host, arg};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
+/// Bound both the parity representation and the raw WASM request blob.
+pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
 fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut data = bytes.get(2..)?;
     while let [255, marker, hi, lo, ..] = data {
@@ -66,7 +69,7 @@ pub fn wire(name: &str, args: &[Value], _: &dyn Host) -> Option<Result<Value, St
         return None;
     }
     let data = arg(args, 0).get("$bytes")?.as_str()?;
-    if data.len() > 32 * 1024 * 1024 {
+    if data.len() > MAX_IMAGE_BYTES {
         return Some(Err("image exceeds parity input limit".into()));
     }
     Some(

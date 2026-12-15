@@ -19,7 +19,8 @@
  * parts back once per transaction (the flush also re-materializes every deck
  * slide, because slides resolve inherited styles against the chrome).
  */
-import { call } from '../engine'
+import { utf8Length } from '@seuoffice/engine-wasm'
+import { call, MAX_OPERATION_BYTES } from '../engine'
 import {
   elementDurableId,
   listMasterParts,
@@ -55,12 +56,21 @@ const XML_INVALID_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|\p{
 export function assertXmlSafeStrings(op: Op): void {
   // Guard the host walk too. Both lone surrogates and cycles would be lost
   // or throw before an oversized request reached the WASM decoder.
+  let bytesLeft = MAX_OPERATION_BYTES
+  const charge = (text: string) => {
+    if (text.length > bytesLeft || (bytesLeft -= utf8Length(text)) < 0) {
+      throw new GuidedError(
+        'Operation strings exceed 64 MiB in UTF-8. Split the operation into smaller edits.',
+      )
+    }
+  }
   let remaining = 1_000_000
   const walk = (value: unknown, path: string, depth = 0): void => {
     if (depth > 64 || --remaining < 0) {
       throw new GuidedError('Operation exceeds the nesting or field limit.')
     }
     if (typeof value === 'string') {
+      charge(value)
       if (XML_INVALID_RE.test(value)) {
         throw new GuidedError(
           `op "${op.op}": "${path}" contains characters XML 1.0 forbids (control chars like \\u000B or a lone surrogate) — ` +
@@ -74,11 +84,15 @@ export function assertXmlSafeStrings(op: Op): void {
       return
     }
     if (value && typeof value === 'object' && !ArrayBuffer.isView(value)) {
-      for (const [k, v] of Object.entries(value)) walk(v, path ? `${path}.${k}` : k, depth + 1)
+      for (const [k, v] of Object.entries(value)) {
+        charge(k)
+        walk(v, path ? `${path}.${k}` : k, depth + 1)
+      }
     }
   }
   for (const [k, v] of Object.entries(op)) {
-    if (k !== 'op') walk(v, k)
+    charge(k)
+    walk(v, k)
   }
 }
 

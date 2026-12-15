@@ -1,7 +1,12 @@
 import { engineInvoke } from '@seuoffice/engine-wasm'
 
 export function renderCall<T>(name: string, args: unknown[], names: string[] = []): T {
-  return engineInvoke(name, args, { fnPrefix: 'pptx.render.', undef: true, names }) as T
+  return engineInvoke(name, args, {
+    fnPrefix: 'pptx.render.',
+    undef: true,
+    names,
+    maxRequestBytes: 96 * 1024 * 1024,
+  }) as T
 }
 
 // Some JS hosts fuse the multiply-add in trigonometric range reduction.

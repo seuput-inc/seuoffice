@@ -34,6 +34,9 @@ pub fn invoke(env: &InvokeEnv<'_>, name: &str, args: Args<'_>) -> Out {
         "imageDpiFromBytes" | "imageSizeFromBytes" | "jpegSize"
     ) {
         let bytes = env.blob(super::at(args, 0))?;
+        if bytes.len() > pptx_render::image_dpi::MAX_IMAGE_BYTES {
+            return Err("image exceeds 32 MiB input limit".into());
+        }
         return Ok(Some(pptx_render::image_dpi::from_bytes(func, bytes)));
     }
     let host = RenderHost {
@@ -44,5 +47,42 @@ pub fn invoke(env: &InvokeEnv<'_>, name: &str, args: Args<'_>) -> Out {
     match host.error.into_inner() {
         Some(error) => Err(error),
         None => result.map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::invoke::host::RecordingHost;
+    use serde_json::json;
+
+    #[test]
+    fn image_routes_bound_the_raw_blob_even_without_the_js_adapter() -> Result<(), String> {
+        let limit = 32 * 1024 * 1024;
+        let input = vec![0u8; limit + 1];
+        for length in [limit, limit + 1] {
+            let blobs = [&input[..length]];
+            let env = InvokeEnv::new(
+                &blobs,
+                Default::default(),
+                0.0,
+                RecordingHost::new(Default::default(), false),
+            );
+            let mut values = [json!({"$blob": 0})];
+            let args = Args::new(&mut values, &blobs)?;
+            for name in [
+                "render.imageDpiFromBytes",
+                "render.imageSizeFromBytes",
+                "render.jpegSize",
+            ] {
+                let result = invoke(&env, name, args);
+                if length == limit {
+                    assert_eq!(result, Ok(Some(Value::Null)), "{name}");
+                } else {
+                    assert!(result.is_err(), "{name} accepted an oversized blob");
+                }
+            }
+        }
+        Ok(())
     }
 }
