@@ -364,3 +364,42 @@ pub(super) fn rewrite(name: &str, args: &[Value]) -> Reply {
         Move::Structural(..) => Ok(json!({"formula":out,"changed":out!=input,"hasRefError":error})),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_limits_follower_count_and_expanded_bytes_independently() -> Result<(), String> {
+        let mut offsets = vec![json!([1, 1]); 4096];
+        assert_eq!(
+            batch("=A1", &offsets)?,
+            Value::Array(vec![json!("=B2"); 4096])
+        );
+        offsets.push(json!([1, 1]));
+        assert!(batch("=A1", &offsets).is_err());
+
+        // A quoted string literal cannot change when its cell moves.
+        let formula = format!("=\"{}\"", "가".repeat(255));
+        let offsets = vec![json!([1, 1]); 4096];
+        assert_eq!(
+            batch(&formula, &offsets)?,
+            Value::Array(vec![json!(formula); 4096])
+        );
+        assert!(batch(&format!("{formula}&A1"), &offsets).is_err());
+        assert!(batch(&"가".repeat(349_526), &[json!([0, 0])]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rejects_invalid_offsets_without_returning_partial_results() {
+        for bad in [
+            json!([1]),
+            json!([0, 0.5]),
+            json!([2_147_483_648_i64, 0]),
+            Value::Null,
+        ] {
+            assert!(batch("=A1", &[json!([0, 1]), bad]).is_err());
+        }
+    }
+}
