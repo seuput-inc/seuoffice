@@ -26,6 +26,7 @@ export function isolatedOutcomes(
       ],
       {
         cwd: resolve(here, '../..'),
+        env: { ...process.env, TSX_TSCONFIG_PATH: resolve(here, 'tsconfig.json') },
         encoding: 'utf8',
         timeout: 30_000,
         maxBuffer: 8 * 1024 * 1024,

@@ -1,5 +1,5 @@
 import iconv from 'iconv-lite'
-import { decodeCsvBuffer } from '../../packages/xlsx-gateway/src/gateway/csv-import'
+import { decodeCsvBuffer } from './xlsx-reference/gateway/csv-import'
 import type { Input, Spec } from './spec'
 
 /** Text an Excel user writes, by the language whose charset it needs. */

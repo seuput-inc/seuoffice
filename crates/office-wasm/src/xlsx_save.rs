@@ -126,6 +126,20 @@ impl EntrySource for HostSource<'_, '_> {
 /// The exports of the planner by name.
 pub fn invoke(env: &mut InvokeEnv<'_>, name: &str, args: Args<'_>) -> Out {
     match name {
+        "gateway" => {
+            let args = args.resolved()?;
+            let name = args
+                .first()
+                .and_then(Value::as_str)
+                .ok_or("gateway: missing name")?;
+            let request = args
+                .get(1)
+                .and_then(Value::as_str)
+                .ok_or("gateway: missing arguments")?;
+            Ok(Some(Value::String(xlsx_save_planner::gateway_call(
+                name, request,
+            )?)))
+        }
         "plan" => {
             let mut reader = |query: &Value| -> Result<String, String> {
                 let input = serde_json::to_string(query).map_err(|error| error.to_string())?;

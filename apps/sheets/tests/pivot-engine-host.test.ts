@@ -9,6 +9,10 @@ import { recomputePivotData } from '@seuoffice/xlsx-gateway/domain/pivot-engine'
 import { parseDateParts } from '@seuoffice/xlsx-gateway/domain/pivot-grouping'
 import { buildPivotLayout, PivotLayoutError } from '@seuoffice/xlsx-gateway/domain/pivot-layout'
 import { setPivotEngineHost } from '@seuoffice/xlsx-gateway/domain/pivot-wasm'
+import { parseCsv } from '@seuoffice/xlsx-gateway/gateway/csv-import'
+import { formulaReads } from '@seuoffice/xlsx-gateway/gateway/formula-reads'
+import { setGatewayHost } from '@seuoffice/xlsx-gateway/gateway/gateway-wasm'
+import { xmlElements } from '@seuoffice/xlsx-gateway/gateway/xlsx-xml-scan'
 import { installPivotEngineHost } from '../src/renderer/pivot-engine-host'
 
 const GRID = [
@@ -38,7 +42,27 @@ function answers(): unknown {
   return { layout, refused, date: parseDateParts('Sun Mar 31 2024 23:30:00 GMT-0500') }
 }
 
-afterEach(() => setPivotEngineHost(null))
+afterEach(() => {
+  setPivotEngineHost(null)
+  setGatewayHost(null)
+})
+
+it('preserves XML offsets, formula reads and quoted rows across both hosts', () => {
+  const element = '<x:item label="&amp;">😀</x:item>'
+  const xml = `<x:root><!--😀-->${element}</x:root>`
+  function read() {
+    const elements = xmlElements(xml, 'item')
+    expect(elements.map(({ start, end }) => xml.slice(start, end))).toEqual([element])
+    return {
+      elements,
+      reads: formulaReads("=SUM(A1,'First sheet'!B2)"),
+      rows: parseCsv('a,"b\nc"\r\n1,2'),
+    }
+  }
+  const engine = read()
+  installPivotEngineHost()
+  expect(read()).toStrictEqual(engine)
+})
 
 it('answers the same in the renderer reactor as in the wasm engine', () => {
   const engine = answers()

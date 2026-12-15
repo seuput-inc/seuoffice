@@ -284,7 +284,7 @@ fn breaks(xml: &str, tag: &str, values: &Value, anchor: &str) -> Result<String, 
     );
     insert(&out, &e, anchor)
 }
-fn apply_sheet(xml: &str, state: &Value) -> Result<String, String> {
+pub(super) fn apply_sheet(xml: &str, state: &Value) -> Result<String, String> {
     let mut out = xml.to_owned();
     if state.get("frozenRows").is_some() || state.get("frozenColumns").is_some() {
         out = freeze(

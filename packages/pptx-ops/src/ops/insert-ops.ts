@@ -14,7 +14,6 @@ import {
   addSmartArt,
   addTable,
   clearNarration,
-  MAX_INSERT_TABLE_DIM,
   pasteElements,
   replacePictureBytes,
   setModel3dView,
@@ -26,13 +25,14 @@ import {
   type NewTableOptions,
   type Paragraph,
 } from '@seuoffice/pptx-engine'
+import { call } from '../engine'
 import {
   coerceBytes,
   dataUrlExt,
   GuidedError,
   register,
   requireFinite,
-  requireHexColor,
+  validatePayload,
   resolveElement,
   resolveSlide,
   type Op,
@@ -40,22 +40,11 @@ import {
 } from './registry'
 
 function reqRect(op: Op): { x: number; y: number; cx: number; cy: number } {
-  const b = op.offset as { x?: unknown; y?: unknown; cx?: unknown; cy?: unknown } | undefined
-  if (
-    !b ||
-    typeof b.x !== 'number' ||
-    typeof b.y !== 'number' ||
-    typeof b.cx !== 'number' ||
-    typeof b.cy !== 'number'
-  ) {
-    throw new GuidedError(`op "${op.op}" needs "offset": an EMU rect {x, y, cx, cy}.`)
-  }
-  for (const k of ['x', 'y', 'cx', 'cy'] as const)
-    requireFinite(b[k], op.op as string, `offset.${k}`)
-  if (b.cx < 0 || b.cy < 0) {
-    throw new GuidedError(`op "${op.op}": "offset.cx/cy" must be >= 0 (EMU).`)
-  }
-  return { x: b.x, y: b.y, cx: b.cx, cy: b.cy }
+  const result = call<string | { x: number; y: number; cx: number; cy: number }>('insertOffset', [
+    { op: op.op, offset: op.offset },
+  ])
+  if (typeof result === 'string') throw new GuidedError(result)
+  return result
 }
 
 function reqBytes(op: Op, field = 'bytes'): Uint8Array {
@@ -82,26 +71,7 @@ register({
     // master/layout parts through the same op (their spTree is slide-shaped)
     resolveSlide(ctx, op, { allowPart: true })
     reqRect(op)
-    if (typeof op.kind !== 'string' || !op.kind) {
-      throw new GuidedError('op "addElement" needs "kind": "textbox" or a preset geometry name.')
-    }
-    if (op.adjustments !== undefined) {
-      if (
-        typeof op.adjustments !== 'object' ||
-        op.adjustments === null ||
-        Object.values(op.adjustments).some((v) => typeof v !== 'number' || !Number.isFinite(v))
-      ) {
-        throw new GuidedError(
-          'op "addElement": "adjustments" must map avLst guide names to finite numbers, e.g. {adj: 25000} for roundRect corner radius.',
-        )
-      }
-    }
-    const autoFit = (op.bodyPr as { autoFit?: unknown } | undefined)?.autoFit
-    if (autoFit !== undefined && autoFit !== 'shrink' && autoFit !== 'resize') {
-      throw new GuidedError(
-        'op "addElement": "bodyPr.autoFit" must be "shrink" (fit text on overflow) or "resize" (grow the shape).',
-      )
-    }
+    validatePayload(op)
   },
   apply(op, ctx): OpRecord {
     const { slide } = resolveSlide(ctx, op, { allowPart: true })
@@ -189,33 +159,7 @@ register({
   validate(op, ctx) {
     resolveSlide(ctx, op)
     reqRect(op)
-    const dimOk = (n: unknown): n is number =>
-      Number.isInteger(n) && (n as number) >= 1 && (n as number) <= MAX_INSERT_TABLE_DIM
-    if (!dimOk(op.rows) || !dimOk(op.cols)) {
-      throw new GuidedError(
-        `op "addTable" needs integer "rows" and "cols" (1..${MAX_INSERT_TABLE_DIM}).`,
-      )
-    }
-    const reqEmuList = (key: 'colWidthsEmu' | 'rowHeightsEmu', count: number, dim: string) => {
-      const v = op[key]
-      if (v === undefined) return
-      if (
-        !Array.isArray(v) ||
-        v.length !== count ||
-        v.some((n) => typeof n !== 'number' || !Number.isFinite(n) || n <= 0)
-      ) {
-        throw new GuidedError(
-          `op "addTable": "${key}" must list exactly ${count} positive EMU values (one per ${dim}).`,
-        )
-      }
-    }
-    reqEmuList('colWidthsEmu', Math.floor(op.cols), 'column')
-    reqEmuList('rowHeightsEmu', Math.floor(op.rows), 'row')
-    if (op.cellProps !== undefined && !Array.isArray(op.cellProps)) {
-      throw new GuidedError(
-        'op "addTable": "cellProps" must be a row-major array of per-cell {gridSpan?,rowSpan?,hMerge?,vMerge?,anchor?}.',
-      )
-    }
+    validatePayload(op)
   },
   apply(op, ctx): OpRecord {
     const { index } = resolveSlide(ctx, op)
@@ -237,30 +181,7 @@ register({
   validate(op, ctx) {
     resolveSlide(ctx, op)
     reqRect(op)
-    if (typeof op.kind !== 'string') throw new GuidedError('op "addChart" needs "kind".')
-    // The engine returns null on empty data, which reads as a generic
-    // "could not be inserted" — reject with the actual reason instead
-    if (!Array.isArray(op.categories) || op.categories.length === 0) {
-      throw new GuidedError('op "addChart" needs "categories": at least one category label.')
-    }
-    if (
-      !Array.isArray(op.series) ||
-      op.series.length === 0 ||
-      (op.series as Array<{ values?: unknown }>).some((s) => !Array.isArray(s?.values))
-    ) {
-      throw new GuidedError('op "addChart" needs "series": at least one {name, values[]}.')
-    }
-    if (op.colorScheme !== undefined) {
-      if (!Array.isArray(op.colorScheme) || op.colorScheme.length === 0) {
-        throw new GuidedError(
-          'op "addChart": "colorScheme" must be a non-empty array of "#RRGGBB" series colors (cycled over the series).',
-        )
-      }
-      for (const c of op.colorScheme) requireHexColor(c, 'addChart', 'colorScheme[]')
-    }
-    if (op.holeSizePct !== undefined) {
-      requireFinite(op.holeSizePct, 'addChart', 'holeSizePct')
-    }
+    validatePayload(op)
   },
   apply(op, ctx): OpRecord {
     const { index } = resolveSlide(ctx, op)
@@ -284,9 +205,7 @@ register({
   validate(op, ctx) {
     resolveSlide(ctx, op)
     reqRect(op)
-    if (typeof op.layout !== 'string' || !Array.isArray(op.items)) {
-      throw new GuidedError('op "addSmartArt" needs "layout" and "items".')
-    }
+    validatePayload(op)
   },
   apply(op, ctx): OpRecord {
     const { index } = resolveSlide(ctx, op)
