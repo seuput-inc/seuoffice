@@ -6,7 +6,10 @@
   "type": "module",
   "description": "HTML \u2192 DOCX conversion: in-browser intent-tree extraction, screenshots for unmappable visuals, native OOXML generation",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "node": "./src/node.ts",
+      "default": "./src/index.ts"
+    }
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

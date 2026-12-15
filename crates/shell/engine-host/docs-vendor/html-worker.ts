@@ -1,3 +1,4 @@
+import { initEngine } from '@seuoffice/engine-wasm'
 import { HtmlPageDriver } from './driver'
 import { convertHtml } from './html'
 
@@ -19,6 +20,9 @@ worker.onmessage = async (event) => {
   }
   if (message.type !== 'start') return
   try {
+    const office = await fetch(new URL('./office.wasm', import.meta.url))
+    if (!office.ok) throw new Error('HTML conversion engine could not be loaded')
+    await initEngine(office)
     const driver = new HtmlPageDriver((operation, input) => {
       const id = ++next
       const { promise, resolve, reject } = Promise.withResolvers<unknown>()

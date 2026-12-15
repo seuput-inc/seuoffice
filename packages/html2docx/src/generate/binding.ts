@@ -1,4 +1,3 @@
-import '@seuoffice/engine-wasm/node'
 import { EngineError } from '@seuoffice/engine-wasm'
 import { convertOffice } from '@seuoffice/engine-wasm/converters'
 import {
