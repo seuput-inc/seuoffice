@@ -54,6 +54,7 @@ pub fn samples(raw: &[u8], metadata: &str) -> Result<Vec<u8>, String> {
     if raw.len() > MAX_JSON {
         return Err("PDF sample image too large".into());
     }
+    check_json(metadata)?;
     writeback::samples(raw, metadata)
 }
 
@@ -72,6 +73,10 @@ pub fn invoke(name: &str, input: &str) -> Result<Vec<u8>, String> {
         _ => Err(format!("Unknown PDF structure operation {name}")),
     }?;
     let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    checked_output(bytes)
+}
+
+fn checked_output(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     if bytes.len() > MAX_JSON {
         return Err("PDF structure output too large".into());
     }
@@ -82,6 +87,40 @@ pub fn invoke(name: &str, input: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn serialized_output_is_limited_in_bytes() {
+        assert!(checked_output(vec![0; MAX_JSON]).is_ok());
+        assert_eq!(
+            checked_output(vec![0; MAX_JSON + 1]).err(),
+            Some("PDF structure output too large".into())
+        );
+    }
+
+    #[test]
+    fn sample_metadata_obeys_json_complexity_limits() {
+        let base = r#"{"width":1,"height":1,"heightPt":1,"scale":1,"samples":[],"extra":"#;
+        for extra in [
+            format!("{}0{}", "[".repeat(97), "]".repeat(97)),
+            format!("[{}0]", "0,".repeat(2_000_000)),
+        ] {
+            let input = format!("{base}{extra}}}");
+            assert_eq!(
+                samples(&[0; 4], &input),
+                Err("PDF structure exceeds complexity limit".into())
+            );
+        }
+    }
+
+    #[test]
+    fn sample_metadata_cannot_exceed_the_byte_limit() {
+        let mut input = r#"{"width":1,"height":1,"heightPt":1,"scale":1,"samples":[]}"#.to_string();
+        input.extend(std::iter::repeat_n(' ', MAX_JSON + 1 - input.len()));
+        assert_eq!(
+            samples(&[0; 4], &input),
+            Err("PDF structure input too large".into())
+        );
+    }
 
     #[test]
     fn legacy_contract() -> Result<(), String> {
