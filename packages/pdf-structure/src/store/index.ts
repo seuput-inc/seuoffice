@@ -4,6 +4,8 @@
  * from the package root. `keys.ts` is pure and may be imported directly by
  * environment-free code.
  */
+import '../../../engine-wasm/src/node'
+import { structureHash } from '../structure'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 
@@ -69,7 +71,7 @@ export {
 
 /** document key: SHA-256 hex of the file bytes */
 export function documentHash(bytes: Uint8Array): string {
-  return createHash('sha256').update(bytes).digest('hex')
+  return structureHash(bytes)
 }
 
 /** documentHash of a file, streamed */

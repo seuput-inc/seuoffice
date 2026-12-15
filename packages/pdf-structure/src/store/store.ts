@@ -40,6 +40,7 @@ import {
   type NoteLinks,
 } from './note-links'
 import {
+  isSegment as isValidSeg,
   asHighlightBlock,
   asHighlightRun,
   asInsights,
@@ -52,7 +53,7 @@ import {
   type PassageCard,
   type PassageCardInput,
 } from './reading'
-import { sentenceEndsPair, type SentenceEnds } from './sentence-ends'
+import { structure } from '../structure'
 
 /** the store's folder inside the user-data folder */
 export const STORE_DIR_NAME = 'pdf-store'
@@ -245,18 +246,13 @@ export interface ResultStoreOptions {
 
 // ── validation ──
 
-const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/
-
 /** a key used as a path segment: letters, digits, '-', '_' only */
 function seg(value: string, what: string): string {
-  if (typeof value !== 'string' || !SEGMENT.test(value)) {
+  if (!isValidSeg(value)) {
     throw new TypeError(`result store: invalid ${what} ${JSON.stringify(value)}`)
   }
   return value
 }
-
-const isValidSeg = (value: unknown): value is string =>
-  typeof value === 'string' && SEGMENT.test(value)
 
 /** the folder of a mode's results inside the document folder */
 function modeFolder(mode: TranslationMode): string {
@@ -281,60 +277,17 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const isStr = (v: unknown): v is string => typeof v === 'string'
-const optStr = (v: unknown) => v === undefined || isStr(v)
-const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr)
 
 function asAiRead(raw: unknown, pageFp: string): AiReadPageEntry | null {
-  if (!isRecord(raw) || raw.format !== FORMAT || raw.pageFingerprint !== pageFp) return null
-  if (!isRecord(raw.payload) || !isNum(raw.payload.version) || !isNum(raw.savedAt)) return null
-  if (!optStr(raw.provider) || !optStr(raw.model)) return null
-  const entry: AiReadPageEntry = {
-    pageFingerprint: pageFp,
-    payload: raw.payload as AiReadPayload,
-    savedAt: raw.savedAt,
-  }
-  if (isStr(raw.provider)) entry.provider = raw.provider
-  if (isStr(raw.model)) entry.model = raw.model
-  return entry
+  return structure('store.ai', { raw, pageFp })
 }
 
 function asMeta(raw: unknown, lang: string): (TranslationMetaInput & { savedAt: number }) | null {
-  if (!isRecord(raw) || raw.format !== FORMAT || raw.lang !== lang) return null
-  if (!isStr(raw.provider) || !isStr(raw.model) || !isNum(raw.savedAt)) return null
-  return { provider: raw.provider, model: raw.model, savedAt: raw.savedAt }
+  return structure('store.meta', { raw, lang })
 }
 
-function asBlock(raw: unknown, expect: TranslationBlockKey): TranslationBlockEntry | null {
-  if (!isRecord(raw) || raw.format !== FORMAT || !isRecord(raw.key) || !isNum(raw.savedAt)) {
-    return null
-  }
-  const k = raw.key
-  if (
-    k.pageFingerprint !== expect.pageFingerprint ||
-    k.textHash !== expect.textHash ||
-    k.occurrence !== expect.occurrence
-  ) {
-    return null
-  }
-  if (raw.status !== 'translated' && raw.status !== 'failed') return null
-  if (raw.status === 'translated' && !isStr(raw.text)) return null
-  if (!optStr(raw.text) || !optStr(raw.reason)) return null
-  if (raw.runs !== undefined && !Array.isArray(raw.runs)) return null
-  const entry: TranslationBlockEntry = {
-    key: { ...expect },
-    status: raw.status,
-    savedAt: raw.savedAt,
-  }
-  // an edit is plain text: marks left beside it do not belong to it
-  const edited = raw.edited === true && raw.status === 'translated'
-  if (isStr(raw.text)) entry.text = raw.text
-  if (Array.isArray(raw.runs) && !edited) entry.runs = raw.runs as InlineRun[]
-  if (isStr(raw.reason)) entry.reason = raw.reason
-  if (edited) entry.edited = true
-  // invalid sentence ends are dropped; the entry itself stays
-  const sentences = blockSentenceEnds(raw)
-  if (sentences) Object.assign(entry, sentences)
-  return entry
+function asBlock(raw: unknown, key: TranslationBlockKey): TranslationBlockEntry | null {
+  return structure('store.block', { raw, key })
 }
 
 interface StoredJob extends JobRecordInput {
@@ -348,41 +301,7 @@ function asJob(
   key: string | undefined,
   mode: TranslationMode,
 ): StoredJob | null {
-  if (!isRecord(raw) || raw.format !== FORMAT || raw.kind !== kind) return null
-  const field = jobKeyField(kind)
-  if (field === 'lang' ? raw.lang !== key : raw.lang !== undefined) return null
-  if (field === 'runId' ? raw.runId !== key : raw.runId !== undefined) return null
-  // a plain record has no mode field; an easy one says so
-  if (mode === 'easy' ? raw.mode !== 'easy' : raw.mode !== undefined) return null
-  if (raw.state !== 'running' && raw.state !== 'stopped' && raw.state !== 'complete') return null
-  if (!isNum(raw.updatedAt) || !isStringArray(raw.outputs) || !optStr(raw.last_error)) return null
-  if (raw.resetsAt !== undefined && !isNum(raw.resetsAt)) return null
-  const p = raw.progress
-  if (p !== undefined && !(isRecord(p) && isNum(p.done) && isNum(p.total))) return null
-  const job: StoredJob = { kind, state: raw.state, outputs: raw.outputs, updatedAt: raw.updatedAt }
-  if (field !== null && key !== undefined) job[field] = key
-  if (mode === 'easy') job.mode = 'easy'
-  if (isStr(raw.last_error)) job.last_error = raw.last_error
-  if (isNum(raw.resetsAt)) job.resetsAt = raw.resetsAt
-  if (isRecord(p)) job.progress = { done: p.done as number, total: p.total as number }
-  return job
-}
-
-/**
- * The sentence ends a block may keep: a translated, unedited block with its
- * text, and a valid pair (sentence-ends.ts). Anything else keeps none, so the
- * block reads as one paragraph pair.
- */
-function blockSentenceEnds(b: {
-  status?: unknown
-  text?: unknown
-  edited?: unknown
-  sourceSentenceEnds?: unknown
-  sentenceEnds?: unknown
-}): SentenceEnds | null {
-  if (b.status !== 'translated' || b.edited === true || !isStr(b.text)) return null
-  if (b.sourceSentenceEnds === undefined && b.sentenceEnds === undefined) return null
-  return sentenceEndsPair(b.sourceSentenceEnds, b.sentenceEnds, b.text.length)
+  return structure('store.job', { raw, kind, key, mode })
 }
 
 const BLOCK_FILE = /^([A-Za-z0-9_-]{1,128})\.(\d{1,9})\.json$/
@@ -407,6 +326,9 @@ const entryTurns = new Map<string, Promise<unknown>>()
 
 /** run `change` after every earlier change of the entry at `path` in this process */
 async function inTurn<T>(path: string, change: () => Promise<T>): Promise<T> {
+  if (entryTurns.size >= 4096 && !entryTurns.has(path)) {
+    throw new RangeError('Too many simultaneous PDF store writes')
+  }
   const turn = (entryTurns.get(path) ?? Promise.resolve()).catch(() => undefined).then(change)
   entryTurns.set(path, turn)
   try {
@@ -746,23 +668,7 @@ export class ResultStore {
     mode: TranslationMode,
   ): Promise<void> {
     const path = this.translationBlockPath(docHash, lang, b.key, mode)
-    const entry: Record<string, unknown> = {
-      format: FORMAT,
-      key: {
-        pageFingerprint: b.key.pageFingerprint,
-        textHash: b.key.textHash,
-        occurrence: b.key.occurrence,
-      },
-      status: b.status,
-      savedAt: b.savedAt,
-    }
-    if (b.text !== undefined) entry.text = b.text
-    if (b.runs !== undefined && b.edited !== true) entry.runs = b.runs
-    if (b.reason !== undefined) entry.reason = b.reason
-    if (b.edited === true) entry.edited = true
-    // written only as a valid pair on a translated, unedited block; else dropped
-    const sentences = blockSentenceEnds(b)
-    if (sentences) Object.assign(entry, sentences)
+    const entry = structure('store.writeBlock', b)
     await inTurn(path, () => writeJsonAtomic(path, entry))
   }
 
@@ -809,21 +715,13 @@ export class ResultStore {
       throw new TypeError(`result store: invalid job state ${String(job.state)}`)
     }
     const key = field === null ? undefined : job[field]
-    const record: Record<string, unknown> = {
-      format: FORMAT,
+    const record = structure('store.writeJob', {
+      raw: job,
       kind: job.kind,
-      state: job.state,
-      outputs: [...(job.outputs ?? [])],
-      updatedAt: this.now(),
-    }
-    if (field !== null) record[field] = key
-    // a plain record keeps its earlier shape: no mode field
-    if (mode === 'easy') record.mode = 'easy'
-    if (job.last_error !== undefined) record.last_error = job.last_error
-    if (job.resetsAt !== undefined) record.resetsAt = job.resetsAt
-    if (job.progress !== undefined) {
-      record.progress = { done: job.progress.done, total: job.progress.total }
-    }
+      key,
+      mode,
+      now: this.now(),
+    })
     await writeJsonAtomic(this.jobPath(docHash, job.kind, key, mode), record)
   }
 
@@ -900,23 +798,11 @@ export class ResultStore {
   }
 
   private resolveJob(stored: StoredJob): JobStatus {
-    const status: JobStatus = {
-      kind: stored.kind,
-      state: stored.state,
-      outputs: stored.outputs,
-      updatedAt: stored.updatedAt,
-    }
-    if (stored.lang !== undefined) status.lang = stored.lang
-    if (stored.runId !== undefined) status.runId = stored.runId
-    if (stored.mode === 'easy') status.mode = 'easy'
-    if (stored.last_error !== undefined) status.last_error = stored.last_error
-    if (stored.resetsAt !== undefined) status.resetsAt = stored.resetsAt
-    if (stored.progress !== undefined) status.progress = stored.progress
-    if (stored.state === 'running' && this.now() - stored.updatedAt > this.runningWindowMs) {
-      status.state = 'stopped'
-      status.last_error ??= 'interrupted'
-    }
-    return status
+    return structure('store.resolve', {
+      stored,
+      now: stored.state === 'running' ? this.now() : 0,
+      window: this.runningWindowMs,
+    })
   }
 
   // ── passage cards ──
@@ -1046,13 +932,7 @@ export class ResultStore {
     return inTurn(this.highlightBlockPath(docHash, runId, key), async () => {
       const current = await this.readHighlightBlock(docHash, runId, key)
       if (!current) return false
-      const suggestions = current.suggestions.map((s) =>
-        Object.hasOwn(states, s.id) ? { ...s, state: states[s.id]! } : s,
-      )
-      const entry = asHighlightBlock(
-        { key, status: current.status, suggestions, savedAt: this.now() },
-        key,
-      )
+      const entry = asHighlightBlock({ ...current, savedAt: this.now() }, key, states)
       if (!entry) throw new TypeError('result store: invalid highlight block')
       await this.putHighlightBlock(docHash, runId, entry)
       return true
@@ -1188,17 +1068,8 @@ export class ResultStore {
   async findNoteLink(pdfPath: string, docHash: string): Promise<FoundNoteLink | null> {
     const { links } = await this.readNoteLinks()
     const pdfKey = noteLinkKey(pdfPath)
-    const byPath = links[pdfKey]
-    if (byPath && (await fileExists(byPath.notePath))) {
-      return { ...byPath, pdfKey, matchedBy: 'path' }
-    }
-    if (!isValidSeg(docHash)) return null
-    const sameDoc = Object.entries(links)
-      .filter(([key, link]) => key !== pdfKey && link.docHash === docHash)
-      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
-    for (const [key, link] of sameDoc) {
-      if (await fileExists(link.notePath)) return { ...link, pdfKey: key, matchedBy: 'docHash' }
-    }
+    const candidates = structure<FoundNoteLink[]>('store.candidates', { links, pdfKey, docHash })
+    for (const candidate of candidates) if (await fileExists(candidate.notePath)) return candidate
     return null
   }
 
@@ -1257,119 +1128,149 @@ export class ResultStore {
     const { oldDocHash, newDocHash } = input
     seg(newDocHash, 'document hash')
     if (!isValidSeg(oldDocHash) || oldDocHash === newDocHash) return result
-    const pages = new Set(input.pageFingerprints.filter(isValidSeg))
-    const keep = input.keepBlockKeys ? new Set(input.keepBlockKeys.map(blockKeyString)) : null
+    // Read and apply one directory at a time. The Rust planner only
+    // needs identity and timestamps, not the stored text or image data.
+    const pages = new Set(input.pageFingerprints)
+    type Candidate = {
+      kind: 'ai' | 'meta' | 'translation' | 'passage' | 'run' | 'highlight' | 'insights'
+      savedAt: number
+      current?: number
+      pageFingerprint?: string
+      pageFingerprints?: string[]
+      key?: TranslationBlockKey
+      copy: () => Promise<void>
+    }
+    const records: Candidate[] = []
+    const apply = async () => {
+      if (!records.length) return
+      const indices = structure<number[]>('store.migration', {
+        pageFingerprints: input.pageFingerprints,
+        keepBlockKeys: input.keepBlockKeys,
+        records,
+      })
+      for (const i of indices) await records[i]!.copy()
+      records.length = 0
+    }
 
     for (const [fp, entry] of await this.readAiReadPages(oldDocHash)) {
-      if (!pages.has(fp)) continue
       const current = await this.readAiReadPage(newDocHash, fp)
-      if (current && current.savedAt >= entry.savedAt) continue
-      await this.putAiRead(newDocHash, entry)
-      result.aiReadPages++
+      records.push({
+        kind: 'ai',
+        pageFingerprint: fp,
+        savedAt: entry.savedAt,
+        current: current?.savedAt,
+        copy: async () => {
+          await this.putAiRead(newDocHash, entry)
+          result.aiReadPages++
+        },
+      })
     }
+    await apply()
 
-    const plain = await this.migrateTranslations(oldDocHash, newDocHash, pages, keep, 'translate')
-    result.translationBlocks = plain.blocks
-    result.languages = plain.languages
-    const easy = await this.migrateTranslations(oldDocHash, newDocHash, pages, keep, 'easy')
-    if (easy.blocks > 0) result.easyBlocks = easy.blocks
-    if (easy.languages.length > 0) result.easyLanguages = easy.languages
-
-    const reading = await this.migrateReading(oldDocHash, newDocHash, pages)
-    if (reading.passages > 0) result.passages = reading.passages
-    if (reading.highlightBlocks > 0) result.highlightBlocks = reading.highlightBlocks
-    if (reading.insights > 0) result.insights = reading.insights
-    return result
-  }
-
-  /**
-   * The translations of one mode in migrateDocument: the provider record and
-   * the blocks of surviving pages (and, with `keep`, of kept keys).
-   */
-  private async migrateTranslations(
-    oldDocHash: string,
-    newDocHash: string,
-    pages: ReadonlySet<string>,
-    keep: ReadonlySet<string> | null,
-    mode: TranslationMode,
-  ): Promise<{ blocks: number; languages: string[] }> {
-    const moved = { blocks: 0, languages: [] as string[] }
-    for (const lang of await this.listTranslations(oldDocHash, mode)) {
-      let touched = false
-      const oldMeta = await readJson(this.translationMetaPath(oldDocHash, lang, mode))
-      const meta = asMeta(oldMeta, lang)
-      if (meta) {
-        const newMeta = await readJson(this.translationMetaPath(newDocHash, lang, mode))
-        const current = asMeta(newMeta, lang)
-        if (!current || current.savedAt < meta.savedAt) {
-          await this.putMeta(newDocHash, lang, meta, mode)
-          touched = true
+    for (const mode of ['translate', 'easy'] as const) {
+      const languages: string[] = []
+      let count = 0
+      for (const lang of await this.listTranslations(oldDocHash, mode)) {
+        let touched = false
+        const readMeta = async (doc: string) =>
+          asMeta(await readJson(this.translationMetaPath(doc, lang, mode)), lang)
+        const meta = await readMeta(oldDocHash)
+        if (meta)
+          records.push({
+            kind: 'meta',
+            savedAt: meta.savedAt,
+            current: (await readMeta(newDocHash))?.savedAt,
+            copy: async () => {
+              await this.putMeta(newDocHash, lang, meta, mode)
+              touched = true
+            },
+          })
+        for (const block of await this.readBlocks(oldDocHash, lang, pages, mode)) {
+          const current = asBlock(
+            await readJson(this.translationBlockPath(newDocHash, lang, block.key, mode)),
+            block.key,
+          )
+          records.push({
+            kind: 'translation',
+            key: block.key,
+            savedAt: block.savedAt,
+            current: current?.savedAt,
+            copy: async () => {
+              await this.putBlock(newDocHash, lang, block, mode)
+              count++
+              touched = true
+            },
+          })
         }
+        await apply()
+        if (touched) languages.push(lang)
       }
-      for (const block of await this.readBlocks(oldDocHash, lang, pages, mode)) {
-        if (keep && !keep.has(blockKeyString(block.key))) continue
-        const current = asBlock(
-          await readJson(this.translationBlockPath(newDocHash, lang, block.key, mode)),
-          block.key,
-        )
-        if (current && current.savedAt >= block.savedAt) continue
-        await this.putBlock(newDocHash, lang, block, mode)
-        moved.blocks++
-        touched = true
+      if (mode === 'translate') {
+        result.translationBlocks = count
+        result.languages = languages
+      } else {
+        if (count) result.easyBlocks = count
+        if (languages.length) result.easyLanguages = languages
       }
-      if (touched) moved.languages.push(lang)
     }
-    return moved
-  }
-
-  /**
-   * The reading entries of migrateDocument: cards of surviving pages, every
-   * highlight run with the blocks of surviving pages, and insights whose
-   * pages all survive. The newer entry wins, as for the other results.
-   */
-  private async migrateReading(
-    oldDocHash: string,
-    newDocHash: string,
-    pages: ReadonlySet<string>,
-  ): Promise<{ passages: number; highlightBlocks: number; insights: number }> {
-    const moved = { passages: 0, highlightBlocks: 0, insights: 0 }
-
     for (const card of await this.readPassages(oldDocHash)) {
-      if (!pages.has(card.pageFingerprint)) continue
       const current = await this.readPassage(newDocHash, card.id)
-      if (current && current.savedAt >= card.savedAt) continue
-      await this.putPassage(newDocHash, card)
-      moved.passages++
+      records.push({
+        kind: 'passage',
+        pageFingerprint: card.pageFingerprint,
+        savedAt: card.savedAt,
+        current: current?.savedAt,
+        copy: async () => {
+          await this.putPassage(newDocHash, card)
+          result.passages = (result.passages ?? 0) + 1
+        },
+      })
     }
-
+    await apply()
     for (const runId of await this.listHighlightRunIds(oldDocHash)) {
       const run = await this.readStoredRun(oldDocHash, runId)
-      if (run) {
-        const current = await this.readStoredRun(newDocHash, runId)
-        if (!current || current.savedAt < run.savedAt) {
-          await this.putRun(newDocHash, run.run, run.savedAt)
-        }
-      }
+      if (run)
+        records.push({
+          kind: 'run',
+          savedAt: run.savedAt,
+          current: (await this.readStoredRun(newDocHash, runId))?.savedAt,
+          copy: () => this.putRun(newDocHash, run.run, run.savedAt),
+        })
       for (const block of await this.readHighlightBlockList(oldDocHash, runId, pages)) {
         const current = asHighlightBlock(
           await readJson(this.highlightBlockPath(newDocHash, runId, block.key)),
           block.key,
         )
-        if (current && current.savedAt >= block.savedAt) continue
-        await this.putHighlightBlock(newDocHash, runId, block)
-        moved.highlightBlocks++
+        records.push({
+          kind: 'highlight',
+          key: block.key,
+          savedAt: block.savedAt,
+          current: current?.savedAt,
+          copy: async () => {
+            await this.putHighlightBlock(newDocHash, runId, block)
+            result.highlightBlocks = (result.highlightBlocks ?? 0) + 1
+          },
+        })
       }
+      await apply()
     }
-
     for (const lang of await this.listInsights(oldDocHash)) {
       const stored = await this.readStoredInsights(oldDocHash, lang)
-      if (!stored || !stored.entry.pageFingerprints.every((fp) => pages.has(fp))) continue
+      if (!stored) continue
       const current = await this.readStoredInsights(newDocHash, lang)
-      if (current && current.savedAt >= stored.savedAt) continue
-      await this.putInsights(newDocHash, stored.entry, stored.savedAt)
-      moved.insights++
+      records.push({
+        kind: 'insights',
+        pageFingerprints: stored.entry.pageFingerprints,
+        savedAt: stored.savedAt,
+        current: current?.savedAt,
+        copy: async () => {
+          await this.putInsights(newDocHash, stored.entry, stored.savedAt)
+          result.insights = (result.insights ?? 0) + 1
+        },
+      })
     }
-    return moved
+    await apply()
+    return result
   }
 
   // ── delete and size ──

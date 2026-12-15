@@ -6,7 +6,6 @@ import { installScreenTips } from '@seuoffice/ui'
 import '@seuoffice/ui/tokens.css'
 import '@seuoffice/ui/screentip.css'
 import '@seuoffice/ui/dropdown.css'
-import App from './App'
 import { LocaleProvider } from './i18n/locale'
 import type { UiTheme } from '../shared/ipc'
 import './styles.css'
@@ -23,6 +22,8 @@ void (async () => {
     window.epubApi.getLanguage().catch(() => 'en' as const),
     window.epubApi.getTheme().catch(() => 'light' as const),
   ])
+  // The reader can call synchronous engine bindings as soon as it loads.
+  const { default: App } = await import('./App')
   document.documentElement.lang = htmlLang(lang as Lang)
   document.documentElement.dir = htmlDir(lang)
   applyTheme(theme)

@@ -5,6 +5,7 @@
  * bookmarks are not carried over.
  */
 import { withPdfDocument } from '../../../pdf2docx/src/extract'
+import { structure } from '../structure'
 import { PageFrame, saveDocument, type WritebackPdfium } from './pdfium'
 
 /** the PDFium exports composing a sheet from two pages */
@@ -82,13 +83,15 @@ export function writeBilingualPdf(
         for (let i = 0; i < count; i++) {
           const left = shownSize(m, src, i)
           const right = shownSize(m, tr, i)
-          const height = Math.max(left.height, right.height)
-          const sheet = m._FPDFPage_New(out, i, left.width + right.width, height)
+          const [width, height, leftY, rightX, rightY] = structure<
+            [number, number, number, number, number]
+          >('writeback.sheet', [left.width, left.height, right.width, right.height])
+          const sheet = m._FPDFPage_New(out, i, width, height)
           if (!sheet) throw new Error(`could not add sheet ${i + 1}`)
           try {
             // pages of unequal height sit at the top of the sheet
-            place(m, out, sheet, src, i, 0, height - left.height)
-            place(m, out, sheet, tr, i, left.width, height - right.height)
+            place(m, out, sheet, src, i, 0, leftY)
+            place(m, out, sheet, tr, i, rightX, rightY)
             if (!m._FPDFPage_GenerateContent(sheet))
               throw new Error(`could not write sheet ${i + 1}`)
           } finally {

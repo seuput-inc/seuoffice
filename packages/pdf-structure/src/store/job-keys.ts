@@ -12,12 +12,11 @@
 export const JOB_KINDS = ['ai-read', 'translate', 'translate-page', 'highlight', 'summary'] as const
 export type JobKind = (typeof JOB_KINDS)[number]
 
-const LANG_KEYED_JOBS: readonly JobKind[] = ['translate', 'translate-page', 'summary']
+import { structure } from '../structure'
 
 /** the record field that holds a kind's second key, or null for 'ai-read' */
 export function jobKeyField(kind: JobKind): 'lang' | 'runId' | null {
-  if (LANG_KEYED_JOBS.includes(kind)) return 'lang'
-  return kind === 'highlight' ? 'runId' : null
+  return structure('store.jobField', kind)
 }
 
 /** a job's second key: its language, its run id, or undefined for 'ai-read' */

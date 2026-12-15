@@ -31,6 +31,7 @@ sha2.workspace = true
 pdf-analyzer.workspace = true
 pdf-converter.workspace = true
 xlsx-pivot.workspace = true
+pdf-structure.workspace = true
 xlsx-save-planner.workspace = true
 
 # the wasm build sorts with the host's Intl.Collator; a native build of the tests has none

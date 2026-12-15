@@ -42,6 +42,10 @@ const FPDF_PAGEOBJ_FORM = 5
 /** bookmark nodes visited at most (cyclic /Next chains exist in the wild) */
 const MAX_BOOKMARKS = 5000
 const MAX_BOOKMARK_DEPTH = 32
+const MAX_PAGE_OBJECTS = 1_000_000
+const MAX_FORM_DEPTH = 64
+const MAX_TEXT_CHARS = 4_000_000
+const MAX_BUFFER = 512 << 20
 
 export interface RawBookmark {
   title: string
@@ -54,6 +58,7 @@ export interface RawBookmark {
 function bookmarkTitle(m: TreePdfium, bm: number): string {
   const get = m._FPDFBookmark_GetTitle!.bind(m)
   const needed = get(bm, 0, 0)
+  if (needed > 1 << 20) throw new RangeError('PDF bookmark title too long')
   if (needed <= 2) return ''
   return withAlloc(m, needed, (buf) => {
     get(bm, buf, needed)
@@ -113,6 +118,7 @@ function pageText(m: PdfiumModule, page: number): string {
   if (!textPage) return ''
   try {
     const count = m._FPDFText_CountChars(textPage)
+    if (count > MAX_TEXT_CHARS) throw new RangeError('PDF text page too large')
     if (count <= 0) return ''
     return withAlloc(m, (count + 1) * 2, (buf) => {
       const written = m._FPDFText_GetText(textPage, 0, count, buf)
@@ -124,12 +130,20 @@ function pageText(m: PdfiumModule, page: number): string {
   }
 }
 
-function hashObjects(m: PdfiumModule, objects: number[], hash: Sha256, counts: number[]): void {
+function hashObjects(
+  m: PdfiumModule,
+  objects: number[],
+  hash: Sha256,
+  counts: number[],
+  budget: { remaining: number },
+  depth = 0,
+): void {
   for (const obj of objects) {
     const type = m._FPDFPageObj_GetType(obj)
     if (type >= 0 && type < counts.length) counts[type]!++
     if (type === FPDF_PAGEOBJ_IMAGE) {
       const size = m._FPDFImageObj_GetImageDataRaw(obj, 0, 0)
+      if (size > MAX_BUFFER) throw new RangeError('PDF image too large')
       if (size > 0) {
         withAlloc(m, size, (buf) => {
           m._FPDFImageObj_GetImageDataRaw(obj, buf, size)
@@ -143,9 +157,12 @@ function hashObjects(m: PdfiumModule, objects: number[], hash: Sha256, counts: n
       m._FPDFFormObj_GetObject
     ) {
       const n = m._FPDFFormObj_CountObjects(obj)
+      if (depth >= MAX_FORM_DEPTH || n > budget.remaining)
+        throw new RangeError('PDF form nesting or object limit')
+      budget.remaining -= Math.max(0, n)
       const kids: number[] = []
       for (let i = 0; i < n; i++) kids.push(m._FPDFFormObj_GetObject(obj, i))
-      hashObjects(m, kids, hash, counts)
+      hashObjects(m, kids, hash, counts, budget, depth + 1)
     }
   }
 }
@@ -167,9 +184,10 @@ export function pageFingerprint(m: PdfiumModule, doc: number, index: number): st
     hash.update(pageText(m, page).replace(/\s+/g, ' ').trim())
     const objects: number[] = []
     const count = m._FPDFPage_CountObjects(page)
+    if (count > MAX_PAGE_OBJECTS) throw new RangeError('PDF page object limit')
     for (let i = 0; i < count; i++) objects.push(m._FPDFPage_GetObject(page, i))
     const counts = [0, 0, 0, 0, 0, 0]
-    hashObjects(m, objects, hash, counts)
+    hashObjects(m, objects, hash, counts, { remaining: MAX_PAGE_OBJECTS - count })
     const census = [FPDF_PAGEOBJ_TEXT, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_SHADING]
       .map((t) => counts[t])
       .join(',')
@@ -204,9 +222,11 @@ export function subsetWithPdfium(m: TreePdfium, doc: number, indices: number[]):
     })
     if (!ok) return null
     const writer = m._PDFiumExt_OpenFileWriter()
+    if (!writer) return null
     try {
       if (!m._PDFiumExt_SaveAsCopy(dest, writer)) return null
       const size = m._PDFiumExt_GetFileWriterSize(writer)
+      if (size <= 0 || size > MAX_BUFFER) return null
       return withAlloc(m, size, (buf) => {
         m._PDFiumExt_GetFileWriterData!(writer, buf, size)
         return Uint8Array.from(m.HEAPU8.subarray(buf, buf + size))

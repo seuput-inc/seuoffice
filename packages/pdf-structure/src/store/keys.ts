@@ -8,8 +8,7 @@
  * again over a different page range yields the same keys for the same text;
  * a page whose text changed (AI-read) yields new keys.
  */
-import { sha256Hex } from '../tree/hash'
-import { runsText } from '../tree/inline'
+import { structure } from '../structure'
 import type { InlineRun } from '../tree/types'
 import type { TextUnit } from '../tree/derive'
 
@@ -24,21 +23,17 @@ export interface TranslationBlockKey {
 
 /** source text as hashed for the key: NFC, whitespace runs collapsed, trimmed */
 export function normalizeSourceText(runs: readonly InlineRun[]): string {
-  return runsText(runs).normalize('NFC').replace(/\s+/g, ' ').trim()
+  return structure('store.normalize', runs)
 }
 
 /** one key per unit, in the given (reading) order */
 export function translationBlockKeys(
   units: readonly Pick<TextUnit, 'runs' | 'pageFingerprint'>[],
 ): TranslationBlockKey[] {
-  const seen = new Map<string, number>()
-  return units.map((u) => {
-    const textHash = sha256Hex(normalizeSourceText(u.runs))
-    const slot = `${u.pageFingerprint}\u0000${textHash}`
-    const occurrence = seen.get(slot) ?? 0
-    seen.set(slot, occurrence + 1)
-    return { pageFingerprint: u.pageFingerprint, textHash, occurrence }
-  })
+  return structure(
+    'store.keys',
+    units.map(({ runs, pageFingerprint }) => ({ runs, pageFingerprint })),
+  )
 }
 
 /** stable string form, used as the map key of StoredTranslation.blocks */

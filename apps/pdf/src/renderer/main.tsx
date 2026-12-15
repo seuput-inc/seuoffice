@@ -1,3 +1,5 @@
+import { initEngine } from '../../../../packages/engine-wasm/src/index'
+import engineUrl from '../../../../crates/target/wasm32-wasip1/release/office_wasm.wasm?url'
 import { createRoot } from 'react-dom/client'
 import { htmlDir, htmlLang, type Lang } from '@seuoffice/i18n'
 import App from './App'
@@ -30,7 +32,8 @@ function applyTheme(theme: UiTheme): void {
 }
 
 void (async () => {
-  const [lang, theme] = await Promise.all([
+  const [, lang, theme] = await Promise.all([
+    initEngine(engineUrl),
     window.pdfApi.getLanguage().catch(() => 'en' as const),
     window.pdfApi.getTheme().catch(() => 'light' as const),
   ])
