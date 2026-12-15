@@ -1,8 +1,13 @@
-import { structureHash } from '../structure'
+import { fitsUtf8, MAX_HASH_BYTES, structureHash } from '../structure'
 const encoder = new TextEncoder()
 
+function encodeChunk(text: string, remaining: number): Uint8Array {
+  if (!fitsUtf8(text, remaining)) throw new RangeError('PDF hash input too large')
+  return encoder.encode(text)
+}
+
 export function sha256Hex(data: Uint8Array | string): string {
-  return structureHash(typeof data === 'string' ? encoder.encode(data) : data)
+  return structureHash(typeof data === 'string' ? encodeChunk(data, MAX_HASH_BYTES) : data)
 }
 
 /** PDFium frees image buffers when its callback returns. Snapshot them before hashing. */
@@ -10,12 +15,12 @@ export class Sha256 {
   private chunks: Uint8Array[] = []
   private size = 0
   update(data: Uint8Array | string): this {
-    if (this.size + data.length > 512 << 20 || this.chunks.length >= 1_000_000)
+    const remaining = MAX_HASH_BYTES - this.size
+    if (data.length > remaining || this.chunks.length >= 1_000_000)
       throw new RangeError('PDF hash input too large')
-    const bytes = typeof data === 'string' ? encoder.encode(data) : Uint8Array.from(data)
-    this.size += bytes.length
-    if (this.size > 512 << 20) throw new RangeError('PDF hash input too large')
+    const bytes = typeof data === 'string' ? encodeChunk(data, remaining) : Uint8Array.from(data)
     this.chunks.push(bytes)
+    this.size += bytes.length
     return this
   }
   hex(): string {
