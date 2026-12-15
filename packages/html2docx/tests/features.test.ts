@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import JSZip from 'jszip'
 import { afterAll, beforeAll, test } from 'vitest'
 import type { Browser } from 'playwright-core'
@@ -18,6 +19,59 @@ beforeAll(async () => {
 })
 afterAll(async () => {
   await browser?.close()
+})
+
+test('the bundled shell worker converts HTML with its own copy of the engine', async () => {
+  const out = await fs.mkdtemp(path.join(os.tmpdir(), 'html-worker-'))
+  const page = await browser.newPage({ viewport: A4 })
+  try {
+    const build = new URL('../../../crates/shell/engine-host/build.mjs', import.meta.url)
+    execFileSync(process.execPath, [fileURLToPath(build), out])
+    const origin = 'https://engine-host.test'
+    await page.context().route(origin + '/**', (route) => {
+      const { pathname } = new URL(route.request().url())
+      if (pathname === '/') {
+        return route.fulfill({ contentType: 'text/html', body: '<p>Worker export</p>' })
+      }
+      if (pathname === '/docs-vendor/html-worker.js' || pathname === '/docs-vendor/office.wasm') {
+        return route.fulfill({ path: path.join(out, pathname) })
+      }
+      return route.abort()
+    })
+    await page.goto(origin)
+    // The fixture is already open. Run the worker's page callbacks in its DOM.
+    const base64 = await page.evaluate(
+      () =>
+        new Promise<string>((resolve, reject) => {
+          const worker = new Worker('/docs-vendor/html-worker.js', { type: 'module' })
+          worker.onerror = (event) => reject(new Error(event.message))
+          worker.onmessage = async ({ data }) => {
+            if (data.type === 'result') return resolve(data.result.buffers[0])
+            if (data.type === 'error') return reject(new Error(data.error))
+            try {
+              let value
+              if (data.operation === 'html.script') window.eval(data.input.source)
+              if (data.operation === 'html.evaluate')
+                value = await window.eval(data.input.expression)
+              // document.fonts.ready resolves to a FontFaceSet, which cannot be cloned.
+              worker.postMessage({
+                type: 'callbackResult',
+                id: data.id,
+                value: value === document.fonts ? null : value,
+              })
+            } catch (error) {
+              reject(error)
+            }
+          }
+          worker.postMessage({ type: 'start', url: location.href, naturalTableWidth: false })
+        }),
+    )
+    const zip = await JSZip.loadAsync(base64, { base64: true })
+    assert.match(await zip.file('word/document.xml').async('string'), /Worker export/)
+  } finally {
+    await page.close()
+    await fs.rm(out, { recursive: true, force: true })
+  }
 })
 
 test('assembles a self-contained browser extractor function', () => {
