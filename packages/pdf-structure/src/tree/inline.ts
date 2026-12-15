@@ -30,5 +30,22 @@ export function linesToRuns(
 }
 
 export function runsText(runs: readonly InlineRun[]): string {
-  return structure('tree.runsText', runs)
+  // Rust strings cannot represent an isolated UTF-16 surrogate. Escape each
+  // payload before joining so even pairs split across runs survive the wire.
+  const lone = /[\ud800-\udfff]/u
+  if (
+    !runs.some(
+      (r) => (r.kind === 'text' && lone.test(r.text)) || (r.kind === 'math' && lone.test(r.latex)),
+    )
+  ) {
+    return structure('tree.runsText', runs)
+  }
+  const escaped = runs.map((r) => {
+    if (r.kind === 'text') return { kind: r.kind, text: JSON.stringify(r.text).slice(1, -1) }
+    if (r.kind === 'math') return { kind: r.kind, latex: JSON.stringify(r.latex).slice(1, -1) }
+    return { kind: r.kind }
+  })
+  const joined = structure<string>('tree.runsText', escaped)
+  // Only line-break runs can introduce raw newlines into escaped text.
+  return JSON.parse('"' + joined.replaceAll('\n', '\\n') + '"') as string
 }
