@@ -62,7 +62,7 @@ fn literal(cell: &str) -> Result<String, String> {
     }
 }
 const FORMULA: &str = r"<(f|formula|formula1|formula2|xm:f)\b([^>]*)>([\s\S]*?)</\1>";
-fn sheet(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
+pub(super) fn sheet(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
     let mut shared = HashMap::new();
     for m in regex(r#"<f t="shared"[^>]*\bsi="(\d+)"[^>]*>([\s\S]*?)</f>"#)?.try_find_iter(xml) {
         let m = m.map_err(|e| e.to_string())?;
@@ -152,7 +152,7 @@ fn rewrite_tag_refs(
         },
     )
 }
-fn workbook(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
+pub(super) fn workbook(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
     rewrite_tag_refs(
         xml,
         "definedName",
@@ -160,7 +160,7 @@ fn workbook(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
         "a defined name references the external link to break; rewrite or remove that name first",
     )
 }
-fn chart(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
+pub(super) fn chart(xml: &str, broken: &HashSet<usize>) -> Result<String, String> {
     rewrite_tag_refs(
         xml,
         "c:f",

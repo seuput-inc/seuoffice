@@ -390,14 +390,12 @@ impl<'a> PackageEditor<'a> {
     }
 }
 
-#[cfg(test)]
 pub(super) struct MemSource {
     pub entries: Vec<(String, String)>,
     pub too_large: Vec<String>,
     pub short_date: String,
     pub patchable: bool,
 }
-#[cfg(test)]
 impl MemSource {
     pub fn new<I, K, V>(entries: I) -> Self
     where
@@ -416,7 +414,6 @@ impl MemSource {
         }
     }
 }
-#[cfg(test)]
 impl EntrySource for MemSource {
     fn paths(&mut self) -> Result<Vec<String>, String> {
         Ok(self.entries.iter().map(|(path, _)| path.clone()).collect())

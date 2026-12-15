@@ -22,6 +22,8 @@ export function sheetOpsWasm(): Plugin {
       for (const src of [
         resolve(root, 'src'),
         resolve(root, '../../../../crates/xlsx-pivot/src'),
+        resolve(root, '../../../../crates/xlsx-save-planner/src'),
+        resolve(root, '../../../../crates/file-parse/src'),
       ]) {
         for (const file of readdirSync(src, { recursive: true, encoding: 'utf8' })) {
           if (file.endsWith('.rs')) this.addWatchFile(resolve(src, file))

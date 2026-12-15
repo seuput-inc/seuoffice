@@ -13,6 +13,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # the pivot engine, which the renderer calls synchronously as `pivot`
 xlsx-pivot = { path = "../../../../crates/xlsx-pivot" }
+xlsx-save-planner = { path = "../../../../crates/xlsx-save-planner" }
 
 [workspace]
 

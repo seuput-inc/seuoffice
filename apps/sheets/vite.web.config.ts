@@ -8,6 +8,8 @@ import {
 } from '@seuoffice/web-platform/vite'
 import { defineConfig } from 'vite'
 
+const worker = seuofficeWebWorker()
+
 // The Sheets app for the browser: the renderer from src/renderer behind the web desktopApi in src/web.
 // The xlsx engine runs as src/web/generated/xlsx-wasm.wasm, built by native/xlsx-wasm/build.mjs.
 export default defineConfig({
@@ -21,5 +23,5 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'es2022',
   },
-  worker: seuofficeWebWorker(),
+  worker: { ...worker, plugins: () => [sheetOpsWasm(), ...worker.plugins()] },
 })
