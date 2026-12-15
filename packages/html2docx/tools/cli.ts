@@ -34,7 +34,7 @@ async function main(): Promise<void> {
     optimizeDeps: { noDiscovery: true },
   })
   try {
-    const lib = (await vite.ssrLoadModule('/src/index.ts')) as {
+    const lib = (await vite.ssrLoadModule('/src/node.ts')) as {
       convertHtmlToDocx: (
         input: { url: string },
         driver: PlaywrightDriverType,
