@@ -23,7 +23,7 @@ void (async () => {
     window.epubApi.getTheme().catch(() => 'system' as const),
     initEngine(engineUrl),
   ])
-  // Translation keys hash book metadata when the module loads.
+  // The reader can call synchronous engine bindings as soon as it loads.
   const { default: App } = await import('./App')
   document.documentElement.lang = htmlLang(lang as Lang)
   document.documentElement.dir = htmlDir(lang)

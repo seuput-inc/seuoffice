@@ -22,8 +22,9 @@ import type { TranslationBlockKey } from '@seuoffice/pdf-structure/store'
 /** the text the title and contents fingerprint is made from; never change it */
 export const EPUB_METADATA_FINGERPRINT_SOURCE = 'epub-translation:title-and-contents'
 
-/** page fingerprint of every title and contents unit */
-export const EPUB_METADATA_FINGERPRINT = sha256Hex(EPUB_METADATA_FINGERPRINT_SOURCE)
+/** SHA-256 of the fixed source above, available before the renderer starts WASM. */
+export const EPUB_METADATA_FINGERPRINT: string =
+  'adbdedae04b74ed92f1c3502ff314917095d40a772e5fe9a1ff7dccb795a714e'
 
 /** page fingerprint of a chapter: SHA-256 hex of its zip entry path */
 export function epubChapterFingerprint(path: string): string {
