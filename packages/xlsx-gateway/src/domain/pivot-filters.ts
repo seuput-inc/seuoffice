@@ -2,7 +2,9 @@
 /// label) and value filters (by a data field's aggregate). Creation (baking) and
 /// refresh (layout rebuild) share the same matching semantics: members failing
 /// the filter are marked hidden (pivotField item@h), and their source rows are
-/// dropped from all aggregates (incl. subtotals/grand totals).
+/// dropped from all aggregates (incl. subtotals/grand totals). The matching
+/// runs in the Rust pivot engine (crates/xlsx-pivot, filters.rs).
+import { callPivotEngine } from './pivot-wasm'
 
 /// Label filter: member label equals/contains/begins-with the given text
 /// (case-insensitive).
@@ -35,16 +37,7 @@ export type PivotFilterDef = PivotLabelFilter | PivotValueFilter
 
 /// Label matching (case-insensitive).
 export function matchesLabelFilter(filter: PivotLabelFilter, memberLabel: string): boolean {
-  const member = memberLabel.toLowerCase()
-  const value = filter.value.toLowerCase()
-  switch (filter.op) {
-    case 'equal':
-      return member === value
-    case 'contains':
-      return member.includes(value)
-    case 'beginsWith':
-      return member.startsWith(value)
-  }
+  return callPivotEngine('matchesLabelFilter', [filter, memberLabel]) as boolean
 }
 
 /// Value filtering: given each member's aggregate (null = the member has no
@@ -55,52 +48,16 @@ export function allowedByValueFilter<Key>(
   filter: PivotValueFilter,
   totals: readonly { readonly key: Key; readonly total: number | null }[],
 ): Set<Key> {
-  const allowed = new Set<Key>()
-  if (filter.op === 'top') {
-    const ranked = totals
-      .filter((entry): entry is { key: Key; total: number } => entry.total !== null)
-      .map((entry, order) => ({ ...entry, order }))
-      .sort((a, b) => b.total - a.total || a.order - b.order)
-      .slice(0, Math.max(1, filter.count ?? 10))
-    for (const entry of ranked) allowed.add(entry.key)
-    return allowed
-  }
-  for (const entry of totals) {
-    if (entry.total === null) continue
-    if (filter.op === 'greaterThan') {
-      if (entry.total > (filter.from ?? 0)) allowed.add(entry.key)
-    } else if (
-      entry.total >= (filter.from ?? Number.NEGATIVE_INFINITY) &&
-      entry.total <= (filter.to ?? Number.POSITIVE_INFINITY)
-    ) {
-      allowed.add(entry.key)
-    }
-  }
-  return allowed
+  // the engine answers the kept positions in the order the set takes them
+  const kept = callPivotEngine('allowedByValueFilter', [
+    filter,
+    totals.map((entry) => entry.total),
+  ]) as number[]
+  return new Set(kept.map((index) => totals[index]!.key))
 }
 
 /// Validates that a filter description deserialized from OOXML / IPC is within
 /// the supported range.
 export function isValidPivotFilter(filter: unknown): filter is PivotFilterDef {
-  if (typeof filter !== 'object' || filter === null) return false
-  const candidate = filter as Record<string, unknown>
-  if (typeof candidate.field !== 'number') return false
-  if (candidate.kind === 'label') {
-    return (
-      (candidate.op === 'equal' || candidate.op === 'contains' || candidate.op === 'beginsWith') &&
-      typeof candidate.value === 'string'
-    )
-  }
-  if (candidate.kind === 'value') {
-    if (typeof candidate.dataField !== 'number') return false
-    if (candidate.op === 'top') {
-      return typeof candidate.count === 'number' && candidate.count >= 1
-    }
-    if (candidate.op === 'greaterThan') return typeof candidate.from === 'number'
-    if (candidate.op === 'between') {
-      return typeof candidate.from === 'number' && typeof candidate.to === 'number'
-    }
-    return false
-  }
-  return false
+  return callPivotEngine('isValidPivotFilter', [filter]) as boolean
 }

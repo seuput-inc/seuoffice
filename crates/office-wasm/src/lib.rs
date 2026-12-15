@@ -42,6 +42,7 @@ mod package;
 mod pdf_analyze;
 mod props;
 mod saxes_calls;
+mod xlsx_pivot;
 mod xlsx_save;
 
 const PROTOCOL_VERSION: u8 = 1;
@@ -633,7 +634,8 @@ fn invoke_command(
         invoke::host::RecordingHost::new(resolved_of(resolved, blobs)?, alt_chunk_converter);
     let mut env = invoke::InvokeEnv::new(blobs, callbacks, now_ms, media);
     // the product's calls: a model value read as the TypeScript reads it (wire.rs)
-    // `fileParse.<name>`, `pptx.<name>`, `odt.<name>`, `xlsxSave.<name>` and `epub.<name>`: the other engines' exports besides their commands
+    // `fileParse.<name>`, `pptx.<name>`, `odt.<name>`, `xlsxSave.<name>`,
+    // `xlsxPivot.<name>` and `epub.<name>`: the other engines' exports besides their commands
     let result = jscompat::reading_leniently(|| match function.split_once('.') {
         Some(("fileParse", name)) => args
             .resolved()
@@ -642,6 +644,7 @@ fn invoke_command(
         Some(("odt", name)) => odt::invoke(name, &args.resolved()?),
         Some(("pdfAnalyze", name)) => pdf_analyze::invoke(&mut env, name, &args),
         Some(("xlsxSave", name)) => xlsx_save::invoke(&mut env, name, args),
+        Some(("xlsxPivot", name)) => xlsx_pivot::invoke(name, args),
         Some(("epub", name)) => epub_api::invoke(&mut env, name, args),
         _ => invoke::table::invoke(&mut env, function, args),
     });

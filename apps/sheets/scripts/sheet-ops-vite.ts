@@ -18,8 +18,14 @@ export function sheetOpsWasm(): Plugin {
       if (id !== '\0' + moduleId) return null
       this.addWatchFile(resolve(root, 'Cargo.toml'))
       this.addWatchFile(resolve(root, 'Cargo.lock'))
-      for (const file of readdirSync(resolve(root, 'src'), { recursive: true, encoding: 'utf8' })) {
-        if (file.endsWith('.rs')) this.addWatchFile(resolve(root, 'src', file))
+      // its own sources and the pivot engine's (crates/xlsx-pivot)
+      for (const src of [
+        resolve(root, 'src'),
+        resolve(root, '../../../../crates/xlsx-pivot/src'),
+      ]) {
+        for (const file of readdirSync(src, { recursive: true, encoding: 'utf8' })) {
+          if (file.endsWith('.rs')) this.addWatchFile(resolve(src, file))
+        }
       }
       // Prefer rustup on machines whose system rustc has no WASI target.
       const env = { ...process.env }

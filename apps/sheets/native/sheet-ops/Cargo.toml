@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# the pivot engine, which the renderer calls synchronously as `pivot`
+xlsx-pivot = { path = "../../../../crates/xlsx-pivot" }
 
 [workspace]
 
@@ -20,3 +22,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# jscompat (through xlsx-pivot) is built against the regress crates/ vendors:
+# a patch of crates/Cargo.toml does not reach this workspace
+[patch.crates-io]
+regress = { path = "../../../../crates/vendor/regress" }

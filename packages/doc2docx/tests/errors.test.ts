@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
-import { LegacyDocError, convertLegacyDocToDocx } from '../src/index'
+import * as engine from '@seuoffice/engine-wasm'
+import { describe, expect, it, vi } from 'vitest'
+import { LEGACY_DOC_LIMITS, LegacyDocError, convertLegacyDocToDocx } from '../src/index'
 import { fixtureBytes } from './helpers/fixtures'
 import { buildCompound, buildSyntheticDoc, encodeClx } from './helpers/synthetic-doc'
 
@@ -17,6 +18,27 @@ async function errorCode(run: () => Promise<unknown>): Promise<string> {
 const ONE_PIECE = [{ text: 'body\r' }]
 
 describe('legacy .doc container errors', () => {
+  it('checks the byte limit before passing the document to WASM', async () => {
+    const call = vi.spyOn(engine, 'engineCall').mockReturnValue({
+      header: { warnings: [] },
+      blobs: [new Uint8Array()],
+    })
+    try {
+      // Exercise the boundary without allocating hundreds of MiB in the test.
+      const sized = (byteLength: number) =>
+        Object.defineProperty(new Uint8Array(), 'byteLength', { value: byteLength })
+      const { maxBytes } = LEGACY_DOC_LIMITS
+      expect(await errorCode(() => convertLegacyDocToDocx(sized(maxBytes + 1)))).toBe(
+        'limits_exceeded',
+      )
+      expect(call).not.toHaveBeenCalled()
+      await convertLegacyDocToDocx(sized(maxBytes))
+      expect(call).toHaveBeenCalledOnce()
+    } finally {
+      call.mockRestore()
+    }
+  })
+
   it('rejects an empty file as not_cfb', async () => {
     expect(await errorCode(() => convertLegacyDocToDocx(new Uint8Array(0)))).toBe('not_cfb')
   })

@@ -6,11 +6,24 @@ use crate::is_js_space;
 /// src/builtins/builtins-date.cc over the parser of src/date/dateparser*.
 /// A date and time without a zone is local time there; here it is read as UTC.
 pub fn date_parse(text: &str) -> f64 {
+    date_parse_zoned(text).0
+}
+
+/// [`date_parse`] and whether the text fixes its instant: it names a zone or
+/// an offset, or it is a date-only ES5 form, which is UTC. Where it does not,
+/// V8 reads it in local time and this reads it as UTC, so its UTC fields are
+/// the local fields V8's getters give back.
+pub fn date_parse_zoned(text: &str) -> (f64, bool) {
+    let Some(fields) = parse_date_fields(text) else {
+        return (f64::NAN, false);
+    };
+    let zoned = fields.utc_offset.is_some();
+    (date_of_fields(&fields), zoned)
+}
+
+fn date_of_fields(fields: &DateFields) -> f64 {
     const MAX_TIME_IN_MS: f64 = 8.64e15;
     const MAX_TIME_BEFORE_UTC_IN_MS: f64 = MAX_TIME_IN_MS + 86_400_000.0 * 30.0;
-    let Some(fields) = parse_date_fields(text) else {
-        return f64::NAN;
-    };
     let day = make_day(fields.year, fields.month, fields.day);
     let time = f64::from(fields.hour) * 3_600_000.0
         + f64::from(fields.minute) * 60_000.0

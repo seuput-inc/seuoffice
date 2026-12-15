@@ -1,6 +1,12 @@
 import { EngineError, engineCall } from '@seuoffice/engine-wasm'
 import { LEGACY_DOC_ERROR_CODES, LegacyDocError } from './errors'
 
+/** Preflight limits for the host before copying a document to WASM. */
+export const LEGACY_DOC_LIMITS = {
+  maxBytes: 256 * 1024 * 1024,
+  maxStreamBytes: 128 * 1024 * 1024,
+} as const
+
 /** Convert a binary Word file with the same engine used by the native shell. */
 export async function convertLegacyDocToDocx(
   bytes: Uint8Array,
@@ -15,6 +21,8 @@ export async function convertLegacyDocToDocx(
     bytes[3] === 4
   )
     return { docx: bytes, warnings: ['the file is already Office Open XML; it was kept as is'] }
+  if (bytes.byteLength > LEGACY_DOC_LIMITS.maxBytes)
+    throw new LegacyDocError('limits_exceeded', 'the binary document exceeds the byte limit')
   try {
     const { header, blobs } = engineCall<{ warnings: string[] }>(
       { cmd: 'convertLegacyDoc', nowMs: Date.now() },
