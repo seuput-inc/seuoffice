@@ -1,7 +1,35 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyChartEdit } from '@seuoffice/xlsx-gateway/gateway/xlsx-chart'
-import { buildChartXml, type ChartAdd } from '@seuoffice/xlsx-gateway/gateway/xlsx-drawing-add'
+import type { ChartAdd } from '@seuoffice/xlsx-gateway/gateway/xlsx-drawing-add'
+import type { WorkbookChartEdit } from '@seuoffice/xlsx-gateway/shared/edit-schemas'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
+
+const ANCHOR = {
+  fromRow: 1,
+  fromColumn: 1,
+  fromRowOffset: 0,
+  fromColumnOffset: 0,
+  toRow: 16,
+  toColumn: 8,
+  toRowOffset: 0,
+  toColumnOffset: 0,
+}
+
+/// Adds `chart` to an empty sheet and reads back the chart part the save
+/// wrote: the chart is built by the Rust planner.
+async function buildChartXml(chart: ChartAdd): Promise<string> {
+  const saved = await save(book(), {
+    visualAdditions: [{ sheetName: 'Sheet1', anchor: ANCHOR, chart }],
+  })
+  return saved.text('xl/charts/chart1.xml')
+}
+
+/// Saves `edit` over a package holding `chartXml` at its chart path and reads
+/// the chart part back.
+async function applyChartEdit(chartXml: string, edit: WorkbookChartEdit): Promise<string> {
+  const saved = await save(book({ parts: { [edit.chartPath]: chartXml } }), { chartEdits: [edit] })
+  return saved.text(edit.chartPath)
+}
 
 const chart = (overrides: Partial<ChartAdd> = {}): ChartAdd => ({
   chartType: 'column',
@@ -22,30 +50,30 @@ describe('buildChartXml legend', () => {
     ['bottom', 'b'],
     ['top', 't'],
     ['left', 'l'],
-  ] as const)('%s writes legendPos %s', (legend, position) => {
-    const xml = buildChartXml(chart({ legend }))
+  ] as const)('%s writes legendPos %s', async (legend, position) => {
+    const xml = await buildChartXml(chart({ legend }))
     expect(xml).toContain(
       `<c:legend><c:legendPos val="${position}"/><c:overlay val="0"/></c:legend>`,
     )
     expect(xml.match(/<c:legend>/g)).toHaveLength(1)
   })
 
-  it('none omits the legend even on a pie', () => {
-    const xml = buildChartXml(chart({ chartType: 'pie', legend: 'none' }))
+  it('none omits the legend even on a pie', async () => {
+    const xml = await buildChartXml(chart({ chartType: 'pie', legend: 'none' }))
     expect(xml).not.toContain('<c:legend>')
   })
 
-  it('keeps the defaults when unset: none for one series, bottom for pie', () => {
-    expect(buildChartXml(chart())).not.toContain('<c:legend>')
-    expect(buildChartXml(chart({ chartType: 'pie' }))).toContain(
+  it('keeps the defaults when unset: none for one series, bottom for pie', async () => {
+    expect(await buildChartXml(chart())).not.toContain('<c:legend>')
+    expect(await buildChartXml(chart({ chartType: 'pie' }))).toContain(
       '<c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend>',
     )
   })
 })
 
 describe('buildChartXml data labels', () => {
-  it('value labels sit after the last series, inside the plot', () => {
-    const xml = buildChartXml(chart({ dataLabels: 'value' }))
+  it('value labels sit after the last series, inside the plot', async () => {
+    const xml = await buildChartXml(chart({ dataLabels: 'value' }))
     expect(xml).toContain(
       '</c:ser><c:dLbls><c:showLegendKey val="0"/><c:showVal val="1"/>' +
         '<c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/>' +
@@ -53,29 +81,31 @@ describe('buildChartXml data labels', () => {
     )
   })
 
-  it('percent labels on a pie', () => {
-    const xml = buildChartXml(chart({ chartType: 'pie', dataLabels: 'percent' }))
+  it('percent labels on a pie', async () => {
+    const xml = await buildChartXml(chart({ chartType: 'pie', dataLabels: 'percent' }))
     expect(xml).toContain('<c:showVal val="0"/>')
     expect(xml).toContain('<c:showPercent val="1"/>')
     expect(xml).toContain('<c:showCatName val="0"/>')
   })
 
-  it('category-percent labels show both flags', () => {
-    const xml = buildChartXml(chart({ chartType: 'doughnut', dataLabels: 'category-percent' }))
+  it('category-percent labels show both flags', async () => {
+    const xml = await buildChartXml(
+      chart({ chartType: 'doughnut', dataLabels: 'category-percent' }),
+    )
     expect(xml).toContain('<c:showCatName val="1"/>')
     expect(xml).toContain('<c:showPercent val="1"/>')
     expect(xml).toContain('</c:dLbls><c:holeSize val="50"/>')
   })
 
-  it('none and unset write no dLbls', () => {
-    expect(buildChartXml(chart({ dataLabels: 'none' }))).not.toContain('<c:dLbls>')
-    expect(buildChartXml(chart())).not.toContain('<c:dLbls>')
+  it('none and unset write no dLbls', async () => {
+    expect(await buildChartXml(chart({ dataLabels: 'none' }))).not.toContain('<c:dLbls>')
+    expect(await buildChartXml(chart())).not.toContain('<c:dLbls>')
   })
 })
 
 describe('buildChartXml axis titles', () => {
-  it('category and value titles follow axPos on their axes', () => {
-    const xml = buildChartXml(chart({ axisTitles: { category: 'Month', value: 'Sales' } }))
+  it('category and value titles follow axPos on their axes', async () => {
+    const xml = await buildChartXml(chart({ axisTitles: { category: 'Month', value: 'Sales' } }))
     expect(xml).toContain(
       '<c:axPos val="b"/><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r>' +
         '<a:t>Month</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:crossAx',
@@ -85,15 +115,15 @@ describe('buildChartXml axis titles', () => {
     )
   })
 
-  it('scatter puts the category title on the bottom value axis', () => {
-    const xml = buildChartXml(chart({ chartType: 'scatter', axisTitles: { category: 'X' } }))
+  it('scatter puts the category title on the bottom value axis', async () => {
+    const xml = await buildChartXml(chart({ chartType: 'scatter', axisTitles: { category: 'X' } }))
     expect(xml).toContain(
       '<c:axPos val="b"/><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>X</a:t>',
     )
   })
 
-  it('pie charts have no axes to title', () => {
-    const xml = buildChartXml(
+  it('pie charts have no axes to title', async () => {
+    const xml = await buildChartXml(
       chart({ chartType: 'pie', axisTitles: { category: 'X', value: 'Y' } }),
     )
     expect(xml).not.toContain('<c:catAx>')
@@ -103,8 +133,8 @@ describe('buildChartXml axis titles', () => {
 })
 
 describe('buildChartXml series color and point colors', () => {
-  it('series color writes spPr right after tx', () => {
-    const xml = buildChartXml(
+  it('series color writes spPr right after tx', async () => {
+    const xml = await buildChartXml(
       chart({
         series: [{ name: 'S', categories: ['a'], values: [1], color: '#ff8800' }],
       }),
@@ -114,8 +144,8 @@ describe('buildChartXml series color and point colors', () => {
     )
   })
 
-  it('point colors write ascending dPt entries between spPr and cat, palette filling the gaps', () => {
-    const xml = buildChartXml(
+  it('point colors write ascending dPt entries between spPr and cat, palette filling the gaps', async () => {
+    const xml = await buildChartXml(
       chart({
         chartType: 'pie',
         series: [
@@ -138,8 +168,8 @@ describe('buildChartXml series color and point colors', () => {
     )
   })
 
-  it('line series keep the marker between spPr and dPt', () => {
-    const xml = buildChartXml(
+  it('line series keep the marker between spPr and dPt', async () => {
+    const xml = await buildChartXml(
       chart({
         chartType: 'line',
         series: [
@@ -156,8 +186,8 @@ describe('buildChartXml series color and point colors', () => {
     expect(xml).toContain('</c:spPr><c:marker><c:symbol val="none"/></c:marker><c:dPt>')
   })
 
-  it('scatter series carry the color as a line stroke and dPt before xVal', () => {
-    const xml = buildChartXml(
+  it('scatter series carry the color as a line stroke and dPt before xVal', async () => {
+    const xml = await buildChartXml(
       chart({
         chartType: 'scatter',
         series: [
@@ -179,8 +209,8 @@ describe('buildChartXml series color and point colors', () => {
 })
 
 describe('buildChartXml default colors', () => {
-  it('column series cycle the Office palette as solid fills', () => {
-    const xml = buildChartXml(
+  it('column series cycle the Office palette as solid fills', async () => {
+    const xml = await buildChartXml(
       chart({
         series: [
           { name: 'A', categories: ['a'], values: [1] },
@@ -196,8 +226,8 @@ describe('buildChartXml default colors', () => {
     )
   })
 
-  it('an explicit series color beats the palette', () => {
-    const xml = buildChartXml(
+  it('an explicit series color beats the palette', async () => {
+    const xml = await buildChartXml(
       chart({
         series: [{ name: 'A', categories: ['a'], values: [1], color: '#123456' }],
       }),
@@ -206,19 +236,19 @@ describe('buildChartXml default colors', () => {
     expect(xml).not.toContain('4472C4')
   })
 
-  it('line and scatter series color the stroke, not the fill', () => {
-    const line = buildChartXml(chart({ chartType: 'line' }))
+  it('line and scatter series color the stroke, not the fill', async () => {
+    const line = await buildChartXml(chart({ chartType: 'line' }))
     expect(line).toContain(
       '</c:tx><c:spPr><a:ln><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></a:ln></c:spPr><c:marker>',
     )
-    const scatter = buildChartXml(chart({ chartType: 'scatter' }))
+    const scatter = await buildChartXml(chart({ chartType: 'scatter' }))
     expect(scatter).toContain(
       '</c:tx><c:spPr><a:ln><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></a:ln></c:spPr><c:xVal>',
     )
   })
 
-  it('pie slices cycle the palette per point instead of a series fill', () => {
-    const xml = buildChartXml(chart({ chartType: 'pie' }))
+  it('pie slices cycle the palette per point instead of a series fill', async () => {
+    const xml = await buildChartXml(chart({ chartType: 'pie' }))
     expect(xml).toContain(
       '<c:tx><c:v>Series 1</c:v></c:tx>' +
         '<c:dPt><c:idx val="0"/><c:bubble3D val="0"/><c:spPr><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></c:spPr></c:dPt>' +
@@ -228,9 +258,9 @@ describe('buildChartXml default colors', () => {
     )
   })
 
-  it('doughnut slices wrap the palette past ten points', () => {
+  it('doughnut slices wrap the palette past ten points', async () => {
     const values = Array.from({ length: 11 }, (_, i) => i + 1)
-    const xml = buildChartXml(
+    const xml = await buildChartXml(
       chart({
         chartType: 'doughnut',
         series: [{ name: 'S', categories: values.map(String), values }],
@@ -243,8 +273,8 @@ describe('buildChartXml default colors', () => {
 })
 
 describe('buildChartXml data label position and format', () => {
-  it('numFmt and dLblPos lead the dLbls in schema order', () => {
-    const xml = buildChartXml(
+  it('numFmt and dLblPos lead the dLbls in schema order', async () => {
+    const xml = await buildChartXml(
       chart({
         dataLabels: 'value',
         dataLabelPosition: 'outside-end',
@@ -257,15 +287,15 @@ describe('buildChartXml data label position and format', () => {
     )
   })
 
-  it('detail without a mode implies value labels', () => {
-    const xml = buildChartXml(chart({ dataLabelPosition: 'center' }))
+  it('detail without a mode implies value labels', async () => {
+    const xml = await buildChartXml(chart({ dataLabelPosition: 'center' }))
     expect(xml).toContain(
       '<c:dLbls><c:dLblPos val="ctr"/><c:showLegendKey val="0"/><c:showVal val="1"/>',
     )
   })
 
-  it('none suppresses labels even with a position or format', () => {
-    const xml = buildChartXml(
+  it('none suppresses labels even with a position or format', async () => {
+    const xml = await buildChartXml(
       chart({
         dataLabels: 'none',
         dataLabelPosition: 'center',
@@ -277,19 +307,19 @@ describe('buildChartXml data label position and format', () => {
 })
 
 describe('buildChartXml gridlines and value axis', () => {
-  it('gridlines true writes majorGridlines after the value-axis axPos', () => {
-    const xml = buildChartXml(chart({ gridlines: true }))
+  it('gridlines true writes majorGridlines after the value-axis axPos', async () => {
+    const xml = await buildChartXml(chart({ gridlines: true }))
     expect(xml).toContain('<c:axPos val="l"/><c:majorGridlines/><c:crossAx')
     expect(xml.match(/<c:majorGridlines\/>/g)).toHaveLength(1)
   })
 
-  it('gridlines false and unset write none', () => {
-    expect(buildChartXml(chart({ gridlines: false }))).not.toContain('majorGridlines')
-    expect(buildChartXml(chart())).not.toContain('majorGridlines')
+  it('gridlines false and unset write none', async () => {
+    expect(await buildChartXml(chart({ gridlines: false }))).not.toContain('majorGridlines')
+    expect(await buildChartXml(chart())).not.toContain('majorGridlines')
   })
 
-  it('valueAxis bounds land in the value-axis scaling, max before min', () => {
-    const xml = buildChartXml(chart({ valueAxis: { min: 2, max: 10 } }))
+  it('valueAxis bounds land in the value-axis scaling, max before min', async () => {
+    const xml = await buildChartXml(chart({ valueAxis: { min: 2, max: 10 } }))
     expect(xml).toContain(
       '<c:valAx><c:axId val="100000002"/><c:scaling><c:orientation val="minMax"/>' +
         '<c:max val="10"/><c:min val="2"/></c:scaling>',
@@ -299,8 +329,8 @@ describe('buildChartXml gridlines and value axis', () => {
     )
   })
 
-  it('scatter puts bounds and gridlines on the Y axis only', () => {
-    const xml = buildChartXml(
+  it('scatter puts bounds and gridlines on the Y axis only', async () => {
+    const xml = await buildChartXml(
       chart({ chartType: 'scatter', gridlines: true, valueAxis: { max: 5 } }),
     )
     expect(xml).toContain(
@@ -315,27 +345,31 @@ describe('buildChartXml gridlines and value axis', () => {
 })
 
 describe('buildChartXml gap width and hole size', () => {
-  it('gapWidthPct writes gapWidth between labels slot and axis ids', () => {
-    const xml = buildChartXml(chart({ gapWidthPct: 80 }))
+  it('gapWidthPct writes gapWidth between labels slot and axis ids', async () => {
+    const xml = await buildChartXml(chart({ gapWidthPct: 80 }))
     expect(xml).toContain('</c:ser><c:gapWidth val="80"/><c:axId')
   })
 
-  it('unset writes no gapWidth; pie-likes ignore it', () => {
-    expect(buildChartXml(chart())).not.toContain('gapWidth')
-    expect(buildChartXml(chart({ chartType: 'pie', gapWidthPct: 80 }))).not.toContain('gapWidth')
+  it('unset writes no gapWidth; pie-likes ignore it', async () => {
+    expect(await buildChartXml(chart())).not.toContain('gapWidth')
+    expect(await buildChartXml(chart({ chartType: 'pie', gapWidthPct: 80 }))).not.toContain(
+      'gapWidth',
+    )
   })
 
-  it('holeSizePct overrides the doughnut default of 50', () => {
-    expect(buildChartXml(chart({ chartType: 'doughnut', holeSizePct: 70 }))).toContain(
+  it('holeSizePct overrides the doughnut default of 50', async () => {
+    expect(await buildChartXml(chart({ chartType: 'doughnut', holeSizePct: 70 }))).toContain(
       '<c:holeSize val="70"/>',
     )
-    expect(buildChartXml(chart({ chartType: 'doughnut' }))).toContain('<c:holeSize val="50"/>')
+    expect(await buildChartXml(chart({ chartType: 'doughnut' }))).toContain(
+      '<c:holeSize val="50"/>',
+    )
   })
 })
 
 describe('buildChartXml explosion', () => {
-  it('series explosion sits after spPr on a pie; other types ignore it', () => {
-    const xml = buildChartXml(
+  it('series explosion sits after spPr on a pie; other types ignore it', async () => {
+    const xml = await buildChartXml(
       chart({
         chartType: 'pie',
         series: [{ name: 'S', categories: ['a'], values: [1], color: '#111111', explosionPct: 25 }],
@@ -343,7 +377,7 @@ describe('buildChartXml explosion', () => {
     )
     expect(xml).toContain('</c:spPr><c:explosion val="25"/><c:dPt>')
     expect(
-      buildChartXml(
+      await buildChartXml(
         chart({
           series: [{ name: 'S', categories: ['a'], values: [1], explosionPct: 25 }],
         }),
@@ -351,8 +385,8 @@ describe('buildChartXml explosion', () => {
     ).not.toContain('explosion')
   })
 
-  it('same-idx color and explosion share one dPt, explosion before spPr', () => {
-    const xml = buildChartXml(
+  it('same-idx color and explosion share one dPt, explosion before spPr', async () => {
+    const xml = await buildChartXml(
       chart({
         chartType: 'pie',
         series: [
@@ -376,24 +410,26 @@ describe('buildChartXml explosion', () => {
 })
 
 describe('buildChartXml output stays editable', () => {
-  it('applyChartEdit reworks legend, titles, labels, and point colors', () => {
-    const built = buildChartXml(
-      chart({
-        legend: 'right',
-        dataLabels: 'value',
-        axisTitles: { category: 'Cat', value: 'Val' },
-        series: [
-          {
-            name: 'S',
-            categories: ['a', 'b', 'c'],
-            values: [1, 2, 3],
-            color: '#111111',
-            pointColors: { 1: '#abcdef' },
-          },
-        ],
-      }),
+  it('applyChartEdit reworks legend, titles, labels, and point colors', async () => {
+    const built = (
+      await buildChartXml(
+        chart({
+          legend: 'right',
+          dataLabels: 'value',
+          axisTitles: { category: 'Cat', value: 'Val' },
+          series: [
+            {
+              name: 'S',
+              categories: ['a', 'b', 'c'],
+              values: [1, 2, 3],
+              color: '#111111',
+              pointColors: { 1: '#abcdef' },
+            },
+          ],
+        }),
+      )
     ).replace(/^<\?xml[^>]*\?>\n/, '')
-    const edited = applyChartEdit(built, {
+    const edited = await applyChartEdit(built, {
       chartPath: 'xl/charts/chart1.xml',
       title: 'New Title',
       legend: 'bottom',
@@ -416,21 +452,23 @@ describe('buildChartXml output stays editable', () => {
     expect(second).toBeGreaterThan(first)
   })
 
-  it('a built pie converts to column and keeps its point colors', () => {
-    const built = buildChartXml(
-      chart({
-        chartType: 'pie',
-        series: [
-          {
-            name: 'S',
-            categories: ['a', 'b'],
-            values: [1, 2],
-            pointColors: { 0: '#00ff00' },
-          },
-        ],
-      }),
+  it('a built pie converts to column and keeps its point colors', async () => {
+    const built = (
+      await buildChartXml(
+        chart({
+          chartType: 'pie',
+          series: [
+            {
+              name: 'S',
+              categories: ['a', 'b'],
+              values: [1, 2],
+              pointColors: { 0: '#00ff00' },
+            },
+          ],
+        }),
+      )
     ).replace(/^<\?xml[^>]*\?>\n/, '')
-    const edited = applyChartEdit(built, {
+    const edited = await applyChartEdit(built, {
       chartPath: 'xl/charts/chart1.xml',
       chartType: 'column',
     })
@@ -440,15 +478,17 @@ describe('buildChartXml output stays editable', () => {
     )
   })
 
-  it('applyChartEdit reworks gridlines, bounds, and gap width', () => {
-    const built = buildChartXml(
-      chart({
-        gridlines: true,
-        valueAxis: { min: 0, max: 100 },
-        gapWidthPct: 60,
-      }),
+  it('applyChartEdit reworks gridlines, bounds, and gap width', async () => {
+    const built = (
+      await buildChartXml(
+        chart({
+          gridlines: true,
+          valueAxis: { min: 0, max: 100 },
+          gapWidthPct: 60,
+        }),
+      )
     ).replace(/^<\?xml[^>]*\?>\n/, '')
-    const edited = applyChartEdit(built, {
+    const edited = await applyChartEdit(built, {
       chartPath: 'xl/charts/chart1.xml',
       gridlines: false,
       valueAxis: { min: null, max: 40 },
@@ -460,22 +500,24 @@ describe('buildChartXml output stays editable', () => {
     expect(edited).toContain('<c:gapWidth val="90"/>')
   })
 
-  it('a built doughnut keeps hole size and slice explosions editable', () => {
-    const built = buildChartXml(
-      chart({
-        chartType: 'doughnut',
-        holeSizePct: 60,
-        series: [
-          {
-            name: 'S',
-            categories: ['a', 'b'],
-            values: [1, 2],
-            pointExplosions: { 0: 10 },
-          },
-        ],
-      }),
+  it('a built doughnut keeps hole size and slice explosions editable', async () => {
+    const built = (
+      await buildChartXml(
+        chart({
+          chartType: 'doughnut',
+          holeSizePct: 60,
+          series: [
+            {
+              name: 'S',
+              categories: ['a', 'b'],
+              values: [1, 2],
+              pointExplosions: { 0: 10 },
+            },
+          ],
+        }),
+      )
     ).replace(/^<\?xml[^>]*\?>\n/, '')
-    const edited = applyChartEdit(built, {
+    const edited = await applyChartEdit(built, {
       chartPath: 'xl/charts/chart1.xml',
       holeSizePct: 30,
       pointExplosions: { 0: 20, 1: 5 },
@@ -492,9 +534,9 @@ describe('buildChartXml output stays editable', () => {
     )
   })
 
-  it('seriesSet replaces a built chart series and stays colorable', () => {
-    const built = buildChartXml(chart({ gapWidthPct: 60 })).replace(/^<\?xml[^>]*\?>\n/, '')
-    const edited = applyChartEdit(built, {
+  it('seriesSet replaces a built chart series and stays colorable', async () => {
+    const built = (await buildChartXml(chart({ gapWidthPct: 60 }))).replace(/^<\?xml[^>]*\?>\n/, '')
+    const edited = await applyChartEdit(built, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         { name: 'A', values: [1, 2], categories: ['x', 'y'] },

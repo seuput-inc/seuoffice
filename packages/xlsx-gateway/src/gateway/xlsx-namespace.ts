@@ -62,18 +62,6 @@ export function relationshipIdOf(startTag: string, precedingXml: string): string
   return undefined
 }
 
-/// Elements the pipeline appends carry r:-prefixed attributes; some
-/// producers bind r on individual elements only, so the host root gets the
-/// conventional binding before such an element is inserted.
-export function ensureRelationshipNamespace(partXml: string): string {
-  const root = ROOT_START_TAG.exec(partXml)?.[0]
-  if (!root || /\bxmlns:r\s*=/.test(root)) return partXml
-  const bound = root.replace(/^<([^\s/>]+)/, `<$1 xmlns:r="${OFFICE_RELATIONSHIPS_NAMESPACE}"`)
-  // function replacer: a "$" inside the root tag's attribute values must not
-  // be read as a String.replace pattern
-  return partXml.replace(root, () => bound)
-}
-
 export function normalizeOoxmlPartPrefix(rawXml: string): string {
   // The package's own bookkeeping (the workbook, its relationships, the
   // content types) is read by patterns that take one spelling of a tag: they

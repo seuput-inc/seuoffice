@@ -130,3 +130,17 @@ describe('oversized zip entries', () => {
     await expect(convertOdpToPptx(await buildOdp(true))).rejects.toThrow(OdfConvertError)
   })
 })
+
+it('refuses a repeated table before allocating its expanded grid', async () => {
+  const zip = new JSZip()
+  const columns = '<table:table-column table:number-columns-repeated="1024"/>'
+  const rows = '<table:table-row/>'.repeat(257)
+  zip.file(
+    'content.xml',
+    `<office:document-content ${NAMESPACES}><office:body><office:text><table:table>${columns}${rows}</table:table></office:text></office:body></office:document-content>`,
+  )
+  await expect(
+    convertOdtToDocx(await zip.generateAsync({ type: 'uint8array' })),
+  ).rejects.toMatchObject({ code: 'limits_exceeded' })
+  await expect(convertOdtToDocx(await buildOdt(null))).resolves.toMatchObject({ blocks: 1 })
+})

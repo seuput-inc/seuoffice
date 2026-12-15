@@ -1,8 +1,6 @@
-import { openPptContainer } from './container'
-import { parsePptPresentation } from './ppt'
-import { writePptxPresentation } from './pptx-writer'
+import { callPpt } from './ppt'
 
-export { PPT_LIMITS } from './container'
+export const PPT_LIMITS = { maxBytes: 256 * 1024 * 1024, maxStreamBytes: 128 * 1024 * 1024 }
 export { LegacyPptError, LEGACY_PPT_ERROR_CODES, type LegacyPptErrorCode } from './errors'
 export type { PptPresentation, PptSlide, PptSlideText } from './ppt'
 export { parsePptPresentation } from './ppt'
@@ -24,11 +22,6 @@ export interface PptConversionResult {
  * and the Slides open flow wire up in the following stages.
  */
 export async function convertPptToPptx(bytes: Uint8Array): Promise<PptConversionResult> {
-  const container = openPptContainer(bytes)
-  const presentation = parsePptPresentation(container.document, container.currentUser)
-  const out = await writePptxPresentation(presentation)
-  const warnings: string[] = [...presentation.warnings]
-  warnings.push('shapes land as stacked text boxes; the original geometry is a later stage')
-  warnings.push('text formatting (runs, indents, autofit) is a later stage')
-  return { bytes: out, slideCount: presentation.slides.length, warnings }
+  const { header, blobs } = callPpt<{ slides: number; warnings: string[] }>('ppt', bytes)
+  return { bytes: blobs[0]!, slideCount: header.slides, warnings: header.warnings }
 }

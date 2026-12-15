@@ -1,19 +1,27 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyDvRules } from '@seuoffice/xlsx-gateway/gateway/xlsx-dv'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 import { toUniverDvRule } from '../src/renderer/univer-sync'
 
 const SHEET =
   '<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>'
 
 describe('dv quotes', () => {
-  it('doubles embedded quotes in list literals', () => {
-    const xml = applyDvRules(SHEET, [
-      {
-        ranges: [{ startRow: 0, endRow: 0, startColumn: 0, endColumn: 0 }],
-        rule: { type: 'list', formula1: 'a"b,c' },
-      },
-    ])
+  it('doubles embedded quotes in list literals', async () => {
+    const saved = await save(book({ sheets: SHEET }), {
+      dvStates: [
+        {
+          sheetName: 'Sheet1',
+          rules: [
+            {
+              ranges: [{ startRow: 0, endRow: 0, startColumn: 0, endColumn: 0 }],
+              rule: { type: 'list', formula1: 'a"b,c' },
+            },
+          ],
+        },
+      ],
+    })
+    const xml = saved.sheet()
     expect(xml).toContain('<formula1>"a""b,c"</formula1>')
   })
 

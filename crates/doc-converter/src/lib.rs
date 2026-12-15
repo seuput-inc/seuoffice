@@ -1,13 +1,19 @@
+//! Shared office converters. See [interop] for the host protocol.
+//!
 //! Word 97-2003 import. Character positions count UTF-16 code units.
 //! Binary streams and piece tables are validated before formatting and story
 //! resolution. The writer reuses the DOCX engine's paragraph and package APIs.
 
 mod annotations;
 mod binary;
+mod docx;
 mod drawings;
 mod fields;
 mod format;
+mod html;
+mod hwp;
 mod images;
+pub mod interop;
 mod lists;
 mod sections;
 mod settings;

@@ -7,11 +7,7 @@ import {
   planCellEditsToXlsx,
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
 import type { SheetCellImageAddition } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
-import {
-  applyCellImageAdditions,
-  type CellImageAddition,
-} from '@seuoffice/xlsx-gateway/gateway/xlsx-cell-image-add'
-import type { MutablePackage } from '@seuoffice/xlsx-gateway/gateway/xlsx-drawing-add'
+import { save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 import { buildEditFixture } from './fixture-builder'
 
 /// 1×1 PNG; the save copies the bytes, so the payload only has to decode.
@@ -29,31 +25,18 @@ const WORKBOOK_RELS = `<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
 </Relationships>`
+const WORKBOOK = `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`
 const WORKSHEET = `<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData><row r="2"><c r="B2" s="4"><v>1</v></c></row></sheetData>
 </worksheet>`
 
-interface MemoryPackage extends MutablePackage {
-  readonly files: Map<string, string | Uint8Array>
-}
-
-function memoryPackage(files: Record<string, string>): MemoryPackage {
-  const entries = new Map<string, string | Uint8Array>(Object.entries(files))
-  return {
-    files: entries,
-    paths: async () => [...entries.keys()],
-    has: async (path) => entries.has(path),
-    readText: async (path) => {
-      const content = entries.get(path)
-      if (typeof content !== 'string') throw new Error(`missing text part: ${path}`)
-      return content
-    },
-    write: (path, content) => void entries.set(path, content),
-    add: (path, content) => void entries.set(path, content),
-    addBinary: (path, bytes) => void entries.set(path, bytes),
-    remove: (path) => void entries.delete(path),
-  }
+/// The package after a save.
+interface MemoryPackage {
+  readonly files: ReadonlyMap<string, string | Uint8Array>
 }
 
 function text(pkg: MemoryPackage, path: string): string {
@@ -62,9 +45,9 @@ function text(pkg: MemoryPackage, path: string): string {
   return content
 }
 
-function addition(overrides: Partial<CellImageAddition> = {}): CellImageAddition {
+function addition(overrides: Partial<SheetCellImageAddition> = {}): SheetCellImageAddition {
   return {
-    worksheetPath: 'xl/worksheets/sheet1.xml',
+    sheetName: 'Sheet1',
     row: 1,
     column: 1,
     mediaType: 'image/png',
@@ -73,18 +56,23 @@ function addition(overrides: Partial<CellImageAddition> = {}): CellImageAddition
   }
 }
 
+/// Saves `additions` through the save planner over a one-sheet package
+/// holding `files`; answers the package the save wrote.
 async function applyDirect(
-  additions: readonly CellImageAddition[],
+  additions: readonly SheetCellImageAddition[],
   files: Record<string, string> = {},
 ): Promise<MemoryPackage> {
-  const pkg = memoryPackage({
-    '[Content_Types].xml': CONTENT_TYPES,
-    'xl/_rels/workbook.xml.rels': WORKBOOK_RELS,
-    'xl/worksheets/sheet1.xml': WORKSHEET,
-    ...files,
-  })
-  await applyCellImageAdditions(pkg, additions, new Set())
-  return pkg
+  const entries = new Map<string, string | Uint8Array>(
+    Object.entries({
+      '[Content_Types].xml': CONTENT_TYPES,
+      'xl/workbook.xml': WORKBOOK,
+      'xl/_rels/workbook.xml.rels': WORKBOOK_RELS,
+      'xl/worksheets/sheet1.xml': WORKSHEET,
+      ...files,
+    }),
+  )
+  const saved = await save(entries, { cellImageAdditions: additions })
+  return { files: saved.entries }
 }
 
 describe('cell image additions: fresh rich-value parts', () => {

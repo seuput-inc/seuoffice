@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyStructuralOps, type StructuralOp } from '../src/gateway/xlsx-structure'
+import type { StructuralOp } from '../src/gateway/xlsx-structure'
+import { book, save } from './helpers/save-harness'
 
 const SHEET = 'Data'
 
@@ -22,36 +23,50 @@ const FILTERED =
   `<sortState ref="A2:D10"><sortCondition ref="C2:C10"/></sortState>` +
   `</autoFilter>`
 
-function replay(ops: readonly StructuralOp[]): string {
+/// The worksheet a save of `ops` on sheet `sheetName` writes, the sheet's
+/// part holding `xml` before the save (the Rust planner, through
+/// planCellEditsToXlsx).
+async function applyStructuralOps(
+  xml: string,
+  ops: readonly StructuralOp[],
+  sheetName: string,
+): Promise<string> {
+  const saved = await save(book({ sheets: [{ name: sheetName, xml }] }), {
+    structuralOps: [{ sheetName, ops }],
+  })
+  return saved.sheet()
+}
+
+function replay(ops: readonly StructuralOp[]): Promise<string> {
   return applyStructuralOps(worksheet(FILTERED), ops, SHEET)
 }
 
 describe('auto-filter criteria replay on column edits', () => {
-  it('re-bases filterColumn colId when a column is inserted inside the range', () => {
-    const xml = replay([{ kind: 'insert-cols', index: 1, count: 1 }])
+  it('re-bases filterColumn colId when a column is inserted inside the range', async () => {
+    const xml = await replay([{ kind: 'insert-cols', index: 1, count: 1 }])
     expect(xml).toContain('<autoFilter ref="A1:E10">')
     expect(xml).toContain('<filterColumn colId="3">')
     expect(xml).toContain('<sortCondition ref="D2:D10"/>')
   })
 
-  it('drops the criterion and sort target when their column is deleted', () => {
-    const xml = replay([{ kind: 'remove-cols', index: 2, count: 1 }])
+  it('drops the criterion and sort target when their column is deleted', async () => {
+    const xml = await replay([{ kind: 'remove-cols', index: 2, count: 1 }])
     expect(xml).toContain('<autoFilter ref="A1:C10">')
     expect(xml).not.toContain('<filterColumn')
     expect(xml).not.toContain('sortState')
     expect(xml).not.toContain('sortCondition')
   })
 
-  it('keeps colId and moves only the row extents on a row insert', () => {
-    const xml = replay([{ kind: 'insert-rows', index: 0, count: 2 }])
+  it('keeps colId and moves only the row extents on a row insert', async () => {
+    const xml = await replay([{ kind: 'insert-rows', index: 0, count: 2 }])
     expect(xml).toContain('<autoFilter ref="A3:D12">')
     expect(xml).toContain('<filterColumn colId="2">')
     expect(xml).toContain('<sortState ref="A4:D12">')
     expect(xml).toContain('<sortCondition ref="C4:C12"/>')
   })
 
-  it('leaves a self-closing auto-filter with no criteria untouched apart from its range', () => {
-    const xml = applyStructuralOps(
+  it('leaves a self-closing auto-filter with no criteria untouched apart from its range', async () => {
+    const xml = await applyStructuralOps(
       worksheet('<autoFilter ref="A1:D10"/>'),
       [{ kind: 'insert-cols', index: 1, count: 1 }],
       SHEET,

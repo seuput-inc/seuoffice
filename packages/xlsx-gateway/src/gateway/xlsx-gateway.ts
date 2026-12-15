@@ -295,23 +295,6 @@ class PackageEditor {
   }
 }
 
-/**
- * The 1-based `cm` index of a cell-metadata record that means "dynamic
- * array" in this metadata part, or null when there is none. `rc t=` counts
- * metadataTypes from 1 in document order; rich values or in-cell images may
- * come first, so XLDAPR is looked up by name rather than assumed to be type 1.
- */
-export function dynamicArrayCellMetaIndex(metadataXml: string): number | null {
-  const types = [...metadataXml.matchAll(/<metadataType\b[^>]*\bname="([^"]*)"/g)].map((m) => m[1])
-  const typeIndex = types.indexOf('XLDAPR') + 1
-  if (typeIndex === 0) return null
-  const cellMeta = /<cellMetadata\b[^>]*>([\s\S]*?)<\/cellMetadata>/.exec(metadataXml)?.[1]
-  if (!cellMeta) return null
-  const records = [...cellMeta.matchAll(/<bk\b[^>]*>([\s\S]*?)<\/bk>/g)]
-  const at = records.findIndex((bk) => new RegExp(`<rc\\b[^>]*\\bt="${typeIndex}"`).test(bk[1]!))
-  return at === -1 ? null : at + 1
-}
-
 export async function createBufferEntrySource(buffer: Buffer): Promise<EntrySource> {
   const zip = await loadSafeZip(buffer)
   return {

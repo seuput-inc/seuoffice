@@ -27,11 +27,12 @@ HTML 문서를 Word 문서로 바꾼다. 실제 Chromium에 페이지를 띄워 
 - 분류 순서가 결과를 정한다. 충실도가 높은 규칙(표, 그리드 표, 카드, 배지 등)이 일반 블록 재귀보다 앞에 있어야 한다. 뒤로 옮기면 복잡한 구성요소가 평범한 문단으로 쪼개진다.
 - 표는 고정 레이아웃으로 쓰고 그리드 열 폭과 셀 폭을 둘 다 적는다. Word의 자동 맞춤이 글자 길이로 열을 다시 나누지 못하게 하려는 것이다. 같은 이유로 브라우저에서 잰 값을 그대로 써서 Word의 기본 문단 여백과 자동 조정을 누른다.
 - 페이지 여백은 고정값이 아니라 `body`의 실제 여백에서 온다(`docsettings` 노드).
-- 생성 계층(`src/generate/`)은 타입 없는 CommonJS에서 옮겨 온 코드라 `strict: false`다. 타입은 로직을 바꾸지 않고 파일 단위로 조인다.
+- 변환 코어는 `crates/doc-converter/src/html/`에서 캡처 대상과 Word 구성 요소를 계산한다. `src/generate/`는 WASM 호출과 `docx` 라이브러리 연결을 맡는다. 캡처한 이미지는 호스트에 두고 식별자만 전달한다.
 - `.js?raw` import는 Vite가 풀어 준다. `tools/cli.ts`가 Vite의 SSR 로더를 거쳐 실행되는 이유다.
 
 ## 테스트
 
+- 저장소 루트에서 `npm run build:wasm`으로 공용 엔진을 준비한다.
 - `npm run test -w @seuoffice/html2docx`, 또는 패키지 폴더에서 `npx vitest run`. 타임아웃이 길다(테스트 90초, 훅 60초).
 - `tests/features.test.ts`와 `tests/pagebg-restore.test.ts`는 로컬에 설치된 Chrome을 Playwright로 띄운다. Chrome을 찾는 후보 경로가 macOS와 Linux 것뿐이라, Windows에서는 `CHROME_PATH`를 주지 않으면 `beforeAll`에서 `Chrome/Chromium not found`로 파일 전체가 실패한다. 이 두 파일은 Windows에서 변경 이전부터 실패하는 것으로 알려져 있다. Chromium을 내려받는 코드는 없다.
 - 나머지 테스트 파일은 브라우저 없이 IR 검증과 생성 계층을 직접 부르며 Windows에서 통과한다.

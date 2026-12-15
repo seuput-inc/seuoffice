@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyDvRules, DvEditError } from '@seuoffice/xlsx-gateway/gateway/xlsx-dv'
+import {
+  DvEditError,
+  type DvCellArea,
+  type DvWireRule,
+} from '@seuoffice/xlsx-gateway/gateway/xlsx-dv'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 
 const SHEET =
   '<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' +
@@ -11,10 +16,23 @@ const SHEET =
 
 const range = { startRow: 0, endRow: 4, startColumn: 0, endColumn: 0 }
 
-describe('applyDvRules', () => {
-  it('appends into the existing section, replacing the rule on the same range and dropping removed ones', () => {
+/// The worksheet a save writes when it sets the data validations of the
+/// sheet `xml` to `rules` (append mode adds them, trimming `remove`).
+async function applyDvRules(
+  xml: string,
+  rules: readonly DvWireRule[],
+  options: { readonly append?: boolean; readonly remove?: readonly DvCellArea[] } = {},
+): Promise<string> {
+  const saved = await save(book({ sheets: xml }), {
+    dvStates: [{ sheetName: 'Sheet1', rules, ...options }],
+  })
+  return saved.sheet()
+}
+
+describe('data validation save', () => {
+  it('appends into the existing section, replacing the rule on the same range and dropping removed ones', async () => {
     const b1 = { startRow: 0, endRow: 0, startColumn: 1, endColumn: 1 }
-    const added = applyDvRules(
+    const added = await applyDvRules(
       SHEET,
       [
         {
@@ -28,7 +46,7 @@ describe('applyDvRules', () => {
     expect(added).toMatch(
       /sqref="A1:A5"><formula1>3<\/formula1><\/dataValidation><\/dataValidations><hyperlinks/,
     )
-    const replaced = applyDvRules(
+    const replaced = await applyDvRules(
       SHEET,
       [
         {
@@ -44,7 +62,7 @@ describe('applyDvRules', () => {
       '<dataValidations count="1">',
       '<dataValidations count="2"><dataValidation type="list" sqref="C1"/>',
     )
-    const afterSelfClosing = applyDvRules(
+    const afterSelfClosing = await applyDvRules(
       selfClosing,
       [
         {
@@ -58,17 +76,17 @@ describe('applyDvRules', () => {
     expect(afterSelfClosing).toContain('sqref="C1"/>')
     expect(afterSelfClosing).toContain('type="whole"')
     const multi = SHEET.replace('sqref="B1"', 'sqref="B1:B1 D1:D3"')
-    const trimmed = applyDvRules(multi, [], { append: true, remove: [b1] })
+    const trimmed = await applyDvRules(multi, [], { append: true, remove: [b1] })
     expect(trimmed).toContain('<dataValidations count="1">')
     expect(trimmed).toContain('sqref="D1:D3"')
     expect(trimmed).not.toContain('B1')
-    const removed = applyDvRules(SHEET, [], { append: true, remove: [b1] })
+    const removed = await applyDvRules(SHEET, [], { append: true, remove: [b1] })
     expect(removed).not.toContain('dataValidations')
     expect(removed).toContain('<hyperlinks>')
   })
 
-  it('replaces the existing section with the snapshot, before hyperlinks', () => {
-    const xml = applyDvRules(SHEET, [
+  it('replaces the existing section with the snapshot, before hyperlinks', async () => {
+    const xml = await applyDvRules(SHEET, [
       {
         ranges: [range],
         rule: {
@@ -87,14 +105,14 @@ describe('applyDvRules', () => {
     )
   })
 
-  it('removes the section when the snapshot is empty', () => {
-    const xml = applyDvRules(SHEET, [])
+  it('removes the section when the snapshot is empty', async () => {
+    const xml = await applyDvRules(SHEET, [])
     expect(xml).not.toContain('dataValidations')
     expect(xml).toContain('<hyperlinks>')
   })
 
-  it('quotes list literals and routes sheet-qualified list sources to x14', () => {
-    const xml = applyDvRules(SHEET, [
+  it('quotes list literals and routes sheet-qualified list sources to x14', async () => {
+    const xml = await applyDvRules(SHEET, [
       { ranges: [range], rule: { type: 'list', formula1: 'Yes,No', showDropDown: true } },
       {
         ranges: [{ ...range, startColumn: 1, endColumn: 1 }],
@@ -114,8 +132,8 @@ describe('applyDvRules', () => {
     expect(xml).toContain('<dataValidation type="list" sqref="A1:A5">')
   })
 
-  it('writes prompts, errors, and the inverse error-style mapping', () => {
-    const xml = applyDvRules(SHEET, [
+  it('writes prompts, errors, and the inverse error-style mapping', async () => {
+    const xml = await applyDvRules(SHEET, [
       {
         ranges: [range],
         rule: {
@@ -139,8 +157,8 @@ describe('applyDvRules', () => {
     )
   })
 
-  it('maps any back to the attribute-less default type and skips between', () => {
-    const xml = applyDvRules(SHEET, [
+  it('maps any back to the attribute-less default type and skips between', async () => {
+    const xml = await applyDvRules(SHEET, [
       {
         ranges: [range],
         rule: { type: 'any', showInputMessage: true, prompt: 'Read me' },
@@ -157,8 +175,8 @@ describe('applyDvRules', () => {
     )
   })
 
-  it('converts panel date/time strings to Excel serials, keeps numbers', () => {
-    const xml = applyDvRules(SHEET, [
+  it('converts panel date/time strings to Excel serials, keeps numbers', async () => {
+    const xml = await applyDvRules(SHEET, [
       {
         ranges: [range],
         rule: {
@@ -183,8 +201,8 @@ describe('applyDvRules', () => {
     expect(xml).toContain('<formula1>45123</formula1>')
   })
 
-  it('strips = from custom formulas and escapes their XML', () => {
-    const xml = applyDvRules(SHEET, [
+  it('strips = from custom formulas and escapes their XML', async () => {
+    const xml = await applyDvRules(SHEET, [
       {
         ranges: [range],
         rule: { type: 'custom', formula1: '=AND($A1>0,$A1<5)' },
@@ -193,8 +211,8 @@ describe('applyDvRules', () => {
     expect(xml).toContain('<formula1>AND($A1&gt;0,$A1&lt;5)</formula1>')
   })
 
-  it('degrades checkbox rules to a two-value list', () => {
-    const xml = applyDvRules(SHEET, [
+  it('degrades checkbox rules to a two-value list', async () => {
+    const xml = await applyDvRules(SHEET, [
       { ranges: [range], rule: { type: 'checkbox', allowBlank: true } },
       {
         ranges: [{ ...range, startColumn: 1, endColumn: 1 }],
@@ -210,16 +228,16 @@ describe('applyDvRules', () => {
     )
   })
 
-  it('fails closed on Univer-only rule types', () => {
-    expect(() =>
+  it('fails closed on Univer-only rule types', async () => {
+    await expect(
       applyDvRules(SHEET, [{ ranges: [range], rule: { type: 'listMultiple', formula1: 'a,b' } }]),
-    ).toThrow(DvEditError)
-    expect(() =>
+    ).rejects.toThrow(DvEditError)
+    await expect(
       applyDvRules(SHEET, [{ ranges: [range], rule: { type: 'listMultiple', formula1: 'a,b' } }]),
-    ).toThrow(/Multi-select/)
+    ).rejects.toThrow(/Multi-select/)
   })
 
-  it('rewrites the rules of a sheet carrying x14 validations instead of failing', () => {
+  it('rewrites the rules of a sheet carrying x14 validations instead of failing', async () => {
     const x14Sheet = SHEET.replace(
       '<pageMargins left="0.7"/>',
       '<pageMargins left="0.7"/><extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}"' +
@@ -230,14 +248,14 @@ describe('applyDvRules', () => {
     )
     // The snapshot's legacy rule replaces the legacy section; the file's x14
     // rule (not in the snapshot) is dropped along with its emptied extension.
-    const xml = applyDvRules(x14Sheet, [
+    const xml = await applyDvRules(x14Sheet, [
       { ranges: [range], rule: { type: 'whole', operator: 'equal', formula1: '1' } },
     ])
     expect(xml).toContain('<dataValidations count="1"><dataValidation type="whole"')
     expect(xml).not.toContain('Other!$A$1')
     expect(xml).not.toContain('<extLst')
     // A cross-sheet source in the snapshot itself rides in the x14 block.
-    const withX14Rule = applyDvRules(SHEET, [
+    const withX14Rule = await applyDvRules(SHEET, [
       { ranges: [range], rule: { type: 'list', formula1: '=Sheet2!$A$1:$A$4' } },
     ])
     expect(withX14Rule).not.toContain('<dataValidations ')
@@ -245,9 +263,9 @@ describe('applyDvRules', () => {
     expect(withX14Rule).toContain('<xm:sqref>A1:A5</xm:sqref>')
   })
 
-  it('appends before </worksheet> when no later section exists', () => {
+  it('appends before </worksheet> when no later section exists', async () => {
     const bare = '<worksheet><sheetData/></worksheet>'
-    const xml = applyDvRules(bare, [
+    const xml = await applyDvRules(bare, [
       { ranges: [range], rule: { type: 'whole', operator: 'equal', formula1: '1' } },
     ])
     expect(xml).toBe(

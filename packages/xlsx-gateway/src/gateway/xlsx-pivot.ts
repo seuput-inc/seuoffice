@@ -185,21 +185,6 @@ function parseLayoutLines(containerXml: string | null, axisFieldCount: number): 
   return lines
 }
 
-/// Marks a pivotCacheDefinition so Excel rebuilds the cache on open — the
-/// recomputed output cells and the stale cacheRecords then re-converge.
-export function setPivotRefreshOnLoad(cacheDefinitionXml: string): string {
-  const root = /<pivotCacheDefinition\b[^>]*>/.exec(cacheDefinitionXml)
-  if (!root) throw new PivotParseError('pivotCacheDefinition part has no root element.')
-  const updated = root[0].includes(' refreshOnLoad="')
-    ? root[0].replace(/ refreshOnLoad="[^"]*"/, ' refreshOnLoad="1"')
-    : root[0].replace('<pivotCacheDefinition', '<pivotCacheDefinition refreshOnLoad="1"')
-  return (
-    cacheDefinitionXml.slice(0, root.index) +
-    updated +
-    cacheDefinitionXml.slice(root.index + root[0].length)
-  )
-}
-
 export function parsePivotDefinition(
   pivotTableXml: string,
   cacheDefinitionXml: string,

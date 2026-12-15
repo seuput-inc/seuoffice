@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest'
 
 import { dateStyleIndexes } from '../src/gateway/xlsx-gateway'
 import { parseStylesheetFormats } from '../src/gateway/xlsx-style-read'
-import { resolvedStyleEntries, styleEntrySlots } from '../src/gateway/xlsx-style-entries'
-import { StylesheetEditor } from '../src/gateway/xlsx-styles'
+import { resolvedStyleEntries } from '../src/gateway/xlsx-style-entries'
+import type { WorkbookStyleEdit } from '../src/shared/edit-schemas'
+import { book, save, worksheet, type SaveRequest, type SavedBook } from './helpers/save-harness'
 
 // Shapes Hancom Cell (HCell 11.0) writes into xl/styles.xml: an entry is
 // wrapped in mc:AlternateContent with xmlns:mc on the wrapper and xmlns:hs
@@ -80,67 +81,133 @@ function unboundPrefixes(xml: string): string[] {
   return unbound
 }
 
-describe('StylesheetEditor on mc:AlternateContent entries (Hancom Cell)', () => {
-  it('keeps a Hancom stylesheet well-formed after a style edit', () => {
-    const editor = new StylesheetEditor(HANCOM_DXFS)
-    editor.resolveStyle(0, { bold: true })
-    const xml = editor.serialize()
+/// Styles one cell per request in a single save over a book using `styles`:
+/// the cell in row N starts in xf `base` and the save applies `style` to it.
+/// Returns each cell's xf index after the save and the saved stylesheet.
+async function styleCells(
+  styles: string,
+  requests: readonly { readonly base: number; readonly style: WorkbookStyleEdit }[],
+  extra: SaveRequest = {},
+): Promise<{ readonly indexes: number[]; readonly styles: string; readonly saved: SavedBook }> {
+  const rows = requests
+    .map(({ base }, index) => {
+      const ref = `A${index + 1}`
+      return `<row r="${index + 1}"><c r="${ref}"${base === 0 ? '' : ` s="${base}"`}><v>1</v></c></row>`
+    })
+    .join('')
+  const saved = await save(book({ sheets: worksheet(`<sheetData>${rows}</sheetData>`), styles }), {
+    ...extra,
+    edits: requests.map(({ style }, row) => ({
+      sheetName: 'Sheet1',
+      row,
+      column: 0,
+      writeValue: false,
+      cell: { value: null },
+      style,
+    })),
+  })
+  const sheet = saved.sheet()
+  const indexes = requests.map((_, index) =>
+    Number(new RegExp(`<c r="A${index + 1}"(?: s="(\\d+)")?`).exec(sheet)?.[1] ?? 0),
+  )
+  return { indexes, styles: saved.styles(), saved }
+}
+
+/// One style request: the cell's xf index after the save, and the stylesheet.
+async function resolveStyle(
+  styles: string,
+  base: number,
+  style: WorkbookStyleEdit,
+): Promise<{ readonly index: number; readonly styles: string }> {
+  const { indexes, styles: written } = await styleCells(styles, [{ base, style }])
+  return { index: indexes[0]!, styles: written }
+}
+
+/// A conditional format on B1 whose highlight style the save interns as a new dxf.
+function highlightB1(): SaveRequest {
+  return {
+    cfStates: [
+      {
+        sheetName: 'Sheet1',
+        append: true,
+        rules: [
+          {
+            ranges: [{ startRow: 0, endRow: 0, startColumn: 1, endColumn: 1 }],
+            stopIfTrue: false,
+            rule: {
+              type: 'highlightCell',
+              subType: 'number',
+              operator: 'greaterThan',
+              value: 5,
+              style: { bg: { rgb: '#FFF2CC' } },
+            },
+          },
+        ],
+      },
+    ],
+  }
+}
+
+/// The dxfId the save gave B1's new conditional format.
+const newDxfId = (saved: SavedBook): number =>
+  Number(/<conditionalFormatting sqref="B1">[\s\S]*?dxfId="(\d+)"/.exec(saved.sheet())?.[1] ?? -1)
+
+describe('style save on mc:AlternateContent entries (Hancom Cell)', () => {
+  it('keeps a Hancom stylesheet well-formed after a style edit', async () => {
+    const { styles: xml } = await resolveStyle(HANCOM_DXFS, 0, { bold: true })
     // Before the fix the Choice dxf was hoisted out of its wrapper, leaving
     // hs:applyExtension unbound: "an unknown namespace prefix 'hs'".
     expect(unboundPrefixes(xml)).toEqual([])
   })
 
-  it('counts a wrapped entry once, so later dxfIds keep pointing at the same format', () => {
-    const editor = new StylesheetEditor(HANCOM_DXFS)
-    editor.resolveStyle(0, { bold: true })
-    const xml = editor.serialize()
+  it('counts a wrapped entry once, so later dxfIds keep pointing at the same format', async () => {
+    const { styles: xml } = await resolveStyle(HANCOM_DXFS, 0, { bold: true })
     expect(xml).toContain('<dxfs count="3">')
     // dxfId 1 is still the italic entry the table style references.
     const dxfs = /<dxfs\b[^>]*>([\s\S]*?)<\/dxfs>/.exec(xml)?.[1] ?? ''
     expect(dxfs).toContain('<dxf><font><i/></font></dxf>')
     expect(dxfs.match(/<mc:AlternateContent\b/g)).toHaveLength(2)
-    expect(editor.internDxf('<dxf><fill/></dxf>')).toBe(3)
+    // a new differential format lands after the three slots
+    const { saved } = await styleCells(
+      HANCOM_DXFS,
+      [{ base: 0, style: { bold: true } }],
+      highlightB1(),
+    )
+    expect(newDxfId(saved)).toBe(3)
+    expect(saved.styles()).toContain('<dxfs count="4">')
   })
 
-  it('keeps wrapped entries byte for byte', () => {
-    const editor = new StylesheetEditor(HANCOM_FONTS_XFS)
-    editor.resolveStyle(0, { italic: true })
-    const xml = editor.serialize()
+  it('keeps wrapped entries byte for byte', async () => {
+    const { styles: xml } = await resolveStyle(HANCOM_FONTS_XFS, 0, { italic: true })
     expect(xml).toContain(
       wrap('<font hs:extension="1"><b/><sz val="20"/></font>', '<font><b/><sz val="18"/></font>'),
     )
     expect(unboundPrefixes(xml)).toEqual([])
   })
 
-  it('derives from the indexed entry, not from a shifted neighbour', () => {
-    const editor = new StylesheetEditor(HANCOM_FONTS_XFS)
+  it('derives from the indexed entry, not from a shifted neighbour', async () => {
     // xf 2 is the 9pt one; flattening put the Fallback xf (18pt bold) there.
-    const index = editor.resolveStyle(2, { italic: true })
+    const { index, styles: xml } = await resolveStyle(HANCOM_FONTS_XFS, 2, { italic: true })
     expect(index).toBe(3)
-    const xml = editor.serialize()
     expect(xml).toContain('<cellXfs count="4">')
     expect(xml).toContain('<fonts count="4">')
     const fonts = /<fonts\b[^>]*>([\s\S]*?)<\/fonts>/.exec(xml)?.[1] ?? ''
     expect(fonts.endsWith('<font><i/><sz val="9"/></font>')).toBe(true)
   })
 
-  it('derives a wrapped base from its Fallback, so the new entry carries no hs: markup', () => {
-    const editor = new StylesheetEditor(HANCOM_FONTS_XFS)
-    editor.resolveStyle(1, { italic: true })
-    const xml = editor.serialize()
+  it('derives a wrapped base from its Fallback, so the new entry carries no hs: markup', async () => {
+    const { styles: xml } = await resolveStyle(HANCOM_FONTS_XFS, 1, { italic: true })
     const fonts = /<fonts\b[^>]*>([\s\S]*?)<\/fonts>/.exec(xml)?.[1] ?? ''
     expect(fonts.endsWith('<font><i/><b/><sz val="18"/></font>')).toBe(true)
     expect(unboundPrefixes(xml)).toEqual([])
   })
 
-  it('keeps namespace declarations and extension attributes on the section start tag', () => {
+  it('keeps namespace declarations and extension attributes on the section start tag', async () => {
     const source = HANCOM_FONTS_XFS.replace(
       '<cellXfs count="3">',
       `<cellXfs count="3" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" x14ac:knownFonts="1">`,
     )
-    const editor = new StylesheetEditor(source)
-    editor.resolveStyle(0, { italic: true })
-    const xml = editor.serialize()
+    const { styles: xml } = await resolveStyle(source, 0, { italic: true })
     expect(xml).toContain('<cellXfs count="4" xmlns:x14ac=')
     expect(xml).toContain('x14ac:knownFonts="1"')
     expect(unboundPrefixes(xml)).toEqual([])
@@ -148,18 +215,30 @@ describe('StylesheetEditor on mc:AlternateContent entries (Hancom Cell)', () => 
 })
 
 describe('style entry slots', () => {
-  it('reads a Choice-only block as its Choice and keeps its place', () => {
+  it('reads a Choice-only block as its Choice and keeps its place', async () => {
     const inner =
       `<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice Requires="zz"><dxf><font><i/></font></dxf></mc:Choice></mc:AlternateContent>` +
       '<dxf><font><b/></font></dxf>'
-    expect(styleEntrySlots(inner, 'dxf')).toHaveLength(2)
+    // two slots: a new differential format is the third
+    const saved = await save(
+      book({
+        sheets: worksheet(),
+        styles: HANCOM_DXFS.replace(
+          /<dxfs count="3">[\s\S]*?<\/dxfs>/,
+          `<dxfs count="2">${inner}</dxfs>`,
+        ),
+      }),
+      highlightB1(),
+    )
+    expect(newDxfId(saved)).toBe(2)
+    expect(saved.styles()).toContain(`<dxfs count="3">${inner}`)
     expect(resolvedStyleEntries(inner, 'dxf')).toEqual([
       '<dxf><font><i/></font></dxf>',
       '<dxf><font><b/></font></dxf>',
     ])
   })
 
-  it('unwraps a block nested inside another', () => {
+  it('unwraps a block nested inside another', async () => {
     const inner =
       '<font><sz val="1"/></font>' +
       wrap(
@@ -167,7 +246,16 @@ describe('style entry slots', () => {
         wrap('<font><sz val="3"/></font>', '<font><sz val="2"/></font>'),
       ) +
       '<font><sz val="4"/></font>'
-    expect(styleEntrySlots(inner, 'font')).toHaveLength(3)
+    // three slots: a new font is the fourth
+    const { styles } = await resolveStyle(
+      HANCOM_FONTS_XFS.replace(
+        /<fonts count="3">[\s\S]*?<\/fonts>/,
+        `<fonts count="3">${inner}</fonts>`,
+      ),
+      0,
+      { italic: true },
+    )
+    expect(styles).toContain(`<fonts count="4">${inner}<font>`)
     expect(resolvedStyleEntries(inner, 'font')).toEqual([
       '<font><sz val="1"/></font>',
       '<font><sz val="2"/></font>',
@@ -175,22 +263,22 @@ describe('style entry slots', () => {
     ])
   })
 
-  it('refuses a block that does not stand for exactly one entry', () => {
+  it('refuses a block that does not stand for exactly one entry', async () => {
     const source = HANCOM_FONTS_XFS.replace(
       '<font><sz val="9"/></font></fonts>',
       `<font><sz val="9"/></font><mc:AlternateContent xmlns:mc="${MC}"><mc:Fallback><font/><font/></mc:Fallback></mc:AlternateContent></fonts>`,
     )
-    expect(() => new StylesheetEditor(source)).toThrow(/style edits cannot be saved/)
+    await expect(resolveStyle(source, 0, { italic: true })).rejects.toThrow(
+      /style edits cannot be saved/,
+    )
   })
 
-  it('does not reuse a numFmtId taken by either branch of a wrapped format', () => {
+  it('does not reuse a numFmtId taken by either branch of a wrapped format', async () => {
     const source = HANCOM_FONTS_XFS.replace(
       '<fonts count="3">',
       `<numFmts count="1">${wrap('<numFmt numFmtId="170" formatCode="0.0" hs:x="1"/>', '<numFmt numFmtId="165" formatCode="0.0"/>')}</numFmts><fonts count="3">`,
     )
-    const editor = new StylesheetEditor(source)
-    editor.resolveStyle(0, { numberFormat: '0.000' })
-    const xml = editor.serialize()
+    const { styles: xml } = await resolveStyle(source, 0, { numberFormat: '0.000' })
     expect(xml).toContain('<numFmts count="2">')
     expect(xml).toContain('<numFmt numFmtId="171" formatCode="0.000"/>')
     expect(unboundPrefixes(xml)).toEqual([])

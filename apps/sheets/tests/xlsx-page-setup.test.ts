@@ -2,10 +2,59 @@ import { describe, expect, it } from 'vitest'
 
 import {
   applyPageSetupState,
-  applyPrintAreas,
-  buildHeaderFooterXml,
   PageSetupError,
+  type HeaderFooterParts,
+  type SheetPageSetupState,
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-page-setup'
+import type { SheetEditPlan } from '@seuoffice/xlsx-gateway/gateway/xlsx-sheets'
+import {
+  RELATIONSHIPS_NS,
+  book,
+  relsPart,
+  save,
+} from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
+
+/** The `<headerFooter>` a save writes on a bare sheet for `header` and `footer` ('' when none). */
+async function buildHeaderFooterXml(
+  header: HeaderFooterParts | null | undefined,
+  footer: HeaderFooterParts | null | undefined,
+): Promise<string> {
+  const sheet = (
+    await save(book({ sheets: '<worksheet><sheetData/></worksheet>' }), {
+      pageSetupStates: [{ sheetName: 'Sheet1', header, footer }],
+    })
+  ).sheet()
+  return /<headerFooter\b[^>]*\/>|<headerFooter\b[\s\S]*?<\/headerFooter>/.exec(sheet)?.[0] ?? ''
+}
+
+/** The workbook part a save writes for the print areas and titles in `states`. */
+async function applyPrintAreas(
+  workbookXml: string,
+  states: readonly SheetPageSetupState[],
+  sheetPlan?: SheetEditPlan,
+): Promise<string> {
+  const sheets = [...workbookXml.matchAll(/<sheet\b[^>]*>/g)].map((match) => ({
+    name: /\bname="([^"]*)"/.exec(match[0])![1]!.replace(/&amp;/g, '&'),
+    id: /\br:id="([^"]*)"/.exec(match[0])![1]!,
+  }))
+  const rels = relsPart(
+    sheets
+      .map(
+        (sheet, index) =>
+          `<Relationship Id="${sheet.id}" Type="${RELATIONSHIPS_NS}/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`,
+      )
+      .join(''),
+  )
+  return (
+    await save(
+      book({
+        sheets: sheets.map(({ name }) => ({ name })),
+        parts: { 'xl/workbook.xml': workbookXml, 'xl/_rels/workbook.xml.rels': rels },
+      }),
+      { pageSetupStates: states, sheetPlan },
+    )
+  ).workbook()
+}
 
 const BARE = '<worksheet><sheetData/></worksheet>'
 const WITH_VIEW =
@@ -132,10 +181,10 @@ describe('applyPageSetupState', () => {
   })
 })
 
-describe('buildHeaderFooterXml', () => {
-  it('joins left/center/right with their section markers', () => {
+describe('buildHeaderFooterXml', async () => {
+  it('joins left/center/right with their section markers', async () => {
     expect(
-      buildHeaderFooterXml(
+      await buildHeaderFooterXml(
         { left: 'L1', center: 'C1', right: 'R1' },
         { left: 'L2', center: 'C2', right: 'R2' },
       ),
@@ -145,34 +194,34 @@ describe('buildHeaderFooterXml', () => {
     )
   })
 
-  it('omits empty sections and an empty half', () => {
-    expect(buildHeaderFooterXml({ center: 'Report' }, null)).toBe(
+  it('omits empty sections and an empty half', async () => {
+    expect(await buildHeaderFooterXml({ center: 'Report' }, null)).toBe(
       '<headerFooter><oddHeader>&amp;CReport</oddHeader></headerFooter>',
     )
-    expect(buildHeaderFooterXml(null, { left: 'Q1', right: 'Page &P of &N' })).toBe(
+    expect(await buildHeaderFooterXml(null, { left: 'Q1', right: 'Page &P of &N' })).toBe(
       '<headerFooter><oddFooter>&amp;LQ1&amp;RPage &amp;P of &amp;N</oddFooter></headerFooter>',
     )
   })
 
-  it('returns an empty string when everything is empty', () => {
-    expect(buildHeaderFooterXml(null, null)).toBe('')
-    expect(buildHeaderFooterXml(undefined, undefined)).toBe('')
-    expect(buildHeaderFooterXml({}, { left: '', center: '', right: '' })).toBe('')
+  it('returns an empty string when everything is empty', async () => {
+    expect(await buildHeaderFooterXml(null, null)).toBe('')
+    expect(await buildHeaderFooterXml(undefined, undefined)).toBe('')
+    expect(await buildHeaderFooterXml({}, { left: '', center: '', right: '' })).toBe('')
   })
 
-  it('XML-escapes the content, literal ampersands included', () => {
-    expect(buildHeaderFooterXml({ left: 'P&&L <2026> "Q1"' }, null)).toBe(
+  it('XML-escapes the content, literal ampersands included', async () => {
+    expect(await buildHeaderFooterXml({ left: 'P&&L <2026> "Q1"' }, null)).toBe(
       '<headerFooter><oddHeader>&amp;LP&amp;&amp;L &lt;2026&gt; &quot;Q1&quot;</oddHeader>' +
         '</headerFooter>',
     )
   })
 
-  it('writes a stray ampersand as the && literal code and keeps real codes', () => {
-    expect(buildHeaderFooterXml({ center: 'R & D' }, null)).toBe(
+  it('writes a stray ampersand as the && literal code and keeps real codes', async () => {
+    expect(await buildHeaderFooterXml({ center: 'R & D' }, null)).toBe(
       '<headerFooter><oddHeader>&amp;CR &amp;&amp; D</oddHeader></headerFooter>',
     )
     expect(
-      buildHeaderFooterXml(
+      await buildHeaderFooterXml(
         { left: 'A && B &', right: 'Tom&Jerry &P/&N &[Page] &"Arial,Bold"&12x' },
         null,
       ),
@@ -294,113 +343,129 @@ describe('applyPageSetupState headerFooter', () => {
   })
 })
 
+// A save that rewrites the workbook part asks for a full recalculation on load
+// (`<calcPr fullCalcOnLoad="1"/>`); the fixtures compared byte for byte carry
+// that flag already.
 const WORKBOOK =
   '<workbook><sheets>' +
   '<sheet name="Sheet1" sheetId="1" r:id="rId1"/>' +
   '<sheet name="P&amp;L" sheetId="2" r:id="rId2"/>' +
-  '</sheets></workbook>'
+  '</sheets><calcPr fullCalcOnLoad="1"/></workbook>'
 
-describe('applyPrintAreas', () => {
-  it('creates the sheet-scoped _xlnm.Print_Area with absolute references', () => {
-    const xml = applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A1:C10' }])
+describe('applyPrintAreas', async () => {
+  it('creates the sheet-scoped _xlnm.Print_Area with absolute references', async () => {
+    const xml = await applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A1:C10' }])
     expect(xml).toContain(
       '<definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">' +
         "'Sheet1'!$A$1:$C$10</definedName></definedNames>",
     )
   })
 
-  it('fills a self-closing <definedNames/> (Google Sheets export) instead of appending after it', () => {
+  it('fills a self-closing <definedNames/> (Google Sheets export) instead of appending after it', async () => {
     const exported =
       '<workbook><workbookPr/><sheets>' +
       '<sheet state="visible" name="Form Responses 1" sheetId="1" r:id="rId5"/>' +
       '</sheets><definedNames/><calcPr fullCalcOnLoad="1"/></workbook>'
-    const xml = applyPrintAreas(exported, [{ sheetName: 'Form Responses 1', printArea: 'A1:B2' }])
+    const xml = await applyPrintAreas(exported, [
+      { sheetName: 'Form Responses 1', printArea: 'A1:B2' },
+    ])
     expect(xml.match(/<definedNames\b/g)).toHaveLength(1)
     expect(xml).not.toContain('<definedNames/>')
     expect(xml).toContain(
       '</sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">' +
         "'Form Responses 1'!$A$1:$B$2</definedName></definedNames><calcPr",
     )
-    const cleared = applyPrintAreas(xml, [{ sheetName: 'Form Responses 1', printArea: null }])
+    const cleared = await applyPrintAreas(xml, [{ sheetName: 'Form Responses 1', printArea: null }])
     expect(cleared).toBe(exported.replace('<definedNames/>', ''))
   })
 
-  it('creates the container after externalReferences and before calcPr when absent', () => {
+  it('creates the container after externalReferences and before calcPr when absent', async () => {
     const workbook =
       '<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>' +
       '<externalReferences><externalReference r:id="rId2"/></externalReferences>' +
-      '<calcPr/></workbook>'
-    const xml = applyPrintAreas(workbook, [{ sheetName: 'Sheet1', printArea: 'A1:B2' }])
+      '<calcPr fullCalcOnLoad="1"/></workbook>'
+    const xml = await applyPrintAreas(workbook, [{ sheetName: 'Sheet1', printArea: 'A1:B2' }])
     expect(xml.match(/<definedNames\b/g)).toHaveLength(1)
     expect(xml).toContain(
       '</externalReferences><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">' +
-        "'Sheet1'!$A$1:$B$2</definedName></definedNames><calcPr/>",
+        '\'Sheet1\'!$A$1:$B$2</definedName></definedNames><calcPr fullCalcOnLoad="1"/>',
     )
   })
 
-  it('uses the workbook.xml sheet position for localSheetId and escapes names', () => {
-    const xml = applyPrintAreas(WORKBOOK, [{ sheetName: 'P&L', printArea: 'B2:D4' }])
+  it('uses the workbook.xml sheet position for localSheetId and escapes names', async () => {
+    const xml = await applyPrintAreas(WORKBOOK, [{ sheetName: 'P&L', printArea: 'B2:D4' }])
     expect(xml).toContain('localSheetId="1">\'P&amp;L\'!$B$2:$D$4')
   })
 
-  it('replaces an existing print area and clears on null', () => {
-    const withArea = applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A1:C10' }])
-    const updated = applyPrintAreas(withArea, [{ sheetName: 'Sheet1', printArea: 'A1:B2' }])
+  it('replaces an existing print area and clears on null', async () => {
+    const withArea = await applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A1:C10' }])
+    const updated = await applyPrintAreas(withArea, [{ sheetName: 'Sheet1', printArea: 'A1:B2' }])
     expect(updated).toContain('$A$1:$B$2')
     expect(updated).not.toContain('$C$10')
-    const cleared = applyPrintAreas(updated, [{ sheetName: 'Sheet1', printArea: null }])
+    const cleared = await applyPrintAreas(updated, [{ sheetName: 'Sheet1', printArea: null }])
     expect(cleared).toBe(WORKBOOK)
   })
 
-  it("keeps other sheets' print areas when clearing one", () => {
-    const both = applyPrintAreas(WORKBOOK, [
+  it("keeps other sheets' print areas when clearing one", async () => {
+    const both = await applyPrintAreas(WORKBOOK, [
       { sheetName: 'Sheet1', printArea: 'A1:C10' },
       { sheetName: 'P&L', printArea: 'B2:D4' },
     ])
-    const cleared = applyPrintAreas(both, [{ sheetName: 'Sheet1', printArea: null }])
+    const cleared = await applyPrintAreas(both, [{ sheetName: 'Sheet1', printArea: null }])
     expect(cleared).not.toContain('localSheetId="0"')
     expect(cleared).toContain('localSheetId="1"')
   })
 
-  it('rejects unknown sheets and malformed ranges', () => {
-    expect(() => applyPrintAreas(WORKBOOK, [{ sheetName: 'Nope', printArea: 'A1:B2' }])).toThrow(
-      PageSetupError,
-    )
-    expect(() => applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A1;B2' }])).toThrow(
-      PageSetupError,
-    )
+  it('rejects unknown sheets and malformed ranges', async () => {
+    // A sheet the file lacks fails when the save looks for its worksheet; the
+    // print-area writer itself meets an unknown sheet when the same save
+    // deletes the sheet the print area names.
+    await expect(
+      applyPrintAreas(WORKBOOK, [{ sheetName: 'Nope', printArea: 'A1:B2' }]),
+    ).rejects.toThrow(/"Nope" was not found/)
+    await expect(
+      applyPrintAreas(WORKBOOK, [{ sheetName: 'P&L', printArea: 'A1:B2' }], {
+        renames: [],
+        additions: [],
+        removals: ['P&L'],
+        order: ['Sheet1'],
+      }),
+    ).rejects.toThrow(PageSetupError)
+    await expect(
+      applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A1;B2' }]),
+    ).rejects.toThrow(PageSetupError)
   })
 
-  it('rejects a print area without a row-bounded range (our reader and schema only accept A1:B2 forms)', () => {
-    expect(() => applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A:A' }])).toThrow(
-      PageSetupError,
-    )
-    expect(() => applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A1:B' }])).toThrow(
-      'Invalid print area "A1:B".',
-    )
+  it('rejects a print area without a row-bounded range (our reader and schema only accept A1:B2 forms)', async () => {
+    await expect(
+      applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A:A' }]),
+    ).rejects.toThrow(PageSetupError)
+    await expect(
+      applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A1:B' }]),
+    ).rejects.toThrow('Invalid print area "A1:B".')
   })
 
-  it('writes and clears _xlnm.Print_Titles as absolute row spans', () => {
-    const xml = applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printTitles: '1:2' }])
+  it('writes and clears _xlnm.Print_Titles as absolute row spans', async () => {
+    const xml = await applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printTitles: '1:2' }])
     expect(xml).toContain(
       '<definedName name="_xlnm.Print_Titles" localSheetId="0">' + "'Sheet1'!$1:$2</definedName>",
     )
-    const cleared = applyPrintAreas(xml, [{ sheetName: 'Sheet1', printTitles: null }])
+    const cleared = await applyPrintAreas(xml, [{ sheetName: 'Sheet1', printTitles: null }])
     expect(cleared).toBe(WORKBOOK)
   })
 
-  it('keeps print area and titles independent on one sheet', () => {
-    const both = applyPrintAreas(WORKBOOK, [
+  it('keeps print area and titles independent on one sheet', async () => {
+    const both = await applyPrintAreas(WORKBOOK, [
       { sheetName: 'Sheet1', printArea: 'A1:C10', printTitles: '1:1' },
     ])
     expect(both).toContain('_xlnm.Print_Area')
     expect(both).toContain('_xlnm.Print_Titles')
-    const titlesOnly = applyPrintAreas(both, [{ sheetName: 'Sheet1', printArea: null }])
+    const titlesOnly = await applyPrintAreas(both, [{ sheetName: 'Sheet1', printArea: null }])
     expect(titlesOnly).not.toContain('_xlnm.Print_Area')
     expect(titlesOnly).toContain("'Sheet1'!$1:$1")
-    expect(() => applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printTitles: '3:1' }])).toThrow(
-      PageSetupError,
-    )
+    await expect(
+      applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printTitles: '3:1' }]),
+    ).rejects.toThrow(PageSetupError)
   })
 })
 

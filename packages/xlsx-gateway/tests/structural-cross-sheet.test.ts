@@ -1,12 +1,29 @@
 import { describe, expect, it } from 'vitest'
 
-import {
-  shiftCrossSheetFormulas,
-  StructuralShiftError,
-  type StructuralOp,
-} from '../src/gateway/xlsx-structure'
+import { StructuralShiftError, type StructuralOp } from '../src/gateway/xlsx-structure'
+import { book, save, worksheet } from './helpers/save-harness'
 
 const EDITED = 'Data'
+
+/// The other sheet's part after a save of `ops` on the sheet named `edited`:
+/// a workbook of that sheet and a second sheet holding `otherXml` (the Rust
+/// planner, through planCellEditsToXlsx).
+async function shiftCrossSheetFormulas(
+  otherXml: string,
+  edited: string,
+  ops: readonly StructuralOp[],
+): Promise<string> {
+  const saved = await save(
+    book({
+      sheets: [
+        { name: edited, xml: worksheet() },
+        { name: 'Other', xml: otherXml },
+      ],
+    }),
+    { structuralOps: [{ sheetName: edited, ops }] },
+  )
+  return saved.sheet(1)
+}
 
 function otherWorksheet(target: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -26,45 +43,45 @@ const ROW_INSERT: StructuralOp[] = [{ kind: 'insert-rows', index: 0, count: 1 }]
 const COLUMN_INSERT: StructuralOp[] = [{ kind: 'insert-cols', index: 0, count: 1 }]
 
 describe('cross-sheet replay of qualified targets', () => {
-  it('moves conditional-format, validation, and hyperlink targets on a row insert', () => {
-    const xml = shiftCrossSheetFormulas(otherWorksheet('Data!$A$5'), EDITED, ROW_INSERT)
+  it('moves conditional-format, validation, and hyperlink targets on a row insert', async () => {
+    const xml = await shiftCrossSheetFormulas(otherWorksheet('Data!$A$5'), EDITED, ROW_INSERT)
     expect(xml).toContain('<f>Data!$A$6+Report!$A$1</f>')
     expect(xml).toContain('<formula>Data!$A$6&gt;3</formula>')
     expect(xml).toContain('<formula1>Data!$A$6</formula1>')
     expect(xml).toContain('location="Data!$A$6"')
   })
 
-  it('expands a qualified range target on a row insert', () => {
-    const xml = shiftCrossSheetFormulas(otherWorksheet('Data!$A$1:$A$9'), EDITED, ROW_INSERT)
+  it('expands a qualified range target on a row insert', async () => {
+    const xml = await shiftCrossSheetFormulas(otherWorksheet('Data!$A$1:$A$9'), EDITED, ROW_INSERT)
     expect(xml).toContain('<formula1>Data!$A$2:$A$10</formula1>')
     expect(xml).toContain('location="Data!$A$2:$A$10"')
   })
 
-  it('moves them sideways on a column insert', () => {
-    const xml = shiftCrossSheetFormulas(otherWorksheet('Data!$B$9'), EDITED, COLUMN_INSERT)
+  it('moves them sideways on a column insert', async () => {
+    const xml = await shiftCrossSheetFormulas(otherWorksheet('Data!$B$9'), EDITED, COLUMN_INSERT)
     expect(xml).toContain('<f>Data!$C$9+Report!$A$1</f>')
     expect(xml).toContain('<formula>Data!$C$9&gt;3</formula>')
     expect(xml).toContain('location="Data!$C$9"')
   })
 
-  it('leaves targets qualified with another sheet alone', () => {
-    const xml = shiftCrossSheetFormulas(otherWorksheet('Report!$A$5'), EDITED, ROW_INSERT)
+  it('leaves targets qualified with another sheet alone', async () => {
+    const xml = await shiftCrossSheetFormulas(otherWorksheet('Report!$A$5'), EDITED, ROW_INSERT)
     expect(xml).toContain('<f>Report!$A$5+Report!$A$1</f>')
     expect(xml).toContain('<formula>Report!$A$5&gt;3</formula>')
     expect(xml).toContain('location="Report!$A$5"')
   })
 
-  it('fails closed when a target is deleted outright', () => {
-    expect(() =>
+  it('fails closed when a target is deleted outright', async () => {
+    await expect(
       shiftCrossSheetFormulas(otherWorksheet('Data!$A$1'), EDITED, [
         { kind: 'remove-cols', index: 0, count: 1 },
       ]),
-    ).toThrow(StructuralShiftError)
+    ).rejects.toThrow(StructuralShiftError)
   })
 })
 
 describe('hyperlink location attribute escaping', () => {
-  it('keeps a quote in a quoted sheet name attribute-encoded', () => {
+  it('keeps a quote in a quoted sheet name attribute-encoded', async () => {
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <hyperlinks>
@@ -72,7 +89,7 @@ describe('hyperlink location attribute escaping', () => {
     <hyperlink ref="A3" location="'Re&quot;port'!$A$5" display="stay"/>
   </hyperlinks>
 </worksheet>`
-    const shifted = shiftCrossSheetFormulas(xml, EDITED, ROW_INSERT)
+    const shifted = await shiftCrossSheetFormulas(xml, EDITED, ROW_INSERT)
     expect(shifted).toContain('location="Data!$A$6"')
     expect(shifted).toContain(`location="'Re&quot;port'!$A$5"`)
     expect(shifted).not.toContain(`'Re"port'`)

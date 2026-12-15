@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
+import { VisualEditError } from '@seuoffice/xlsx-gateway/gateway/xlsx-drawing-edit'
+import type { WorkbookVisualEdit } from '@seuoffice/xlsx-gateway/shared/edit-schemas'
 import {
-  applyVisualEdits,
-  VisualEditError,
-} from '@seuoffice/xlsx-gateway/gateway/xlsx-drawing-edit'
-import type { MutablePackage } from '@seuoffice/xlsx-gateway/gateway/xlsx-drawing-add'
+  book,
+  memorySource,
+  planRequest,
+} from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 
 const ANCHOR = {
   fromRow: 2,
@@ -54,20 +56,30 @@ const CONTENT_TYPES =
   '<Override PartName="/xl/charts/chart3.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>' +
   '</Types>'
 
-function fakePackage(entries: Map<string, string>): MutablePackage {
-  return {
-    paths: () => Promise.resolve([...entries.keys()]),
-    has: (path) => Promise.resolve(entries.has(path)),
-    readText: (path) => {
-      const content = entries.get(path)
-      if (content === undefined) return Promise.reject(new Error(`missing ${path}`))
-      return Promise.resolve(content)
-    },
-    write: (path, content) => void entries.set(path, content),
-    add: (path, content) => void entries.set(path, content),
-    addBinary: () => undefined,
-    remove: (path) => void entries.delete(path),
-  }
+/// The package a save runs over; the save writes its result back into `entries`.
+interface FakePackage {
+  readonly entries: Map<string, string>
+}
+
+function fakePackage(entries: Map<string, string>): FakePackage {
+  return { entries }
+}
+
+/// Runs `edits` as a save (the Rust planner's visual edits) over the package,
+/// applies what the save wrote back onto its entries, and records the parts the
+/// save reports as touched.
+async function applyVisualEdits(
+  pkg: FakePackage,
+  edits: readonly WorkbookVisualEdit[],
+  touchedEntries: Set<string>,
+): Promise<void> {
+  // a workbook around the parts under test: the planner reads it before any stage
+  const source = memorySource(new Map([...book(), ...pkg.entries]))
+  const plan = await planRequest(source, { visualEdits: edits })
+  for (const path of plan.removedEntries) pkg.entries.delete(path)
+  for (const [path, text] of plan.replaced) pkg.entries.set(path, text)
+  for (const [path, text] of plan.added) pkg.entries.set(path, text)
+  for (const path of plan.touchedEntries) touchedEntries.add(path)
 }
 
 const PATH = 'xl/drawings/drawing1.xml'

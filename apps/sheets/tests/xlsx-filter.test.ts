@@ -5,8 +5,18 @@ import {
   applyCellEditsToXlsx,
   assertOnlyTouchedEntriesChanged,
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
-import { applyFilterState, FilterEditError } from '@seuoffice/xlsx-gateway/gateway/xlsx-filter'
+import { FilterEditError, type SheetFilterState } from '@seuoffice/xlsx-gateway/gateway/xlsx-filter'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 import { buildStructureFixture } from './fixture-builder'
+
+/// Saves `state` on the sheet 'Data' holding `worksheetXml` and returns the
+/// worksheet the save wrote.
+async function applyFilterState(worksheetXml: string, state: SheetFilterState): Promise<string> {
+  const saved = await save(book({ sheets: [{ name: 'Data', xml: worksheetXml }] }), {
+    filterStates: [state],
+  })
+  return saved.sheet()
+}
 
 const AREA = { startRow: 0, endRow: 9, startColumn: 0, endColumn: 3 }
 
@@ -20,8 +30,8 @@ const worksheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadshe
 </worksheet>`
 
 describe('applyFilterState', () => {
-  it('writes a values filter with hidden rows and creates missing row elements', () => {
-    const xml = applyFilterState(worksheet, {
+  it('writes a values filter with hidden rows and creates missing row elements', async () => {
+    const xml = await applyFilterState(worksheet, {
       sheetName: 'Data',
       filter: {
         range: AREA,
@@ -44,8 +54,8 @@ describe('applyFilterState', () => {
     expect(xml).toContain('<row r="1">')
   })
 
-  it('unhides previously hidden rows that the filter no longer excludes', () => {
-    const xml = applyFilterState(worksheet, {
+  it('unhides previously hidden rows that the filter no longer excludes', async () => {
+    const xml = await applyFilterState(worksheet, {
       sheetName: 'Data',
       filter: { range: AREA, columns: [] },
       hiddenRows: [],
@@ -55,9 +65,9 @@ describe('applyFilterState', () => {
     expect(xml).toContain('<autoFilter ref="A1:D10"/>')
   })
 
-  it('replaces an existing autoFilter in place and can remove it', () => {
+  it('replaces an existing autoFilter in place and can remove it', async () => {
     const withFilter = `<worksheet><sheetData><row r="2" hidden="1"><c r="A2"><v>1</v></c></row></sheetData><autoFilter ref="A1:B5"><filterColumn colId="1"><filters><filter val="x"/></filters></filterColumn></autoFilter><mergeCells count="1"><mergeCell ref="C1:D1"/></mergeCells></worksheet>`
-    const replaced = applyFilterState(withFilter, {
+    const replaced = await applyFilterState(withFilter, {
       sheetName: 'Data',
       filter: { range: { startRow: 0, endRow: 4, startColumn: 0, endColumn: 1 }, columns: [] },
       hiddenRows: [],
@@ -67,7 +77,7 @@ describe('applyFilterState', () => {
     expect(replaced).not.toContain('filterColumn')
     expect(replaced).toContain('<row r="2"><c r="A2">')
 
-    const removed = applyFilterState(withFilter, {
+    const removed = await applyFilterState(withFilter, {
       sheetName: 'Data',
       filter: null,
       hiddenRows: [],
@@ -77,8 +87,8 @@ describe('applyFilterState', () => {
     expect(removed).toContain('<row r="2"><c r="A2">')
   })
 
-  it('serializes custom criteria and rejects unknown operators', () => {
-    const xml = applyFilterState(worksheet, {
+  it('serializes custom criteria and rejects unknown operators', async () => {
+    const xml = await applyFilterState(worksheet, {
       sheetName: 'Data',
       filter: {
         range: AREA,
@@ -103,7 +113,7 @@ describe('applyFilterState', () => {
         '<customFilter operator="greaterThan" val="5"/><customFilter val="*end"/>' +
         '</customFilters></filterColumn>',
     )
-    expect(() =>
+    await expect(
       applyFilterState(worksheet, {
         sheetName: 'Data',
         filter: {
@@ -113,11 +123,11 @@ describe('applyFilterState', () => {
         hiddenRows: [],
         visibilityRange: AREA,
       }),
-    ).toThrow(FilterEditError)
+    ).rejects.toThrow(FilterEditError)
   })
 
-  it('escapes filter values', () => {
-    const xml = applyFilterState(worksheet, {
+  it('escapes filter values', async () => {
+    const xml = await applyFilterState(worksheet, {
       sheetName: 'Data',
       filter: {
         range: AREA,

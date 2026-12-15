@@ -2,20 +2,55 @@ import { describe, expect, it } from 'vitest'
 
 import {
   DEFAULT_SHEET_PROTECTION_ALLOW,
-  applySheetProtection,
-  parseSheetProtectionElement,
-  readSheetProtection,
-  sheetProtectionElement,
+  type SheetProtectionAllow,
+  type SheetProtectionWrite,
 } from '../src/gateway/xlsx-protection'
 import {
   hashSheetPassword,
   legacySheetPasswordHash,
   verifySheetPassword,
 } from '../src/gateway/xlsx-protection-hash'
+import { book, save } from './helpers/save-harness'
 
 const SHEET =
   '<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' +
   '<pageMargins left="0.7"/></worksheet>'
+
+/** The worksheet a save writes when it sets `write` on a sheet that is `sheet` before. */
+async function protect(sheet: string, write: boolean | SheetProtectionWrite): Promise<string> {
+  const state = typeof write === 'boolean' ? { protected: write } : write
+  return (
+    await save(book({ sheets: sheet }), { sheetProtections: [{ sheetName: 'Sheet1', ...state }] })
+  ).sheet()
+}
+
+/** The `<sheetProtection>` element a save writes for `allow` and `password`. */
+async function element(
+  allow: SheetProtectionAllow,
+  password: SheetProtectionWrite['password'],
+): Promise<string> {
+  const xml = await protect(SHEET, { protected: true, allow, password })
+  const found = /<sheetProtection\b[^>]*\/>/.exec(xml)?.[0]
+  if (found === undefined) throw new Error('the save wrote no <sheetProtection>')
+  return found
+}
+
+/// The flags ECMA-376 gives `<sheetProtection>` attributes: the four
+/// select/objects/scenarios flags lock when "1" (absent = allowed), every
+/// other flag locks unless "0" (absent = not allowed).
+const LOCK_WHEN_SET = ['objects', 'scenarios', 'selectLockedCells', 'selectUnlockedCells']
+
+function allowOf(written: string): SheetProtectionAllow {
+  const value = (name: string) => new RegExp(`\\s${name}="([^"]*)"`).exec(written)?.[1]
+  const set = (name: string) => value(name) === '1' || value(name) === 'true'
+  const cleared = (name: string) => value(name) === '0' || value(name) === 'false'
+  return Object.fromEntries(
+    Object.keys(DEFAULT_SHEET_PROTECTION_ALLOW).map((name) => [
+      name,
+      LOCK_WHEN_SET.includes(name) ? !set(name) : cleared(name),
+    ]),
+  ) as unknown as SheetProtectionAllow
+}
 
 describe('legacy sheet password hash', () => {
   it('matches the values Excel writes', () => {
@@ -89,42 +124,58 @@ describe('SHA-512 sheet password hash', () => {
 })
 
 describe('sheetProtection permission mapping', () => {
-  it('reads absent lock-style flags as not allowed and default-zero flags as allowed', () => {
-    const parsed = parseSheetProtectionElement('<sheetProtection sheet="1"/>')
-    expect(parsed.protected).toBe(true)
-    expect(parsed.password).toBeNull()
-    expect(parsed.allow).toEqual({
-      ...DEFAULT_SHEET_PROTECTION_ALLOW,
-      objects: true,
-      scenarios: true,
-    })
+  it('reads absent lock-style flags as not allowed and default-zero flags as allowed', async () => {
+    // the allow set a bare <sheetProtection sheet="1"/> stands for is written as exactly that
+    const allow = { ...DEFAULT_SHEET_PROTECTION_ALLOW, objects: true, scenarios: true }
+    const written = await element(allow, null)
+    expect(written).toBe('<sheetProtection sheet="1"/>')
+    expect(allowOf(written)).toEqual(allow)
+    expect(written).not.toMatch(/password=|hashValue=/)
   })
 
-  it('reads Excel attribute values into allow flags and the hash', () => {
-    const parsed = parseSheetProtectionElement(
-      '<sheetProtection algorithmName="SHA-512" hashValue="aGFzaA==" saltValue="c2FsdA==" ' +
-        'spinCount="100000" sheet="1" objects="1" scenarios="1" formatCells="0" sort="0" ' +
-        'selectLockedCells="1"/>',
+  it('reads Excel attribute values into allow flags and the hash', async () => {
+    const written = await element(
+      {
+        ...DEFAULT_SHEET_PROTECTION_ALLOW,
+        formatCells: true,
+        sort: true,
+        selectLockedCells: false,
+      },
+      {
+        algorithmName: 'SHA-512',
+        hashValue: 'aGFzaA==',
+        saltValue: 'c2FsdA==',
+        spinCount: 100000,
+      },
     )
-    expect(parsed.allow.formatCells).toBe(true)
-    expect(parsed.allow.sort).toBe(true)
-    expect(parsed.allow.formatRows).toBe(false)
-    expect(parsed.allow.objects).toBe(false)
-    expect(parsed.allow.selectLockedCells).toBe(false)
-    expect(parsed.allow.selectUnlockedCells).toBe(true)
-    expect(parsed.password).toEqual({
-      algorithmName: 'SHA-512',
-      hashValue: 'aGFzaA==',
-      saltValue: 'c2FsdA==',
-      spinCount: 100000,
-    })
-    expect(
-      parseSheetProtectionElement('<sheetProtection password="CBEB" sheet="1"/>').password,
-    ).toEqual({ legacy: 'CBEB' })
+    for (const attribute of [
+      'algorithmName="SHA-512"',
+      'hashValue="aGFzaA=="',
+      'saltValue="c2FsdA=="',
+      'spinCount="100000"',
+      'sheet="1"',
+      'objects="1"',
+      'scenarios="1"',
+      'formatCells="0"',
+      'sort="0"',
+      'selectLockedCells="1"',
+    ]) {
+      expect(written).toContain(attribute)
+    }
+    const allow = allowOf(written)
+    expect(allow.formatCells).toBe(true)
+    expect(allow.sort).toBe(true)
+    expect(allow.formatRows).toBe(false)
+    expect(allow.objects).toBe(false)
+    expect(allow.selectLockedCells).toBe(false)
+    expect(allow.selectUnlockedCells).toBe(true)
+    expect(await element(DEFAULT_SHEET_PROTECTION_ALLOW, { legacy: 'CBEB' })).toContain(
+      'password="CBEB"',
+    )
   })
 
-  it('writes the dialog defaults the way Excel does and round-trips every flag', () => {
-    expect(sheetProtectionElement(DEFAULT_SHEET_PROTECTION_ALLOW, null)).toBe(
+  it('writes the dialog defaults the way Excel does and round-trips every flag', async () => {
+    expect(await element(DEFAULT_SHEET_PROTECTION_ALLOW, null)).toBe(
       '<sheetProtection sheet="1" objects="1" scenarios="1"/>',
     )
     const allow = {
@@ -136,15 +187,15 @@ describe('sheetProtection permission mapping', () => {
       autoFilter: true,
       objects: true,
     }
-    const element = sheetProtectionElement(allow, { legacy: 'CBEB' })
-    expect(element).toContain('password="CBEB"')
-    expect(parseSheetProtectionElement(element).allow).toEqual(allow)
+    const written = await element(allow, { legacy: 'CBEB' })
+    expect(written).toContain('password="CBEB"')
+    expect(allowOf(written)).toEqual(allow)
   })
 })
 
 describe('applySheetProtection', () => {
-  it('writes flags and hash on protect and removes the element when verified', () => {
-    const protectedXml = applySheetProtection(SHEET, {
+  it('writes flags and hash on protect and removes the element when verified', async () => {
+    const protectedXml = await protect(SHEET, {
       protected: true,
       allow: { ...DEFAULT_SHEET_PROTECTION_ALLOW, sort: true },
       password: {
@@ -158,20 +209,19 @@ describe('applySheetProtection', () => {
       '</sheetData><sheetProtection algorithmName="SHA-512" hashValue="aGFzaA==" ' +
         'saltValue="c2FsdA==" spinCount="5" sheet="1" objects="1" scenarios="1" sort="0"/>',
     )
-    expect(readSheetProtection(protectedXml)?.allow.sort).toBe(true)
-    expect(() => applySheetProtection(protectedXml, false)).toThrow(/password/)
-    expect(applySheetProtection(protectedXml, { protected: false, verified: true })).toBe(SHEET)
+    const written = /<sheetProtection\b[^>]*\/>/.exec(protectedXml)?.[0] ?? ''
+    expect(allowOf(written).sort).toBe(true)
+    await expect(protect(protectedXml, false)).rejects.toThrow(/password/)
+    expect(await protect(protectedXml, { protected: false, verified: true })).toBe(SHEET)
   })
 
-  it('replaces an existing element when flags are given and keeps it on a bare toggle', () => {
+  it('replaces an existing element when flags are given and keeps it on a bare toggle', async () => {
     const existing = SHEET.replace(
       '</sheetData>',
       '</sheetData><sheetProtection sheet="0" formatCells="0"/>',
     )
-    expect(applySheetProtection(existing, true)).toContain(
-      '<sheetProtection sheet="1" formatCells="0"/>',
-    )
-    const rewritten = applySheetProtection(existing, {
+    expect(await protect(existing, true)).toContain('<sheetProtection sheet="1" formatCells="0"/>')
+    const rewritten = await protect(existing, {
       protected: true,
       allow: DEFAULT_SHEET_PROTECTION_ALLOW,
       password: null,

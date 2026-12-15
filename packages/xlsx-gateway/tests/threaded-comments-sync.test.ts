@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
-import { applySheetNotes, type SheetNote } from '../src/gateway/xlsx-notes'
-import { personIdFor, threadedMirrorText } from '../src/gateway/xlsx-threaded-comments'
+import type { SheetNote } from '../src/gateway/xlsx-notes'
+import { personIdFor } from '../src/gateway/xlsx-threaded-comments'
+import { book, save } from './helpers/save-harness'
 
 const SHEET_PATH = 'xl/worksheets/sheet1.xml'
 const ROOT_ID = '{11111111-1111-1111-1111-111111111111}'
@@ -17,7 +18,15 @@ const THREAD_PART =
   '<text>First reply</text></threadedComment>' +
   '</ThreadedComments>'
 
-const MIRROR = threadedMirrorText('Root & text') + '\nReply:\n    First reply'
+/// The notice Excel puts before a thread's text in the legacy note it keeps
+/// beside the thread.
+const MIRROR_NOTICE =
+  '[Threaded comment]\n\n' +
+  'Your version of Excel allows you to read this threaded comment; however, any edits to it ' +
+  'will get removed if the file is opened in a newer version of Excel. Learn more: ' +
+  'https://go.microsoft.com/fwlink/?linkid=870924\n\nComment:\n    '
+
+const MIRROR = MIRROR_NOTICE + 'Root & text' + '\nReply:\n    First reply'
 
 const COMMENTS_PART =
   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
@@ -71,21 +80,44 @@ function fixture(): Map<string, string> {
   ])
 }
 
-function pkgOf(files: Map<string, string>) {
-  return {
-    paths: async () => [...files.keys()],
-    has: async (path: string) => files.has(path),
-    readText: async (path: string) => {
-      const content = files.get(path)
-      if (content === undefined) throw new Error(`missing part: ${path}`)
-      return content
-    },
-    write: (path: string, content: string) => void files.set(path, content),
-    add: (path: string, content: string) => void files.set(path, content),
-    addBinary: (path: string, bytes: Uint8Array) =>
-      void files.set(path, new TextDecoder().decode(bytes)),
-    remove: (path: string) => void files.delete(path),
-  }
+const SHEET_RELS_PATH = 'xl/worksheets/_rels/sheet1.xml.rels'
+
+/// What lies between a part's root start tag and its end tag.
+function innerOf(xml: string | undefined): string {
+  if (xml === undefined) return ''
+  const open = /<(Types|Relationships)\b[^>]*>/.exec(xml)
+  if (!open) return ''
+  return xml.slice(open.index + open[0].length, xml.lastIndexOf('</'))
+}
+
+/// Saves `notes` on the sheet over the package `files` describes: its
+/// content types and workbook relationships join those of `book`'s workbook.
+/// Returns every part after the save, and what the save wrote or dropped.
+async function saveNotes(files: Map<string, string>, notes: readonly SheetNote[]) {
+  const {
+    '[Content_Types].xml': types,
+    'xl/_rels/workbook.xml.rels': workbookRels,
+    [SHEET_PATH]: xml,
+    [SHEET_RELS_PATH]: rels,
+    ...parts
+  } = Object.fromEntries(files)
+  const saved = await save(
+    book({
+      sheets: [{ name: 'Sheet1', xml: xml!, ...(rels === undefined ? {} : { rels }) }],
+      contentTypes: innerOf(types),
+      workbookRels: innerOf(workbookRels),
+      parts,
+    }),
+    { noteStates: [{ sheetName: 'Sheet1', notes }] },
+  )
+  const after = new Map<string, string>()
+  for (const path of saved.entries.keys()) after.set(path, saved.text(path))
+  const touched = new Set([
+    ...saved.plan.touchedEntries,
+    ...saved.plan.addedEntries,
+    ...saved.plan.removedEntries,
+  ])
+  return { files: after, touched }
 }
 
 // What the viewer displays for A1 (thread body, not the legacy mirror).
@@ -97,10 +129,7 @@ const A1_DISPLAYED: SheetNote = {
 }
 
 async function run(notes: readonly SheetNote[]) {
-  const files = fixture()
-  const touched = new Set<string>()
-  await applySheetNotes(pkgOf(files), SHEET_PATH, notes, touched)
-  return { files, touched }
+  return saveNotes(fixture(), notes)
 }
 
 describe('threaded comments stay in step with note edits', () => {
@@ -165,14 +194,9 @@ describe('threaded comments stay in step with note edits', () => {
       'xl/persons/person.xml',
       '<personList xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"/>',
     )
-    await applySheetNotes(
-      pkgOf(files),
-      SHEET_PATH,
-      [{ ...A1_DISPLAYED, text: 'edited' }],
-      new Set(),
-    )
-    expect(files.has('xl/threadedComments/threadedComment1.xml')).toBe(false)
-    const comments = files.get('xl/comments1.xml')!
+    const saved = await saveNotes(files, [{ ...A1_DISPLAYED, text: 'edited' }])
+    expect(saved.files.has('xl/threadedComments/threadedComment1.xml')).toBe(false)
+    const comments = saved.files.get('xl/comments1.xml')!
     expect(comments).toContain('<author>Ada</author>')
     expect(comments).toContain('<t xml:space="preserve">edited</t>')
     expect(comments).not.toContain('[Threaded comment]')
@@ -290,43 +314,37 @@ describe('structured threaded comments', () => {
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>',
       ],
     ])
-    const touched = new Set<string>()
-    await applySheetNotes(
-      pkgOf(files),
-      SHEET_PATH,
-      [
-        {
-          row: 1,
-          column: 2,
+    const saved = await saveNotes(files, [
+      {
+        row: 1,
+        column: 2,
+        author: 'Bob',
+        text: 'Fresh',
+        thread: {
+          id: NEW_ID,
+          personId: BOB_ID,
           author: 'Bob',
-          text: 'Fresh',
-          thread: {
-            id: NEW_ID,
-            personId: BOB_ID,
-            author: 'Bob',
-            dT: '2024-03-01T00:00:00.00',
-            done: false,
-            replies: [],
-          },
+          dT: '2024-03-01T00:00:00.00',
+          done: false,
+          replies: [],
         },
-      ],
-      touched,
-    )
-    const thread = files.get('xl/threadedComments/threadedComment1.xml')!
+      },
+    ])
+    const thread = saved.files.get('xl/threadedComments/threadedComment1.xml')!
     expect(thread).toContain(
       '<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">',
     )
     expect(thread).toContain(
       `<threadedComment ref="C2" dT="2024-03-01T00:00:00.00" personId="${BOB_ID}" id="${NEW_ID}"><text>Fresh</text></threadedComment>`,
     )
-    expect(files.get('xl/persons/person.xml')).toContain(`displayName="Bob" id="${BOB_ID}"`)
-    expect(files.get('xl/_rels/workbook.xml.rels')).toContain(
+    expect(saved.files.get('xl/persons/person.xml')).toContain(`displayName="Bob" id="${BOB_ID}"`)
+    expect(saved.files.get('xl/_rels/workbook.xml.rels')).toContain(
       'relationships/person" Target="persons/person.xml"',
     )
-    expect(files.get('xl/worksheets/_rels/sheet1.xml.rels')).toContain(
+    expect(saved.files.get('xl/worksheets/_rels/sheet1.xml.rels')).toContain(
       'Target="../threadedComments/threadedComment1.xml"',
     )
-    const types = files.get('[Content_Types].xml')!
+    const types = saved.files.get('[Content_Types].xml')!
     expect(types).toContain(
       'PartName="/xl/threadedComments/threadedComment1.xml" ContentType="application/vnd.ms-excel.threadedcomments+xml"',
     )
@@ -334,11 +352,11 @@ describe('structured threaded comments', () => {
       'PartName="/xl/persons/person.xml" ContentType="application/vnd.ms-excel.person+xml"',
     )
     expect(types).toContain('PartName="/xl/comments1.xml"')
-    expect(files.get('xl/comments1.xml')).toContain(`<author>tc=${NEW_ID}</author>`)
-    expect(files.get('xl/drawings/vmlDrawing1.vml')).toContain(
+    expect(saved.files.get('xl/comments1.xml')).toContain(`<author>tc=${NEW_ID}</author>`)
+    expect(saved.files.get('xl/drawings/vmlDrawing1.vml')).toContain(
       '<x:Row>1</x:Row><x:Column>2</x:Column>',
     )
-    expect(files.get(SHEET_PATH)).toContain('<legacyDrawing')
+    expect(saved.files.get(SHEET_PATH)).toContain('<legacyDrawing')
   })
 
   it('derives one stable GUID per display name', () => {

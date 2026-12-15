@@ -1,6 +1,21 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyStructuralOps, inferWorksheetAddresses } from '../src/gateway/xlsx-structure'
+import { inferWorksheetAddresses, type StructuralOp } from '../src/gateway/xlsx-structure'
+import { book, save } from './helpers/save-harness'
+
+/// The worksheet a save of `ops` on sheet `sheetName` writes, the sheet's
+/// part holding `xml` before the save (the Rust planner, through
+/// planCellEditsToXlsx).
+async function applyStructuralOps(
+  xml: string,
+  ops: readonly StructuralOp[],
+  sheetName: string,
+): Promise<string> {
+  const saved = await save(book({ sheets: [{ name: sheetName, xml }] }), {
+    structuralOps: [{ sheetName, ops }],
+  })
+  return saved.sheet()
+}
 
 function worksheet(body: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -35,11 +50,15 @@ describe('inferWorksheetAddresses with self-closing rows and cells', () => {
     expect(inferred).toBe(worksheet('<row r="1" hidden="1"/><row r="2"><c r="A2" s="2"/></row>'))
   })
 
-  it('replays a structural op over inferred self-closing rows and cells', () => {
+  it('replays a structural op over inferred self-closing rows and cells', async () => {
     const xml = worksheet(
       '<row r="1" ht="20" customHeight="1"/><row><c s="1"/><c><v>2</v></c></row>',
     )
-    const shifted = applyStructuralOps(xml, [{ kind: 'insert-rows', index: 0, count: 1 }], 'Data')
+    const shifted = await applyStructuralOps(
+      xml,
+      [{ kind: 'insert-rows', index: 0, count: 1 }],
+      'Data',
+    )
     expect(shifted).toContain('<row r="2" ht="20" customHeight="1"/>')
     expect(shifted).toContain('<c r="A3" s="1"/><c r="B3"><v>2</v></c>')
     expect(shifted).not.toContain('/></row>')

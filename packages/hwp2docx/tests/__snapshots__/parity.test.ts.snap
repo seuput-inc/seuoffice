@@ -1,0 +1,325 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`matches all parts and Tiptap output from the TypeScript converter 1`] = `
+{
+  "hashes": {
+    "[Content_Types].xml": "fdaf5228a0f36af78143ddb2874ade17ffbdd739cfbe6d72309137c6343eee6a",
+    "_rels/.rels": "3f618fc2265b18fcbb747d120da306b261d3f8cc01675755b0b41d35b429e9d2",
+    "docProps/app.xml": "a214867a283de770287be7307f2a64464654eb37638ca702042afa3bf31b8903",
+    "docProps/core.xml": "d376100d7e45b7995be430dd5457b9525620a4c13d3c47c2729b304a4db1cfa5",
+    "word/_rels/document.xml.rels": "2071e84f5b132756ee7c0cc80d10a51ff59596caae242c588aca175fa500be97",
+    "word/document.xml": "8ad6a43c14212e34fac686258a4f40031703dec6f378ee9405cf045e32bf1440",
+    "word/fontTable.xml": "9b3c10f935e7115f7f3b267f2bfcd14a9da49e96c96e4f626f159c5acb869de4",
+    "word/footer1.xml": "a2893067430d5050522913d050efb20f6f796a2df52313576c22e5cd3ff25464",
+    "word/footer2.xml": "3318a0036243a64a3a8af4a65b368b974048aeb497eaa43ac30e231790bacc5d",
+    "word/numbering.xml": "4b6dcb69ce0f7ed28fd509382035382e2f38a692dc776c90cffea7e18db62557",
+    "word/settings.xml": "0abd6ca307f3db498373986b676fa21462e470ba6ddae59a262414e6a7be3d91",
+    "word/styles.xml": "a903d30763da41b1883d9d58cfb874c64831ddf987558f5bc66580ed4366a941",
+  },
+  "result": {
+    "blocks": 3,
+    "doc": {
+      "content": [
+        {
+          "attrs": {
+            "style": "line-height:17.6pt;padding-left:22pt;text-indent:-22pt",
+          },
+          "content": [
+            {
+              "marks": [
+                {
+                  "type": "bold",
+                },
+                {
+                  "attrs": {
+                    "color": "#010203",
+                    "fontFamily": "바탕체",
+                    "fontSize": "11pt",
+                    "letterSpacing": "-0.56pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": "가",
+              "type": "text",
+            },
+            {
+              "marks": [
+                {
+                  "type": "bold",
+                },
+                {
+                  "attrs": {
+                    "color": "#010203",
+                    "fontFamily": "바탕체",
+                    "fontSize": "11pt",
+                    "letterSpacing": "-0.28pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": ". ",
+              "type": "text",
+            },
+            {
+              "marks": [
+                {
+                  "type": "bold",
+                },
+                {
+                  "attrs": {
+                    "color": "#010203",
+                    "fontFamily": "바탕체",
+                    "fontSize": "11pt",
+                    "letterSpacing": "-0.56pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": "가나다",
+              "type": "text",
+            },
+            {
+              "marks": [
+                {
+                  "type": "bold",
+                },
+                {
+                  "attrs": {
+                    "color": "#010203",
+                    "fontFamily": "바탕체",
+                    "fontSize": "11pt",
+                    "letterSpacing": "-0.28pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": " ABC",
+              "type": "text",
+            },
+            {
+              "marks": [
+                {
+                  "type": "bold",
+                },
+                {
+                  "attrs": {
+                    "color": "#010203",
+                    "fontFamily": "바탕체",
+                    "fontSize": "11pt",
+                    "letterSpacing": "-2.85pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": " ",
+              "type": "text",
+            },
+            {
+              "marks": [
+                {
+                  "type": "bold",
+                },
+                {
+                  "attrs": {
+                    "color": "#010203",
+                    "fontFamily": "바탕체",
+                    "fontSize": "11pt",
+                    "letterSpacing": "-0.25pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": "& 12",
+              "type": "text",
+            },
+            {
+              "type": "hardBreak",
+            },
+            {
+              "marks": [
+                {
+                  "type": "bold",
+                },
+                {
+                  "attrs": {
+                    "color": "#010203",
+                    "fontFamily": "바탕체",
+                    "fontSize": "11pt",
+                    "letterSpacing": "-0.51pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": "본문",
+              "type": "text",
+            },
+          ],
+          "type": "paragraph",
+        },
+        {
+          "content": [
+            {
+              "content": [
+                {
+                  "attrs": {
+                    "colspan": 1,
+                    "colwidth": [
+                      640,
+                    ],
+                    "rowspan": 1,
+                  },
+                  "content": [
+                    {
+                      "content": [
+                        {
+                          "text": "표",
+                          "type": "text",
+                        },
+                      ],
+                      "type": "paragraph",
+                    },
+                  ],
+                  "type": "tableCell",
+                },
+              ],
+              "type": "tableRow",
+            },
+          ],
+          "type": "table",
+        },
+        {
+          "attrs": {
+            "style": "line-height:17.6pt;padding-left:22pt;text-indent:-22pt",
+          },
+          "content": [
+            {
+              "marks": [
+                {
+                  "type": "bold",
+                },
+                {
+                  "attrs": {
+                    "color": "#010203",
+                    "fontFamily": "바탕체",
+                    "fontSize": "11pt",
+                    "letterSpacing": "-0.64pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": "나",
+              "type": "text",
+            },
+            {
+              "marks": [
+                {
+                  "type": "bold",
+                },
+                {
+                  "attrs": {
+                    "color": "#010203",
+                    "fontFamily": "바탕체",
+                    "fontSize": "11pt",
+                    "letterSpacing": "-0.32pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": ". ",
+              "type": "text",
+            },
+            {
+              "marks": [
+                {
+                  "type": "bold",
+                },
+                {
+                  "attrs": {
+                    "color": "#010203",
+                    "fontFamily": "바탕체",
+                    "fontSize": "11pt",
+                    "letterSpacing": "-0.64pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": "둘째",
+              "type": "text",
+            },
+          ],
+          "type": "paragraph",
+        },
+      ],
+      "type": "doc",
+    },
+    "dropped": [
+      {
+        "count": 2,
+        "what": "auto-numbering-static",
+      },
+      {
+        "count": 1,
+        "what": "equations",
+      },
+    ],
+    "page": {
+      "heightPt": 595.3,
+      "marginBottomPt": 22,
+      "marginLeftPt": 30,
+      "marginRightPt": 20,
+      "marginTopPt": 20,
+      "widthPt": 841.9,
+    },
+    "skipped": 1,
+  },
+}
+`;
+
+exports[`preserves an editable binary document across the rhwp export and import 1`] = `
+{
+  "result": {
+    "blocks": 1,
+    "doc": {
+      "content": [
+        {
+          "attrs": {
+            "style": "line-height:16pt",
+            "textAlign": "justify",
+          },
+          "content": [
+            {
+              "marks": [
+                {
+                  "attrs": {
+                    "fontFamily": "함초롬바탕",
+                    "fontSize": "10pt",
+                  },
+                  "type": "textStyle",
+                },
+              ],
+              "text": "문서 123",
+              "type": "text",
+            },
+          ],
+          "type": "paragraph",
+        },
+      ],
+      "type": "doc",
+    },
+    "dropped": [],
+    "page": {
+      "heightPt": 841.9,
+      "marginBottomPt": 85,
+      "marginLeftPt": 85.1,
+      "marginRightPt": 85.1,
+      "marginTopPt": 99.2,
+      "widthPt": 595.3,
+    },
+    "skipped": 1,
+    "via": "rhwp",
+  },
+  "xml": "<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><w:pPr><w:wordWrap w:val="0"/><w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/><w:spacing w:after="0" w:line="320" w:lineRule="exact"/><w:jc w:val="both"/><w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="함초롬바탕" w:eastAsia="함초롬바탕" w:hAnsi="함초롬바탕"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">문서 123</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16837"/><w:pgMar w:top="1984" w:right="1701" w:bottom="1700" w:left="1701" w:header="1134" w:footer="850" w:gutter="0"/></w:sectPr></w:body></w:document>",
+}
+`;

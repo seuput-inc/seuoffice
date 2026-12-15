@@ -6,8 +6,7 @@ use std::collections::HashMap;
 use jscompat::js_regex;
 
 use crate::gate::{
-    DEFAULT_ZIP_LIMITS, DeclaredPart, ZipLimits, assert_declared_sizes_within_limits,
-    assert_zip_inflates_within_limits,
+    DEFAULT_ZIP_LIMITS, DeclaredPart, ZipLimits, assert_declared_sizes_within_limits, check_archive,
 };
 use crate::jszip::{self, LoadedEntry};
 use crate::normalize::{
@@ -180,7 +179,7 @@ pub fn load_zip_package_staged(
     limits: &ZipLimits,
     keep_raw: bool,
 ) -> Result<Package, LoadFailure> {
-    load_staged(bytes, limits, keep_raw, |parts| {
+    load_staged(bytes, limits, keep_raw, false, |parts| {
         assert_declared_sizes_within_limits(parts, limits)
     })
 }
@@ -193,17 +192,25 @@ pub fn load_package(
     limits: &ZipLimits,
     assert_declared: impl FnOnce(&[DeclaredPart<'_>]) -> Result<(), String>,
 ) -> Result<Package, String> {
-    load_staged(bytes, limits, false, assert_declared).map_err(LoadFailure::into_message)
+    load_staged(bytes, limits, false, false, assert_declared).map_err(LoadFailure::into_message)
+}
+
+/// Only HWPX image parts can carry a verified gzip trailer.
+pub fn load_hwpx_package(bytes: &[u8], limits: &ZipLimits) -> Result<Package, LoadFailure> {
+    load_staged(bytes, limits, false, true, |parts| {
+        assert_declared_sizes_within_limits(parts, limits)
+    })
 }
 
 fn load_staged(
     bytes: &[u8],
     limits: &ZipLimits,
     keep_raw: bool,
+    hwpx: bool,
     assert_declared: impl FnOnce(&[DeclaredPart<'_>]) -> Result<(), String>,
 ) -> Result<Package, LoadFailure> {
     // metered inflation first: past this point no part is larger than a limit
-    assert_zip_inflates_within_limits(bytes, limits).map_err(LoadFailure::Gate)?;
+    check_archive(bytes, limits, hwpx).map_err(LoadFailure::Gate)?;
     let entries = jszip::load(bytes, keep_raw).map_err(LoadFailure::Archive)?;
     let mut package = Package::default();
     // what `assertZipWithinLimits` reads from the zip object: a later entry of

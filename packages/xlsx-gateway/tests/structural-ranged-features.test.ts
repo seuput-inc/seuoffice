@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyStructuralOps, type StructuralOp } from '../src/gateway/xlsx-structure'
+import type { StructuralOp } from '../src/gateway/xlsx-structure'
+import { book, save } from './helpers/save-harness'
 
 const SHEET = 'Data'
 
@@ -28,30 +29,35 @@ const PAIRED_CF =
   '<cfRule type="cellIs" priority="1" operator="greaterThan"><formula>0</formula></cfRule>' +
   '</conditionalFormatting>'
 
-function replay(trailing: string, ops: readonly StructuralOp[]): string {
-  return applyStructuralOps(worksheet(trailing), ops, SHEET)
+/// The worksheet a save of `ops` writes over the sheet ending in `trailing`
+/// (the Rust planner, through planCellEditsToXlsx).
+async function replay(trailing: string, ops: readonly StructuralOp[]): Promise<string> {
+  const saved = await save(book({ sheets: [{ name: SHEET, xml: worksheet(trailing) }] }), {
+    structuralOps: [{ sheetName: SHEET, ops }],
+  })
+  return saved.sheet()
 }
 
 const INSERT_COLUMN: StructuralOp[] = [{ kind: 'insert-cols', index: 0, count: 1 }]
 const REMOVE_COLUMN: StructuralOp[] = [{ kind: 'remove-cols', index: 0, count: 1 }]
 
 describe('ranged feature replay with adjacent self-closing and paired elements', () => {
-  it('shifts both data validations when a column is inserted', () => {
-    const xml = replay(PAIRED_DV, INSERT_COLUMN)
+  it('shifts both data validations when a column is inserted', async () => {
+    const xml = await replay(PAIRED_DV, INSERT_COLUMN)
     expect(xml).toContain('<dataValidation type="list" sqref="B1" operator="equal"/>')
     expect(xml).toContain('<dataValidation type="list" sqref="C1:C2">')
     expect(xml).toContain('<dataValidations count="2">')
   })
 
-  it('keeps the paired data validation when the leading one is deleted', () => {
-    const xml = replay(PAIRED_DV, REMOVE_COLUMN)
+  it('keeps the paired data validation when the leading one is deleted', async () => {
+    const xml = await replay(PAIRED_DV, REMOVE_COLUMN)
     expect(xml).not.toContain('sqref="A1"')
     expect(xml).toContain('<dataValidation type="list" sqref="A1:A2">')
     expect(xml).toContain('<dataValidations count="1">')
   })
 
-  it('shifts both conditional formats when a column is inserted', () => {
-    const xml = replay(PAIRED_CF, INSERT_COLUMN)
+  it('shifts both conditional formats when a column is inserted', async () => {
+    const xml = await replay(PAIRED_CF, INSERT_COLUMN)
     expect(xml).toContain('<conditionalFormatting sqref="B1"/>')
     expect(xml).toContain('<conditionalFormatting sqref="C1:C2">')
   })
