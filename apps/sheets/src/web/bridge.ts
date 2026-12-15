@@ -22,6 +22,8 @@ import {
   WebUnsupportedError,
   webAiSettings,
   webLanguage,
+  onHostThemeChanged,
+  webTheme,
   webRequestedLanguage,
   type PageCollab,
 } from '@seuoffice/web-platform'
@@ -396,8 +398,8 @@ const desktopApi: WebDesktopApi = {
   // for, as they did when it was also a UI language
   getDocumentLocale: async () => documentLocaleFor(webRequestedLanguage()),
   onLanguageChanged: unsubscribe,
-  getTheme: async () => 'system',
-  onThemeChanged: unsubscribe,
+  getTheme: async () => webTheme(),
+  onThemeChanged: onHostThemeChanged,
   getDocumentTheme: async () => 'follow',
   onDocumentThemeChanged: unsubscribe,
   getAiPanelPrefs: async () => DEFAULT_AI_PANEL_PREFS,

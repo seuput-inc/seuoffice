@@ -16,6 +16,8 @@ import {
   WebUnsupportedError,
   webAiSettings,
   webLanguage,
+  onHostThemeChanged,
+  webTheme,
   type PageCollab,
   type WebDocument,
 } from '@seuoffice/web-platform'
@@ -340,7 +342,7 @@ const slidesApi: Partial<SlidesApi> = {
   openTemplateFontsFolder: desktopOnly('slides.fonts'),
   renderTemplateCover: async () => null,
   getLanguage: async () => webLanguage() as SlidesLang,
-  getTheme: async () => 'system',
+  getTheme: async () => webTheme(),
   getAutoSaveDefault: async () => NO_AUTO_SAVE_DEFAULT,
   getAiPanelPrefs: async () => DEFAULT_AI_PANEL_PREFS,
   setAiPanelPrefs: async () => DEFAULT_AI_PANEL_PREFS,
@@ -382,7 +384,7 @@ const slidesApi: Partial<SlidesApi> = {
   microphoneRelease: noop,
   // menu, window and shell notifications that never arrive on the web
   onLanguageChanged: unsubscribe,
-  onThemeChanged: unsubscribe,
+  onThemeChanged: onHostThemeChanged,
   onAutoSaveDefaultChanged: unsubscribe,
   onAiPanelPrefsChanged: unsubscribe,
   onAiSettingsChanged: unsubscribe,

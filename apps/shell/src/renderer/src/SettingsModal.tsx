@@ -1682,7 +1682,7 @@ export function SettingsModal({
   useEffect(() => {
     if (target) setSection(target.section)
   }, [target])
-  const [theme, setTheme] = useState<UiTheme>('system')
+  const [theme, setTheme] = useState<UiTheme>('light')
   const [docTheme, setDocTheme] = useState<DocTheme>('follow')
   const [csvLimitMb, setCsvLimitMb] = useState(CSV_IMPORT_DEFAULT_LIMIT_MB)
   const [saveDir, setSaveDir] = useState('')

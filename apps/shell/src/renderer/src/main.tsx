@@ -48,7 +48,7 @@ void Promise.all([
     .onboardingSeen()
     .catch(() => true)
     .then(async (seen) => ({ seen, defaultApp: seen ? null : await firstRunDefaultAppStatus() })),
-  window.aiOffice.getTheme().catch(() => 'system' as const),
+  window.aiOffice.getTheme().catch(() => 'light' as const),
 ]).then(([lang, firstRun, theme]) => {
   document.documentElement.lang = htmlLang(lang)
   document.documentElement.dir = htmlDir(lang)

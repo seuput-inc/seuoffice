@@ -12,6 +12,8 @@
  */
 
 export const PERSISTED_KEYS: ReadonlySet<string> = new Set([
+  // the user's UI theme, independent of the document
+  'seuoffice.theme',
   // ribbon collapsed or expanded
   'aidocs.ribbonCollapsed',
   'ai-sheets-ribbon-collapsed',

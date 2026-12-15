@@ -196,6 +196,35 @@ const click = async (selector: string) => {
 
 const noticeText = () => container.querySelector('.hwp-notice')?.textContent ?? ''
 
+it('synchronizes the studio on connection even when its settings cannot be stored', async () => {
+  mainProcess()
+  const execute = vi.fn(async () => ({ ok: true }))
+  const real = openEditor()
+  editorMaker.make = (host) => {
+    const editor = fakeEditor(real, host, () => undefined)
+    editor.commands.execute = execute
+    return editor
+  }
+  const write = Storage.prototype.setItem
+  const blocked = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+    this: Storage,
+    key,
+    value,
+  ) {
+    if (key === 'rhwp-settings') throw new DOMException('Blocked', 'SecurityError')
+    write.call(this, key, value)
+  })
+  try {
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(createElement(LocaleProvider, { initial: 'en', children: createElement(App) }))
+    })
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledWith('view:theme-system'))
+  } finally {
+    blocked.mockRestore()
+  }
+})
+
 describe('a PDF export in flight when the person sends an AI request, in the app', () => {
   it('stops the export when the run has been taken out of the document: nothing is sent, the person is told', async () => {
     const editor = openEditor()

@@ -19,7 +19,7 @@ function applyTheme(theme: UiTheme): void {
 void (async () => {
   const [lang, theme] = await Promise.all([
     window.epubApi.getLanguage().catch(() => 'en' as const),
-    window.epubApi.getTheme().catch(() => 'system' as const),
+    window.epubApi.getTheme().catch(() => 'light' as const),
   ])
   document.documentElement.lang = htmlLang(lang as Lang)
   document.documentElement.dir = htmlDir(lang)

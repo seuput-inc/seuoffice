@@ -13,7 +13,7 @@ import type {
 import { PDF_TOOLS_CHANNELS } from '../shared/pdf-tools-api'
 
 function themeOf(value: unknown): PdfToolsTheme {
-  return value === 'light' || value === 'dark' ? value : 'system'
+  return value === 'dark' || value === 'system' ? value : 'light'
 }
 
 // The PDF tools window's narrow API: pick inputs through main's dialog, run a
