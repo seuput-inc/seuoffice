@@ -6,11 +6,11 @@
  * a writer-only test skips — and the step that rejected `password` outright.
  */
 import { describe, expect, it } from 'vitest'
-import { applyProtectedRanges } from '@seuoffice/xlsx-gateway/gateway/xlsx-protection'
 import {
   hashSheetPassword,
   legacySheetPasswordHash,
 } from '@seuoffice/xlsx-gateway/gateway/xlsx-protection-hash'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 import { workbookSaveRequestSchema } from '../src/shared/desktop-api'
 
 type RangeInput = Record<string, unknown>
@@ -46,21 +46,26 @@ function requestWithRanges(ranges: readonly RangeInput[]) {
 }
 
 /** What sheets-main hands the gateway: the parsed ranges, keyed by sheet name */
-function worksheetXmlAfter(request: ReturnType<typeof requestWithRanges>): string {
+async function worksheetXmlAfter(request: ReturnType<typeof requestWithRanges>): Promise<string> {
   const parsed = workbookSaveRequestSchema.parse(request)
   const states = parsed.protectedRangeStates.map((state) => ({
     sheetName: `Sheet ${state.sheetId}`,
     ranges: state.ranges,
   }))
   expect(states).toHaveLength(1)
-  return applyProtectedRanges('<sheetData/>', states[0]!.ranges)
+  const sheetName = states[0]!.sheetName
+  return (
+    await save(book({ sheets: [{ name: sheetName }] }), { protectedRangeStates: states })
+  ).sheet()
 }
 
 describe('allow-edit range password through the save request schema', () => {
   it('a spi hash from hashSheetPassword passes the schema and lands in the worksheet', async () => {
     const password = await hashSheetPassword('open sesame', 1_000)
     expect('algorithmName' in password).toBe(true)
-    const xml = worksheetXmlAfter(requestWithRanges([{ name: 'Totals', sqref: 'B2:D9', password }]))
+    const xml = await worksheetXmlAfter(
+      requestWithRanges([{ name: 'Totals', sqref: 'B2:D9', password }]),
+    )
     if (!('algorithmName' in password)) throw new Error('expected a spi hash')
     expect(xml).toContain(`<protectedRange sqref="B2:D9" name="Totals" algorithmName="SHA-512"`)
     expect(xml).toContain(`hashValue="${password.hashValue}"`)
@@ -68,16 +73,16 @@ describe('allow-edit range password through the save request schema', () => {
     expect(xml).toContain('spinCount="1000"')
   })
 
-  it('a legacy hash passes the schema and lands as the password attribute', () => {
+  it('a legacy hash passes the schema and lands as the password attribute', async () => {
     const legacy = legacySheetPasswordHash('open sesame')
-    const xml = worksheetXmlAfter(
+    const xml = await worksheetXmlAfter(
       requestWithRanges([{ name: 'Totals', sqref: 'B2:D9', password: { legacy } }]),
     )
     expect(xml).toContain(`<protectedRange sqref="B2:D9" name="Totals" password="${legacy}"/>`)
   })
 
-  it('a range without a password still saves, and mixed lists keep each range its own', () => {
-    const xml = worksheetXmlAfter(
+  it('a range without a password still saves, and mixed lists keep each range its own', async () => {
+    const xml = await worksheetXmlAfter(
       requestWithRanges([
         { name: 'Open', sqref: 'A1' },
         { name: 'Locked', sqref: 'C1', password: { legacy: '8492' } },

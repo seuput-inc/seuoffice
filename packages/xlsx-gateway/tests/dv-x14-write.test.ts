@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyDvRules } from '../src/gateway/xlsx-dv'
+import type { DvCellArea, DvWireRule } from '../src/gateway/xlsx-dv'
+import { book, save } from './helpers/save-harness'
 
 const SHEET =
   '<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' +
@@ -30,9 +31,22 @@ function extContent(xml: string, uri: string): string | null {
   return close === -1 ? null : xml.slice(open.index + open[0].length, close)
 }
 
-describe('applyDvRules x14 extension writes', () => {
-  it('routes cross-sheet list rules into the x14 block and omits the legacy twin', () => {
-    const xml = applyDvRules(SHEET, [
+/// The worksheet a save writes when it sets the data validations of the
+/// sheet `xml` to `rules` (append mode adds them, trimming `remove`).
+async function applyDvRules(
+  xml: string,
+  rules: readonly DvWireRule[],
+  options: { readonly append?: boolean; readonly remove?: readonly DvCellArea[] } = {},
+): Promise<string> {
+  const saved = await save(book({ sheets: xml }), {
+    dvStates: [{ sheetName: 'Sheet1', rules, ...options }],
+  })
+  return saved.sheet()
+}
+
+describe('applyDvRules x14 extension writes', async () => {
+  it('routes cross-sheet list rules into the x14 block and omits the legacy twin', async () => {
+    const xml = await applyDvRules(SHEET, [
       { ranges: [range()], rule: { type: 'whole', operator: 'equal', formula1: '1' } },
       {
         ranges: [range(3)],
@@ -55,8 +69,8 @@ describe('applyDvRules x14 extension writes', () => {
     )
   })
 
-  it('puts the block in the data-validation extension, not the conditional-formatting one', () => {
-    const xml = applyDvRules(SHEET, [
+  it('puts the block in the data-validation extension, not the conditional-formatting one', async () => {
+    const xml = await applyDvRules(SHEET, [
       { ranges: [range()], rule: { type: 'list', formula1: '=Sheet2!$A$1:$A$5' } },
     ])
     // The literal uri of Excel's x14 data-validation extension.
@@ -69,8 +83,8 @@ describe('applyDvRules x14 extension writes', () => {
     )
   })
 
-  it('routes cross-sheet custom and numeric-bound rules the same way', () => {
-    const xml = applyDvRules(SHEET, [
+  it('routes cross-sheet custom and numeric-bound rules the same way', async () => {
+    const xml = await applyDvRules(SHEET, [
       { ranges: [range()], rule: { type: 'custom', formula1: "=AND('Q 1'!A1>0)" } },
       {
         ranges: [range(1)],
@@ -84,15 +98,15 @@ describe('applyDvRules x14 extension writes', () => {
     expect(xml).not.toContain('<dataValidations count=')
   })
 
-  it('keeps a list literal that merely contains ! in the legacy section', () => {
-    const xml = applyDvRules(SHEET, [
+  it('keeps a list literal that merely contains ! in the legacy section', async () => {
+    const xml = await applyDvRules(SHEET, [
       { ranges: [range()], rule: { type: 'list', formula1: 'Yes! No,Maybe' } },
     ])
     expect(xml).toContain('<formula1>"Yes! No,Maybe"</formula1>')
     expect(xml).not.toContain('x14:dataValidations')
   })
 
-  it('rewrites the existing x14 block, keeping the conditional-formatting extension verbatim', () => {
+  it('rewrites the existing x14 block, keeping the conditional-formatting extension verbatim', async () => {
     const x14Sheet = SHEET.replace(
       '<pageMargins left="0.7"/>',
       `<pageMargins left="0.7"/><extLst>` +
@@ -105,7 +119,7 @@ describe('applyDvRules x14 extension writes', () => {
         '<x14:dataValidation type="list"><x14:formula1><xm:f>Old!$A$1</xm:f></x14:formula1>' +
         '<xm:sqref>C1:C9</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>',
     )
-    const xml = applyDvRules(x14Sheet, [
+    const xml = await applyDvRules(x14Sheet, [
       { ranges: [range(2)], rule: { type: 'list', formula1: '=Other!$B$2:$B$4' } },
     ])
     expect(xml).not.toContain('Old!$A$1')
@@ -127,7 +141,7 @@ describe('applyDvRules x14 extension writes', () => {
     expect(xml).not.toContain('type="whole"')
   })
 
-  it('moves a block an older build wrote into the conditional-formatting extension', () => {
+  it('moves a block an older build wrote into the conditional-formatting extension', async () => {
     const wrongSheet = SHEET.replace(
       '<pageMargins left="0.7"/>',
       `<pageMargins left="0.7"/><extLst><ext uri="${X14_CF_EXT_URI}" xmlns:x14="${X14_NS}">` +
@@ -135,7 +149,7 @@ describe('applyDvRules x14 extension writes', () => {
         '<x14:dataValidation type="list"><x14:formula1><xm:f>Old!$A$1</xm:f></x14:formula1>' +
         '<xm:sqref>C1:C9</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>',
     )
-    const xml = applyDvRules(wrongSheet, [
+    const xml = await applyDvRules(wrongSheet, [
       { ranges: [range()], rule: { type: 'list', formula1: '=New!$A$1:$A$2' } },
     ])
     // The rules end up where Excel looks for them.
@@ -148,7 +162,7 @@ describe('applyDvRules x14 extension writes', () => {
     expect(extContent(xml, X14_DV_EXT_URI)).toContain('<x14:dataValidations')
   })
 
-  it('moves a rule back to legacy once its source is same-sheet', () => {
+  it('moves a rule back to legacy once its source is same-sheet', async () => {
     const x14Sheet = SHEET.replace(
       '<pageMargins left="0.7"/>',
       `<pageMargins left="0.7"/><extLst><ext uri="${X14_DV_EXT_URI}" xmlns:x14="${X14_NS}">` +
@@ -156,7 +170,7 @@ describe('applyDvRules x14 extension writes', () => {
         '<x14:dataValidation type="list"><x14:formula1><xm:f>Sheet9!$A$1:$A$2</xm:f></x14:formula1>' +
         '<xm:sqref>B1:B9</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>',
     )
-    const xml = applyDvRules(x14Sheet, [
+    const xml = await applyDvRules(x14Sheet, [
       { ranges: [range(1)], rule: { type: 'list', formula1: '=$E$1:$E$4' } },
     ])
     expect(xml).toContain('<formula1>$E$1:$E$4</formula1>')
@@ -164,7 +178,7 @@ describe('applyDvRules x14 extension writes', () => {
     expect(xml).not.toContain('<extLst')
   })
 
-  it('removes the x14 block, the emptied extension, and the emptied extLst', () => {
+  it('removes the x14 block, the emptied extension, and the emptied extLst', async () => {
     const x14Sheet = SHEET.replace(
       '<pageMargins left="0.7"/>',
       `<pageMargins left="0.7"/><extLst><ext uri="${X14_DV_EXT_URI}" xmlns:x14="${X14_NS}">` +
@@ -175,13 +189,13 @@ describe('applyDvRules x14 extension writes', () => {
         '<xm:sqref>D1:D9</xm:sqref></x14:dataValidation>' +
         '</x14:dataValidations></ext></extLst>',
     )
-    const xml = applyDvRules(x14Sheet, [])
+    const xml = await applyDvRules(x14Sheet, [])
     expect(xml).not.toContain('x14:dataValidations')
     expect(xml).not.toContain('<extLst')
     expect(xml).toContain('<hyperlinks>')
   })
 
-  it('keeps the conditional-formatting extension when the data-validation one goes away', () => {
+  it('keeps the conditional-formatting extension when the data-validation one goes away', async () => {
     const x14Sheet = SHEET.replace(
       '<pageMargins left="0.7"/>',
       `<pageMargins left="0.7"/><extLst>` +
@@ -191,27 +205,27 @@ describe('applyDvRules x14 extension writes', () => {
         '<x14:dataValidation type="list"><x14:formula1><xm:f>Old!$A$1</xm:f></x14:formula1>' +
         '<xm:sqref>C1:C9</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>',
     )
-    const xml = applyDvRules(x14Sheet, [])
+    const xml = await applyDvRules(x14Sheet, [])
     expect(extContent(xml, X14_CF_EXT_URI)).toBe('<x14:conditionalFormattings/>')
     expect(extContent(xml, X14_DV_EXT_URI)).toBeNull()
     expect(xml).not.toContain('x14:dataValidations')
   })
 
-  it('replaces a self-closing x14 dataValidations element', () => {
+  it('replaces a self-closing x14 dataValidations element', async () => {
     const x14Sheet = SHEET.replace(
       '<pageMargins left="0.7"/>',
       `<pageMargins left="0.7"/><extLst><ext uri="${X14_DV_EXT_URI}" xmlns:x14="${X14_NS}">` +
         '<x14:dataValidations/></ext></extLst>',
     )
-    const xml = applyDvRules(x14Sheet, [
+    const xml = await applyDvRules(x14Sheet, [
       { ranges: [range()], rule: { type: 'list', formula1: '=Sheet2!$A$1:$A$5' } },
     ])
     expect(xml.match(/<x14:dataValidations\b/g)).toHaveLength(1)
     expect(xml).toContain('<xm:f>Sheet2!$A$1:$A$5</xm:f>')
   })
 
-  it('leaves a legacy-only save byte-identical to the legacy path', () => {
-    const xml = applyDvRules(SHEET, [
+  it('leaves a legacy-only save byte-identical to the legacy path', async () => {
+    const xml = await applyDvRules(SHEET, [
       { ranges: [range()], rule: { type: 'decimal', operator: 'greaterThan', formula1: '3' } },
     ])
     expect(xml).not.toContain('x14:')
@@ -222,7 +236,7 @@ describe('applyDvRules x14 extension writes', () => {
     )
   })
 
-  it('appends x14 rules while trimming the areas the batch takes over', () => {
+  it('appends x14 rules while trimming the areas the batch takes over', async () => {
     const x14Sheet =
       '<worksheet><sheetData/>' +
       `<extLst><ext uri="${X14_DV_EXT_URI}" xmlns:x14="${X14_NS}">` +
@@ -233,7 +247,7 @@ describe('applyDvRules x14 extension writes', () => {
       '<xm:sqref>E1:E9</xm:sqref></x14:dataValidation>' +
       '</x14:dataValidations></ext></extLst></worksheet>'
     const c = { startRow: 0, endRow: 8, startColumn: 2, endColumn: 2 }
-    const xml = applyDvRules(
+    const xml = await applyDvRules(
       x14Sheet,
       [{ ranges: [c], rule: { type: 'list', formula1: '=New!$B$1:$B$3' } }],
       { append: true, remove: [{ startRow: 1, endRow: 1, startColumn: 3, endColumn: 3 }] },
@@ -248,8 +262,8 @@ describe('applyDvRules x14 extension writes', () => {
     expect(xml.match(/<x14:dataValidation\b/g)).toHaveLength(2)
   })
 
-  it('writes multiple x14 entries with a matching count', () => {
-    const xml = applyDvRules(SHEET, [
+  it('writes multiple x14 entries with a matching count', async () => {
+    const xml = await applyDvRules(SHEET, [
       { ranges: [range()], rule: { type: 'list', formula1: '=Sheet2!$A$1:$A$5' } },
       {
         ranges: [range(1), range(2)],

@@ -16,7 +16,6 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import JSZip from 'jszip'
 
-import { applyChartEdit } from '@seuoffice/xlsx-gateway/gateway/xlsx-chart'
 import {
   assembleWithJsZip,
   createBufferEntrySource,
@@ -26,6 +25,7 @@ import type { SheetVisualAddition } from '@seuoffice/xlsx-gateway/gateway/xlsx-g
 import { workbookFileSchema } from '../src/shared/desktop-api'
 import { XlsxSidecarClient } from '../src/main/xlsx-sidecar-client'
 import { buildEditFixture } from './fixture-builder'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 
 const ANCHOR = {
   fromRow: 1,
@@ -253,7 +253,11 @@ describe('PivotChart chartSpace pivotSource', () => {
   it('chart edits keep the pivotSource and pivotFmts blocks intact', async () => {
     const plan = await planWith([chartAddition()])
     const chartXml = plan.added.get('xl/charts/chart2.xml')!
-    const edited = applyChartEdit(chartXml, { chartPath: 'xl/charts/chart2.xml', title: 'Renamed' })
+    // the edit is a later save over the written chart part
+    const saved = await save(book({ parts: { 'xl/charts/chart2.xml': chartXml } }), {
+      chartEdits: [{ chartPath: 'xl/charts/chart2.xml', title: 'Renamed' }],
+    })
+    const edited = saved.text('xl/charts/chart2.xml')
     expect(edited).toContain('<c:name>[]Data!PivotTable1</c:name>')
     expect(edited).toContain('<c:fmtId val="0"/>')
     expect(edited).toContain('<c:chart><c:pivotFmts>')

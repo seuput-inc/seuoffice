@@ -6,7 +6,14 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import JSZip from 'jszip'
 
-import { StylesheetEditor } from '@seuoffice/xlsx-gateway/gateway/xlsx-styles'
+import type { WorkbookStyleEdit } from '@seuoffice/xlsx-gateway/shared/edit-schemas'
+import {
+  book,
+  save,
+  worksheet,
+  type SaveRequest,
+  type SavedBook,
+} from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 import { XlsxSidecarClient } from '../src/main/xlsx-sidecar-client'
 import { workbookRangeResultSchema } from '../src/shared/desktop-api'
 import { fromNeutralStyle, toNeutralStyle } from '../src/renderer/edit-journal'
@@ -20,19 +27,62 @@ const STYLES = `<?xml version="1.0" encoding="UTF-8"?>
   <cellXfs count="2"><xf/><xf borderId="1" applyBorder="1" fillId="1"/></cellXfs>
 </styleSheet>`
 
-describe('StylesheetEditor borders', () => {
-  it('derives a new border with edges in schema order and dedupes', () => {
-    const editor = new StylesheetEditor(STYLES)
-    const first = editor.resolveStyle(0, {
+/// Styles one cell per request in a single save over a book using `styles`:
+/// the cell in row N starts in xf `base` and the save applies `style` to it.
+/// Returns each cell's xf index after the save and the saved stylesheet.
+async function styleCells(
+  styles: string,
+  requests: readonly { readonly base: number; readonly style: WorkbookStyleEdit }[],
+  extra: SaveRequest = {},
+): Promise<{ readonly indexes: number[]; readonly styles: string; readonly saved: SavedBook }> {
+  const rows = requests
+    .map(({ base }, index) => {
+      const ref = `A${index + 1}`
+      return `<row r="${index + 1}"><c r="${ref}"${base === 0 ? '' : ` s="${base}"`}><v>1</v></c></row>`
+    })
+    .join('')
+  const saved = await save(book({ sheets: worksheet(`<sheetData>${rows}</sheetData>`), styles }), {
+    ...extra,
+    edits: requests.map(({ style }, row) => ({
+      sheetName: 'Sheet1',
+      row,
+      column: 0,
+      writeValue: false,
+      cell: { value: null },
+      style,
+    })),
+  })
+  const sheet = saved.sheet()
+  const indexes = requests.map((_, index) =>
+    Number(new RegExp(`<c r="A${index + 1}"(?: s="(\\d+)")?`).exec(sheet)?.[1] ?? 0),
+  )
+  return { indexes, styles: saved.styles(), saved }
+}
+
+/// One style request: the cell's xf index after the save, and the stylesheet.
+async function resolveStyle(
+  styles: string,
+  base: number,
+  style: WorkbookStyleEdit,
+): Promise<{ readonly index: number; readonly styles: string }> {
+  const { indexes, styles: written } = await styleCells(styles, [{ base, style }])
+  return { index: indexes[0]!, styles: written }
+}
+
+describe('style save borders', () => {
+  it('derives a new border with edges in schema order and dedupes', async () => {
+    const style: WorkbookStyleEdit = {
       borderBottom: { style: 'medium', color: '#FF0000' },
       borderTop: { style: 'thin' },
-    })
-    const again = editor.resolveStyle(0, {
-      borderBottom: { style: 'medium', color: '#FF0000' },
-      borderTop: { style: 'thin' },
-    })
+    }
+    const {
+      indexes: [first, again],
+      styles: xml,
+    } = await styleCells(STYLES, [
+      { base: 0, style },
+      { base: 0, style },
+    ])
     expect(again).toBe(first)
-    const xml = editor.serialize()
     expect(xml).toContain(
       '<border><top style="thin"/><bottom style="medium"><color rgb="FFFF0000"/></bottom></border>',
     )
@@ -40,20 +90,16 @@ describe('StylesheetEditor borders', () => {
     expect(xml).toContain('borderId="2" applyBorder="1"')
   })
 
-  it('keeps untouched edges, diagonals, and border attributes', () => {
-    const editor = new StylesheetEditor(STYLES)
-    editor.resolveStyle(1, { borderRight: { style: 'double' } })
-    const xml = editor.serialize()
+  it('keeps untouched edges, diagonals, and border attributes', async () => {
+    const { styles: xml } = await resolveStyle(STYLES, 1, { borderRight: { style: 'double' } })
     expect(xml).toContain(
       '<border diagonalUp="1"><left style="thin"/><right style="double"/>' +
         '<diagonal style="hair"><color rgb="FF888888"/></diagonal></border>',
     )
   })
 
-  it('removes an edge with null and clears fills back to none', () => {
-    const editor = new StylesheetEditor(STYLES)
-    editor.resolveStyle(1, { borderLeft: null, fillColor: null })
-    const xml = editor.serialize()
+  it('removes an edge with null and clears fills back to none', async () => {
+    const { styles: xml } = await resolveStyle(STYLES, 1, { borderLeft: null, fillColor: null })
     expect(xml).toContain('<border diagonalUp="1"><left/><diagonal style="hair">')
     expect(xml).toContain('fillId="0"')
   })

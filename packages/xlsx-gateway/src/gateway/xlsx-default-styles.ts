@@ -7,7 +7,8 @@
 /// read and the CLI could not: every cell-level result was unreachable from
 /// `seuoffice sheet read` and from any headless recalc.
 ///
-/// The shape mirrors what `StylesheetEditor` expects to exist so a later style
+/// The shape mirrors what the save planner's stylesheet editor
+/// (crates/xlsx-save-planner, styles.rs) expects to exist so a later style
 /// edit extends this table instead of replacing it.
 export const MINIMAL_STYLESHEET_XML =
   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +

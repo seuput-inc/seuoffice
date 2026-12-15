@@ -6,20 +6,27 @@
  * password or a securityDescriptor.
  */
 import { describe, expect, it } from 'vitest'
-import { applyProtectedRanges, type ProtectedRangeState } from '../src/gateway/xlsx-protection'
+import type { ProtectedRangeState } from '../src/gateway/xlsx-protection'
+import { book, save, worksheet } from './helpers/save-harness'
 
-const SHEET = '<sheetData/>'
-const withRanges = (ranges: readonly ProtectedRangeState[]): string =>
-  applyProtectedRanges(SHEET, ranges)
+const withRanges = async (
+  ranges: readonly ProtectedRangeState[],
+  body = '<sheetData/>',
+): Promise<string> =>
+  (
+    await save(book({ sheets: worksheet(body) }), {
+      protectedRangeStates: [{ sheetName: 'Sheet1', ranges }],
+    })
+  ).sheet()
 
 describe('protectedRange passwords', () => {
-  it('writes a legacy hash as the password attribute', () => {
-    const xml = withRanges([{ name: 'R1', sqref: 'A1:B4', password: { legacy: '8492' } }])
+  it('writes a legacy hash as the password attribute', async () => {
+    const xml = await withRanges([{ name: 'R1', sqref: 'A1:B4', password: { legacy: '8492' } }])
     expect(xml).toContain('<protectedRange sqref="A1:B4" name="R1" password="8492"/>')
   })
 
-  it('writes the spi attribute set for a modern hash', () => {
-    const xml = withRanges([
+  it('writes the spi attribute set for a modern hash', async () => {
+    const xml = await withRanges([
       {
         name: 'R1',
         sqref: 'A1:B4',
@@ -37,20 +44,20 @@ describe('protectedRange passwords', () => {
     expect(xml).toContain('spinCount="100000"')
   })
 
-  it('omits the attribute when no password is set', () => {
-    const xml = withRanges([{ name: 'R1', sqref: 'A1:B4' }])
+  it('omits the attribute when no password is set', async () => {
+    const xml = await withRanges([{ name: 'R1', sqref: 'A1:B4' }])
     expect(xml).toContain('<protectedRange sqref="A1:B4" name="R1"/>')
     expect(xml).not.toContain('password=')
   })
 
-  it('still refuses a rewrite of ranges carrying a password or an ACL', () => {
+  it('still refuses a rewrite of ranges carrying a password or an ACL', async () => {
     const guarded =
       '<sheetData/><protectedRanges><protectedRange name="R" sqref="A1" password="8492"/></protectedRanges>'
-    expect(() => applyProtectedRanges(guarded, [{ name: 'R2', sqref: 'C1' }])).toThrow(
+    await expect(withRanges([{ name: 'R2', sqref: 'C1' }], guarded)).rejects.toThrow(
       /not.*supported|password- or permission-protected/,
     )
     const acl =
       '<sheetData/><protectedRanges><protectedRange name="R" sqref="A1" securityDescriptor="O:S-1"/></protectedRanges>'
-    expect(() => applyProtectedRanges(acl, [{ name: 'R2', sqref: 'C1' }])).toThrow()
+    await expect(withRanges([{ name: 'R2', sqref: 'C1' }], acl)).rejects.toThrow()
   })
 })

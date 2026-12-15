@@ -1,6 +1,21 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyStructuralOps } from '../src/gateway/xlsx-structure'
+import type { StructuralOp } from '../src/gateway/xlsx-structure'
+import { book, save } from './helpers/save-harness'
+
+/// The worksheet a save of `ops` on sheet `sheetName` writes, the sheet's
+/// part holding `xml` before the save (the Rust planner, through
+/// planCellEditsToXlsx).
+async function applyStructuralOps(
+  xml: string,
+  ops: readonly StructuralOp[],
+  sheetName: string,
+): Promise<string> {
+  const saved = await save(book({ sheets: [{ name: sheetName, xml }] }), {
+    structuralOps: [{ sheetName, ops }],
+  })
+  return saved.sheet()
+}
 
 const SHEET = 'Data'
 
@@ -15,8 +30,8 @@ const filledColumn =
   '</sheetData></worksheet>'
 
 describe('removing the cell that anchors a shared formula', () => {
-  it('turns the surviving followers into plain formulas when the anchor row goes', () => {
-    const xml = applyStructuralOps(
+  it('turns the surviving followers into plain formulas when the anchor row goes', async () => {
+    const xml = await applyStructuralOps(
       filledColumn,
       [{ kind: 'remove-rows', index: 1, count: 1 }],
       SHEET,
@@ -27,21 +42,25 @@ describe('removing the cell that anchors a shared formula', () => {
     expect(xml).toContain('<c r="D4"><f>B4*C4</f><v>20</v></c>')
   })
 
-  it('turns the surviving followers into plain formulas when the anchor column goes', () => {
+  it('turns the surviving followers into plain formulas when the anchor column goes', async () => {
     const filledRow =
       '<worksheet><sheetData><row r="1">' +
       '<c r="A1"><f t="shared" ref="A1:C1" si="0">A2+A3</f></c>' +
       '<c r="B1"><f t="shared" si="0"/></c>' +
       '<c r="C1"><f t="shared" si="0"/></c>' +
       '</row></sheetData></worksheet>'
-    const xml = applyStructuralOps(filledRow, [{ kind: 'remove-cols', index: 0, count: 1 }], SHEET)
+    const xml = await applyStructuralOps(
+      filledRow,
+      [{ kind: 'remove-cols', index: 0, count: 1 }],
+      SHEET,
+    )
     expect(xml).not.toContain('t="shared"')
     expect(xml).toContain('<c r="A1"><f>A2+A3</f></c>')
     expect(xml).toContain('<c r="B1"><f>B2+B3</f></c>')
   })
 
-  it('keeps the group shared when only followers are removed', () => {
-    const xml = applyStructuralOps(
+  it('keeps the group shared when only followers are removed', async () => {
+    const xml = await applyStructuralOps(
       filledColumn,
       [{ kind: 'remove-rows', index: 2, count: 2 }],
       SHEET,

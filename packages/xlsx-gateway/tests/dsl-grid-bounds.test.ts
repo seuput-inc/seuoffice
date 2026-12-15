@@ -1,7 +1,22 @@
 import { describe, expect, it } from 'vitest'
 
 import { workbookOperationSchema } from '../src/domain/workbook-dsl'
-import { applyStructuralOps } from '../src/gateway/xlsx-structure'
+import type { StructuralOp } from '../src/gateway/xlsx-structure'
+import { book, save } from './helpers/save-harness'
+
+/// The worksheet a save of `ops` on sheet `sheetName` writes, the sheet's
+/// part holding `xml` before the save (the Rust planner, through
+/// planCellEditsToXlsx).
+async function applyStructuralOps(
+  xml: string,
+  ops: readonly StructuralOp[],
+  sheetName: string,
+): Promise<string> {
+  const saved = await save(book({ sheets: [{ name: sheetName, xml }] }), {
+    structuralOps: [{ sheetName, ops }],
+  })
+  return saved.sheet()
+}
 
 function accepts(operation: unknown): boolean {
   return workbookOperationSchema.safeParse(operation).success
@@ -43,7 +58,7 @@ describe('workbook DSL grid bounds', () => {
     expect(result.error?.issues[0]?.message).toMatch(/grid/i)
   })
 
-  it('caps row-axis ops at the last grid row, in the schema and in the writer', () => {
+  it('caps row-axis ops at the last grid row, in the schema and in the writer', async () => {
     const rowOp = (op: string, row: number, count = 1): unknown => ({
       op,
       sheetId: '1',
@@ -60,7 +75,7 @@ describe('workbook DSL grid bounds', () => {
     }
     // A direct caller skips the schema, so the writer must not materialise a
     // row past the grid either.
-    const hidden = applyStructuralOps(
+    const hidden = await applyStructuralOps(
       SHEET,
       [{ kind: 'set-rows-hidden', start: 4_999_999, end: 4_999_999, hidden: true }],
       'S',

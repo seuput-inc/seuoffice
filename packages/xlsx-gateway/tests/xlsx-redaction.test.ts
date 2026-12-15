@@ -14,7 +14,7 @@ import {
   type RedactionPackage,
   type SheetRedactionState,
 } from '../src/gateway/xlsx-redaction'
-import { shiftDefinedNames } from '../src/gateway/xlsx-structure'
+import { book, save } from './helpers/save-harness'
 
 const MARK = { startRow: 1, endRow: 3, startColumn: 2, endColumn: 2, label: 'client phone' }
 
@@ -612,15 +612,29 @@ describe('reading the mirror', () => {
 })
 
 describe('the mirror against the defined-name rewriter', () => {
-  it('is left byte-identical by a structural edit', () => {
+  it('is left byte-identical by a structural edit', async () => {
     // Every save that shifts rows rewrites all definedName bodies so the
     // reader's own names follow. The mirror is written through that pass, and
     // it has to survive it: a mangled payload is indistinguishable from "this
-    // workbook withholds nothing" to whoever reads it next.
-    const written = applyRedactionNameMirror(WORKBOOK_XML, DATA_STATES, SHEET_ORDER)
-    const shifted = shiftDefinedNames(written, 'Data', [
-      { kind: 'insert-rows', index: 0, count: 2 },
-    ])
-    expect(shifted).toBe(written)
+    // workbook withholds nothing" to whoever reads it next. Rows go in on
+    // Q3 (no marks) and on Data below every mark, so the marks stay where
+    // they are and the mirror must come out as it went in.
+    const entries = book({ sheets: SHEET_ORDER.map((name) => ({ name })) })
+    const written = applyRedactionNameMirror(
+      entries.get('xl/workbook.xml') as string,
+      DATA_STATES,
+      SHEET_ORDER,
+    )
+    entries.set('xl/workbook.xml', written)
+    const saved = await save(entries, {
+      structuralOps: [
+        { sheetName: 'Q3', ops: [{ kind: 'insert-rows', index: 0, count: 2 }] },
+        { sheetName: 'Data', ops: [{ kind: 'insert-rows', index: 20, count: 2 }] },
+      ],
+    })
+    const names = (xml: string): string =>
+      /<definedNames>[\s\S]*<\/definedNames>/.exec(xml)?.[0] ?? ''
+    expect(names(written)).toContain('_gxRedaction_')
+    expect(names(saved.workbook())).toBe(names(written))
   })
 })

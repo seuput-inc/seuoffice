@@ -9,11 +9,29 @@ import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 
 import { applyCellEditsToXlsx } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
+import { normalizeOoxmlPartPrefix } from '@seuoffice/xlsx-gateway/gateway/xlsx-namespace'
+import { parseSheetElements } from '@seuoffice/xlsx-gateway/gateway/xlsx-sheets'
 import {
-  ensureRelationshipNamespace,
-  normalizeOoxmlPartPrefix,
-} from '@seuoffice/xlsx-gateway/gateway/xlsx-namespace'
-import { maxRelationshipId, parseSheetElements } from '@seuoffice/xlsx-gateway/gateway/xlsx-sheets'
+  book,
+  entriesOf,
+  save,
+  type SavedBook,
+} from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
+
+/** Saves `entries` with one new sheet, `Added`, after the sheets named in `order`. */
+function addSheet(
+  entries: Map<string, string | Uint8Array>,
+  order: readonly string[],
+): Promise<SavedBook> {
+  return save(entries, {
+    sheetPlan: {
+      renames: [],
+      additions: [{ name: 'Added' }],
+      removals: [],
+      order: [...order, 'Added'],
+    },
+  })
+}
 
 const MAIN_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 const REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -115,13 +133,26 @@ describe('normalizeOoxmlPartPrefix', () => {
 })
 
 describe('non-numeric relationship ids', () => {
-  it('maxRelationshipId ignores them so new ids start fresh without colliding', () => {
-    expect(maxRelationshipId(workbookRels)).toBe(0)
+  it('maxRelationshipId ignores them so new ids start fresh without colliding', async () => {
     expect(workbookRels).not.toContain('Id="rId1"')
+    const saved = await addSheet(await entriesOf(await buildPrefixedFixture()), [
+      'Sheet1',
+      'Résumé',
+    ])
+    expect(saved.text('xl/_rels/workbook.xml.rels')).toContain(
+      `<Relationship Id="rId1" Type="${REL_NS}/worksheet" Target="worksheets/sheet3.xml"/>`,
+    )
   })
 
-  it('maxRelationshipId reads single-quoted ids too', () => {
-    expect(maxRelationshipId("<Relationship Id='rId7' Type='t' Target='x'/>")).toBe(7)
+  it('maxRelationshipId reads single-quoted ids too', async () => {
+    // a new sheet takes the first rId the part does not use: rId1 is the
+    // sheet's, and rId2, spelled with single quotes, is taken too
+    const saved = await addSheet(
+      book({ workbookRels: "<Relationship Id='rId2' Type='t' Target='x'/>" }),
+      ['Sheet1'],
+    )
+    expect(saved.workbook()).toContain('<sheet name="Added" sheetId="2" r:id="rId3"/>')
+    expect(saved.text('xl/_rels/workbook.xml.rels').match(/Id=["']rId2["']/g)).toHaveLength(1)
   })
 })
 
@@ -205,17 +236,32 @@ async function buildPerElementRFixture(): Promise<Buffer> {
 }
 
 describe('ensureRelationshipNamespace', () => {
-  it('binds r on a root that lacks it and leaves bound roots alone', () => {
-    const bound = ensureRelationshipNamespace(`<workbook xmlns="${MAIN_NS}"><sheets/></workbook>`)
+  /** A workbook whose root start tag is `root` and whose one sheet binds r itself. */
+  const workbookUnder = (root: string) =>
+    book({
+      parts: {
+        'xl/workbook.xml':
+          `${root}<sheets><sheet xmlns:r="${REL_NS}" name="Sheet1" sheetId="1" r:id="rId1"/>` +
+          '</sheets></workbook>',
+      },
+    })
+
+  it('binds r on a root that lacks it and leaves bound roots alone', async () => {
+    const bound = (
+      await addSheet(workbookUnder(`<workbook xmlns="${MAIN_NS}">`), ['Sheet1'])
+    ).workbook()
     expect(bound).toContain(`<workbook xmlns:r="${REL_NS}" xmlns="${MAIN_NS}">`)
-    const already = `<workbook xmlns="${MAIN_NS}" xmlns:r="${REL_NS}"><sheets/></workbook>`
-    expect(ensureRelationshipNamespace(already)).toBe(already)
+    const already = `<workbook xmlns="${MAIN_NS}" xmlns:r="${REL_NS}">`
+    const kept = (await addSheet(workbookUnder(already), ['Sheet1'])).workbook()
+    expect(kept.startsWith(already)).toBe(true)
   })
 
-  it('reads the root tag quote-aware', () => {
-    const xml = `<workbook xmlns="${MAIN_NS}" title="a > b"><sheets/></workbook>`
-    expect(ensureRelationshipNamespace(xml)).toContain(`title="a > b"><sheets/>`)
-    expect(ensureRelationshipNamespace(xml)).toContain('xmlns:r=')
+  it('reads the root tag quote-aware', async () => {
+    const xml = (
+      await addSheet(workbookUnder(`<workbook xmlns="${MAIN_NS}" title="a > b">`), ['Sheet1'])
+    ).workbook()
+    expect(xml).toContain(`title="a > b"><sheets>`)
+    expect(xml.slice(0, xml.indexOf('<sheets>'))).toContain('xmlns:r=')
   })
 })
 
