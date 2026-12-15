@@ -30,6 +30,10 @@
  * engine. Only unmatched documentation under docs/ is excluded. A main push,
  * an untargeted manual main run, and `all_faults` select every engine and
  * every DOCX catalog. Explicit all plus a targeted selection is an error.
+ *
+ * `seuoffice rust` plans its fault jobs with scripts/ci/fault-plan.mjs, which
+ * takes these rules (faultMode, gatePathReach, crateGraph, gatePrograms) down
+ * to single faults and sizes each engine's runners by fault-costs.json.
  */
 import { execFileSync } from 'node:child_process'
 import {
@@ -189,6 +193,35 @@ export function gatePrograms(engines) {
 }
 
 /**
+ * The engines whose comparisons read `file` (the second rule above): a file
+ * in a folder the comparisons import from, a path their code names, or a
+ * document of a type they list. A file of crates/ reaches by this rule only
+ * through a named path or the corpus.
+ * @returns {string[]}
+ */
+export function gatePathReach(file, { engines, programs }) {
+  const folder = file.split('/').slice(0, 2).join('/')
+  const ext = /\.([a-z0-9]+)$/.exec(file)?.[1]
+  const p = (e) => programs[e]
+  // a folder the comparisons import from: they may read any file of it by a
+  // path relative to their own (a data file, a package.json Node resolves)
+  const folders = (e) =>
+    new Set(
+      [...p(e).files]
+        .map((f) => f.split('/').slice(0, 2).join('/'))
+        .filter((f) => !f.startsWith('crates/')),
+    )
+  return Object.keys(engines).filter(
+    (e) =>
+      folders(e).has(folder) ||
+      [...p(e).paths].some((path) =>
+        path.endsWith('/') ? file.startsWith(path) : file === path,
+      ) ||
+      Boolean(ext && p(e).corpus.has(ext)),
+  )
+}
+
+/**
  * For each engine, whether `changed` reaches it and the files that do.
  * @param {string[]} changed repository paths
  */
@@ -222,25 +255,7 @@ export function reach(changed, { engines, graph, programs, officeWasmText }) {
 
   /** @returns {Set<string>} */
   const reached = (file) => {
-    const folder = file.split('/').slice(0, 2).join('/')
-    const ext = /\.([a-z0-9]+)$/.exec(file)?.[1]
-    const p = (e) => programs[e]
-    // a folder the comparisons import from: they may read any file of it by a
-    // path relative to their own (a data file, a package.json Node resolves)
-    const folders = (e) =>
-      new Set(
-        [...p(e).files]
-          .map((f) => f.split('/').slice(0, 2).join('/'))
-          .filter((f) => !f.startsWith('crates/')),
-      )
-    const byPath = names.filter(
-      (e) =>
-        folders(e).has(folder) ||
-        [...p(e).paths].some((path) =>
-          path.endsWith('/') ? file.startsWith(path) : file === path,
-        ) ||
-        (ext && p(e).corpus.has(ext)),
-    )
+    const byPath = gatePathReach(file, { engines, programs })
     let byWasm = new Set()
     // a crate's manifest can turn on a feature of a dependency the engines
     // share, and cargo builds that dependency once with every feature asked for
