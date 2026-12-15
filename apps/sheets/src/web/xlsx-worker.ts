@@ -3,9 +3,14 @@
 import wasmUrl from './generated/xlsx-wasm.wasm?url'
 import { ConsoleStdout, File, OpenFile, PreopenDirectory, WASI } from '@seuoffice/web-platform/wasi'
 import type { ResolvedWorkbookSave } from '../main/workbook-save-resolve'
+import { installPivotEngineHost } from '../renderer/pivot-engine-host'
 import { RECALC_UNREADABLE } from '../shared/recalc-limits'
 import { settleRecalcReply } from './recalc-reply'
 import { readRedactions } from './xlsx-entries'
+
+// This worker has its own module state. Read redactions before the first
+// save without starting the document engine on view-only opens.
+installPivotEngineHost()
 
 const PROTOCOL_VERSION = 1
 
