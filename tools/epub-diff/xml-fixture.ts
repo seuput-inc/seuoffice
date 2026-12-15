@@ -2,7 +2,7 @@ import { writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { typescriptOutcome } from '../fileparse-diff/outcome'
-import { parseXml } from '../../packages/epub-engine/src/xml-positions'
+import { parseXml } from './reference/xml-positions'
 import { SPECS } from './xml-cases'
 
 /**

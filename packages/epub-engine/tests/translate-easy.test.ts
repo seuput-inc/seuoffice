@@ -42,6 +42,7 @@ import {
 } from '../src/translate'
 import { readEntries, utf8 } from './save-helpers'
 import { answerWith, requestBlocks, shout, translateBookBytes } from './translate-helpers'
+import { zipRecordsDigest } from './zip-records'
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex')
 const MODEL = { provider: 'claude', model: '' }
@@ -352,7 +353,7 @@ describe('the easy result book', () => {
       const plain = await build({ kind })
       const named = await build({ kind, mode: 'translate' })
       expect(Buffer.from(named.bytes).equals(Buffer.from(plain.bytes))).toBe(true)
-      expect(sha(Buffer.from(plain.bytes).toString('base64'))).toBe(PLAIN_BOOK_SHA[kind])
+      expect(zipRecordsDigest(plain.bytes)).toBe(PLAIN_BOOK_SHA[kind])
       expect(await opfOf(plain.bytes)).not.toContain(easyExplanationLabel('ko'))
     }
   })
@@ -368,7 +369,10 @@ describe('the easy result book', () => {
 // pinned 2026-11-03 after the reply rule (answer in the JSON, not in the reasoning; never a status line) was added to the output section
 const PLAIN_KO_SYSTEM_SHA = 'c930c0351bc3c40c001bb60dc9f469ec3f3e6482cc2e9257aa8cf3b7ef079509'
 const PLAIN_KO_PROMPT_SHA = '7999b4feb992347b61c5204bc2abf0117a7e8e31e6aeb842563255c202d53abc'
+// the books are pinned by their zip records and inflated content (zipRecordsDigest), not by
+// their raw bytes: the Rust deflate encoder writes other compressed bytes for the same
+// content than the JavaScript one these books were first pinned with
 const PLAIN_BOOK_SHA: Record<'translated' | 'bilingual', string> = {
-  translated: '8305eb5c3a71c3a236af41a2c5f0b3604b181a9f36b3dfe596745071d331ded7',
-  bilingual: 'af5ec783ca5049a901b52453f2574fabfda63a6ebb125b30748fc91658a80ca4',
+  translated: 'cf82817e35b1edb4a5e55c155325b7c8dfffbaa2d542b6d872cb8bc9c13b4426',
+  bilingual: '941c99949a949a9d8fa5f8553a6b1062cdacfdf2745b9692474877e1794d1fac',
 }

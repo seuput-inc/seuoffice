@@ -1,16 +1,12 @@
-import {
-  packagePathFromContainer,
-  parsePackage,
-  scanEncryption,
-} from '../../packages/epub-engine/src/package'
-import { navTocEntries, ncxEntries } from '../../packages/epub-engine/src/toc'
+import { packagePathFromContainer, parsePackage, scanEncryption } from './reference/package'
+import { navTocEntries, ncxEntries } from './reference/toc'
 import {
   parseHtml,
   parseXml,
   type XmlAttribute,
   type XmlElement,
   type XmlNode,
-} from '../../packages/epub-engine/src/xml'
+} from './reference/xml'
 import type { Input, Spec } from '../fileparse-diff/spec'
 
 // The trees are built with the TypeScript parsers when the cases are made;

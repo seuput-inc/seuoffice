@@ -1,5 +1,6 @@
 /**
- * Font obfuscation (spec §3 "Resources", §8 "Obfuscated fonts").
+ * Font obfuscation (spec §3 "Resources", §8 "Obfuscated fonts"), by the Rust
+ * engine (crates/epub-engine `primitives`).
  *
  * Two schemes exist, and both XOR the start of the font with a key derived
  * from a book identifier, so hiding and revealing are the same operation:
@@ -15,7 +16,7 @@
  * Neither is encryption, which is why they are the only two entries an
  * `encryption.xml` may list for a book to open.
  */
-import { sha1 } from './sha1'
+import { callEpub } from './engine'
 
 export const IDPF_FONT_OBFUSCATION = 'http://www.idpf.org/2008/embedding'
 export const ADOBE_FONT_OBFUSCATION = 'http://ns.adobe.com/pdf/enc#RC'
@@ -23,23 +24,16 @@ export const ADOBE_FONT_OBFUSCATION = 'http://ns.adobe.com/pdf/enc#RC'
 /** The two obfuscation algorithms a book may use; any other entry is DRM. */
 export type FontObfuscationAlgorithm = typeof IDPF_FONT_OBFUSCATION | typeof ADOBE_FONT_OBFUSCATION
 
-const IDPF_PREFIX_BYTES = 1040
-const ADOBE_PREFIX_BYTES = 1024
-
 export function isFontObfuscationAlgorithm(value: string): value is FontObfuscationAlgorithm {
-  return value === IDPF_FONT_OBFUSCATION || value === ADOBE_FONT_OBFUSCATION
+  return callEpub<boolean>('isFontObfuscationAlgorithm', [value])
 }
 
-/** The 16 bytes of the UUID an identifier carries, or null when it carries none. */
-function uuidBytes(identifier: string): Uint8Array | null {
-  const hex = identifier
-    .trim()
-    .replace(/^urn:uuid:/i, '')
-    .replace(/[{}-]/g, '')
-  if (!/^[0-9a-f]{32}$/i.test(hex)) return null
-  const out = new Uint8Array(16)
-  for (let i = 0; i < 16; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
-  return out
+/**
+ * A new array, never one of `inputs`: the loader hands an input back where the
+ * answer has the same bytes.
+ */
+function fresh(out: Uint8Array | null, ...inputs: Uint8Array[]): Uint8Array | null {
+  return out !== null && inputs.includes(out) ? new Uint8Array(out) : out
 }
 
 /**
@@ -50,8 +44,7 @@ export function fontObfuscationKey(
   algorithm: FontObfuscationAlgorithm,
   identifier: string,
 ): Uint8Array | null {
-  if (algorithm === ADOBE_FONT_OBFUSCATION) return uuidBytes(identifier)
-  return sha1(new TextEncoder().encode(identifier.replace(/[ \t\r\n]/g, '')))
+  return callEpub('fontObfuscationKey', [algorithm, identifier])
 }
 
 /**
@@ -63,13 +56,7 @@ export function obfuscateFontWithKey(
   algorithm: FontObfuscationAlgorithm,
   key: Uint8Array,
 ): Uint8Array {
-  const out = new Uint8Array(bytes)
-  const limit = Math.min(
-    out.length,
-    algorithm === ADOBE_FONT_OBFUSCATION ? ADOBE_PREFIX_BYTES : IDPF_PREFIX_BYTES,
-  )
-  for (let i = 0; i < limit; i++) out[i] = out[i]! ^ key[i % key.length]!
-  return out
+  return fresh(callEpub('obfuscateFontWithKey', [bytes, algorithm, key]), bytes, key)!
 }
 
 /**
@@ -81,8 +68,7 @@ export function obfuscateFont(
   algorithm: FontObfuscationAlgorithm,
   identifier: string,
 ): Uint8Array | null {
-  const key = fontObfuscationKey(algorithm, identifier)
-  return key ? obfuscateFontWithKey(bytes, algorithm, key) : null
+  return fresh(callEpub('obfuscateFont', [bytes, algorithm, identifier]), bytes)
 }
 
 /**
@@ -94,5 +80,5 @@ export function deobfuscateFont(
   algorithm: FontObfuscationAlgorithm,
   identifier: string,
 ): Uint8Array | null {
-  return obfuscateFont(bytes, algorithm, identifier)
+  return fresh(callEpub('deobfuscateFont', [bytes, algorithm, identifier]), bytes)
 }

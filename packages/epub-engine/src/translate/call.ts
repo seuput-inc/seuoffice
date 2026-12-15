@@ -14,23 +14,23 @@
  * again), and run errors from `send` (rate limit, signed out, …) go to the
  * job engine untouched; it retries or stops.
  *
+ * The Rust engine counts tokens, batches, writes each request and reads each
+ * answer (crates/epub-engine `translate::call`); the loop that awaits the
+ * host's provider stays here.
+ *
  * `mode` 'easy' sends the easy instruction (with `mode: 'easy'` on each
  * request) and checks the answers the same way. Every unit is sent, also one
  * already in the target language.
  */
 import {
-  BLOCK_OVERHEAD_TOKENS,
   JobUnitFailure,
-  TRANSLATION_BATCH_TOKENS,
   TRANSLATION_MAX_RESENDS,
-  estimateTokens,
-  parseTranslationOutput,
   type BatchOptions,
   type TranslationBlockResult,
   type TranslationJobItem,
   type TranslationModelCallOptions,
 } from '@seuoffice/pdf-structure'
-import { notationPlainText, parseBlockNotation } from '../notation'
+import { callEpub } from '../engine'
 import { buildEpubTranslationRequest } from './prompt'
 import type { EpubTranslationUnit } from './units'
 
@@ -46,7 +46,7 @@ export type EpubTranslationCallUnit = Pick<EpubTranslationUnit, 'text' | 'contex
 
 /** tokens one unit adds to a batch: its notation text plus the JSON around it */
 export function epubUnitTokens(unit: Pick<EpubTranslationUnit, 'text'>): number {
-  return estimateTokens(unit.text) + BLOCK_OVERHEAD_TOKENS
+  return callEpub<number>('epubUnitTokens', [{ text: unit.text }])
 }
 
 /**
@@ -58,37 +58,18 @@ export function batchEpubTranslationItems<B extends Pick<EpubTranslationUnit, 't
   items: readonly TranslationJobItem<B>[],
   options: BatchOptions = {},
 ): TranslationJobItem<B>[][] {
-  const max = options.maxTokens ?? TRANSLATION_BATCH_TOKENS
-  if (!Number.isFinite(max) || max <= 0) {
-    throw new RangeError(`epub translation batch: invalid token budget ${max}`)
-  }
-  const batches: TranslationJobItem<B>[][] = []
-  let current: TranslationJobItem<B>[] = []
-  let used = 0
-  for (const item of items) {
-    const tokens = epubUnitTokens(item.block)
-    if (current.length > 0 && used + tokens > max) {
-      batches.push(current)
-      current = []
-      used = 0
-    }
-    current.push(item)
-    used += tokens
-  }
-  if (current.length > 0) batches.push(current)
-  return batches
+  const batches = callEpub<number[][]>('batchEpubTranslationItems', [
+    items.map((item) => item.block.text),
+    options.maxTokens ?? null,
+  ])
+  return batches.map((batch) => batch.map((i) => items[i]!))
 }
 
-type Checked = { ok: true; text: string } | { ok: false; reason: EpubTranslationFailureReason }
-
-function checkTranslation(unit: EpubTranslationCallUnit, answer: string): Checked {
-  const text = answer.trim()
-  const parsed = parseBlockNotation(text, unit.context)
-  if (!parsed.ok) return { ok: false, reason: 'placeholder-mismatch' }
-  if (notationPlainText(parsed.tree).trim() === '')
-    return { ok: false, reason: 'empty-translation' }
-  return { ok: true, text }
-}
+/** What the engine read of one answer for one unit asked. */
+type Read =
+  | { status: 'ok'; text: string }
+  | { status: 'failed'; reason: EpubTranslationFailureReason }
+  | { status: 'missing' }
 
 /**
  * The `callModel` of the book translation job. `send` gets the PDF request
@@ -122,22 +103,24 @@ export function createEpubTranslationModelCall<B extends EpubTranslationCallUnit
         { ...request, lang: o.lang, attempt, ...(easy ? { mode: 'easy' as const } : {}) },
         signal,
       )
-      const parsed = parseTranslationOutput(answer)
-      if (!parsed) continue
+      const read = callEpub<Read[] | null>('readTranslationAnswer', [
+        answer,
+        pending.map((i) => ({
+          id: String(i + 1),
+          text: batch[i]!.block.text,
+          context: batch[i]!.block.context,
+        })),
+      ])
+      if (!read) continue
       anyParsed = true
-      pending = pending.filter((i) => {
-        const text = parsed.get(String(i + 1))
-        if (text === undefined) {
-          reasons[i] = 'missing-translation'
-          return true
+      pending = pending.filter((i, k) => {
+        const got = read[k]!
+        if (got.status === 'ok') {
+          results[i] = { status: 'translated', text: got.text }
+          return false
         }
-        const checked = checkTranslation(batch[i]!.block, text)
-        if (!checked.ok) {
-          reasons[i] = checked.reason
-          return true
-        }
-        results[i] = { status: 'translated', text: checked.text }
-        return false
+        reasons[i] = got.status === 'missing' ? 'missing-translation' : got.reason
+        return true
       })
     }
     if (!anyParsed) throw new JobUnitFailure('unparseable-response')

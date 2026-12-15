@@ -5,11 +5,8 @@ import {
   sortReplacements,
   validateReplacements,
   type RangeReplacement,
-} from '../../packages/epub-engine/src/ranges'
-import {
-  cssDeclaresVerticalWriting,
-  isVerticalWritingMode,
-} from '../../packages/epub-engine/src/writing-mode'
+} from './reference/ranges'
+import { cssDeclaresVerticalWriting, isVerticalWritingMode } from './reference/writing-mode'
 import { mulberry32 } from '../docx-diff/synthetic'
 import type { Input, Spec } from '../fileparse-diff/spec'
 
