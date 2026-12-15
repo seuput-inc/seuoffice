@@ -868,7 +868,7 @@ pub fn agent_get_theme(host: &dyn AgentWindowHost) -> String {
     if host.has_deps() {
         host.theme()
     } else {
-        "system".to_owned()
+        "light".to_owned()
     }
 }
 

@@ -480,7 +480,7 @@ impl GenerateWindow {
         Ok(if self.from_window(host, sender_id)? && self.configured {
             host.theme()
         } else {
-            "system".into()
+            "light".into()
         })
     }
 
