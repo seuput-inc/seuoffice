@@ -158,7 +158,9 @@ if (crateFiles.length > 0 && existsSync('crates/Cargo.toml')) {
     ? [...new Set(owners.map((m) => m.name))].flatMap((name) => ['-p', name])
     : ['--workspace']
   // As in CI, check every workspace member, not its third-party path dependencies.
-  check('crates format', 'cargo', ['fmt', ...manifest, '--', '--check'])
+  // Run at the virtual workspace root so rustfmt finds its members without
+  // following path dependencies outside the workspace via --all.
+  check('crates format', 'cargo', ['fmt', '--', '--check'], { cwd: 'crates' })
   check('crates clippy', 'cargo', [
     'clippy',
     ...manifest,

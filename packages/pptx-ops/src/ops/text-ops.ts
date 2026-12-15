@@ -4,13 +4,7 @@
  * rebuilding, undo bookkeeping) stay in the shims; model mutation, link-rel
  * upkeep, superseded-resource cleanup, and level rematerialization live here.
  */
-import {
-  DEFAULT_FONT_SIZE_PT,
-  FONT_SIZE_PT_MIN,
-  FONT_SIZE_PT_MAX,
-  applyFontSizeStep,
-  type FontSizeStep,
-} from '../font-size'
+import { DEFAULT_FONT_SIZE_PT, applyFontSizeStep, type FontSizeStep } from '../font-size'
 import {
   addImageMediaAndRel,
   cleanupSupersededSlideResources,
@@ -35,6 +29,7 @@ import {
   type TextBody,
   type TextElement,
 } from '@seuoffice/pptx-engine'
+import { call } from '../engine'
 import type { EditParagraph } from '../types'
 import {
   applyEditParagraphs,
@@ -46,8 +41,6 @@ import {
 import {
   GuidedError,
   register,
-  requireFinite,
-  requireHexColor,
   requireLinkTarget,
   resolveElement,
   resolveGroup,
@@ -256,56 +249,14 @@ register({
 })
 
 // ── setFont ─────────────────────────────────────────────────────────────
-/** spc is ST_TextPoint (±400000 hundredths of a point) */
-const LETTER_SPACING_PT_MAX = 4000
-
 // Wholesale font/format change on one element (text/shape/table); the engine
 // decides acceptance so semantics can't drift from the legacy handler. Multi-
 // element selections are N ops in one per_op transaction (shim).
 register({
   name: 'setFont',
   validate(op, ctx) {
-    if (typeof op.font !== 'object' || op.font === null) {
-      throw new GuidedError('op "setFont" needs "font": an ElementFontPatch object.')
-    }
-    const font = op.font as {
-      color?: unknown
-      fontSizePt?: unknown
-      fontSizeStep?: unknown
-      highlight?: unknown
-      letterSpacingPt?: unknown
-    }
-    if (font.color !== undefined) requireHexColor(font.color, 'setFont', 'font.color')
-    if (font.highlight != null) requireHexColor(font.highlight, 'setFont', 'font.highlight')
-    if (font.letterSpacingPt != null) {
-      requireFinite(font.letterSpacingPt, 'setFont', 'font.letterSpacingPt')
-      if (Math.abs(font.letterSpacingPt) > LETTER_SPACING_PT_MAX) {
-        throw new GuidedError(
-          `op "setFont": "font.letterSpacingPt" must be -${LETTER_SPACING_PT_MAX}..${LETTER_SPACING_PT_MAX} (points).`,
-        )
-      }
-    }
-    if (font.fontSizePt !== undefined) {
-      requireFinite(font.fontSizePt, 'setFont', 'font.fontSizePt')
-      if (font.fontSizePt < FONT_SIZE_PT_MIN || font.fontSizePt > FONT_SIZE_PT_MAX) {
-        throw new GuidedError(
-          `op "setFont": "font.fontSizePt" must be ${FONT_SIZE_PT_MIN}..${FONT_SIZE_PT_MAX} (points).`,
-        )
-      }
-    }
-    if (font.fontSizeStep !== undefined) {
-      const step = font.fontSizeStep as Partial<FontSizeStep> | null
-      if (
-        font.fontSizePt !== undefined ||
-        !step ||
-        (step.dir !== 1 && step.dir !== -1) ||
-        (step.mode !== 'ladder' && step.mode !== 'point')
-      ) {
-        throw new GuidedError(
-          'op "setFont": "font.fontSizeStep" must be { dir: 1 | -1, mode: "ladder" | "point" } and cannot be combined with "font.fontSizePt".',
-        )
-      }
-    }
+    const error = call<string | undefined>('validateFont', [op.font])
+    if (error) throw new GuidedError(error)
     if (op.group) {
       const { index, slide } = resolveSlide(ctx, op)
       resolveGroup(op, index, slide.elements)
@@ -340,56 +291,8 @@ register({
 register({
   name: 'setParagraphFormat',
   validate(op, ctx) {
-    if (typeof op.format !== 'object' || op.format === null) {
-      throw new GuidedError(
-        'op "setParagraphFormat" needs "format": a ParagraphFormatPatch object.',
-      )
-    }
-    const fmt = op.format as Record<string, unknown>
-    // schema ranges: ST_TextSpacingPercent / ST_TextSpacingPoint / ST_TextBulletSizePercent / ST_TextMargin
-    const ranges: Record<string, [number, number]> = {
-      lineSpacingPct: [0, 13200],
-      spaceBeforePt: [0, 1584],
-      spaceAfterPt: [0, 1584],
-      bulletSizePct: [25, 400],
-      bulletHangEmu: [0, 51206400],
-    }
-    for (const [field, [min, max]] of Object.entries(ranges)) {
-      if (fmt[field] !== undefined) {
-        requireFinite(fmt[field], 'setParagraphFormat', `format.${field}`)
-        const v = fmt[field] as number
-        if (v < min || v > max) {
-          throw new GuidedError(
-            `op "setParagraphFormat": "format.${field}" must be ${min}..${max}.`,
-          )
-        }
-      }
-    }
-    if (fmt.bulletColor !== undefined) {
-      requireHexColor(fmt.bulletColor, 'setParagraphFormat', 'format.bulletColor')
-    }
-    for (const field of ['bulletChar', 'bulletFont', 'numType']) {
-      if (fmt[field] !== undefined && typeof fmt[field] !== 'string') {
-        throw new GuidedError(`op "setParagraphFormat": "format.${field}" must be a string.`)
-      }
-    }
-    if (fmt.startAt !== undefined) {
-      requireFinite(fmt.startAt, 'setParagraphFormat', 'format.startAt')
-      if ((fmt.startAt as number) < 1 || !Number.isInteger(fmt.startAt)) {
-        throw new GuidedError('op "setParagraphFormat": "format.startAt" must be an integer >= 1.')
-      }
-    }
-    if (fmt.bullet === 'blip') {
-      const img = fmt.bulletImage as { base64?: unknown; ext?: unknown } | undefined
-      if (typeof img?.base64 !== 'string' || typeof img.ext !== 'string') {
-        throw new GuidedError(
-          'op "setParagraphFormat": bullet "blip" needs "format.bulletImage": { base64, ext }.',
-        )
-      }
-    }
-    if (fmt.rtl !== undefined && typeof fmt.rtl !== 'boolean') {
-      throw new GuidedError('op "setParagraphFormat": "format.rtl" must be a boolean.')
-    }
+    const error = call<string | undefined>('validateParagraph', [op.format])
+    if (error) throw new GuidedError(error)
     if (op.group) {
       const { index, slide } = resolveSlide(ctx, op)
       resolveGroup(op, index, slide.elements)

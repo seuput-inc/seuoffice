@@ -6,6 +6,7 @@
 // function returned (Maps and Sets where `Shape` says, bytes from the reply
 // blobs), and an engine refusal into the error the TypeScript threw.
 import { EngineError, engineCall, type EngineCallback, type EngineReply } from './index'
+import { RequestFrame } from './request'
 
 /** Where a Map, a Set or a list of them sits in a reply: a binding's generator writes it from the declared return type. */
 export interface Shape {
@@ -21,6 +22,8 @@ export interface Shape {
 }
 
 export interface InvokeOptions {
+  /** Upper bound on the UTF-8 request frame, including binary and long-text blobs. */
+  maxRequestBytes?: number
   /** the name of each argument, for the functions the engine calls back (`{"$cb": name}`) */
   names?: readonly string[]
   /** the reply holds Maps, Sets or lists of them at these places */
@@ -317,11 +320,12 @@ export function engineInvokeRaw(
     ...asked,
     ...(Object.keys(wire.slots).length ? { callbacks: wire.slots } : {}),
   }
-  const reply = callEngine<InvokeReply>(
-    header,
-    [...wire.blobs, ...(answered?.blobs ?? [])],
-    wire.handlers,
-  )
+  const blobs = [...wire.blobs, ...(answered?.blobs ?? [])]
+  const request =
+    options.maxRequestBytes === undefined
+      ? header
+      : new RequestFrame(header, blobs, options.maxRequestBytes)
+  const reply = callEngine<InvokeReply>(request, blobs, wire.handlers)
   // a console.warn of the TypeScript comes back as a warning: the host says it
   for (const message of reply.header.warnings ?? []) console.warn(message)
   const owed = reply.header.pending ?? []
