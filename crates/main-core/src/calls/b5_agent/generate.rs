@@ -2556,6 +2556,30 @@ mod continuation_regressions {
     }
 
     #[test]
+    fn generate_theme_defaults_to_light_outside_the_active_window() {
+        let mut host = window_host();
+        let mut window = GenerateWindow::new();
+        assert_eq!(window.handle_get_theme(&host, 201.0).unwrap(), "light");
+
+        window.configure();
+        let holder = OpenFilesHolder::new();
+        let snap = OpenSnapshot {
+            files: &holder,
+            tabs: &[],
+        };
+        window
+            .open_generate_window(&mut host, &snap, init("/draft.md"))
+            .result
+            .unwrap();
+        let sender = window.generate_window_contents(&host).unwrap().unwrap();
+        assert_eq!(window.handle_get_theme(&host, sender).unwrap(), "dark");
+        assert_eq!(
+            window.handle_get_theme(&host, sender + 1.0).unwrap(),
+            "light"
+        );
+    }
+
+    #[test]
     fn committed_old_open_cleans_only_its_original_window_after_replacement() {
         let mut host = window_host();
         let mut window = GenerateWindow::new();
