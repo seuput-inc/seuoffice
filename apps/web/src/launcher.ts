@@ -15,6 +15,7 @@ import { webTheme } from '@seuoffice/web-platform/theme'
 
 const theme = webTheme()
 document.documentElement.style.colorScheme = theme === 'system' ? 'light dark' : theme
+document.body.hidden = false
 
 const viewer = document.getElementById('viewer')!
 const status = document.getElementById('status')!

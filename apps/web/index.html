@@ -18,7 +18,7 @@
         height: 100%;
         margin: 0;
       }
-      body {
+      body:not([hidden]) {
         display: flex;
         flex-direction: column;
         font-family: system-ui, sans-serif;
@@ -38,7 +38,7 @@
       }
     </style>
   </head>
-  <body>
+  <body hidden>
     <header>
       <label
         >파일 열기 <input id="file" type="file" accept=".pdf,.docx,.xlsx,.pptx,.hwp,.hwpx"
