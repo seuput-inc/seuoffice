@@ -29,7 +29,7 @@ import {
   slideDurableId,
 } from '@seuoffice/pptx-engine'
 export { elementDurableId, matchesElementRef, slideDurableId }
-import type { OpenedPptx, Slide, SlideElement } from '@seuoffice/pptx-engine'
+import type { OpenedPptx, Slide, SlideBundle, SlideElement } from '@seuoffice/pptx-engine'
 
 export class GuidedError extends Error {}
 
@@ -56,21 +56,31 @@ const XML_INVALID_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|\p{
 export function assertXmlSafeStrings(op: Op): void {
   // Guard the host walk too. Both lone surrogates and cycles would be lost
   // or throw before an oversized request reached the WASM decoder.
+  // Clipboard parts stay on the host during planning. Charge the binary
+  // bytes they represent (four base64 characters per three bytes) against
+  // the same budget as XML text. The actual WASM frame has its own hard cap.
+  const paste = op.op === 'pasteSlide'
+  const picture = paste && op.mode === 'picture'
+  const bundle = paste && !picture ? (op.bundle as SlideBundle | undefined) : undefined
   let bytesLeft = MAX_OPERATION_BYTES
-  const charge = (text: string) => {
-    if (text.length > bytesLeft || (bytesLeft -= utf8Length(text)) < 0) {
-      throw new GuidedError(
-        'Operation strings exceed 64 MiB in UTF-8. Split the operation into smaller edits.',
-      )
-    }
+  const tooLarge = (): never => {
+    throw new GuidedError(
+      'Operation text and clipboard data exceed 64 MiB. Split the operation into smaller edits.',
+    )
+  }
+  const charge = (text: string, binary = false) => {
+    const encoded = binary && text.length % 4 === 0
+    if (text.length > (encoded ? Math.floor(bytesLeft / 3) * 4 : bytesLeft)) tooLarge()
+    bytesLeft -= encoded && !/[^A-Za-z0-9+/=]/.test(text) ? (text.length / 4) * 3 : utf8Length(text)
+    if (bytesLeft < 0) tooLarge()
   }
   let remaining = 1_000_000
-  const walk = (value: unknown, path: string, depth = 0): void => {
+  const walk = (value: unknown, path: string, depth = 0, binary = false): void => {
     if (depth > 64 || --remaining < 0) {
       throw new GuidedError('Operation exceeds the nesting or field limit.')
     }
     if (typeof value === 'string') {
-      charge(value)
+      charge(value, binary)
       if (XML_INVALID_RE.test(value)) {
         throw new GuidedError(
           `op "${op.op}": "${path}" contains characters XML 1.0 forbids (control chars like \\u000B or a lone surrogate) — ` +
@@ -84,15 +94,16 @@ export function assertXmlSafeStrings(op: Op): void {
       return
     }
     if (value && typeof value === 'object' && !ArrayBuffer.isView(value)) {
+      const parts = value === bundle?.parts || value === bundle?.chain?.parts
       for (const [k, v] of Object.entries(value)) {
         charge(k)
-        walk(v, path ? `${path}.${k}` : k, depth + 1)
+        walk(v, path ? `${path}.${k}` : k, depth + 1, parts)
       }
     }
   }
   for (const [k, v] of Object.entries(op)) {
     charge(k)
-    walk(v, k)
+    walk(v, k, 0, picture && k === 'png')
   }
 }
 

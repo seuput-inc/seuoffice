@@ -26,3 +26,15 @@ it('limits the total UTF-8 bytes of XML fields, including keys and the operation
   expect(() => assertXmlSafeStrings({ op: chunk, runs })).toThrow(GuidedError)
   expect(() => assertXmlSafeStrings({ op: 'edit', runs, [chunk]: 1 })).toThrow(GuidedError)
 })
+
+it('accounts for clipboard base64 expansion only on binary slide parts and still checks XML', () => {
+  const chunk = 'A'.repeat(512 * 1024)
+  const parts = (count: number) =>
+    Object.fromEntries(Array.from({ length: count }, (_, i) => [i, chunk]))
+  const paste = (bundle: object) => assertXmlSafeStrings({ op: 'pasteSlide', bundle })
+  expect(() => paste({ parts: parts(134) })).not.toThrow()
+  expect(() => paste({ parts: parts(100), chain: { parts: parts(72) } })).toThrow(GuidedError)
+  expect(() => paste({ parts: parts(100), slideXml: Array(60).fill(chunk) })).toThrow(GuidedError)
+  expect(() => paste({ parts: { bad: 'AA\u000bA' } })).toThrow(/XML 1.0/)
+  expect(() => paste({ slideXml: Array(129).fill(chunk) })).toThrow(GuidedError)
+})
