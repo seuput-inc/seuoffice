@@ -1,13 +1,51 @@
-import { engineInvoke } from '../../../engine-wasm/src/index'
+import { invokePdf } from '../convert'
 import type { ExtractedPage } from '../extract'
 import { encodeRgbaPng } from '../extract/png'
 import type { ImageBlock, IrPage, PdfChar, TextBlock, PageShapes, TableBlock, RawPath } from '../ir'
 import type { LineUnit, ListSeq } from './passes'
 
+// Serde also accepts a struct as a sequence in declaration order. Avoid
+// repeating every PdfChar and Rect field name on dense drawing pages.
+function glyphTuple(c: PdfChar): unknown[] {
+  const tight = c.box
+  const loose = c.looseBox
+  const glyph = [
+    c.code,
+    c.text,
+    [tight.x0, tight.y0, tight.x1, tight.y1],
+    [loose.x0, loose.y0, loose.x1, loose.y1],
+    c.originX,
+    c.originY,
+    c.angle,
+    c.fontSize,
+    c.fontWeight,
+    c.fontFamily,
+    c.italic,
+    c.color,
+    Number.isFinite(c.hscale) ? c.hscale : null,
+    c.invisible ?? false,
+    c.isGenerated,
+    c.pdfCharIndex,
+    c.textObjId,
+    c.isHyphen,
+    c.script,
+  ]
+  if (
+    c.highlight !== undefined ||
+    c.underline ||
+    c.strike ||
+    c.noteRef !== undefined ||
+    c.href !== undefined
+  )
+    glyph.push(c.highlight, c.underline ?? false, c.strike ?? false, c.noteRef, c.href)
+  return glyph
+}
+
 // The loader sends long strings as text blobs. Keep the extracted
 // bitmaps on this side and carry non-finite PDF coordinates explicitly.
 function wire(key: string, value: unknown): unknown {
   if (key === 'data') return undefined
+  if (value && typeof value === 'object' && 'looseBox' in value) return glyphTuple(value as PdfChar)
   if (typeof value === 'number' && !Number.isFinite(value)) {
     // A glyph scale is optional. Only coordinates accept special strings.
     return key === 'hscale' ? undefined : String(value)
@@ -16,7 +54,7 @@ function wire(key: string, value: unknown): unknown {
 }
 
 export function analyze<T>(name: string, ...args: unknown[]): T {
-  const reply = engineInvoke(
+  const reply = invokePdf(
     'pdfAnalyze.' + name,
     args.map((arg) => JSON.stringify(arg, wire)),
   )

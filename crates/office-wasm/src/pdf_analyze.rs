@@ -1,6 +1,7 @@
 //! Synchronous geometry operations. Input bitmaps stay with the caller. New
 //! panels cross as RGBA blobs for the host's existing PNG encoder.
 use crate::invoke::{Args, InvokeEnv};
+use crate::pdf_convert::read;
 use pdf_analyzer::{
     analyze::{
         self, blocks, canvas, cards, columns, confidence, decor, floats, footnotes, form, frames,
@@ -13,7 +14,6 @@ use pdf_analyzer::{
     ir::{ExtractedPage, IrPage, PageBlock, PageSection, PageShapes, PdfChar, Stroke, TableBlock},
     lines, rtl, spans, words,
 };
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 // Normalization only changes four fields. Preserve the original JS glyph
@@ -37,16 +37,6 @@ pub fn invoke(
     name: &str,
     args: &Args<'_>,
 ) -> Result<Option<Value>, String> {
-    // One JSON text blob per argument avoids a second tree of Values for
-    // large glyph arrays and paths.
-    fn read<T: DeserializeOwned>(args: &Args<'_>, index: usize) -> Result<T, String> {
-        serde_json::from_str(
-            args.text(index)?
-                .or_else(|| args.get(index).and_then(Value::as_str))
-                .ok_or("missing PDF analysis argument")?,
-        )
-        .map_err(|e| format!("PDF argument {index}: {e}"))
-    }
     // Avoid materializing and reviving a second object tree for large
     // line arrays. These two operations contain no nested media blobs.
     fn text_reply(env: &mut InvokeEnv<'_>, value: &impl serde::Serialize) -> Result<Value, String> {
@@ -565,6 +555,20 @@ mod tests {
         assert_eq!(result["page"]["degradedReason"], "rotated");
         assert_eq!(result["page"]["blocks"], json!([]));
         assert_eq!(result["counts"], json!([]));
+    }
+
+    #[test]
+    fn rejects_oversized_text_blob_before_parsing_json() -> Result<(), String> {
+        let text = vec![b' '; (64 << 20) + 1];
+        let blobs: &[&[u8]] = &[&text];
+        let mut env = InvokeEnv::new(blobs, Default::default(), 0., Default::default());
+        let mut values = [json!({"$text":0})];
+        let args = Args::new(&mut values, blobs)?;
+        let error = invoke(&mut env, "page", &args)
+            .err()
+            .ok_or("expected rejection")?;
+        assert!(error.contains("exceeds limit"), "{error}");
+        Ok(())
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { engineInvoke } from '../../../engine-wasm/src/index'
+import { invokePdf } from '../convert'
 import { advanceWidths } from '../../../font-metrics/src/index'
 import type { TextBlock } from '../ir'
 
@@ -23,7 +23,7 @@ export function preflightFitBlock(
   measure: SpanMeasurer = systemFontMeasurer,
   opts: { strict?: boolean } = {},
 ): void {
-  const updates = engineInvoke('pdfConvert.docx.fit', [
+  const updates = invokePdf('pdfConvert.docx.fit', [
     JSON.stringify(block),
     JSON.stringify(availWidthPt),
     JSON.stringify(opts.strict === true),

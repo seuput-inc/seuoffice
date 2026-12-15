@@ -9,8 +9,7 @@ import {
   type SaveOptions,
   type SectionSettings,
 } from '../../../docx-engine/src/index'
-import { engineInvoke } from '../../../engine-wasm/src/index'
-import { convert } from '../convert'
+import { convert, invokePdf, MEDIA_LIMIT } from '../convert'
 import type { FurnitureHf } from '../analyze/furniture'
 import type { IrPage } from '../ir'
 import { systemFontMeasurer } from './fit'
@@ -60,15 +59,14 @@ function plan(pages: IrPage[], furnitureHf: readonly FurnitureHf[]): Plan {
     }
     return value
   })
-  if (model.length > 64 << 20) throw new Error('PDF Word model exceeds limit')
-  const out = engineInvoke('pdfConvert.docx.blocks', [
+  const out = invokePdf('pdfConvert.docx.blocks', [
     model,
     JSON.stringify(furnitureHf),
     { measure: systemFontMeasurer },
   ]) as Plan
   const encoded = new Map<number, string>()
   // The serializer will expand repeated references into separate media parts.
-  let remaining = 128 << 20
+  let remaining = MEDIA_LIMIT
   const restore = (image: NewImage & { source?: number }) => {
     const id = image.source
     if (id === undefined || !media[id]) throw new Error('Missing PDF Word image')

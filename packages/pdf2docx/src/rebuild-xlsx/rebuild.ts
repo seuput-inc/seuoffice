@@ -13,6 +13,7 @@ export function flattenBlockText(block: TextBlock): string {
 // The worksheet model needs only text, tables and page geometry. Leave
 // bitmap data and duplicate section views in the host.
 function model(pages: IrPage[]) {
+  if (pages.length > 4096) throw new Error('PDF worksheet limit exceeded')
   return pages.map(
     ({ index, widthPt, heightPt, blocks, scanned, degraded, degradedReason, footnotes }) => ({
       index,

@@ -86,6 +86,22 @@ describe('baseline line clustering', () => {
 })
 
 describe('combining mark clustering', () => {
+  it('preserves glyph geometry, styling and source references across analysis', () => {
+    const glyph = {
+      ...mkChar('x', 72, { y: 456, fontWeight: 650, angle: 1, italic: true, isHyphen: true }),
+      hscale: 0.875,
+      invisible: true,
+      pdfCharIndex: 8,
+      textObjId: 5,
+      highlight: 'FFEEAA',
+      underline: true,
+      strike: true,
+      noteRef: 'note',
+      href: '#p2',
+    }
+    expect(clusterCombiningMarks([glyph])).toStrictEqual([glyph])
+  })
+
   it('merges combining marks into the preceding base char', () => {
     const e = mkChar('e', 72)
     const acute = mkChar('́', 74, { width: 0 }) // zero-width overlay

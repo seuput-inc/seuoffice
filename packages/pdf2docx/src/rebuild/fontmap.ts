@@ -1,4 +1,4 @@
-import { engineInvoke } from '../../../engine-wasm/src/index'
+import { invokePdf } from '../convert'
 import { isFamilyInstalled } from '../../../font-metrics/src/index'
 import type { FurnitureHf } from '../analyze/furniture'
 import type { IrPage, Span, TextBlock } from '../ir'
@@ -11,7 +11,7 @@ type Target = Pick<Span, 'fontFamily' | 'charSpacingPt'> & Partial<Pick<Span, 'f
 function substitute(targets: Target[], installed: InstalledCheck): void {
   if (!targets.length) return
   const input = targets.map((s) => [s.fontFamily, s.fontSize, s.charSpacingPt])
-  const edits = engineInvoke('pdfConvert.docx.families', [
+  const edits = invokePdf('pdfConvert.docx.families', [
     JSON.stringify(input),
     { installed, normalize: (name: string) => name.normalize('NFKC') },
   ]) as Array<[string, boolean]>

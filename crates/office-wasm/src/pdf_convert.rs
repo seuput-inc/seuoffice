@@ -6,7 +6,7 @@ use crate::invoke::{Args, InvokeEnv, rstr};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-fn read<T: DeserializeOwned>(args: &Args<'_>, index: usize) -> Result<T, String> {
+pub(super) fn read<T: DeserializeOwned>(args: &Args<'_>, index: usize) -> Result<T, String> {
     let s = rstr(*args, index)?;
     if s.len() > 64 << 20 {
         return Err("PDF model exceeds limit".into());
