@@ -14,14 +14,14 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@seuoffice/docx-engine": "*",
-    "@seuoffice/pptx-engine": "*",
-    "fast-xml-parser": "^5.3.4",
-    "jszip": "^3.10.1"
+    "@seuoffice/engine-wasm": "*"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "@seuoffice/docx-engine": "*",
+    "@seuoffice/pptx-engine": "*",
+    "jszip": "^3.10.1"
   }
 }

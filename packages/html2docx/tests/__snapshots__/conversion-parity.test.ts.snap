@@ -1,0 +1,51 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`preserves columns document parts 1`] = `
+{
+  "word/document.xml": "1038568e49d4c29490c1a6eb3d9f5fbf0b8d82406acd7f73b371e24515c0569c",
+  "word/numbering.xml": "74930d00d7b31f78565f6cfd1e6225f32ee90baa42f5153153770ff73a39e3a8",
+  "word/styles.xml": "be99bb1bdb8613d695866561778a3b767ffdc5b4ea8f37750d5971a540984f3b",
+}
+`;
+
+exports[`preserves decorations document parts 1`] = `
+{
+  "word/document.xml": "5ba4c6ed242601b97bb1a6a127e81d85ba900c0d09fbc8f1552767a701b87731",
+  "word/header1.xml": "3daebe90c88b7e02ee85091f4d1cf73081c2802e9a8128bd4cc34fe8338e37f5",
+  "word/numbering.xml": "74930d00d7b31f78565f6cfd1e6225f32ee90baa42f5153153770ff73a39e3a8",
+  "word/styles.xml": "3367930ce3f14585960879d8f2cb5f60bc619dc6b1ec42eb933fb5c7e128ec27",
+}
+`;
+
+exports[`preserves numbering document parts 1`] = `
+{
+  "word/document.xml": "4e28ccd10ac702d51d337eacd46961f3b4ccab51adf649c5fcb68bef881ea422",
+  "word/numbering.xml": "9fbb8c41861f6ad43278eb3b76dfa31bba50a2673da9cba2253af962cae5863d",
+  "word/styles.xml": "be99bb1bdb8613d695866561778a3b767ffdc5b4ea8f37750d5971a540984f3b",
+}
+`;
+
+exports[`preserves page document parts 1`] = `
+{
+  "word/document.xml": "232ee00d9ba8250264f704565f0cd81bc8e9862f8208d327b0fd6a5205179f9e",
+  "word/footer1.xml": "e3f69c22a3436ec6fbcd2c6e2a726dba196b6a88118a6f1bde3011344fada764",
+  "word/numbering.xml": "74930d00d7b31f78565f6cfd1e6225f32ee90baa42f5153153770ff73a39e3a8",
+  "word/styles.xml": "25c98da3138cf291633b8db6fe16814848d4a96659ad4fbc67472c7fa95360ca",
+}
+`;
+
+exports[`preserves table document parts 1`] = `
+{
+  "word/document.xml": "79443b678005169a4c6de54c8f2a3f0f0c6650837935fe9ec099475708cbc6d8",
+  "word/numbering.xml": "74930d00d7b31f78565f6cfd1e6225f32ee90baa42f5153153770ff73a39e3a8",
+  "word/styles.xml": "be99bb1bdb8613d695866561778a3b767ffdc5b4ea8f37750d5971a540984f3b",
+}
+`;
+
+exports[`preserves type document parts 1`] = `
+{
+  "word/document.xml": "bf1e6ae621c9805875d29806f45757e8c3844eb8147961ebd86bb6c79748110e",
+  "word/numbering.xml": "86298988b9c5ee5e504dbb47715fcb4d33dae189d1f4b95e1c7153b29ae6ad46",
+  "word/styles.xml": "a8252c591fe10eec1bc118e61da390670dccb26f0406016a9cfa6abb75d4796e",
+}
+`;

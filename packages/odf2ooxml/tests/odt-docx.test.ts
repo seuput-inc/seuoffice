@@ -1,6 +1,33 @@
 import JSZip from 'jszip'
-import { describe, expect, it } from 'vitest'
-import { convertOdtToDocx, OdfConvertError } from '../src/index'
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
+import { convertOdtToDocx as convert, OdfConvertError } from '../src/index'
+
+import { createHash } from 'node:crypto'
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(1700000000000)
+})
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+// Compare all package members against the original TypeScript importer.
+// ZIP timestamps and compression choices are outside the document model.
+async function convertOdtToDocx(input: Uint8Array) {
+  const result = await convert(input)
+  const zip = await JSZip.loadAsync(result.docx)
+  const parts: Record<string, string> = {}
+  for (const name of Object.keys(zip.files).sort()) {
+    const part = zip.file(name)
+    if (part)
+      parts[name] = createHash('sha256')
+        .update(await part.async('uint8array'))
+        .digest('hex')
+  }
+  expect({ blocks: result.blocks, dropped: result.dropped, parts }).toMatchSnapshot()
+  return result
+}
 
 const NAMESPACES =
   'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"' +

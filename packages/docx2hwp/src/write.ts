@@ -6,36 +6,50 @@
  */
 import type { HwpDocument } from '@rhwp/core'
 import { opsOf, ParagraphCursor, type Place, type PlaceOps, type Shaping } from './cursor'
+import { invokeConverter } from './lower'
 import { call, callNumber, EngineCallError } from './engine'
 import type { LossFeature, LossLedger } from './losses'
 import type {
-  Block,
-  Border,
-  Cell,
-  CharShape,
   HwpPlan,
-  Inline,
-  Para,
+  Para as ModelPara,
   ParaShape,
-  Story,
-  Table,
+  Inline as ModelInline,
+  Table as ModelTable,
+  Cell as ModelCell,
 } from './model'
-import { ptFromHwp } from './units'
 
 const SECTION = 0
 
-/**
- * The engine's seven font slots: Hangul, Latin, Hanja, Japanese, other, symbol, user.
- * Hangul, Hanja, Japanese and symbol take the East Asian face: Word draws the
- * ambiguous-width symbols of a Korean document (○, ※) with its East Asian font.
- */
-const EAST_ASIAN_SLOTS: ReadonlySet<number> = new Set([0, 2, 3, 5])
-const FONT_SLOTS = [0, 1, 2, 3, 4, 5, 6] as const
-
-const LINE_TYPE = { percent: 'Percent', fixed: 'Fixed', atLeast: 'Minimum' } as const
-const TAB_TYPE = { left: 0, right: 1, center: 2, decimal: 3 } as const
-const TAB_FILL = { none: 0, solid: 1, dot: 2, dash: 3 } as const
-const VERTICAL_ALIGN = { top: 0, center: 1, bottom: 2 } as const
+// Rust supplies final engine properties. Only IDs obtained from the live
+// document are still unresolved when these payloads cross the WASM boundary.
+type Properties = Record<string, unknown>
+type CharShape = Properties & { faces: string[] }
+type Inline =
+  | Exclude<ModelInline, { kind: 'text' | 'field' }>
+  | {
+      kind: 'text'
+      text: string
+      chars: CharShape
+    }
+  | { kind: 'field'; field: 'page' | 'pageCount'; chars: CharShape }
+type Para = Pick<ModelPara, 'kind' | 'style'> & {
+  shape: Pick<ParaShape, 'list'>
+  format: Properties
+  inlines: Inline[]
+}
+type Table = Pick<ModelTable, 'kind' | 'repeatHeader'> & {
+  html: string
+  format: Properties
+  cells: Cell[]
+}
+type Cell = Pick<ModelCell, 'row' | 'col'> & { body: Story; properties: Properties }
+type Block = Para | Table
+type Story = readonly Block[]
+export type EnginePlan = Omit<HwpPlan, 'body' | 'header' | 'footer'> & {
+  body: Story
+  header: Story | null
+  footer: Story | null
+}
 
 /** document-wide tables the writer fills lazily: one engine id per font, list and style */
 class WriteContext {
@@ -46,7 +60,7 @@ class WriteContext {
 
   constructor(
     readonly doc: HwpDocument,
-    readonly plan: HwpPlan,
+    readonly plan: EnginePlan,
     readonly ledger: LossLedger,
   ) {
     const list = call<Array<{ id: number; name: string }>>('styles', () => doc.getStyleList())
@@ -92,7 +106,26 @@ class WriteContext {
   }
 }
 
-export function writePlan(doc: HwpDocument, plan: HwpPlan, ledger: LossLedger): void {
+// Keep image payloads on the host when asking Rust for the final rhwp properties.
+function prepare(source: HwpPlan): EnginePlan {
+  const pictures: Uint8Array[] = []
+  const json = JSON.stringify(
+    { prepare: { body: source.body, header: source.header, footer: source.footer } },
+    (_key, value: unknown) => (value instanceof Uint8Array ? pictures.push(value) - 1 : value),
+  )
+  const stories = JSON.parse(
+    new TextDecoder().decode(invokeConverter(json)),
+    (key, value: unknown) =>
+      key === 'bytes' && typeof value === 'number' ? pictures[value] : value,
+  ) as Pick<EnginePlan, 'body' | 'header' | 'footer'>
+  return { ...source, ...stories }
+}
+
+export function writePlan(doc: HwpDocument, source: HwpPlan, ledger: LossLedger): void {
+  writePrepared(doc, prepare(source), ledger)
+}
+
+export function writePrepared(doc: HwpDocument, plan: EnginePlan, ledger: LossLedger): void {
   const cx = new WriteContext(doc, plan, ledger)
   writePage(cx)
   writeBody(cx, plan.body)
@@ -151,12 +184,12 @@ function writeBlock(
 }
 
 function paraShaping(cx: WriteContext, para: Para): Shaping {
-  return shapingOf(cx.styleId(para.style), paraJson(cx, para.shape))
+  return shapingOf(cx.styleId(para.style), paraJson(cx, para))
 }
 
 /** a table sits in a body paragraph, whatever style the paragraph before it had */
 function tableShaping(cx: WriteContext, table: Table): Shaping {
-  return shapingOf(cx.styleId({ kind: 'body' }), tableParaJson(table))
+  return shapingOf(cx.styleId({ kind: 'body' }), JSON.stringify(table.format))
 }
 
 function shapingOf(styleId: number, json: string): Shaping {
@@ -281,11 +314,11 @@ function buildTable(
   const p = body.start(tableShaping(cx, table))
   // the paragraph may already hold controls (a section's own, at its start)
   const control = (JSON.parse(doc.getControlTextPositions(sec, p)) as unknown[]).length
-  if (refused(() => call('table', () => doc.pasteHtml(sec, p, 0, skeletonHtml(table))))) {
+  if (refused(() => call('table', () => doc.pasteHtml(sec, p, 0, table.html)))) {
     return { p, control: null }
   }
   // the paste gives the paragraph its own shape: the table's alignment goes on after it
-  ops.applyPara(p, tableParaJson(table))
+  ops.applyPara(p, JSON.stringify(table.format))
   const cellCount = call<{ cellCount: number }>('table', () =>
     doc.getTableDimensions(sec, p, control),
   ).cellCount
@@ -304,7 +337,7 @@ function buildTable(
     }
     writeStory(cx, opsOf(doc, place), cell.body, body)
     call('cell properties', () =>
-      doc.setCellProperties(sec, p, control, cellIndex, cellJson(cell, table)),
+      doc.setCellProperties(sec, p, control, cellIndex, JSON.stringify(cell.properties)),
     )
   }
   if (table.repeatHeader) {
@@ -365,120 +398,19 @@ function refused(run: () => unknown): boolean {
   }
 }
 
-const BORDER_CSS: Record<Border['style'], string> = {
-  none: 'none',
-  solid: 'solid',
-  dashed: 'dashed',
-  dotted: 'dotted',
-  double: 'double',
-}
-
-function borderCss(side: string, border: Border): string {
-  if (border.style === 'none') return `border-${side}:none`
-  return `border-${side}:${border.widthPt}pt ${BORDER_CSS[border.style]} ${border.color}`
-}
-
-function skeletonHtml(table: Table): string {
-  const widthOf = (cell: Cell) =>
-    table.colWidths.slice(cell.col, cell.col + cell.colSpan).reduce((pt, w) => pt + ptFromHwp(w), 0)
-  const rows = table.rowHeights.map((height, r) => {
-    const cells = table.cells
-      .filter((cell) => cell.row === r)
-      .map((cell) => {
-        const style = [
-          `width:${widthOf(cell)}pt`,
-          ...(height ? [`height:${ptFromHwp(height)}pt`] : []),
-          borderCss('top', cell.borders.top),
-          borderCss('right', cell.borders.right),
-          borderCss('bottom', cell.borders.bottom),
-          borderCss('left', cell.borders.left),
-        ].join(';')
-        const spans = `${cell.colSpan > 1 ? ` colspan="${cell.colSpan}"` : ''}${cell.rowSpan > 1 ? ` rowspan="${cell.rowSpan}"` : ''}`
-        return `<td${spans} style="${style}"></td>`
-      })
-      .join('')
-    return `<tr>${cells}</tr>`
-  })
-  return `<table style="border-collapse:collapse">${rows.join('')}</table>`
-}
-
-function cellJson(cell: Cell, table: Table): string {
+function paraJson(cx: WriteContext, para: Para): string {
+  const list = para.shape.list ? cx.listIds(para.shape.list) : null
   return JSON.stringify({
-    verticalAlign: VERTICAL_ALIGN[cell.vAlign],
-    paddingTop: cell.padding.top,
-    paddingRight: cell.padding.right,
-    paddingBottom: cell.padding.bottom,
-    paddingLeft: cell.padding.left,
-    applyInnerMargin: true,
-    ...(table.repeatHeader && cell.row === 0 ? { isHeader: true } : {}),
-    // pattern -1 is none: a 0 here would be drawn by Hangul as lines
-    ...(cell.fill ? { fillType: 'solid', fillColor: cell.fill, patternType: -1 } : {}),
-  })
-}
-
-function tableParaJson(table: Table): string {
-  return JSON.stringify({
-    alignment: table.align,
-    marginLeft: 0,
-    marginRight: 0,
-    indent: 0,
-    spacingBefore: 0,
-    spacingAfter: 0,
-    lineSpacingType: 'Percent',
-    lineSpacing: 100,
-    pageBreakBefore: false,
-    tabStops: [],
-    headType: 'None',
-    numberingId: 0,
-    paraLevel: 0,
-  })
-}
-
-// ---------------------------------------------------------------- formats
-
-function paraJson(cx: WriteContext, shape: ParaShape): string {
-  const list = shape.list ? cx.listIds(shape.list) : null
-  return JSON.stringify({
-    alignment: shape.align,
-    marginLeft: shape.marginLeft,
-    marginRight: shape.marginRight,
-    indent: shape.indent,
-    spacingBefore: shape.before,
-    spacingAfter: shape.after,
-    lineSpacingType: LINE_TYPE[shape.line.kind],
-    lineSpacing: shape.line.kind === 'percent' ? shape.line.percent : shape.line.value,
-    pageBreakBefore: shape.pageBreakBefore,
-    keepWithNext: shape.keepWithNext,
-    keepLines: shape.keepLines,
-    widowOrphan: shape.widowOrphan,
-    tabStops: shape.tabStops.map((tab) => ({
-      position: tab.position,
-      type: TAB_TYPE[tab.align],
-      fill: TAB_FILL[tab.leader],
-    })),
-    // the Word text carries its own heading numbers, if any
+    ...para.format,
     headType: list?.headType ?? 'None',
     numberingId: list?.id ?? 0,
-    paraLevel: shape.list?.level ?? 0,
   })
 }
 
-function charJson(cx: WriteContext, chars: CharShape): string {
+function charJson(cx: WriteContext, { faces, ...properties }: CharShape): string {
   return JSON.stringify({
-    bold: chars.bold,
-    italic: chars.italic,
-    underline: chars.underline,
-    strikethrough: chars.strike,
-    textColor: chars.color,
-    shadeColor: chars.shade ?? '#ffffff',
-    fontSize: chars.size,
-    superscript: chars.script === 'superscript',
-    subscript: chars.script === 'subscript',
-    fontIds: FONT_SLOTS.map((slot) =>
-      cx.fontId(slot, EAST_ASIAN_SLOTS.has(slot) ? chars.eastAsiaFace : chars.latinFace),
-    ),
-    spacings: FONT_SLOTS.map(() => chars.spacing),
-    ratios: FONT_SLOTS.map(() => chars.ratio),
+    ...properties,
+    fontIds: faces.map((face, slot) => cx.fontId(slot, face)),
   })
 }
 
