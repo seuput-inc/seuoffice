@@ -18,10 +18,10 @@ function applyTheme(theme: UiTheme): void {
 }
 
 void (async () => {
-  const [lang, theme] = await Promise.all([
-    window.epubApi.getLanguage().catch(() => 'en' as const),
-    window.epubApi.getTheme().catch(() => 'system' as const),
+  const [, lang, theme] = await Promise.all([
     initEngine(engineUrl),
+    window.epubApi.getLanguage().catch(() => 'en' as const),
+    window.epubApi.getTheme().catch(() => 'light' as const),
   ])
   // The reader can call synchronous engine bindings as soon as it loads.
   const { default: App } = await import('./App')

@@ -32,10 +32,10 @@ function applyTheme(theme: UiTheme): void {
 }
 
 void (async () => {
-  const [lang, theme] = await Promise.all([
-    window.pdfApi.getLanguage().catch(() => 'en' as const),
-    window.pdfApi.getTheme().catch(() => 'system' as const),
+  const [, lang, theme] = await Promise.all([
     initEngine(engineUrl),
+    window.pdfApi.getLanguage().catch(() => 'en' as const),
+    window.pdfApi.getTheme().catch(() => 'light' as const),
   ])
   document.documentElement.lang = htmlLang(lang as Lang)
   document.documentElement.dir = htmlDir(lang)
