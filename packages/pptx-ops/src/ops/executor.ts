@@ -21,6 +21,7 @@ import {
   type OpenedPptx,
   type Slide,
 } from '@seuoffice/pptx-engine'
+import { call } from '../engine'
 import { opUsage } from '../op-docs'
 import {
   assertXmlSafeStrings,
@@ -110,11 +111,6 @@ function restoreSnapshot(opened: OpenedPptx, snap: Snapshot): void {
   for (const [k, v] of snap.entries) entries.set(k, v)
 }
 
-function planLine(i: number, op: Op): string {
-  const t = op.target ? ` s${op.target.slide}${op.target.el ? `/${op.target.el}` : ''}` : ''
-  return `[${i}] ${op.op}${t}`
-}
-
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
@@ -138,14 +134,6 @@ function hardenTargetIdentity(op: Op, ctx: OpContext): void {
   }
 }
 
-/** Guided errors teach the exact signature on first contact: a failing op's
-    message carries its one-line usage, so the model needs no resident field
-    reference — the vocabulary in the tool description plus this is enough. */
-function withUsage(op: Op, msg: string): string {
-  const usage = op && typeof op.op === 'string' ? opUsage(op.op) : undefined
-  return usage ? `${msg}\n${usage}` : msg
-}
-
 /** Serialize part-addressed (master/layout) edits back to entries — once per
     transaction — then re-materialize every deck slide: slides resolve
     inherited styles against the chrome, so their models are stale after it
@@ -162,25 +150,38 @@ function flushTouchedParts(opened: OpenedPptx, ctx: OpContext): void {
 }
 
 export function runTxn(opened: OpenedPptx, req: TxnRequest): TxnResult {
-  if (!Array.isArray(req.ops) || req.ops.length === 0) {
-    return {
-      applied: false,
-      failures: [{ index: 0, op: { op: '(none)' }, error: 'ops must be a non-empty array.' }],
-    }
-  }
+  const ops = Array.isArray(req.ops) ? req.ops : []
   const ctx: OpContext = {
     opened,
     parts: new Map(req.parts ?? []),
     touchedParts: new Set(),
     ...(req.withhold ? { withhold: true } : {}),
   }
-  const isolation = req.isolation ?? 'atomic'
-
-  // ── plan: validate everything up front (against the pre-transaction state) ──
-  const plan: string[] = []
-  const planFailures: OpFailure[] = []
-  req.ops.forEach((op, i) => {
+  const records: OpRecord[] = []
+  let snapshot: Snapshot | undefined
+  // The live model, entry buffers and op records stay in this closure. The
+  // executor schedules operations by index, including re-entrant engine calls.
+  function txn(action: string, arg: number | boolean) {
+    switch (action) {
+      case 'begin':
+        ctx.touchedParts.clear()
+        if (arg) snapshot = takeSnapshot(opened)
+        return
+      case 'rollback':
+        if (snapshot) restoreSnapshot(opened, snapshot)
+        snapshot = undefined
+        return
+      case 'flush':
+        flushTouchedParts(opened, ctx)
+        return
+    }
+    const op = ops[Number(arg)]!
     try {
+      if (action === 'apply') {
+        records.push(applyStamped(op, ctx))
+        hardenTargetIdentity(op, ctx)
+        return
+      }
       if (typeof op !== 'object' || op === null || typeof op.op !== 'string') {
         throw new GuidedError('each op must be an object with an "op" name field.')
       }
@@ -188,79 +189,30 @@ export function runTxn(opened: OpenedPptx, req: TxnRequest): TxnResult {
       normalizeLengthUnits(op)
       lookup(op.op).validate(op, ctx)
       if (ctx.withhold) guardWithheld(op, ctx)
-      plan.push(planLine(i, op))
-    } catch (e) {
-      planFailures.push({ index: i, op, error: withUsage(op, message(e)) })
-    }
-  })
-
-  if (req.dryRun) {
-    return {
-      applied: false,
-      dryRun: true,
-      plan,
-      ...(planFailures.length ? { failures: planFailures } : {}),
-    }
-  }
-  if (isolation === 'atomic' && planFailures.length) {
-    return {
-      applied: false,
-      failures: planFailures.map((f) => ({
-        ...f,
-        error: `${f.error} Nothing was applied (atomic) — fix this op and resend the whole transaction.`,
-      })),
-    }
-  }
-
-  // ── execute ──
-  // Parts resolved during validation were not mutated; only apply-phase
-  // resolutions may dirty them, so the flush set starts clean here.
-  ctx.touchedParts.clear()
-  if (isolation === 'atomic') {
-    const snap = takeSnapshot(opened)
-    const records: OpRecord[] = []
-    for (const [i, op] of req.ops.entries()) {
-      try {
-        records.push(applyStamped(op, ctx))
-        hardenTargetIdentity(op, ctx)
-      } catch (e) {
-        restoreSnapshot(opened, snap)
-        return {
-          applied: false,
-          failures: [
-            {
-              index: i,
-              op,
-              error: withUsage(
-                op,
-                `${message(e)} Nothing was applied (atomic) — fix this op and resend the whole transaction.`,
-              ),
-            },
-          ],
-        }
+      if (!req.dryRun) return
+      return {
+        name: op.op,
+        target: op.target
+          ? {
+              slide: String(op.target.slide),
+              el: op.target.el ? String(op.target.el) : undefined,
+            }
+          : undefined,
       }
-    }
-    flushTouchedParts(opened, ctx)
-    return { applied: true, records }
-  }
-
-  const records: OpRecord[] = []
-  const failures: OpFailure[] = [...planFailures]
-  const failedIdx = new Set(planFailures.map((f) => f.index))
-  for (const [i, op] of req.ops.entries()) {
-    if (failedIdx.has(i)) continue
-    try {
-      records.push(applyStamped(op, ctx))
-      hardenTargetIdentity(op, ctx)
     } catch (e) {
-      failures.push({ index: i, op, error: withUsage(op, message(e)) })
+      return { error: message(e), usage: typeof op?.op === 'string' ? opUsage(op.op) : undefined }
     }
   }
-  if (records.length > 0) flushTouchedParts(opened, ctx)
-  failures.sort((a, b) => a.index - b.index)
-  return {
-    applied: records.length > 0,
-    records,
-    ...(failures.length ? { failures } : {}),
+  const request = { count: ops.length, isolation: req.isolation, dryRun: req.dryRun }
+  try {
+    const result = call<TxnResult>('runTxn', [request, txn], ['request', 'txn'])
+    if (result.records) result.records = records
+    for (const failure of result.failures ?? []) {
+      failure.op = ops.length ? ops[failure.index]! : { op: '(none)' }
+    }
+    return result
+  } catch (error) {
+    if (snapshot) restoreSnapshot(opened, snapshot)
+    throw error
   }
 }

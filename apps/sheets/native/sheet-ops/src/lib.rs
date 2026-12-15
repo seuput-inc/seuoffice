@@ -17,6 +17,17 @@ fn dispatch(bytes: &[u8]) -> Result<Value, String> {
         "rows" => rows::run(request),
         "clipboard" => clipboard::run(request),
         "pivot" => pivot(request),
+        "gateway" => {
+            let name = request
+                .get("fn")
+                .and_then(Value::as_str)
+                .ok_or("gateway: missing name")?;
+            let args = request
+                .get("json")
+                .and_then(Value::as_str)
+                .ok_or("gateway: missing arguments")?;
+            xlsx_save_planner::gateway_call(name, args).map(Value::String)
+        }
         _ => Err(format!("Unknown sheet operation {operation}")),
     }
 }

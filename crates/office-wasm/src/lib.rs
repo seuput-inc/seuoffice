@@ -652,6 +652,9 @@ fn invoke_command(
         Some(("fileParse", name)) => args
             .resolved()
             .and_then(|values| invoke::file_parse::invoke(&mut env, name, &values)),
+        Some(("pptx", name)) if name.starts_with("render.") || name.starts_with("ops.") => {
+            invoke::slides::invoke(&env, name, args)
+        }
         Some(("pptx", name)) => invoke::pptx_table::invoke(&mut env, name, args),
         Some(("odt", name)) => odt::invoke(name, &args.resolved()?),
         Some(("pdfAnalyze", name)) => pdf_analyze::invoke(&mut env, name, &args),

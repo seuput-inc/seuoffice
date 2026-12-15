@@ -1418,8 +1418,15 @@ pub fn workbook_redaction_part(text: &str) -> Result<Value, String> {
 
 /// Parse the defined-name mirror using the same workbook scanner as file extraction.
 pub fn workbook_redaction_mirror(workbook_xml: &str) -> Result<Value, String> {
-    parse_redaction_name_mirror_detailed(workbook_xml, &sheet_element_names(workbook_xml))
-        .map(redaction_states_json)
+    workbook_redaction_mirror_in_order(workbook_xml, &sheet_element_names(workbook_xml))
+}
+
+/// The gateway also reads mirrors against a caller-supplied sheet order.
+pub fn workbook_redaction_mirror_in_order(
+    workbook_xml: &str,
+    order: &[String],
+) -> Result<Value, String> {
+    parse_redaction_name_mirror_detailed(workbook_xml, order).map(redaction_states_json)
 }
 
 /// `readRedactionRecord` of the gateway: the part when it parses, the copy in

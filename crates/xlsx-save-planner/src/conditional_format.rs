@@ -92,7 +92,7 @@ fn required_color(v: Option<&Value>, default: &str, kind: &str) -> Result<String
         .map(|c| format!("FF{}", &c[1..]))
         .ok_or_else(|| format!("The {kind} color \"{}\" cannot be saved.", shown(v)))
 }
-fn dxf(style: Option<&Value>) -> String {
+pub(super) fn dxf(style: Option<&Value>) -> String {
     let s = style.unwrap_or(&Value::Null);
     let mut font = String::new();
     for (key, tag) in [("bl", "b"), ("it", "i")] {
@@ -308,7 +308,37 @@ fn highlight(
         )),
     }
 }
-fn serialize_rule(
+pub(super) fn icon_order(config: &[Value]) -> Result<(String, &'static str), String> {
+    if config.len() < 2 {
+        return Err("An icon set needs at least two thresholds.".into());
+    }
+    let types: HashSet<_> = config.iter().map(|v| shown(v.get("iconType"))).collect();
+    if types.len() != 1 {
+        return Err("Mixed icon sets are extended-format-only and cannot be saved.".into());
+    }
+    let name = types.into_iter().next().unwrap_or_default();
+    if !ICONS.split_ascii_whitespace().any(|i| i == name) {
+        return Err(format!("The \"{name}\" icon set cannot be saved to xlsx."));
+    }
+    let list: Vec<_> = config.iter().rev().collect();
+    let ids: Vec<_> = list.iter().map(|v| shown(v.get("iconId"))).collect();
+    let ascending: Vec<_> = (0..list.len()).map(|i| i.to_string()).collect();
+    let descending: Vec<_> = (0..list.len()).rev().map(|i| i.to_string()).collect();
+    let (natural, reversed) = if matches!(name.as_str(), "4Rating" | "5Rating") {
+        (&ascending, &descending)
+    } else {
+        (&descending, &ascending)
+    };
+    let reverse = if &ids == reversed {
+        " reverse=\"1\""
+    } else if &ids == natural {
+        ""
+    } else {
+        return Err("Custom icon orderings are extended-format-only and cannot be saved.".into());
+    };
+    Ok((name, reverse))
+}
+pub(super) fn serialize_rule(
     wire: &Value,
     priority: usize,
     styles: &mut StylesheetEditor,
@@ -371,34 +401,10 @@ fn serialize_rule(
                 .arr_f("config")
                 .filter(|a| a.len() >= 2)
                 .ok_or("An icon set needs at least two thresholds.")?;
-            let types: HashSet<_> = config.iter().map(|v| shown(v.get("iconType"))).collect();
-            if types.len() != 1 {
-                return Err("Mixed icon sets are extended-format-only and cannot be saved.".into());
-            }
-            let name = types.into_iter().next().unwrap_or_default();
-            if !ICONS.split_ascii_whitespace().any(|i| i == name) {
-                return Err(format!("The \"{name}\" icon set cannot be saved to xlsx."));
-            }
-            let list: Vec<_> = config.iter().rev().collect();
-            let ids: Vec<_> = list.iter().map(|v| shown(v.get("iconId"))).collect();
-            let ascending: Vec<_> = (0..list.len()).map(|i| i.to_string()).collect();
-            let descending: Vec<_> = (0..list.len()).rev().map(|i| i.to_string()).collect();
-            let (natural, reversed) = if matches!(name.as_str(), "4Rating" | "5Rating") {
-                (&ascending, &descending)
-            } else {
-                (&descending, &ascending)
-            };
-            let reverse = if &ids == reversed {
-                " reverse=\"1\""
-            } else if &ids == natural {
-                ""
-            } else {
-                return Err(
-                    "Custom icon orderings are extended-format-only and cannot be saved.".into(),
-                );
-            };
+            let (name, reverse) = icon_order(config)?;
+            let list = config.iter().rev();
             let mut values = String::new();
-            for (i, item) in list.iter().enumerate() {
+            for (i, item) in list.enumerate() {
                 if i == 0 {
                     values.push_str("<cfvo type=\"percent\" val=\"0\"/>");
                 } else {

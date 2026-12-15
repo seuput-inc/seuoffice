@@ -17,7 +17,8 @@
 // little endian. A header is `{ version: 1, cmd, ... }`; a failure answers
 // `{ error: { code, message } }`.
 
-const PROTOCOL_VERSION = 1
+import { RequestFrame } from './request'
+export { utf8Length } from './request'
 
 interface EngineExports {
   memory: WebAssembly.Memory
@@ -260,23 +261,6 @@ export function engineModule(): WebAssembly.Module | null {
   return compiledModule
 }
 
-/** The UTF-8 length of `text`: what `TextEncoder.encodeInto` writes for it. */
-function utf8Length(text: string): number {
-  let length = text.length
-  for (let i = 0; i < text.length; i++) {
-    const unit = text.charCodeAt(i)
-    if (unit < 0x80) continue
-    // two bytes below U+0800; three for the rest of the plane and for a lone
-    // surrogate (written as U+FFFD); a pair is four bytes for its two units
-    length += unit < 0x800 ? 1 : 2
-    if (unit >= 0xd800 && unit < 0xdc00) {
-      const next = text.charCodeAt(i + 1)
-      if (next >= 0xdc00 && next < 0xe000) i++
-    }
-  }
-  return length
-}
-
 /**
  * One command: `command` is the header without `version`, `blobs` what goes
  * beside it, bytes or a text (written as UTF-8 straight into the engine's
@@ -292,9 +276,8 @@ export function engineCall<Header extends object>(
 ): EngineReply<Header> {
   if (!engine) throw new Error('office-wasm: call initEngine or initEngineSync first')
   const { memory, seu_alloc, seu_call, seu_free } = engine
-  const header = encoder.encode(JSON.stringify({ version: PROTOCOL_VERSION, ...command }))
-  const lengths = blobs.map((blob) => (typeof blob === 'string' ? utf8Length(blob) : blob.length))
-  const size = 8 + header.length + lengths.reduce((sum, length) => sum + 4 + length, 0)
+  const { header, lengths, size } =
+    command instanceof RequestFrame ? command : new RequestFrame(command, blobs)
 
   const request = seu_alloc(size)
   const bytes = new Uint8Array(memory.buffer, request, size)

@@ -1,3 +1,4 @@
+import { callPivotEngine } from './pivot-wasm'
 /// Cell colors as styles.xml stores them: a literal #RRGGBB, or a theme slot
 /// with an optional tint that Excel re-resolves when the document theme
 /// changes. The tint math is Excel's HLS algorithm, so resolved values match
@@ -81,27 +82,7 @@ export function isThemeColor(color: StyleColor | null | undefined): color is The
 export function normalizeStyleColor(
   input: string | { theme: number | string; tint?: number | undefined },
 ): StyleColor {
-  if (typeof input === 'string') {
-    const trimmed = input.trim()
-    if (/^#[0-9A-Fa-f]{6}$/.test(trimmed)) return `#${trimmed.slice(1).toUpperCase()}`
-    const match = THEME_SHORTHAND_PATTERN.exec(input.trim())
-    if (!match) throw new Error(`Unknown color "${input}"`)
-    const theme = themeSlotIndex(match[1]!)!
-    if (match[2] === undefined) return { theme }
-    const tint = (Number(match[3]) / 100) * (match[2] === '-' ? -1 : 1)
-    return withTint(theme, tint)
-  }
-  const theme = typeof input.theme === 'number' ? input.theme : themeSlotIndex(input.theme)
-  if (theme === undefined || !Number.isInteger(theme) || theme < 0 || theme > 11) {
-    throw new Error(`Unknown theme color "${String(input.theme)}"`)
-  }
-  return withTint(theme, input.tint)
-}
-
-function withTint(theme: number, tint: number | undefined): ThemeColor {
-  if (tint === undefined || tint === 0) return { theme }
-  if (!(tint >= -1 && tint <= 1)) throw new Error(`Tint ${tint} is outside -1..1`)
-  return { theme, tint: Math.round(tint * 1e6) / 1e6 }
+  return callPivotEngine('domain.normalizeStyleColor', [input]) as StyleColor
 }
 
 /// #RRGGBB the color shows as under `palette` (theme index order).
@@ -120,57 +101,11 @@ export function resolveStyleColor(
 /// Malformed hex falls back to black, matching the missing-palette fallback
 /// in resolveStyleColor, so NaN channels never leak into outputs.
 export function applyTint(hex: string, tint: number): string {
-  if (!isValidHexColor(hex)) return '#000000'
-  if (tint === 0) return hex.toUpperCase()
-  const [h, l, s] = rgbToHls(hex)
-  const lum = tint < 0 ? l * (1 + tint) : l * (1 - tint) + tint
-  return hlsToRgb(h, Math.min(1, Math.max(0, lum)), s)
+  return callPivotEngine('domain.applyTint', [hex, tint]) as string
 }
 
 function isValidHexColor(hex: string): boolean {
   return /^#[0-9A-Fa-f]{6}$/.test(hex)
-}
-
-function rgbToHls(hex: string): [number, number, number] {
-  if (!isValidHexColor(hex)) return [0, 0, 0]
-  const r = parseInt(hex.slice(1, 3), 16) / 255
-  const g = parseInt(hex.slice(3, 5), 16) / 255
-  const b = parseInt(hex.slice(5, 7), 16) / 255
-  const max = Math.max(r, g, b)
-  const min = Math.min(r, g, b)
-  const l = (max + min) / 2
-  if (max === min) return [0, l, 0]
-  const d = max - min
-  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
-  let h: number
-  if (max === r) h = (g - b) / d + (g < b ? 6 : 0)
-  else if (max === g) h = (b - r) / d + 2
-  else h = (r - g) / d + 4
-  return [h / 6, l, s]
-}
-
-function hlsToRgb(h: number, l: number, s: number): string {
-  const channel = (t: number): number => {
-    const q = l < 0.5 ? l * (1 + s) : l + s - l * s
-    const p = 2 * l - q
-    let x = t
-    if (x < 0) x += 1
-    if (x > 1) x -= 1
-    if (x < 1 / 6) return p + (q - p) * 6 * x
-    if (x < 1 / 2) return q
-    if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6
-    return p
-  }
-  const toHex = (v: number): string =>
-    Math.min(255, Math.floor(v * 255 + 1e-9))
-      .toString(16)
-      .padStart(2, '0')
-      .toUpperCase()
-  if (s === 0) {
-    const grey = toHex(l)
-    return `#${grey}${grey}${grey}`
-  }
-  return `#${toHex(channel(h + 1 / 3))}${toHex(channel(h))}${toHex(channel(h - 1 / 3))}`
 }
 
 /// Agent-facing echo of a color: the resolved rgb plus the theme slot it came from.

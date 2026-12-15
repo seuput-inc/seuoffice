@@ -1,3 +1,4 @@
+import { callPivotEngine } from './pivot-wasm'
 import { columnIndex, formatAddress, parseRange } from './cell-address'
 import type { CellScalar, CellState } from './workbook.types'
 
@@ -26,29 +27,23 @@ export interface SortSpec {
   readonly hasHeader: boolean
 }
 
-/// blanks always sort last; numbers before booleans before text (Excel order)
-function compareScalars(a: CellScalar, b: CellScalar): number {
-  if (a === null && b === null) return 0
-  if (a === null) return 1
-  if (b === null) return -1
-  const rank = (value: Exclude<CellScalar, null>): number =>
-    typeof value === 'number' ? 0 : typeof value === 'string' ? 1 : 2
-  const rankA = rank(a)
-  const rankB = rank(b)
-  if (rankA !== rankB) return rankA - rankB
-  // A subtraction comparator returns NaN for NaN/Infinity-Infinity inputs,
-  // which makes Array.sort nondeterministic. Order non-finite numbers
-  // (error values) after finite ones instead.
-  if (typeof a === 'number' && typeof b === 'number') {
-    const aFinite = Number.isFinite(a)
-    const bFinite = Number.isFinite(b)
-    if (aFinite && bFinite) return a < b ? -1 : a > b ? 1 : 0
-    if (aFinite) return -1
-    if (bFinite) return 1
-    return 0
+/// Locale data belongs to the host. Pass each distinct text key's rank
+/// under the host collator, including ties at base sensitivity.
+function orderedKeys(keys: readonly CellScalar[], ascending: boolean): number[] {
+  const strings = new Set(keys.filter((key): key is string => typeof key === 'string'))
+  const rank = new Map<string, number>()
+  if (strings.size) {
+    const { compare } = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+    let last: string | undefined
+    let position = 0
+    for (const key of [...strings].sort(compare)) {
+      if (last !== undefined && compare(last, key) !== 0) position++
+      rank.set(key, position)
+      last = key
+    }
   }
-  if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b)
-  return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' })
+  const ranks = keys.map((key) => (typeof key === 'string' ? rank.get(key) : 0))
+  return callPivotEngine('domain.computeSortedRowOrder', [keys, ranks, ascending]) as number[]
 }
 
 /// Stable data-row order for a sort: returns source-row indexes in their
@@ -60,14 +55,10 @@ export function computeSortedRowOrder(
   keyOffset: number,
   ascending: boolean,
 ): number[] {
-  return rows
-    .map((row, index) => ({ key: row[keyOffset] ?? null, index }))
-    .sort((a, b) => {
-      const cmp = compareScalars(a.key, b.key)
-      const oriented = a.key === null || b.key === null || cmp === 0 ? cmp : ascending ? cmp : -cmp
-      return oriented !== 0 ? oriented : a.index - b.index
-    })
-    .map((entry) => entry.index)
+  return orderedKeys(
+    rows.map((row) => row[keyOffset] ?? null),
+    ascending,
+  )
 }
 
 export function computeSortChanges(
@@ -84,10 +75,12 @@ export function computeSortChanges(
     throw new Error('The sort range needs at least two data rows.')
   }
 
-  const rows: { key: CellScalar; cells: CellScalar[]; display: CellScalar[] }[] = []
+  if ((bounds.endRow - firstDataRow + 1) * (bounds.endColumn - bounds.startColumn + 1) > 200_000)
+    throw new Error('Too many sorted cells')
+  const rows: Pick<CellState, 'value' | 'rawValue'>[][] = []
+  const keys: CellScalar[] = []
   for (let row = firstDataRow; row <= bounds.endRow; row += 1) {
-    const cells: CellScalar[] = []
-    const display: CellScalar[] = []
+    const cells: Pick<CellState, 'value' | 'rawValue'>[] = []
     for (let column = bounds.startColumn; column <= bounds.endColumn; column += 1) {
       const state = readCell(formatAddress(row, column))
       if (state.formula) {
@@ -95,36 +88,15 @@ export function computeSortChanges(
           `The sort range contains a formula at ${formatAddress(row, column)} — sorting would silently re-target its references. Sort values only, or convert formulas to values first.`,
         )
       }
-      // Raw model values: `value` is display text, so formatted numbers and
-      // dates would sort lexicographically AND be rewritten as text by the
-      // moves. Raw serials sort numerically — Excel's order.
-      cells.push(state.rawValue !== undefined ? state.rawValue : state.value)
-      display.push(state.value)
+      const rawValue = state.rawValue !== undefined ? state.rawValue : state.value
+      cells.push({ rawValue, value: state.value })
+      if (column === keyColumn) keys.push(rawValue)
     }
-    rows.push({ key: cells[keyColumn - bounds.startColumn] ?? null, cells, display })
+    rows.push(cells)
   }
-
-  const order = computeSortedRowOrder(
-    rows.map((row) => row.cells),
-    keyColumn - bounds.startColumn,
-    spec.ascending,
-  )
-
-  const changes: SortComputedChange[] = []
-  order.forEach((sourceIndex, offset) => {
-    const targetRow = firstDataRow + offset
-    rows[sourceIndex]?.cells.forEach((value, columnOffset) => {
-      const address = formatAddress(targetRow, bounds.startColumn + columnOffset)
-      const before = rows[offset]?.cells[columnOffset] ?? null
-      if (before !== value) {
-        changes.push({
-          address,
-          before,
-          after: value,
-          expectedValue: rows[offset]?.display[columnOffset] ?? null,
-        })
-      }
-    })
-  })
-  return changes
+  return callPivotEngine('domain.computeSortChanges', [
+    rows,
+    orderedKeys(keys, spec.ascending),
+    { firstDataRow, startColumn: bounds.startColumn },
+  ]) as SortComputedChange[]
 }

@@ -1,4 +1,5 @@
-import { decodeXmlEntities, rootNamespaceElements } from './xlsx-xml-scan'
+import { callGateway } from './gateway-wasm'
+import { decodeXmlEntities } from './xlsx-xml-scan'
 
 /// Sheet-level workbook surgery: rename, add, and remove worksheets. Renames
 /// rewrite every qualified reference (other sheets' formulas, defined names,
@@ -28,20 +29,8 @@ export interface SheetEditPlan {
   readonly orderChanged?: boolean
 }
 
-const INVALID_NAME_CHARACTERS = /[\\/?*[\]:]/
-
 export function validateSheetName(name: string): void {
-  if (name.length === 0 || name.length > 31) {
-    throw new SheetEditError(`Sheet name "${name}" must be 1-31 characters long.`)
-  }
-  if (INVALID_NAME_CHARACTERS.test(name)) {
-    throw new SheetEditError(
-      `Sheet name "${name}" contains a forbidden character (\\ / ? * [ ] :).`,
-    )
-  }
-  if (name.startsWith("'") || name.endsWith("'")) {
-    throw new SheetEditError(`Sheet name "${name}" cannot start or end with an apostrophe.`)
-  }
+  callGateway('validateSheet', [name], SheetEditError)
 }
 
 export interface SheetElement {
@@ -52,61 +41,39 @@ export interface SheetElement {
   readonly relationshipId: string | undefined
 }
 
+export function workbookSheets(
+  xml: string,
+): Array<
+  Omit<SheetElement, 'relationshipId'> & { relationshipId: string | null; sheetId: string | null }
+> {
+  return callGateway('sheetList', [xml])
+}
 export function parseSheetElements(workbookXml: string): SheetElement[] {
-  const elements: SheetElement[] = []
-  for (const element of rootNamespaceElements(workbookXml, 'sheet')) {
-    const name = element.attributes.get('name')
-    if (name === undefined) continue
-    const state = element.attributes.get('state')
-    elements.push({
-      xml: workbookXml.slice(element.start, element.end),
-      name,
-      hidden: state === 'hidden' || state === 'veryHidden',
-      veryHidden: state === 'veryHidden',
-      // The relationships namespace is conventionally bound to "r", but any
-      // prefix is legal — fall back to whatever prefix the producer chose.
-      relationshipId:
-        element.attributes.get('r:id') ??
-        [...element.attributes].find(([attribute]) => /^[A-Za-z_][\w.-]*:id$/.test(attribute))?.[1],
-    })
-  }
-  return elements
+  return workbookSheets(workbookXml).map(({ xml, name, hidden, veryHidden, relationshipId }) => ({
+    xml,
+    name,
+    hidden,
+    veryHidden,
+    relationshipId: relationshipId ?? undefined,
+  }))
 }
 
 /// Relationship ids are read quote-agnostically, for the same reason as
 /// pptx-engine's maxRelationshipIdNumber: a .rels part that spells its ids
 /// with single quotes still holds them, so no id may be handed out twice.
-const RELATIONSHIP_ID = /\bId\s*=\s*(["'])rId(\d+)\1/g
-
-function relationshipIds(relationshipsXml: string): Set<string> {
-  return new Set([...relationshipsXml.matchAll(RELATIONSHIP_ID)].map((match) => `rId${match[2]}`))
-}
-
-function firstFreeRelationshipId(used: ReadonlySet<string>): string {
-  let index = 1
-  while (used.has(`rId${index}`)) index += 1
-  return `rId${index}`
-}
-
 export function nextFreeRelationshipId(relationshipsXml: string): string {
-  return firstFreeRelationshipId(relationshipIds(relationshipsXml))
+  return callGateway('nextRel', [relationshipsXml])
 }
 
 /// Removes the [Content_Types].xml Override for any part path (worksheets,
 /// drawings, charts, comments, tables). Parts covered by a Default extension
 /// mapping have no Override; the call is a no-op for them.
 export function removePartOverride(contentTypesXml: string, partPath: string): string {
-  return contentTypesXml.replace(
-    new RegExp(`<Override\\b[^>]*PartName="/${escapeRegExp(partPath)}"[^>]*/>\\s*`),
-    '',
-  )
+  return callGateway('removeOverride', [contentTypesXml, partPath])
 }
 
 export function removeRelationshipById(relationshipsXml: string, relationshipId: string): string {
-  return relationshipsXml.replace(
-    new RegExp(`<Relationship\\b[^>]*\\bId="${escapeRegExp(relationshipId)}"[^>]*/>\\s*`),
-    '',
-  )
+  return callGateway('removeRelationship', [relationshipsXml, relationshipId])
 }
 
 export interface ParsedRelationship {
@@ -117,29 +84,15 @@ export interface ParsedRelationship {
 }
 
 export function parseRelationships(relsXml: string): ParsedRelationship[] {
-  const entries: ParsedRelationship[] = []
-  for (const match of relsXml.matchAll(/<Relationship\b[^>]*?\/>/g)) {
-    const element = match[0]
-    const type = readAttribute(element, 'Type')
-    const target = readAttribute(element, 'Target')
-    if (type === undefined || target === undefined) continue
-    entries.push({
-      id: readAttribute(element, 'Id'),
-      type: decodeAttribute(type),
-      target: decodeAttribute(target),
-      external: readAttribute(element, 'TargetMode') === 'External',
-    })
-  }
-  return entries
+  return callGateway<(Omit<ParsedRelationship, 'id'> & { id: string | null })[]>('relationships', [
+    relsXml,
+  ]).map((rel) => ({ ...rel, id: rel.id ?? undefined }))
 }
 
 /// displayName of the table defined in a table part — the token surviving
 /// formulas would use in structured references (Table1[Amount]).
 export function tableDisplayName(tableXml: string): string | undefined {
-  const openTag = /<table\b[^>]*>/.exec(tableXml)?.[0]
-  if (!openTag) return undefined
-  const name = readAttribute(openTag, 'displayName') ?? readAttribute(openTag, 'name')
-  return name === undefined ? undefined : decodeAttribute(name)
+  return callGateway<string | null>('tableName', [tableXml]) ?? undefined
 }
 
 export function readAttribute(elementXml: string, name: string): string | undefined {

@@ -1,3 +1,4 @@
+import '@seuoffice/engine-wasm/node'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 

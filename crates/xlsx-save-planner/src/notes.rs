@@ -1,5 +1,20 @@
 //! Legacy note comments and VML drawing updates.
 mod threaded;
+
+pub(super) fn read_legacy(xml: &str) -> Result<Value, String> {
+    let entries = threaded::legacy_comments(xml)?;
+    Ok(Value::Object(
+        entries
+            .into_iter()
+            .map(|(key, entry)| {
+                (
+                    key,
+                    serde_json::json!({"author":entry.author,"text":entry.text}),
+                )
+            })
+            .collect(),
+    ))
+}
 use super::{
     cells,
     package::PackageEditor,

@@ -3,6 +3,7 @@
  * connector glued to two shapes. Geometry is document-space EMU on the
  * axis-aligned frame (rotation is ignored, as PowerPoint's Align menu does).
  */
+import { call } from '../engine'
 import {
   addElement,
   alignRects,
@@ -150,19 +151,7 @@ register({
     if (to === 'selection') {
       pos = distributeRects(rects, horizontal ? 'horizontal' : 'vertical')
     } else {
-      const size = ctx.opened.deck.size
-      const span = horizontal ? size.cx : size.cy
-      const total = rects.reduce((s, r) => s + (horizontal ? r.w : r.h), 0)
-      const gap = (span - total) / (rects.length + 1)
-      const order = rects
-        .map((r, i) => ({ r, i }))
-        .sort((a, b) => (horizontal ? a.r.x - b.r.x : a.r.y - b.r.y))
-      pos = rects.map((r) => ({ x: r.x, y: r.y }))
-      let cursor = gap
-      for (const { r, i } of order) {
-        pos[i] = horizontal ? { x: cursor, y: r.y } : { x: r.x, y: cursor }
-        cursor += (horizontal ? r.w : r.h) + gap
-      }
+      pos = call('distributeOnSlide', [rects, ctx.opened.deck.size, horizontal])
     }
     const moved = moveTo(slide, els, pos)
     return { op, before, after: { axis: op.axis, to, moved } }
@@ -187,38 +176,6 @@ const DASHES = new Set([
   'sysDot',
   'sysDashDot',
 ])
-const EMU_PER_PT = 12700
-
-function sideMid(el: SlideElement, side: ConnectionSide): { x: number; y: number } {
-  const o = el.transform.offset
-  const cx = o.x + o.cx / 2
-  const cy = o.y + o.cy / 2
-  const hx = o.cx / 2
-  const hy = o.cy / 2
-  let dx = 0
-  let dy = 0
-  switch (side) {
-    case 'top':
-      dy = -hy
-      break
-    case 'left':
-      dx = -hx
-      break
-    case 'bottom':
-      dy = hy
-      break
-    case 'right':
-      dx = hx
-      break
-  }
-  const rot = el.transform.rot ?? 0
-  if (!rot) return { x: cx + dx, y: cy + dy }
-  const rad = ((rot / 60000) * Math.PI) / 180
-  const cos = Math.cos(rad)
-  const sin = Math.sin(rad)
-  return { x: cx + dx * cos - dy * sin, y: cy + dx * sin + dy * cos }
-}
-
 function sideOf(op: Op, field: 'fromSide' | 'toSide'): ConnectionSide | undefined {
   const v = op[field]
   if (v === undefined) return undefined
@@ -226,29 +183,6 @@ function sideOf(op: Op, field: 'fromSide' | 'toSide'): ConnectionSide | undefine
     throw new GuidedError(`op "addConnector": "${field}" must be ${SIDES.join('/')}.`)
   }
   return v as ConnectionSide
-}
-
-/** The side pair whose edge midpoints are closest; a given side pins its end. */
-function pickSides(
-  from: SlideElement,
-  to: SlideElement,
-  fromSide?: ConnectionSide,
-  toSide?: ConnectionSide,
-): [ConnectionSide, ConnectionSide] {
-  let best: [ConnectionSide, ConnectionSide] = [fromSide ?? 'right', toSide ?? 'left']
-  let bestD = Infinity
-  for (const a of fromSide ? [fromSide] : SIDES) {
-    for (const b of toSide ? [toSide] : SIDES) {
-      const p = sideMid(from, a)
-      const q = sideMid(to, b)
-      const d = (p.x - q.x) ** 2 + (p.y - q.y) ** 2
-      if (d < bestD) {
-        bestD = d
-        best = [a, b]
-      }
-    }
-  }
-  return best
 }
 
 function resolveEndpoint(op: Op, slide: Slide, field: 'from' | 'to', index: number): SlideElement {
@@ -270,15 +204,8 @@ function resolveEndpoint(op: Op, slide: Slide, field: 'from' | 'to', index: numb
 
 /** Resolve a connector line width to EMU, rejecting overflow to Infinity. Exported for tests. */
 export function resolveConnectorWidthEmu(line: { widthPt?: unknown; widthEmu?: unknown }): number {
-  const widthEmu =
-    line.widthEmu !== undefined
-      ? Math.round(line.widthEmu as number)
-      : line.widthPt !== undefined
-        ? Math.round((line.widthPt as number) * EMU_PER_PT)
-        : EMU_PER_PT
-  // A huge but finite widthPt (e.g. 1e308) overflows to Infinity EMU here;
-  // Infinity is not <= 0, so it would slip through and corrupt the OOXML.
-  if (!Number.isFinite(widthEmu) || widthEmu <= 0) {
+  const widthEmu = call<number | undefined>('resolveConnectorWidthEmu', [line])
+  if (widthEmu === undefined) {
     throw new GuidedError('op "addConnector": line width must be a finite number > 0.')
   }
   return widthEmu
@@ -333,15 +260,18 @@ register({
     const kind = CONNECTOR_KINDS[String(op.kind ?? 'straight')]!
     const arrow = arrowOf(op)
     const line = connectorLine(op)
-    const [a, b] = pickSides(from, to, sideOf(op, 'fromSide'), sideOf(op, 'toSide'))
-    const p1 = sideMid(from, a)
-    const p2 = sideMid(to, b)
-    const offset = {
-      x: Math.round(Math.min(p1.x, p2.x)),
-      y: Math.round(Math.min(p1.y, p2.y)),
-      cx: Math.round(Math.abs(p2.x - p1.x)),
-      cy: Math.round(Math.abs(p2.y - p1.y)),
-    }
+    const { a, b, offset, flipH, flipV } = call<{
+      a: ConnectionSide
+      b: ConnectionSide
+      offset: { x: number; y: number; cx: number; cy: number }
+      flipH: boolean
+      flipV: boolean
+    }>('connectorGeometry', [
+      from.transform,
+      to.transform,
+      sideOf(op, 'fromSide'),
+      sideOf(op, 'toSide'),
+    ])
     const el = addElement(slide, {
       kind: arrow === 'none' ? kind.none : kind.arrow,
       offset,
@@ -355,7 +285,7 @@ register({
       .replace(/<a:headEnd\b[^>]*\/>|<a:tailEnd\b[^>]*\/>/g, '')
       .replace('</a:ln>', () => `${dash}${head}${tail}</a:ln>`)
     // direction lives in the xfrm flips; dirtyTransform makes setElementConnection bake them in
-    el.transform = { ...el.transform, flipH: p1.x > p2.x, flipV: p1.y > p2.y }
+    el.transform = { ...el.transform, flipH, flipV }
     el.dirtyTransform = true
     setElementConnection(slide, el.id, {
       start: { id: elementSpid(from)!, idx: connectionSiteForSide(from, a) },

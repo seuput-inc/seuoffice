@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { callPivotEngine } from './pivot-wasm'
 import {
   SHEET_PROTECTION_PERMISSIONS,
   type SheetProtectionPermission,
@@ -10,14 +11,7 @@ import {
   PIVOT_SHOW_DATA_AS,
 } from './pivot-value-modes'
 import { ADDABLE_SHAPE_TYPES } from '../shared/shape-types'
-import {
-  columnIndex,
-  columnLabel,
-  formatAddress,
-  parseAddress,
-  parseRange,
-  rangeCellCount,
-} from './cell-address'
+import { columnIndex, columnLabel, parseAddress, parseRange, rangeAddresses } from './cell-address'
 import { computeSortChanges } from './sort-range'
 import {
   describeStyleColor,
@@ -1404,70 +1398,11 @@ export const MAX_RANGE_OP_CELLS = 200_000
 /** a fill's source block is read cell by cell, so it stays small */
 export const MAX_FILL_SOURCE_CELLS = 2000
 
-/// fill_range geometry guards: the source must tile the target exactly, and
-/// an overlapping source must sit at the target's top-left corner (the
-/// classic fill-down/right shape) so no source cell is overwritten before
-/// it is copied.
-function validateFillRange(operation: FillRangeOperation): void {
-  const source = parseRange(operation.source)
-  const target = parseRange(operation.target)
-  if (rangeCellCount(source) > MAX_FILL_SOURCE_CELLS) {
-    throw new Error(`fill_range source covers more than ${MAX_FILL_SOURCE_CELLS} cells.`)
-  }
-  if (rangeCellCount(target) > MAX_RANGE_OP_CELLS) {
-    throw new Error(
-      `fill_range target covers more than ${MAX_RANGE_OP_CELLS.toLocaleString('en-US')} cells — fill it in several ranges.`,
-    )
-  }
-  const sourceRows = source.endRow - source.startRow + 1
-  const sourceColumns = source.endColumn - source.startColumn + 1
-  const targetRows = target.endRow - target.startRow + 1
-  const targetColumns = target.endColumn - target.startColumn + 1
-  if (targetRows % sourceRows !== 0 || targetColumns % sourceColumns !== 0) {
-    throw new Error(
-      `fill_range target ${operation.target} (${targetRows}×${targetColumns}) is not a whole multiple of source ${operation.source} (${sourceRows}×${sourceColumns}) — adjust the target so the source tiles it exactly.`,
-    )
-  }
-  const sameSheet =
-    operation.sourceSheetId === undefined || operation.sourceSheetId === operation.sheetId
-  const overlaps =
-    sameSheet &&
-    source.startRow <= target.endRow &&
-    source.endRow >= target.startRow &&
-    source.startColumn <= target.endColumn &&
-    source.endColumn >= target.startColumn
-  if (
-    overlaps &&
-    (source.startRow !== target.startRow || source.startColumn !== target.startColumn)
-  ) {
-    throw new Error(
-      'fill_range source and target overlap — start the target at the source cell (fill-down/right includes the source as the first tile) or keep them disjoint.',
-    )
-  }
-}
-
-/**
- * The full destination rectangle of a copy_range: a single-cell target is
- * the paste anchor and extends to the source's size; a multi-cell target
- * must already match the source exactly.
- */
-export function copyTargetBounds(operation: CopyRangeOperation | MoveRangeOperation): {
-  startRow: number
-  endRow: number
-  startColumn: number
-  endColumn: number
-} {
-  const source = parseRange(operation.source)
-  const target = parseRange(operation.target)
-  if (rangeCellCount(target) === 1) {
-    return {
-      startRow: target.startRow,
-      endRow: target.startRow + (source.endRow - source.startRow),
-      startColumn: target.startColumn,
-      endColumn: target.startColumn + (source.endColumn - source.startColumn),
-    }
-  }
-  return target
+/** The full destination rectangle, including the extent of a single-cell paste anchor. */
+export function copyTargetBounds(
+  operation: CopyRangeOperation | MoveRangeOperation,
+): ReturnType<typeof parseRange> {
+  return callPivotEngine('dsl.copyTarget', [operation]) as ReturnType<typeof parseRange>
 }
 
 /** The text a copy_range filter compares a cell against: trimmed and
@@ -1489,131 +1424,19 @@ export function filteredCopySourceRows(
   operation: CopyRangeOperation,
   cellText: (row: number, column: number) => string,
 ): number[] | null {
-  const source = parseRange(operation.source)
-  const rows: number[] = []
-  if (operation.filterColumn === undefined) {
-    for (let row = source.startRow; row <= source.endRow; row += 1) rows.push(row)
-    return rows
-  }
-  const column = columnIndex(operation.filterColumn)
-  const wanted = new Set((operation.filterValues ?? []).map((value) => value.trim().toLowerCase()))
-  for (let row = source.startRow; row <= source.endRow; row += 1) {
-    if (wanted.has(cellText(row, column))) rows.push(row)
-  }
-  return rows.length === 0 ? null : rows
-}
-
-/// copy_range geometry guards: one block, one destination. Overlaps are
-/// rejected outright — the executor reads the source chunk by chunk while
-/// writing the target, so an overlap would read back its own writes.
-function validateCopyRange(operation: CopyRangeOperation): void {
-  const source = parseRange(operation.source)
-  if (rangeCellCount(source) > MAX_RANGE_OP_CELLS) {
-    throw new Error(
-      `copy_range source covers more than ${MAX_RANGE_OP_CELLS.toLocaleString('en-US')} cells — copy it in several blocks.`,
-    )
-  }
-  const rawTarget = parseRange(operation.target)
-  const target = copyTargetBounds(operation)
-  if (
-    rangeCellCount(rawTarget) !== 1 &&
-    (target.endRow - target.startRow !== source.endRow - source.startRow ||
-      target.endColumn - target.startColumn !== source.endColumn - source.startColumn)
-  ) {
-    throw new Error(
-      `copy_range target ${operation.target} does not match the source's size — pass just the destination's top-left cell (e.g. "H1"), or a range exactly the size of ${operation.source}.`,
-    )
-  }
-  const sameSheet =
-    operation.sourceSheetId === undefined || operation.sourceSheetId === operation.sheetId
-  if (
-    sameSheet &&
-    source.startRow <= target.endRow &&
-    source.endRow >= target.startRow &&
-    source.startColumn <= target.endColumn &&
-    source.endColumn >= target.startColumn
-  ) {
-    throw new Error(
-      'copy_range source and target overlap — choose a destination outside the source block (to shift data by whole rows/columns, use insert_rows/insert_cols instead).',
-    )
-  }
-  if ((operation.filterColumn === undefined) !== (operation.filterValues === undefined)) {
-    throw new Error('copy_range filterColumn and filterValues must be provided together.')
-  }
+  const values: string[] = []
   if (operation.filterColumn !== undefined) {
-    const filterColumn = columnIndex(operation.filterColumn)
-    if (filterColumn < source.startColumn || filterColumn > source.endColumn) {
-      throw new Error(
-        `copy_range filterColumn ${operation.filterColumn} lies outside the source range ${operation.source} — it must be one of the source's own columns.`,
-      )
-    }
-    if (rangeCellCount(rawTarget) !== 1) {
-      throw new Error(
-        'A filtered copy_range does not know its height in advance — pass just the destination top-left cell as target.',
-      )
+    const source = parseRange(operation.source)
+    const column = columnIndex(operation.filterColumn)
+    for (let row = source.startRow; row <= source.endRow; row += 1) {
+      values.push(cellText(row, column))
     }
   }
+  return callPivotEngine('dsl.filtered', [operation, values]) as number[] | null
 }
 
-/**
- * Batch-order hazard guard: convert_to_values freezes what the grid holds
- * NOW, but same-batch formula writes land through a different plan lane
- * (per-cell changes apply after range-level bulk ops) and an async recalc —
- * so "write formulas, then freeze them" cannot work within one batch. The
- * demo path is worse: it expands the convert against the pre-batch grid.
- * Reject the mix and direct the writer to two batches.
- */
 export function convertToValuesBatchError(operations: readonly WorkbookOperation[]): string | null {
-  const converts = operations.filter((op) => op.op === 'convert_to_values')
-  if (converts.length === 0) return null
-  for (const convert of converts) {
-    const bounds = parseRange(convert.range)
-    for (const op of operations) {
-      if (op === convert) continue
-      let writes: { startRow: number; endRow: number; startColumn: number; endColumn: number }
-      if (op.op === 'set_formula') {
-        if (op.sheetId !== convert.sheetId) continue
-        writes = parseRange(op.address)
-      } else if (op.op === 'set_range') {
-        if (op.sheetId !== convert.sheetId) continue
-        // Plain-value writes commute with the convert (it only touches
-        // formula cells); only "="-strings make the order observable.
-        const writesFormulas = op.values.some((row) =>
-          row.some((value) => typeof value === 'string' && value.startsWith('=')),
-        )
-        const anchor = op.range ?? op.start
-        if (!writesFormulas || !anchor) continue
-        const origin = parseRange(anchor)
-        writes = {
-          startRow: origin.startRow,
-          endRow: origin.startRow + op.values.length - 1,
-          startColumn: origin.startColumn,
-          endColumn: origin.startColumn + (op.values[0]?.length ?? 1) - 1,
-        }
-      } else if (op.op === 'fill_range') {
-        if (op.sheetId !== convert.sheetId) continue
-        writes = parseRange(op.target)
-      } else if (op.op === 'copy_range' || op.op === 'move_range') {
-        if (op.sheetId !== convert.sheetId) continue
-        writes = copyTargetBounds(op)
-      } else {
-        continue
-      }
-      const overlaps =
-        writes.startRow <= bounds.endRow &&
-        writes.endRow >= bounds.startRow &&
-        writes.startColumn <= bounds.endColumn &&
-        writes.endColumn >= bounds.startColumn
-      if (overlaps) {
-        return (
-          `convert_to_values on ${convert.range} cannot share a batch with a ${op.op} that writes ` +
-          'formulas into that range — the writes would land after (or invisibly to) the convert. ' +
-          'Propose the formula writes first, verify the results, then convert in a separate batch.'
-        )
-      }
-    }
-  }
-  return null
+  return callPivotEngine('dsl.batchError', [operations]) as string | null
 }
 
 export function fillOpLabel(op: FillRangeOperation): string {
@@ -1659,14 +1482,7 @@ export function replaceOccurrences(
   replace: string,
   matchCase: boolean,
 ): string {
-  // An empty needle matches every gap (split('') / /(?:)/gi): callers validate
-  // non-empty via the find_replace schema, but a direct call must stay a no-op
-  // rather than corrupting the cell — mirrors lazy-find's empty-needle guard.
-  if (!find) return text
-  if (matchCase) return text.split(find).join(replace)
-  const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  // Callback form: a literal `$` in the replacement must stay literal.
-  return text.replace(new RegExp(escaped, 'gi'), () => replace)
+  return callPivotEngine('dsl.replace', [text, find, replace, matchCase]) as string
 }
 
 export type ExpandCellReader = (
@@ -1679,381 +1495,68 @@ export type ExpandCellReader = (
   rawValue?: string | number | boolean | null | undefined
 }
 
-/// set_range guards, applied before any expansion. Jagged rows are rejected
-/// because a shorter row silently leaves the old trailing cells in place —
-/// the classic way a table rewrite shears its columns apart; requiring a
-/// rectangle forces the writer to state the intended width (null clears a
-/// cell). When the op targets a full `range`, its size must match the values
-/// grid so misaligned writes fail before anything applies.
-function setRangeOrigin(operation: SetRangeOperation): { startRow: number; startColumn: number } {
-  const width = operation.values[0]?.length ?? 0
-  const jaggedIndex = operation.values.findIndex((row) => row.length !== width)
-  if (jaggedIndex !== -1) {
-    // Name the array position, not a sheet row: `values` is 0-based, so
-    // "row ${jaggedIndex + 1}" pointed one line below the offending row and
-    // read like a spreadsheet row number. Matches the operations[index] and
-    // seriesData[index=] convention used elsewhere in this file.
-    throw new Error(
-      `set_range values must be rectangular: values[0] has ${width} cell(s) but values[${jaggedIndex}] has ${operation.values[jaggedIndex]?.length}. ` +
-        'Use null for cells that should be cleared, or split into separate set_range operations.',
-    )
-  }
-  const { start, range } = operation
-  if (!start && !range)
-    throw new Error('set_range needs "start" — the top-left target cell, like "B2".')
-  const bounds = parseRange(range ?? (start as string))
-  if (start && range) {
-    // Both fields together must agree; silently preferring one would let a
-    // write land somewhere other than where the model believes it targeted.
-    const startBounds = parseRange(start)
-    if (
-      startBounds.startRow !== bounds.startRow ||
-      startBounds.startColumn !== bounds.startColumn
-    ) {
-      throw new Error(
-        `set_range received both start ${start} and range ${range}, which disagree on the top-left cell — pass only one of them.`,
-      )
-    }
-  }
-  if (range) {
-    const rows = bounds.endRow - bounds.startRow + 1
-    const columns = bounds.endColumn - bounds.startColumn + 1
-    if (rows !== operation.values.length || columns !== width) {
-      throw new Error(
-        `set_range range ${range} spans ${rows}×${columns} cells but values is ${operation.values.length} row(s) × ${width} cell(s) — ` +
-          'make them match, or give "start" (the top-left cell) instead.',
-      )
-    }
-  }
-  return bounds
-}
+type ExpansionStep =
+  | { pass: number; count?: boolean }
+  | { copy: number }
+  | { pivot: number }
+  | { read: number }
+  | { write: PrimitiveOperation }
+  | { error: string }
 
-/// Expands set_range/clear_range into per-cell primitives so the preview,
-/// CAS checks, and both apply paths keep working on single cells. sort_range
-/// additionally needs `readCell` to compute the reordered values.
+/// Rust validates and expands the batch. Only small sorts and replacements
+/// need host callbacks. Execute these reads in order so earlier reads and
+/// errors remain observable before any later rejection.
 export function expandToPrimitiveOps(
   operations: readonly WorkbookOperation[],
   readCell?: ExpandCellReader,
 ): PrimitiveOperation[] {
-  const convertBatchError = convertToValuesBatchError(operations)
-  if (convertBatchError) throw new Error(convertBatchError)
+  const steps = callPivotEngine('dsl.expand', [operations]) as ExpansionStep[]
   const expanded: PrimitiveOperation[] = []
-  let cellOps = 0
-  const countCell = (): void => {
-    cellOps += 1
-    if (cellOps > MAX_EXPANDED_CELL_OPS) {
+  let cells = 0
+  const push = (operation: PrimitiveOperation, count: boolean): void => {
+    if (count && ++cells > MAX_EXPANDED_CELL_OPS) {
       throw new Error(`The batch expands to more than ${MAX_EXPANDED_CELL_OPS} cell edits.`)
     }
+    expanded.push(operation)
   }
-  // move_range desugars into copy_range + clear_range of the source; the
-  // queue keeps that order (apply runs range-level ops in op order, and the
-  // clear's per-cell edits land after the copy lane anyway).
-  const queue: WorkbookOperation[] = [...operations]
-  for (let index = 0; index < queue.length; index += 1) {
-    const operation = queue[index] as WorkbookOperation
-    if (operation.op === 'move_range') {
-      const copy = moveRangeToCopy(operation)
-      validateCopyRange(copy)
-      queue.splice(index + 1, 0, copy, {
-        op: 'clear_range',
-        sheetId: operation.sourceSheetId ?? operation.sheetId,
-        range: operation.source,
-      })
-    } else if (operation.op === 'set_range') {
-      const origin = setRangeOrigin(operation)
-      operation.values.forEach((rowValues, rowOffset) => {
-        rowValues.forEach((value, columnOffset) => {
-          countCell()
-          const address = formatAddress(
-            origin.startRow + rowOffset,
-            origin.startColumn + columnOffset,
-          )
-          if (typeof value === 'string' && value.startsWith('=')) {
-            expanded.push({
-              op: 'set_formula',
-              sheetId: operation.sheetId,
-              address,
-              formula: value,
-            })
-          } else {
-            expanded.push({ op: 'set_cell', sheetId: operation.sheetId, address, value })
-          }
-        })
-      })
-    } else if (operation.op === 'clear_range') {
-      const bounds = parseRange(operation.range)
-      const cells = rangeCellCount(bounds)
-      if (cells > MAX_RANGE_OP_CELLS) {
-        throw new Error(
-          `clear_range covers more than ${MAX_RANGE_OP_CELLS.toLocaleString('en-US')} cells — clear it in several ranges.`,
-        )
-      }
-      if (cells > MAX_EXPANDED_CELL_OPS) {
-        // Large clears stay range-level: per-cell expansion would blow the
-        // preview/apply paths; executors clear the whole range in one call.
-        expanded.push(operation)
-        continue
-      }
-      for (let row = bounds.startRow; row <= bounds.endRow; row += 1) {
-        for (let column = bounds.startColumn; column <= bounds.endColumn; column += 1) {
-          countCell()
-          expanded.push({
-            op: 'clear_cell',
-            sheetId: operation.sheetId,
-            address: formatAddress(row, column),
-          })
-        }
-      }
-    } else if (operation.op === 'fill_range') {
-      validateFillRange(operation)
-      expanded.push(operation)
-    } else if (operation.op === 'copy_range') {
-      validateCopyRange(operation)
-      expanded.push(operation)
-    } else if (operation.op === 'convert_to_values') {
-      // Range-level: the executor reads each cell's computed value from the
-      // live grid (chunk-loading streamed regions first) — expansion here
-      // could not see computed values, only stored ones.
-      if (rangeCellCount(parseRange(operation.range)) > MAX_RANGE_OP_CELLS) {
-        throw new Error(
-          `convert_to_values covers more than ${MAX_RANGE_OP_CELLS.toLocaleString('en-US')} cells — convert it in several ranges.`,
-        )
-      }
-      expanded.push(operation)
-    } else if (operation.op === 'format_range') {
-      // Range-level all the way through (never expanded per cell), so whole
-      // columns of large files are fine up to the range-op cap.
-      if (rangeCellCount(parseRange(operation.range)) > MAX_RANGE_OP_CELLS) {
-        throw new Error(
-          `format_range covers more than ${MAX_RANGE_OP_CELLS.toLocaleString('en-US')} cells.`,
-        )
-      }
-      expanded.push(operation)
-    } else if (operation.op === 'find_replace') {
-      const bounds = parseRange(operation.range)
-      const cells = rangeCellCount(bounds)
-      if (cells > MAX_RANGE_OP_CELLS) {
-        throw new Error(
-          `find_replace covers more than ${MAX_RANGE_OP_CELLS.toLocaleString('en-US')} cells — replace in several ranges.`,
-        )
-      }
-      if (cells > MAX_EXPANDED_CELL_OPS) {
-        // Large replaces stay range-level: the executor scans loaded chunks
-        // and rewrites only the matching cells (no per-cell preview).
-        expanded.push(operation)
-        continue
-      }
-      if (!readCell)
-        throw new Error('find_replace needs the current cell contents to plan against.')
-      const matchCase = operation.matchCase ?? false
-      const needle = matchCase ? operation.find : operation.find.toLowerCase()
-      // Spaces trimmed, line breaks kept — same convention as the find
-      // dialog (lazy-find.ts) so whole-cell matches agree everywhere.
-      const trimSpaces = (s: string): string => s.replace(/^ +/g, '').replace(/ +$/g, '')
-      for (let row = bounds.startRow; row <= bounds.endRow; row += 1) {
-        for (let column = bounds.startColumn; column <= bounds.endColumn; column += 1) {
-          const address = formatAddress(row, column)
-          const current = readCell(address, operation.sheetId)
-          // Match on the raw model value when available: `value` is display
-          // text, so formatted numbers/dates look like strings and a replace
-          // would overwrite them with text (type corruption).
-          const content = current.rawValue !== undefined ? current.rawValue : current.value
-          if (current.formula !== undefined || typeof content !== 'string') continue
-          const haystack = matchCase ? content : content.toLowerCase()
-          let next: string | null = null
-          if (operation.wholeCell) {
-            // Mirror the find dialog (lazy-find.ts matchesTheWholeCell):
-            // surrounding spaces are ignored so preview and AI apply agree
-            // on cells like "  total  ".
-            if (trimSpaces(haystack) === needle.trim()) next = operation.replace
-          } else if (haystack.includes(needle)) {
-            next = replaceOccurrences(content, operation.find, operation.replace, matchCase)
-          }
-          if (next === null || next === content) continue
-          countCell()
-          expanded.push({ op: 'set_cell', sheetId: operation.sheetId, address, value: next })
-        }
-      }
-    } else if (operation.op === 'sort_range') {
-      const sortCells = rangeCellCount(parseRange(operation.range))
-      if (sortCells > MAX_RANGE_OP_CELLS) {
-        throw new Error(
-          `sort_range covers more than ${MAX_RANGE_OP_CELLS.toLocaleString('en-US')} cells — sort a smaller range.`,
-        )
-      }
-      if (sortCells > MAX_EXPANDED_CELL_OPS) {
-        // Large sorts stay range-level: a sort permutes nearly every cell, so
-        // per-cell expansion would blow the preview/apply paths. The executor
-        // reads the whole block, computes the row order, and writes it back
-        // in bulk.
-        expanded.push(operation)
-        continue
-      }
-      if (!readCell) throw new Error('sort_range needs the current cell contents to plan against.')
-      const changes = computeSortChanges(
-        {
-          range: operation.range,
-          byColumn: operation.byColumn,
-          ascending: operation.order === 'asc',
-          hasHeader: operation.hasHeader ?? false,
-        },
-        (address) => readCell(address, operation.sheetId),
-      )
-      for (const change of changes) {
-        countCell()
-        expanded.push({
-          op: 'set_cell',
-          sheetId: operation.sheetId,
-          address: change.address,
-          value: change.after,
-          // Guards on the display text: the CAS compares the cell's `value`,
-          // so the raw `before` would fail the check on a formatted cell.
-          expectedValue: change.expectedValue,
-        })
-      }
-    } else if (operation.op === 'add_pivot') {
-      const columnFieldsArray =
-        operation.columnField === undefined
-          ? []
-          : Array.isArray(operation.columnField)
-            ? operation.columnField
-            : [operation.columnField]
-      if (columnFieldsArray.length > 0 && operation.values.length !== 1) {
-        throw new Error('With a columnField the pivot supports exactly one values entry.')
-      }
-      if (new Set(columnFieldsArray).size !== columnFieldsArray.length) {
-        throw new Error('columnField must not repeat a field.')
-      }
-      const rowFieldsArray = Array.isArray(operation.rowFields)
-        ? operation.rowFields
-        : [operation.rowFields]
-      if (new Set(rowFieldsArray).size !== rowFieldsArray.length) {
-        throw new Error('rowFields must not repeat a field.')
-      }
-      if (columnFieldsArray.some((field) => rowFieldsArray.includes(field))) {
-        throw new Error('A field cannot be both a row and a column dimension.')
-      }
-      const allDimensionFields = [
-        ...rowFieldsArray,
-        ...columnFieldsArray,
-        ...normalizePivotPageFields(operation.pageFields).map((page) => page.field),
-      ]
-      if (operation.values.some((value) => allDimensionFields.includes(value.field))) {
-        throw new Error('A values field cannot also be a row, column, or page filter field.')
-      }
-      // Calculated fields always aggregate with SUM (the formula operates on each
-      // referenced field's in-group sum).
-      if (operation.values.some((value) => value.formula !== undefined && value.agg !== 'sum')) {
-        throw new Error('A calculated field must use agg "sum".')
-      }
-      // Grouping may only target row/column dimension fields, with at most one
-      // rule per field.
-      const axisFields = [...rowFieldsArray, ...columnFieldsArray]
-      const groupedFields = (operation.groupings ?? []).map((grouping) => grouping.field)
-      if (groupedFields.some((field) => !axisFields.includes(field))) {
-        throw new Error('A grouping field must be a row or column dimension field.')
-      }
-      if (new Set(groupedFields).size !== groupedFields.length) {
-        throw new Error('A field can only have one grouping rule.')
-      }
-      // Filters may only target row/column dimension fields, at most one per
-      // field; value-filter params must be complete for the op, and the
-      // referenced values entry must exist.
-      const filteredFields = (operation.filters ?? []).map((filter) => filter.field)
-      if (filteredFields.some((field) => !axisFields.includes(field))) {
-        throw new Error('A filter field must be a row or column dimension field.')
-      }
-      if (new Set(filteredFields).size !== filteredFields.length) {
-        throw new Error('A field can only have one filter.')
-      }
-      for (const filter of operation.filters ?? []) {
-        if (filter.kind !== 'value') continue
-        if (filter.valueIndex >= operation.values.length) {
-          throw new Error(`Filter valueIndex ${filter.valueIndex} is out of range.`)
-        }
-        if (filter.op === 'top' && filter.count === undefined) {
-          throw new Error('A top-N value filter needs "count".')
-        }
-        if (filter.op === 'greaterThan' && filter.from === undefined) {
-          throw new Error('A greaterThan value filter needs "from".')
-        }
-        if (filter.op === 'between' && (filter.from === undefined || filter.to === undefined)) {
-          throw new Error('A between value filter needs "from" and "to".')
-        }
-      }
-      // Normalize rowFields → always array for downstream consumers
-      expanded.push({
-        ...operation,
-        rowFields: rowFieldsArray,
-      })
-    } else if (operation.op === 'edit_shape') {
-      if (
-        operation.text === undefined &&
-        operation.fillColor === undefined &&
-        operation.anchorCell === undefined
-      ) {
-        throw new Error('edit_shape needs at least one of text / fillColor / anchorCell.')
-      }
-      expanded.push(operation)
-    } else if (operation.op === 'edit_chart') {
-      if (
-        operation.title === undefined &&
-        operation.chartType === undefined &&
-        (!operation.seriesColors || Object.keys(operation.seriesColors).length === 0) &&
-        operation.legend === undefined &&
-        operation.axisTitles === undefined &&
-        operation.dataLabels === undefined &&
-        operation.grouping === undefined &&
-        (!operation.seriesData || operation.seriesData.length === 0)
-      ) {
-        throw new Error(
-          'edit_chart needs at least one of title / chartType / seriesColors / legend / dataLabels / grouping / axisTitles / seriesData.',
-        )
-      }
-      for (const entry of operation.seriesData ?? []) {
-        if (
-          entry.name === undefined &&
-          entry.valuesRange === undefined &&
-          entry.categoriesRange === undefined
-        ) {
-          throw new Error(`seriesData[index=${entry.index}] needs a name or a data range.`)
-        }
-      }
-      expanded.push(operation)
-    } else if (operation.op === 'add_conditional_format') {
-      const rule = operation.rule
-      if (
-        rule.kind === 'number' &&
-        (rule.operator === 'between' || rule.operator === 'notBetween') &&
-        rule.value2 === undefined
-      ) {
-        throw new Error(`add_conditional_format with operator "${rule.operator}" needs value2.`)
-      }
-      expanded.push(operation)
-    } else if (operation.op === 'set_data_validation') {
-      const rule = operation.validation
-      if (rule?.kind === 'numberBetween' && rule.min > rule.max) {
-        throw new Error('set_data_validation numberBetween needs min ≤ max.')
-      }
-      if (rule?.kind === 'dateBetween' && rule.start > rule.end) {
-        throw new Error('set_data_validation dateBetween needs start ≤ end.')
-      }
-      expanded.push(operation)
-    } else if (operation.op === 'set_page_setup') {
-      const { op: _op, sheetId: _sheetId, ...settings } = operation
-      if (Object.values(settings).every((value) => value === undefined)) {
-        throw new Error('set_page_setup needs at least one setting.')
-      }
-      if (
-        operation.scale !== undefined &&
-        (operation.fitToWidth !== undefined || operation.fitToHeight !== undefined)
-      ) {
-        throw new Error('set_page_setup: scale and fitToWidth/fitToHeight are mutually exclusive.')
-      }
-      expanded.push(operation)
+  for (const step of steps) {
+    if ('error' in step) throw new Error(step.error)
+    if ('pass' in step) {
+      push(operations[step.pass] as PrimitiveOperation, !!step.count)
+    } else if ('write' in step) {
+      push(step.write, step.write.op !== 'clear_range')
+    } else if ('pivot' in step) {
+      const op = operations[step.pivot] as AddPivotOperation
+      push({ ...op, rowFields: Array.isArray(op.rowFields) ? op.rowFields : [op.rowFields] }, false)
+    } else if ('copy' in step) {
+      push(moveRangeToCopy(operations[step.copy] as MoveRangeOperation), false)
     } else {
-      if (CELL_CONTENT_OPS.has(operation.op)) countCell()
-      expanded.push(operation)
+      const op = operations[step.read] as SortRangeOperation | FindReplaceOperation
+      if (!readCell) throw new Error(`${op.op} needs the current cell contents to plan against.`)
+      const read = (address: string): ReturnType<ExpandCellReader> => readCell(address, op.sheetId)
+      if (op.op === 'find_replace') {
+        const values = rangeAddresses(parseRange(op.range)).map(read)
+        const changes = callPivotEngine('dsl.find', [op, values]) as {
+          address: string
+          value: string
+        }[]
+        for (const change of changes) {
+          push({ op: 'set_cell', sheetId: op.sheetId, ...change }, true)
+        }
+      } else {
+        const changes = computeSortChanges(
+          {
+            range: op.range,
+            byColumn: op.byColumn,
+            ascending: op.order === 'asc',
+            hasHeader: op.hasHeader ?? false,
+          },
+          read,
+        )
+        for (const { address, after, expectedValue } of changes) {
+          push({ op: 'set_cell', sheetId: op.sheetId, address, value: after, expectedValue }, true)
+        }
+      }
     }
   }
   return expanded

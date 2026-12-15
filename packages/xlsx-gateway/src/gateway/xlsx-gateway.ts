@@ -18,25 +18,16 @@ import type {
   WorkbookStyleEdit,
   WorkbookVisualEdit,
 } from '../shared/edit-schemas'
-import { spillsDynamicArray, withFutureFunctionMarkers } from './future-functions'
-import { decodeXlsxEscapes, decodeXmlText, encodeXlsxEscapes } from './xlsx-escapes'
-import {
-  type ChartAdd,
-  type DrawingAnchor,
-  type ImageAdd,
-  resolveRelTarget,
-  type ShapeAdd,
-} from './xlsx-drawing-add'
+import { callGateway } from './gateway-wasm'
+import { type ChartAdd, type DrawingAnchor, type ImageAdd, type ShapeAdd } from './xlsx-drawing-add'
 import { type TableArea, type TableStyleOptions } from './xlsx-table-add'
 import { type TableEdit } from './xlsx-table-edit'
 import type { PivotFilterDef } from '../domain/pivot-filters'
 import { type PivotAddGrouping, type PivotAddRowLine, type PivotValueSpec } from './xlsx-pivot-add'
 import type { SheetFilterState } from './xlsx-filter'
 import { normalizeOoxmlPartPrefix } from './xlsx-namespace'
-import { resolvedStyleEntries } from './xlsx-style-entries'
-import { escapeRegExp } from './xlsx-sheets'
 import type { SheetEditPlan, SheetElement } from './xlsx-sheets'
-import { parseSheetElements } from './xlsx-sheets'
+import { parseSheetElements, workbookSheets } from './xlsx-sheets'
 import type { StructuralOp } from './xlsx-structure'
 import { type CfWireRule } from './xlsx-cf'
 import { type DefinedNamesState } from './xlsx-defined-names'
@@ -339,14 +330,8 @@ export async function readBasicWorkbook(buffer: Buffer): Promise<ImportedXlsx> {
   const sharedStrings = await readSharedStrings(zip)
   const sheets: WorksheetState[] = []
   const sheetNamesById: Record<string, string> = {}
-  const sheetPattern = /<sheet\b((?:"[^"]*"|'[^']*'|[^>"'])*?)\/?>/g
-  let match: RegExpExecArray | null
-  while ((match = sheetPattern.exec(workbookXml)) !== null) {
-    const attributes = match[1] ?? ''
-    const name = readXmlAttribute(attributes, 'name')
-    const sheetNumber = readXmlAttribute(attributes, 'sheetId')
-    if (!name || !sheetNumber) continue
-    const decodedName = decodeXmlText(name)
+  for (const { name: decodedName, sheetId: sheetNumber } of workbookSheets(workbookXml)) {
+    if (!decodedName || !sheetNumber) continue
     const id = `sheet-${sheetNumber}`
     let worksheetXml: string
     try {
@@ -402,138 +387,36 @@ interface RowTextOptions {
   date1904: boolean
 }
 
-/** the built-in number formats that are dates or times (ECMA-376 18.8.30) */
-const BUILTIN_DATE_FORMATS = new Set([
-  14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 45, 46, 47, 50, 51,
-  52, 53, 54, 55, 56, 57, 58,
-])
-
-/** a custom format code is a date when a date token survives the literals and the colour/condition brackets */
 export function isDateFormatCode(code: string): boolean {
-  const bare = code
-    .replace(/"[^"]*"/g, '')
-    .replace(/\[[^\]]*\]/g, '')
-    .replace(/\\./g, '')
-  if (/[#0?@]/.test(bare) && !/[ymdh]/i.test(bare)) return false
-  return /[ymdh]/i.test(bare) || /s/.test(bare)
+  return callGateway('dateFormat', [code])
 }
 
-/** the cellXfs indexes whose number format is a date or a time */
 export function dateStyleIndexes(stylesXml: string): Set<number> {
-  // Entries as the sidecar reads them: a wrapped (mc:AlternateContent) numFmt
-  // or xf is one entry, read through its Fallback — a Choice branch may give
-  // the same numFmtId another format code.
-  const custom = new Set<number>()
-  const numFmts = /<numFmts\b[^>]*>([\s\S]*?)<\/numFmts>/.exec(stylesXml)?.[1] ?? ''
-  for (const numFmt of resolvedStyleEntries(numFmts, 'numFmt')) {
-    const attributes = /^<numFmt\b([^>]*?)\/?>/.exec(numFmt)?.[1] ?? ''
-    const id = Number(readXmlAttribute(attributes, 'numFmtId'))
-    const code = decodeXmlText(readXmlAttribute(attributes, 'formatCode') ?? '')
-    if (Number.isFinite(id) && isDateFormatCode(code)) custom.add(id)
-  }
-  const out = new Set<number>()
-  const cellXfs = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/.exec(stylesXml)?.[1] ?? ''
-  for (const [index, xf] of resolvedStyleEntries(cellXfs, 'xf').entries()) {
-    const id = Number(readXmlAttribute(/^<xf\b([^>]*?)\/?>/.exec(xf)?.[1] ?? '', 'numFmtId'))
-    if (BUILTIN_DATE_FORMATS.has(id) || custom.has(id)) out.add(index)
-  }
-  return out
+  return new Set(callGateway<number[]>('dates', [stylesXml]))
 }
 
-/** an Excel serial as ISO text: the date, and the time when the serial carries one */
 export function serialDateText(serial: number, date1904: boolean): string {
-  const epoch = date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30)
-  const ms = Math.round((serial + (!date1904 && serial < 60 ? 1 : 0)) * 86_400_000)
-  const date = new Date(epoch + ms)
-  if (Number.isNaN(date.getTime())) return String(serial)
-  const iso = date.toISOString()
-  const dayPart = iso.slice(0, 10)
-  const timePart = iso.slice(11, 19)
-  if (serial < 1) return timePart
-  return timePart === '00:00:00' ? dayPart : `${dayPart} ${timePart}`
+  return Number.isFinite(serial) ? callGateway('serial', [serial, date1904]) : String(serial)
 }
 
 /** the name of the first sheet in workbook.xml */
 function firstSheetName(workbookXml: string): string {
-  const sheetPattern = /<sheet\b((?:"[^"]*"|'[^']*'|[^>"'])*?)\/?>/g
-  const match = sheetPattern.exec(workbookXml)
-  const name = match ? readXmlAttribute(match[1] ?? '', 'name') : undefined
+  const name = workbookSheets(workbookXml)[0]?.name
   if (!name) throw new Error('Workbook contains no readable worksheets.')
-  return decodeXmlText(name)
+  return name
 }
 
-/** the zero-based column an A1 address names */
-function columnIndexOf(address: string): number {
-  const match = /^\$?([A-Z]+)\$?[0-9]+$/.exec(address)
-  if (!match) return -1
-  let column = 0
-  for (const character of match[1]!) column = column * 26 + character.charCodeAt(0) - 64
-  return column - 1
-}
-
-/** the text of one cell, whatever the file stored it as */
-function cellText(
-  body: string,
-  type: string | undefined,
-  sharedStrings: readonly string[],
-  asDate = false,
-  date1904 = false,
-): string {
-  if (type === 'inlineStr') {
-    return [...body.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)]
-      .map((textMatch) => decodeCellText(textMatch[1] ?? ''))
-      .join('')
-  }
-  const rawValue = /<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/.exec(body)?.[1]
-  if (rawValue === undefined) return ''
-  if (type === 's') return sharedStrings[Number(rawValue)] ?? ''
-  if (type === 'str') return decodeCellText(rawValue)
-  if (type === 'b') return rawValue === '1' ? 'TRUE' : 'FALSE'
-  // a number keeps the file's own spelling, except that a date-formatted
-  // cell reads as a date, not as the serial the file holds
-  const text = decodeCellText(rawValue)
-  if (asDate && (type === undefined || type === 'n')) {
-    const serial = Number(text)
-    if (Number.isFinite(serial)) return serialDateText(serial, date1904)
-  }
-  return text
-}
-
-/** the rows of a worksheet, in file order; a row that is not there is empty */
 function worksheetRows(
   worksheetXml: string,
   sharedStrings: readonly string[],
   options: RowTextOptions = { dateStyles: new Set(), date1904: false },
 ): string[][] {
-  const rows: string[][] = []
-  const rowPattern = /<row\b([^>]*)>([\s\S]*?)<\/row>/g
-  let rowMatch: RegExpExecArray | null
-  while ((rowMatch = rowPattern.exec(worksheetXml)) !== null) {
-    const rowNumber = Number(readXmlAttribute(rowMatch[1] ?? '', 'r'))
-    const rowIndex = Number.isFinite(rowNumber) && rowNumber > 0 ? rowNumber - 1 : rows.length
-    const cells: string[] = []
-    const cellPattern = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g
-    let cellMatch: RegExpExecArray | null
-    while ((cellMatch = cellPattern.exec(rowMatch[2] ?? '')) !== null) {
-      const attributes = cellMatch[1] ?? ''
-      const address = readXmlAttribute(attributes, 'r')
-      const column = address ? columnIndexOf(address) : cells.length
-      if (column < 0) continue
-      const style = Number(readXmlAttribute(attributes, 's'))
-      const value = cellText(
-        cellMatch[2] ?? '',
-        readXmlAttribute(attributes, 't'),
-        sharedStrings,
-        options.dateStyles.has(style),
-        options.date1904,
-      )
-      while (cells.length < column) cells.push('')
-      cells[column] = value
-    }
-    while (rows.length < rowIndex) rows.push([])
-    rows[rowIndex] = cells
-  }
-  return rows
+  return callGateway('rows', [
+    worksheetXml,
+    sharedStrings,
+    [...options.dateStyles],
+    options.date1904,
+  ])
 }
 
 export async function inventoryXlsx(buffer: Buffer): Promise<readonly PackageEntry[]> {
@@ -1035,155 +918,26 @@ async function resolveWorksheetPath(
     throw new Error(`Sheet "${sheetName}" was not found in workbook.xml.`)
 
   const relationshipsXml = await reader.readText('xl/_rels/workbook.xml.rels')
-  // Two-step lookup: attribute order varies by producer (openpyxl puts
-  // Target before Id), so never assume Id precedes Target.
-  const relationshipXml = new RegExp(
-    `<Relationship\\b[^>]*\\bId="${escapeRegExp(relationshipId)}"[^>]*/?>`,
-  ).exec(relationshipsXml)?.[0]
-  const targetMatch =
-    relationshipXml === undefined ? undefined : /\bTarget="([^"]+)"/.exec(relationshipXml)?.[1]
-  if (!targetMatch) throw new Error(`Relationship ${relationshipId} was not found.`)
-  const target = decodeXmlText(targetMatch).replace(/^\/?xl\//, '')
-  return resolveRelTarget('xl/workbook.xml', target)
+  return callGateway('sheetPath', [relationshipsXml, relationshipId])
 }
 
 function replaceSheetName(workbookXml: string, before: string, after: string): string {
-  const element = findSheetElement(workbookXml, before)
-  if (!element) throw new Error(`Sheet "${before}" was not found.`)
-  const renamedXml = element.xml.replace(
-    /(\bname=")[^"]*(")/,
-    (_match, prefix: string, suffix: string) => `${prefix}${escapeXmlAttribute(after)}${suffix}`,
-  )
-  return workbookXml.replace(element.xml, () => renamedXml)
+  return callGateway('rename', [workbookXml, before, after])
 }
 
 function patchCell(worksheetXml: string, address: string, cell: CellState): string {
-  // Lazy trailing attributes: greedy `[^>]*` swallows the "/" of a
-  // self-closing <c/>, so `/>` never matches and the match runs on to the
-  // next </c>, taking the sibling cell with it.
-  const cellPattern = new RegExp(
-    `<c\\b[^>]*?\\br="${escapeRegExp(address)}"[^>]*?(?:/>|>[\\s\\S]*?</c>)`,
-  )
-  const replacement = serializeCell(address, cell)
-  if (cellPattern.test(worksheetXml)) {
-    return worksheetXml.replace(cellPattern, replacement)
-  }
-  if (replacement === '') return worksheetXml
-
-  const rowNumber = address.match(/[1-9][0-9]*$/)?.[0]
-  if (!rowNumber) throw new Error(`Invalid cell address: ${address}`)
-  const rowPattern = new RegExp(
-    `<row\\b([^>]*?\\br="${rowNumber}"[^>]*?)(?:/>|>([\\s\\S]*?)</row>)`,
-  )
-  const row = rowPattern.exec(worksheetXml)
-  if (row) {
-    return worksheetXml.replace(
-      rowPattern,
-      () => `<row${row[1] ?? ''}>${row[2] ?? ''}${replacement}</row>`,
-    )
-  }
-  const newRow = `<row r="${rowNumber}">${replacement}</row>`
-  if (worksheetXml.includes('</sheetData>')) {
-    return worksheetXml.replace('</sheetData>', () => `${newRow}</sheetData>`)
-  }
-  const emptySheetData = /<sheetData\s*\/>/
-  if (emptySheetData.test(worksheetXml)) {
-    return worksheetXml.replace(emptySheetData, () => `<sheetData>${newRow}</sheetData>`)
-  }
-  throw new Error('Worksheet has no sheetData element.')
+  const value =
+    typeof cell.value === 'number' && !Number.isFinite(cell.value) ? String(cell.value) : cell.value
+  return callGateway('editCell', [worksheetXml, address, { ...cell, value }])
 }
-
-function formulaXml(address: string, formula: string, arrayRef?: string): string {
-  const text = escapeXmlText(withFutureFunctionMarkers(formula))
-  // An existing array extent wins over the spill heuristic, which can only
-  // guess the master's own address.
-  const ref = arrayRef ?? (spillsDynamicArray(formula) ? address : undefined)
-  return ref === undefined ? `<f>${text}</f>` : `<f t="array" ref="${ref}">${text}</f>`
-}
-
-function serializeCell(address: string, cell: CellState): string {
-  if (cell.formula) {
-    return `<c r="${address}">${formulaXml(address, cell.formula.slice(1))}</c>`
-  }
-  if (cell.value === null) return ''
-  if (typeof cell.value === 'string') {
-    return `<c r="${address}" t="inlineStr"><is><t xml:space="preserve">${escapeCellText(cell.value)}</t></is></c>`
-  }
-  if (typeof cell.value === 'boolean') {
-    return `<c r="${address}" t="b"><v>${cell.value ? 1 : 0}</v></c>`
-  }
-  if (!Number.isFinite(cell.value)) {
-    return `<c r="${address}" t="inlineStr"><is><t xml:space="preserve">${escapeCellText(String(cell.value))}</t></is></c>`
-  }
-  return `<c r="${address}"><v>${cell.value}</v></c>`
-}
-
 function parseCell(worksheetXml: string, address: string): CellState {
-  const cellPattern = new RegExp(`<c\\b([^>]*?)\\br="${address}"([^>]*?)(?:/>|>([\\s\\S]*?)</c>)`)
-  const match = cellPattern.exec(worksheetXml)
-  if (!match) return { value: null }
-  const attributes = `${match[1] ?? ''}${match[2] ?? ''}`
-  const body = match[3] ?? ''
-  const formula = /<f(?:\s[^>]*[^/>])?>([\s\S]*?)<\/f>/.exec(body)?.[1]
-  if (formula !== undefined) return { value: null, formula: `=${decodeXmlText(formula)}` }
-  const type = /\bt="([^"]+)"/.exec(attributes)?.[1]
-  if (type === 's') throw new Error(`Shared-string cell ${address} is not writable in this PoC.`)
-  if (type === 'inlineStr') {
-    const text = /<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/.exec(body)?.[1] ?? ''
-    return { value: decodeCellText(text) }
-  }
-  const rawValue = /<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/.exec(body)?.[1]
-  if (rawValue === undefined) return { value: null }
-  if (type === 'b') return { value: rawValue === '1' }
-  const numericValue = Number(rawValue)
-  if (!Number.isFinite(numericValue))
-    throw new Error(`Cell ${address} has an unsupported numeric value.`)
-  return { value: numericValue }
+  return callGateway('editCell', [worksheetXml, address])
 }
-
 function parseWorksheetCells(
   worksheetXml: string,
   sharedStrings: readonly string[],
 ): Readonly<Record<string, CellState>> {
-  const cells: Record<string, CellState> = {}
-  const cellPattern = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g
-  let match: RegExpExecArray | null
-  while ((match = cellPattern.exec(worksheetXml)) !== null) {
-    const attributes = match[1] ?? ''
-    const address = readXmlAttribute(attributes, 'r')
-    if (!address || !isGridCellAddress(address)) continue
-    const body = match[2] ?? ''
-    const formula = /<f(?:\s[^>]*[^/>])?>([\s\S]*?)<\/f>/.exec(body)?.[1]
-    if (formula !== undefined) {
-      cells[address] = { value: null, formula: `=${decodeXmlText(formula)}` }
-      continue
-    }
-    const type = readXmlAttribute(attributes, 't')
-    if (type === 'inlineStr') {
-      const text = [...body.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)]
-        .map((textMatch) => decodeCellText(textMatch[1] ?? ''))
-        .join('')
-      cells[address] = { value: text }
-      continue
-    }
-    const rawValue = /<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/.exec(body)?.[1]
-    if (rawValue === undefined) {
-      cells[address] = { value: null }
-    } else if (type === 's') {
-      const index = Number(rawValue)
-      cells[address] = { value: sharedStrings[index] ?? '' }
-    } else if (type === 'b') {
-      cells[address] = { value: rawValue === '1' }
-    } else if (type === 'str') {
-      cells[address] = { value: decodeCellText(rawValue) }
-    } else {
-      const numericValue = Number(rawValue)
-      cells[address] = {
-        value: Number.isFinite(numericValue) ? numericValue : decodeXmlText(rawValue),
-      }
-    }
-  }
-  return cells
+  return callGateway('snapshot', [worksheetXml, sharedStrings])
 }
 
 async function readSharedStrings(source: EntrySource): Promise<readonly string[]> {
@@ -1193,11 +947,7 @@ async function readSharedStrings(source: EntrySource): Promise<readonly string[]
 }
 
 export function parseSharedStringsXml(xml: string): string[] {
-  return [...xml.matchAll(/<si(?:\s[^>]*)?>([\s\S]*?)<\/si>/g)].map((itemMatch) =>
-    [...(itemMatch[1] ?? '').matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)]
-      .map((textMatch) => decodeCellText(textMatch[1] ?? ''))
-      .join(''),
-  )
+  return callGateway('shared', [xml])
 }
 
 /** Cell addresses outside the Excel grid cannot exist in a valid file; skip them. Exported for tests. */
@@ -1215,27 +965,4 @@ export function isGridCellAddress(address: string): boolean {
 
 function cellsEqual(left: CellState, right: CellState): boolean {
   return left.value === right.value && left.formula === right.formula
-}
-
-function escapeXmlText(input: string): string {
-  return input.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-}
-
-function escapeCellText(input: string): string {
-  return escapeXmlText(encodeXlsxEscapes(input))
-}
-
-/// Mirrors the sidecar: raw CRLF folds first so `_x000D_` + LF (Excel's CR LF)
-/// ends up as one line break.
-function decodeCellText(input: string): string {
-  const text = decodeXmlText(input).replace(/\r\n?/g, '\n')
-  return decodeXlsxEscapes(text).replace(/\r\n?/g, '\n')
-}
-
-function escapeXmlAttribute(input: string): string {
-  return escapeXmlText(input).replaceAll('"', '&quot;').replaceAll("'", '&apos;')
-}
-
-function readXmlAttribute(attributes: string, name: string): string | undefined {
-  return new RegExp(`(?:^|\\s)${escapeRegExp(name)}="([^"]*)"`).exec(attributes)?.[1]
 }

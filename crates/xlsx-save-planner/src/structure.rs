@@ -2055,7 +2055,7 @@ pub(super) fn apply(
     Ok(pending)
 }
 
-fn decode_cell_text(raw: &str) -> String {
+pub(super) fn decode_cell_text(raw: &str) -> String {
     let xml = decode_xml(raw).replace("\r\n", "\n").replace('\r', "\n");
     decode_xlsx_escapes(&xml)
         .replace("\r\n", "\n")

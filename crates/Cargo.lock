@@ -2069,6 +2069,8 @@ dependencies = [
  "ooxml-xml",
  "pdf-analyzer",
  "pptx-engine",
+ "pptx-ops",
+ "pptx-render",
  "saxes",
  "serde",
  "serde_json",
@@ -2420,6 +2422,31 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "pptx-ops"
+version = "0.1.0"
+dependencies = [
+ "jscompat",
+ "pptx-engine",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pptx-render"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "jscompat",
+ "libm",
+ "pptx-engine",
+ "serde",
+ "serde_json",
+ "unicode-bidi",
+ "unicode-properties",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -4275,6 +4302,7 @@ name = "xlsx-pivot"
 version = "0.1.0"
 dependencies = [
  "jscompat",
+ "ooxml-xml",
  "serde",
  "serde_json",
 ]

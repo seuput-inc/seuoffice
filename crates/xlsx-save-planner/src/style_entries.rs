@@ -125,16 +125,20 @@ pub(super) fn slots(inner: &str, tag: &str) -> Vec<String> {
         .collect()
 }
 
-fn resolved<'a>(inner: &'a str, tag: &str, result: &mut Vec<&'a str>) {
-    for element in children(inner) {
+pub(super) fn resolved<'a>(inner: &'a str, tag: &str) -> Vec<&'a str> {
+    let mut result = Vec::new();
+    let mut pending = children(inner);
+    pending.reverse();
+    while let Some(element) = pending.pop() {
         if element.name == tag {
             result.push(element.xml);
         } else if local_name(element.name) == "AlternateContent"
             && let Some(selected) = branch(element.inner)
         {
-            resolved(selected.inner, tag, result);
+            pending.extend(children(selected.inner).into_iter().rev());
         }
     }
+    result
 }
 
 pub(super) fn resolve<'a>(slot: &'a str, tag: &str) -> Result<&'a str, String> {
@@ -144,16 +148,18 @@ pub(super) fn resolve<'a>(slot: &'a str, tag: &str) -> Result<&'a str, String> {
     if local_name(block.name) != "AlternateContent" {
         return Ok(slot);
     }
-    let mut entries = Vec::new();
-    if let Some(selected) = branch(block.inner) {
-        resolved(selected.inner, tag, &mut entries);
-    }
+    let entries = branch(block.inner)
+        .map(|selected| resolved(selected.inner, tag))
+        .unwrap_or_default();
     if entries.len() != 1 {
         return Err(format!(
             "The workbook stylesheet wraps a {tag} entry in a compatibility block it cannot read — style edits cannot be saved."
         ));
     }
-    Ok(entries[0])
+    entries
+        .first()
+        .copied()
+        .ok_or_else(|| "Missing style entry.".to_owned())
 }
 
 #[cfg(test)]
