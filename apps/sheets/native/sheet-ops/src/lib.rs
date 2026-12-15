@@ -16,8 +16,16 @@ fn dispatch(bytes: &[u8]) -> Result<Value, String> {
         "move" => moves::run(request),
         "rows" => rows::run(request),
         "clipboard" => clipboard::run(request),
+        "pivot" => pivot(request),
         _ => Err(format!("Unknown sheet operation {operation}")),
     }
+}
+
+/// `{ fn, json }`: one export of crates/xlsx-pivot, answered as its JSON text.
+fn pivot(request: Value) -> Result<Value, String> {
+    let function = request["fn"].as_str().ok_or("pivot: no function")?;
+    let json = request["json"].as_str().ok_or("pivot: no request")?;
+    Ok(Value::String(xlsx_pivot::call(function, json)))
 }
 
 // The host owns this buffer until the next synchronous call. Replacing it
