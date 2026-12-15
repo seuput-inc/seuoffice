@@ -114,6 +114,25 @@ mod tests {
     }
 
     #[test]
+    fn page_image_alt_is_a_single_escaped_attribute() -> Result<(), String> {
+        let image = |page: V| json!({"kind":"pageImage","page":page,"sha256":"a".repeat(64),"mime":"image/png","data":0});
+        let mut explicit = image(json!(1));
+        explicit["alt"] = json!(r#"a"<>&"#);
+        let blocks = [image(json!(7)), image(json!(r#"x" title="<>&"#)), explicit];
+        let entries = dispatch("epub", &json!({"tree":{"blocks":blocks},"language":"en"}))?;
+        let chapter = items(&entries)
+            .iter()
+            .find(|e| e["path"] == "OEBPS/chapter-001.xhtml")
+            .ok_or("missing chapter")?;
+        let body = s(chapter, "data");
+        assert!(body.contains(r#"alt="Page 7"/>"#));
+        assert!(body.contains(r#"alt="Page 0"/>"#));
+        assert!(!body.contains("title="));
+        assert!(body.contains(r#"alt="a&quot;&lt;&gt;&amp;"/>"#));
+        Ok(())
+    }
+
+    #[test]
     fn epub_page_markers_follow_heading_and_links_resolve_across_chapters() -> Result<(), String> {
         let t = json!({
             "blocks":[

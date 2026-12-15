@@ -609,7 +609,7 @@ impl Chapter<'_, '_> {
                 "pageImage" => {
                     let alt = b["alt"]
                         .as_str()
-                        .map_or_else(|| format!("Page {}", b["page"]), attr);
+                        .map_or_else(|| attr(&format!("Page {}", number(b, "page"))), attr);
                     format!(
                         "<figure class=\"page-image\"><img src=\"{}\" alt=\"{alt}\"/></figure>\n",
                         self.book.image(b)?
