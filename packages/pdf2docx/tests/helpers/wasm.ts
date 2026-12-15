@@ -1,6 +1,8 @@
 /** Test-only wasm bootstrap. The package itself never reads files; tests may. */
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+// Standalone fixture and OCR scripts run outside Vitest's engine setup.
+import '../../../engine-wasm/src/node'
 import type { PdfiumModule } from '../../src'
 
 let cached: Promise<PdfiumModule> | null = null
