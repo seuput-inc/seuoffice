@@ -1,6 +1,6 @@
 import { engineInvoke } from '@seuoffice/engine-wasm'
 
-export function renderCall<T>(name: string, args: unknown[], names?: string[]): T {
+export function renderCall<T>(name: string, args: unknown[], names: string[] = []): T {
   return engineInvoke(name, args, { fnPrefix: 'pptx.render.', undef: true, names }) as T
 }
 
