@@ -2,6 +2,7 @@
 /// sheet-ops reactor before the office engine is available.
 import { engineInvoke } from '@seuoffice/engine-wasm'
 import { callPivotEngine } from '../domain/pivot-wasm'
+import { assertWasmRequestSize } from '../shared/wasm-request'
 
 type GatewayHost = (name: string, request: string) => string
 const engineHost: GatewayHost = (name, request) =>
@@ -18,9 +19,10 @@ export function callGateway<T>(
   ErrorType: new (message: string) => Error = Error,
 ): T {
   try {
+    // Imports go through the pivot size check, which includes its JSON envelope.
     if (name.startsWith('imports.')) return callPivotEngine(name, args) as T
     const request = JSON.stringify(args)
-    if (request.length > 64 * 1024 * 1024) throw new Error('Workbook request too large.')
+    assertWasmRequestSize(request)
     return JSON.parse(host(name, request)) as T
   } catch (error) {
     throw new ErrorType(error instanceof Error ? error.message : String(error))

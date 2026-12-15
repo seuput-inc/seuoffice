@@ -1,4 +1,5 @@
 import { WASI } from '@seuoffice/web-platform/wasi'
+import { assertWasmRequestSize } from '@seuoffice/xlsx-gateway/shared/wasm-request'
 import base64 from 'virtual:sheet-ops'
 
 interface SheetOpsExports {
@@ -27,6 +28,7 @@ export function sheetOps<T>(
   request: unknown,
 ): T {
   const bytes = encoder.encode(JSON.stringify([operation, request]))
+  assertWasmRequestSize(bytes)
   const wasm = (engine ??= start())
   const input = wasm.seu_alloc(bytes.length)
   new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes)
