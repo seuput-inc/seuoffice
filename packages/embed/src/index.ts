@@ -113,6 +113,8 @@ interface BaseOpenOptions {
   bytes: ArrayBuffer | Uint8Array
   fileName: string
   lang?: string
+  /** Editor chrome. Defaults to the saved preference, then light. */
+  theme?: 'light' | 'dark' | 'system'
   /** how long to wait for the page to announce itself; default 30000 */
   readyTimeoutMs?: number
   /**
@@ -485,6 +487,7 @@ export function openDocument(container: HTMLElement, options: OpenOptions): Coll
   const mode = options.mode ?? 'view'
   const editing = options.mode === 'edit' ? options : undefined
   const query = new URLSearchParams({ mode, lang: options.lang ?? 'ko' })
+  if (options.theme) query.set('theme', options.theme)
   // the sandbox is set before the frame navigates, so the page never runs outside it
   iframe.setAttribute('sandbox', sandbox)
   if (options.allow !== undefined) iframe.setAttribute('allow', options.allow)

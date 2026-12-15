@@ -19,6 +19,7 @@ import {
   waitForDocument,
   webAiSettings,
   webLanguage,
+  webTheme,
 } from '@seuoffice/web-platform'
 import type { WebDocument } from '@seuoffice/web-platform'
 import { READ_ONLY_ATTRIBUTE } from '../../studio-plugin/read-only.mjs'
@@ -179,7 +180,7 @@ const hwpApi: Partial<HwpApi> = {
   noSaveAs: true,
   getLanguage: async () => webLanguage(),
   onLanguageChanged: unsubscribe,
-  getTheme: async () => 'system',
+  getTheme: async () => webTheme(),
   onThemeChanged: unsubscribe,
   getAiPanelPrefs: async () => DEFAULT_AI_PANEL_PREFS,
   setAiPanelPrefs: async () => DEFAULT_AI_PANEL_PREFS,

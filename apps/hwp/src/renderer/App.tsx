@@ -314,7 +314,7 @@ export default function App() {
             : lifetime
               ? window.hwpApi.consumePending(lifetime.signal)
               : window.hwpApi.consumePending(),
-          window.hwpApi.getTheme().catch((): UiTheme => 'system'),
+          window.hwpApi.getTheme().catch((): UiTheme => 'light'),
           window.hwpApi.getLanguage(),
         ])
         if (disposed) return

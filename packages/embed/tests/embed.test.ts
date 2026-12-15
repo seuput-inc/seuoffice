@@ -264,6 +264,20 @@ describe('openDocument', () => {
     expect(await codeOf(doc.opened)).toBe('unsupported_format')
   })
 
+  it.each(['light', 'dark', 'system'] as const)(
+    'passes the host theme %s on navigation',
+    (theme) => {
+      const doc = openDocument(document.body, {
+        baseUrl: BASE,
+        fileName: 'a.docx',
+        bytes: new Uint8Array(4),
+        theme,
+      })
+      expect(new URL(doc.iframe.src).searchParams.get('theme')).toBe(theme)
+      doc.destroy()
+    },
+  )
+
   it('ignores ready from another origin and times out', async () => {
     const doc = openDocument(document.body, {
       baseUrl: BASE,

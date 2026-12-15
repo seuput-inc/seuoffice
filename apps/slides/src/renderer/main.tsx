@@ -49,13 +49,13 @@ function applyTheme(theme: UiTheme): void {
 
 async function bootstrap(): Promise<void> {
   let lang: Lang = 'en'
-  let theme: UiTheme = 'system'
+  let theme: UiTheme = 'light'
   try {
     // per-promise catch: standalone runs have no app:get-theme handler, and
     // that rejection must not drop a resolved language
     ;[lang, theme] = await Promise.all([
       window.slidesApi.getLanguage().catch(() => 'en' as const),
-      window.slidesApi.getTheme().catch(() => 'system' as const),
+      window.slidesApi.getTheme().catch(() => 'light' as const),
     ])
   } catch {
     /* dev renderer without the preload bridge */

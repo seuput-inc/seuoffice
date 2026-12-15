@@ -10,7 +10,7 @@ import {
 } from '../shared/quick-look-api'
 
 function themeOf(value: unknown): QuickLookTheme {
-  return value === 'light' || value === 'dark' ? value : 'system'
+  return value === 'dark' || value === 'system' ? value : 'light'
 }
 
 // The main process only ever sends a valid language, so a plain pass-through is

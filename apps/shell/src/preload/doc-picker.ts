@@ -11,7 +11,7 @@ import {
 } from '../shared/doc-picker-api'
 
 function themeOf(value: unknown): DocPickerTheme {
-  return value === 'light' || value === 'dark' ? value : 'system'
+  return value === 'dark' || value === 'system' ? value : 'light'
 }
 
 let readyToken: string | undefined

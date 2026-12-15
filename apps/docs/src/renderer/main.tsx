@@ -51,7 +51,7 @@ function applyDocumentTheme(theme: DocTheme): void {
 
 async function bootstrap(): Promise<void> {
   let lang: Lang = 'en'
-  let theme: UiTheme = 'system'
+  let theme: UiTheme = 'light'
   let docTheme: DocTheme = 'follow'
   let documentLocale: string | undefined
   let aiPanelPrefs:
@@ -62,7 +62,7 @@ async function bootstrap(): Promise<void> {
     // that rejection must not drop a resolved language
     ;[lang, theme, docTheme, documentLocale, aiPanelPrefs, authorName] = await Promise.all([
       window.desktop.getLanguage().catch(() => 'en' as const),
-      window.desktop.getTheme().catch(() => 'system' as const),
+      window.desktop.getTheme().catch(() => 'light' as const),
       window.desktop.getDocumentTheme?.().catch(() => 'follow' as const),
       window.desktop.getDocumentLocale?.().catch(() => undefined),
       window.desktop.getAiPanelPrefs?.().catch(() => undefined),

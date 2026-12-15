@@ -11,6 +11,10 @@ import {
   type Thumbnail,
   type ThumbnailOptions,
 } from '@seuoffice/embed'
+import { webTheme } from '@seuoffice/web-platform/theme'
+
+const theme = webTheme()
+document.documentElement.style.colorScheme = theme === 'system' ? 'light dark' : theme
 
 const viewer = document.getElementById('viewer')!
 const status = document.getElementById('status')!
@@ -154,6 +158,7 @@ async function open(
   saveButton.hidden = true
   status.textContent = `${file.name} 여는 중`
   const base = {
+    theme,
     baseUrl: new URL('./', location.href).href,
     bytes: await file.arrayBuffer(),
     fileName: file.name,

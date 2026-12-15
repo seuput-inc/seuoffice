@@ -18,6 +18,7 @@ import {
   waitForDocument,
   webAiSettings,
   webLanguage,
+  webTheme,
   type PageCollab,
 } from '@seuoffice/web-platform'
 import { CertificateEncryptionError, WrongPasswordError, decryptDocument } from '../main/pdf-crypt'
@@ -155,7 +156,7 @@ const pdfApi: Partial<PdfApi> = {
   },
   getLanguage: async () => webLanguage(),
   onLanguageChanged: unsubscribe,
-  getTheme: async () => 'system',
+  getTheme: async () => webTheme(),
   onThemeChanged: unsubscribe,
   getAiPanelPrefs: async () => DEFAULT_AI_PANEL_PREFS,
   onAiPanelPrefsChanged: unsubscribe,

@@ -72,7 +72,7 @@ async function loadCellFonts(): Promise<void> {
 
 async function bootstrap(): Promise<void> {
   let lang: Lang = 'en'
-  let theme: UiTheme = 'system'
+  let theme: UiTheme = 'light'
   let docTheme: DocTheme = 'follow'
   let documentLocale: string | undefined
   try {
@@ -80,7 +80,7 @@ async function bootstrap(): Promise<void> {
     // that rejection must not drop a resolved language
     ;[lang, theme, docTheme, documentLocale] = await Promise.all([
       window.desktopApi.getLanguage().catch(() => 'en' as const),
-      window.desktopApi.getTheme().catch(() => 'system' as const),
+      window.desktopApi.getTheme().catch(() => 'light' as const),
       window.desktopApi.getDocumentTheme?.().catch(() => 'follow' as const),
       window.desktopApi.getDocumentLocale().catch(() => undefined),
     ])
