@@ -40,6 +40,7 @@ mod invoke;
 mod odt;
 mod package;
 mod pdf_analyze;
+mod pdf_convert;
 mod props;
 mod saxes_calls;
 mod xlsx_pivot;
@@ -662,6 +663,7 @@ fn invoke_command(
         Some(("pptx", name)) => invoke::pptx_table::invoke(&mut env, name, args),
         Some(("odt", name)) => odt::invoke(name, &args.resolved()?),
         Some(("pdfAnalyze", name)) => pdf_analyze::invoke(&mut env, name, &args),
+        Some(("pdfConvert", name)) => pdf_convert::invoke(&mut env, name, &args),
         Some(("xlsxSave", name)) => xlsx_save::invoke(&mut env, name, args),
         Some(("xlsxPivot", name)) => xlsx_pivot::invoke(name, args),
         Some(("epub", name)) => epub_api::invoke(&mut env, name, args),

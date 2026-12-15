@@ -74,3 +74,8 @@ allow = ["FSL-1.1-ALv2"]
 [[licenses.exceptions]]
 crate = "doc-converter"
 allow = ["FSL-1.1-ALv2"]
+
+# The in-tree PDF converter carries the project licence (decision 0031).
+[[licenses.exceptions]]
+crate = "pdf-converter"
+allow = ["FSL-1.1-ALv2"]

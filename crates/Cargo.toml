@@ -18,6 +18,7 @@ members = [
   "saxes",
   "seu-host",
   "pdf-analyzer",
+  "pdf-converter",
   "xlsx-pivot",
   "xlsx-save-planner",
   "xlsx-shared-formula",
@@ -63,6 +64,7 @@ epub-engine = { path = "epub-engine" }
 saxes = { path = "saxes" }
 seu-host = { path = "seu-host" }
 pdf-analyzer = { path = "pdf-analyzer" }
+pdf-converter = { path = "pdf-converter" }
 xlsx-pivot = { path = "xlsx-pivot" }
 xlsx-save-planner = { path = "xlsx-save-planner" }
 xlsx-shared-formula = { path = "xlsx-shared-formula" }

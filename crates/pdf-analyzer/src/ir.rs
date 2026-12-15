@@ -341,6 +341,8 @@ pub struct Footnote {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PageRender {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<usize>,
     #[serde(skip)]
     pub data: Vec<u8>,
     pub mime: String,
