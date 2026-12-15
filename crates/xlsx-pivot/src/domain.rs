@@ -33,6 +33,7 @@ pub fn call(name: &str, args: &[Value]) -> Reply {
     match name {
         "domain.parsePivotDefinition" => definition::parse(text(a), text(b), c == true),
         "domain.offsetFormulaRefs" | "domain.shiftFormulaRefs" => formula::rewrite(name, args),
+        "domain.offsetFormulaBatch" => formula::batch(text(a), array(b)),
         "domain.shiftSpecForOp" => formula::spec_json(a),
         "domain.shiftIndex" => formula::index(a, b),
         "domain.applyFlashFillTemplate" => fill::apply(array(a), array(b)).map(Value::String),

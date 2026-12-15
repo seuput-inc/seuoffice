@@ -224,9 +224,16 @@ impl Move<'_> {
     }
 
     fn segment(self, input: &str, error: &mut bool) -> Result<String, String> {
-        let mut out = input.to_owned();
-        for kind in [Kind::Cells, Kind::Columns, Kind::Rows] {
-            if kind != Kind::Cells && (!out.contains(':') || !self.active(kind == Kind::Rows)) {
+        let out = Kind::Cells
+            .pattern()
+            .try_replace_all(input, |m| self.rewrite(m, Kind::Cells, error))
+            .map_err(|e| e.to_string())?;
+        self.spans(out, error)
+    }
+
+    fn spans(self, mut out: String, error: &mut bool) -> Result<String, String> {
+        for kind in [Kind::Columns, Kind::Rows] {
+            if !out.contains(':') || !self.active(kind == Kind::Rows) {
                 continue;
             }
             out = kind
@@ -236,6 +243,81 @@ impl Move<'_> {
         }
         Ok(out)
     }
+}
+
+// The cell matches are identical for every follower of a master. Scan each
+// unprotected segment once and fan the matches out to the follower offsets.
+// Whole-axis spans still see each follower's rewritten text in the same
+// order as a scalar copy. Offsets of zero preserve the original spelling.
+fn append_segment(input: &str, followers: &mut [(Move<'_>, String)]) -> Result<(), String> {
+    let mut start = 0;
+    let mut partial = vec![String::new(); followers.len()];
+    for found in Kind::Cells.pattern().try_find_iter(input) {
+        let m = found.map_err(|e| e.to_string())?;
+        let unchanged = input
+            .get(start..m.start())
+            .ok_or("Invalid formula boundary")?;
+        for ((movement, _), out) in followers.iter().zip(&mut partial) {
+            out.push_str(unchanged);
+            out.push_str(&movement.rewrite(&m, Kind::Cells, &mut false));
+        }
+        start = m.end();
+    }
+    let tail = input.get(start..).ok_or("Invalid formula boundary")?;
+    for ((movement, out), mut segment) in followers.iter_mut().zip(partial) {
+        if matches!(movement, Move::Copy(0, 0)) {
+            out.push_str(input);
+            continue;
+        }
+        segment.push_str(tail);
+        out.push_str(&movement.spans(segment, &mut false)?);
+    }
+    Ok(())
+}
+
+pub(super) fn batch(input: &str, offsets: &[Value]) -> Reply {
+    if offsets.len() > 4096
+        || input.len() > 1_048_576
+        || input.len().saturating_mul(offsets.len()) > 3 * 1_048_576
+    {
+        return Err("Shared formula batch too large".into());
+    }
+    let mut followers = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        let r = integer(&offset[0])?;
+        let c = integer(&offset[1])?;
+        followers.push((Move::Copy(r, c), String::new()));
+    }
+    let mut start = 0;
+    for found in protected().try_find_iter(input) {
+        let m = found.map_err(|e| e.to_string())?;
+        append_segment(
+            input
+                .get(start..m.start())
+                .ok_or("Invalid formula boundary")?,
+            &mut followers,
+        )?;
+        for (_, out) in &mut followers {
+            out.push_str(m.as_str())
+        }
+        start = m.end();
+    }
+    append_segment(
+        input.get(start..).ok_or("Invalid formula boundary")?,
+        &mut followers,
+    )?;
+    Ok(Value::Array(
+        followers
+            .into_iter()
+            .map(|(_, s)| Value::String(s))
+            .collect(),
+    ))
+}
+
+fn protected() -> &'static TryJsRegex {
+    // Skip string literals and a structured reference's bracketed headers.
+
+    try_js_regex!(r#"(?:"(?:[^"]|"")*")|(?:(?<=[A-Za-z0-9_.])\[(?:[^\][]|\[[^\][]*\])*\])"#)
 }
 
 pub(super) fn rewrite(name: &str, args: &[Value]) -> Reply {
@@ -257,13 +339,10 @@ pub(super) fn rewrite(name: &str, args: &[Value]) -> Reply {
         };
         Move::Structural(s, arg(args, 2) == true, &target)
     };
-    // Skip string literals and a structured reference's bracketed headers.
-    let skip =
-        try_js_regex!(r#"(?:"(?:[^"]|"")*")|(?:(?<=[A-Za-z0-9_.])\[(?:[^\][]|\[[^\][]*\])*\])"#);
     let mut start = 0;
     let mut out = String::new();
     let mut error = false;
-    for m in skip.try_find_iter(input) {
+    for m in protected().try_find_iter(input) {
         let m = m.map_err(|e| e.to_string())?;
         out.push_str(
             &movement.segment(

@@ -46,6 +46,22 @@ export function offsetFormulaRefs(formula: string, rowDelta: number, columnDelta
   return callPivotEngine('domain.offsetFormulaRefs', [formula, rowDelta, columnDelta]) as string
 }
 
+/// Keep the request and the expanded reply bounded independently of the
+/// total number of followers. UTF-8 uses at most three bytes per JS unit.
+export function formulaBatchSize(formula: string): number {
+  return Math.max(1, Math.min(4096, Math.floor(1_048_576 / Math.max(1, formula.length))))
+}
+
+export function offsetFormulaBatch(
+  formula: string,
+  offsets: readonly (readonly [number, number])[],
+): string[] {
+  if (offsets.length > formulaBatchSize(formula)) throw new Error('Shared formula batch too large')
+  const result = callPivotEngine('domain.offsetFormulaBatch', [formula, offsets]) as string[]
+  if (result.length !== offsets.length) throw new Error('Incomplete shared formula batch')
+  return result
+}
+
 export function shiftFormulaRefs(
   formula: string,
   op: StructuralOperation,
