@@ -1,4 +1,5 @@
 use super::*;
+use crate::escape_xml as esc;
 
 pub fn highlight(hex: &str) -> Option<&'static str> {
     if hex.len() != 6 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -375,12 +376,6 @@ impl Numbering {
     }
 }
 
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
 fn props(r: &V) -> String {
     let mut p = String::new();
     if let Some(font) = r["fontAscii"].as_str() {
@@ -581,4 +576,16 @@ pub(super) fn flow(
     }
     block["format"] = f;
     Ok(json!({"kind":"generated","block":block}))
+}
+
+#[cfg(test)]
+mod xml_tests {
+    use super::*;
+
+    #[test]
+    fn toc_runs_preserve_xml_space_but_remove_invalid_characters() {
+        let xml = raw(&serde_json::json!({"font":"A\u{0}B"}), "1\u{c}\t&2\u{fffe}");
+        assert!(xml.contains(r#"w:eastAsia="AB""#));
+        assert!(xml.contains("1\t&amp;2</w:t>"));
+    }
 }

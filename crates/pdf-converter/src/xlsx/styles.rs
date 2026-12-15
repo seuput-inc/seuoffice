@@ -30,6 +30,10 @@ pub(super) struct Styles {
     borders: Pool,
     xfs: Pool,
 }
+fn rgb(value: &Value) -> Option<&str> {
+    let color = trim(value.as_str()?);
+    (color.len() == 6 && color.bytes().all(|b| b.is_ascii_hexdigit())).then_some(color)
+}
 fn font_xml(font: &Value) -> String {
     let mut xml = String::from("<font>");
     if font["bold"] == true {
@@ -39,8 +43,7 @@ fn font_xml(font: &Value) -> String {
         xml.push_str("<i/>")
     }
     xml += &format!(r#"<sz val="{}"/>"#, font["sizePt"].as_f64().unwrap_or(11.));
-    let color = trim(font["color"].as_str().unwrap_or(""));
-    if color.len() == 6 && color.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if let Some(color) = rgb(&font["color"]) {
         xml += &format!(r#"<color rgb="FF{}"/>"#, color.to_ascii_uppercase())
     }
     xml += &format!(
@@ -52,10 +55,10 @@ fn font_xml(font: &Value) -> String {
 fn border_xml(edges: &Value) -> String {
     let mut xml = String::from("<border>");
     for side in ["left", "right", "top", "bottom"] {
-        if let Some(c) = edges[side].as_str().filter(|c| !c.is_empty()) {
+        if let Some(c) = rgb(&edges[side]) {
             xml += &format!(
                 r#"<{side} style="thin"><color rgb="FF{}"/></{side}>"#,
-                escape(&c.to_ascii_uppercase())
+                c.to_ascii_uppercase()
             )
         } else {
             xml += &format!("<{side}/>")
@@ -94,11 +97,12 @@ impl Styles {
         let empty = json!({});
         let font = style.get("font").unwrap_or(&empty);
         let font = self.fonts.insert(font.to_string(), |_| font_xml(font));
-        let fill = style["fill"].as_str().unwrap_or("none");
-        let fill=self.fills.insert(fill.into(),|_|{
- let c=escape(&fill.to_ascii_uppercase());
- format!(r#"<fill><patternFill patternType="solid"><fgColor rgb="FF{c}"/><bgColor rgb="FF{c}"/></patternFill></fill>"#)
- });
+        let fill = rgb(&style["fill"]).map_or(0, |fill| {
+            self.fills.insert(fill.into(), |_| {
+                let c = fill.to_ascii_uppercase();
+                format!(r#"<fill><patternFill patternType="solid"><fgColor rgb="FF{c}"/><bgColor rgb="FF{c}"/></patternFill></fill>"#)
+            })
+        });
         let border = style.get("border").unwrap_or(&empty);
         let border = self
             .borders

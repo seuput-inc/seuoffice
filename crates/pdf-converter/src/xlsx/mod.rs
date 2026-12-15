@@ -3,6 +3,7 @@ mod numbers;
 mod split;
 mod styles;
 mod workbook;
+use crate::escape_xml as escape;
 use jscompat::{is_js_space, math_round, trim};
 pub use numbers::parse;
 use pdf_analyzer::{geometry::Rect, ir::*};
@@ -14,12 +15,7 @@ pub use workbook::{normalize, worksheet};
 
 const DECL: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+
 pub fn width(pt: f64) -> f64 {
     ((pt * (4. / 3.) - 5.) / 7.).max(2.)
 }

@@ -27,6 +27,11 @@ fn valid(s: &str) -> bool {
     });
     col <= 16384 && !row.starts_with(['0', '+']) && row.parse::<usize>().is_ok_and(|r| r <= 1048576)
 }
+fn valid_merge(value: &Value) -> Option<&str> {
+    let item = value.as_str()?;
+    let (start, end) = item.split_once(':')?;
+    (valid(start) && valid(end)).then_some(item)
+}
 fn truncate(s: &mut String, max: usize) -> bool {
     let mut n = 0;
     let before = s.len();
@@ -108,14 +113,9 @@ pub fn normalize(sheet: &mut Value) -> Vec<String> {
         });
     }
     if let Some(items) = sheet.get_mut("merges").and_then(Value::as_array_mut) {
-        items.retain(|m| {
-            let ok = m
-                .as_str()
-                .and_then(|s| s.split_once(':'))
-                .is_some_and(|(a, b)| valid(a) && valid(b));
-            merges |= !ok;
-            ok
-        })
+        let before = items.len();
+        items.retain(|m| valid_merge(m).is_some());
+        merges = items.len() != before;
     }
     for path in ["/headerFooter/oddHeader", "/headerFooter/oddFooter"] {
         if let Some(Value::String(s)) = sheet.pointer_mut(path) {
@@ -207,13 +207,9 @@ pub fn worksheet(sheet: &Value) -> Result<String, String> {
             if let Some(n) = c["value"]["value"].as_f64() {
                 xml += &format!("><v>{}</v></c>", number_to_string(n))
             } else if let Some(t) = c["value"]["text"].as_str() {
-                let sanitized: String = t
-                    .chars()
-                    .filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r'))
-                    .collect();
                 xml += &format!(
                     r#" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#,
-                    escape(&sanitized)
+                    escape(t)
                 )
             } else {
                 xml += "/>"
@@ -222,17 +218,21 @@ pub fn worksheet(sheet: &Value) -> Result<String, String> {
         xml += "</row>";
     }
     xml += "</sheetData>";
-    if let Some(ranges) = sheet["merges"].as_array().filter(|v| !v.is_empty()) {
-        xml += &format!(r#"<mergeCells count="{}">"#, ranges.len());
-        for item in ranges.iter().filter_map(Value::as_str) {
-            xml += &format!(r#"<mergeCell ref="{item}"/>"#)
+    if let Some(ranges) = sheet["merges"].as_array() {
+        let items = ranges.iter().filter_map(valid_merge);
+        let count = items.clone().count();
+        if count > 0 {
+            xml += &format!(r#"<mergeCells count="{count}">"#);
+            for item in items {
+                xml += &format!(r#"<mergeCell ref="{}"/>"#, escape(item))
+            }
+            xml += "</mergeCells>"
         }
-        xml += "</mergeCells>"
     }
-    if let Some(setup) = sheet.get("pageSetup") {
+    if let Some(setup) = sheet.get("pageSetup").and_then(Value::as_object) {
         xml += "<pageSetup";
         for key in ["paperSize", "orientation", "firstPageNumber"] {
-            if let Some(v) = setup.get(key) {
+            if let Some(v) = setup.get(key).filter(|v| !v.is_null()) {
                 let s = v
                     .as_str()
                     .map(str::to_string)
@@ -245,10 +245,14 @@ pub fn worksheet(sheet: &Value) -> Result<String, String> {
         }
         xml += "/>"
     }
-    if let Some(hf) = sheet.get("headerFooter") {
+    if let Some(hf) = sheet.get("headerFooter").and_then(Value::as_object) {
         xml += "<headerFooter>";
         for key in ["oddHeader", "oddFooter"] {
-            if let Some(t) = hf[key].as_str().filter(|s| !s.is_empty()) {
+            if let Some(t) = hf
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 xml += &format!("<{key}>{}</{key}>", escape(t))
             }
         }
@@ -300,4 +304,68 @@ pub fn package(sheets: &[Value], styles: String, now: f64) -> Result<Vec<u8>, St
  ("_rels/.rels".into(),format!(r#"{relationships}<Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#)),
  ("xl/workbook.xml".into(),book),("xl/_rels/workbook.xml.rels".into(),rels),("xl/styles.xml".into(),styles)]);
     generate(&Package::from_parts(parts), now).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omits_null_print_settings_and_attributes() -> Result<(), String> {
+        let empty = worksheet(&json!({"pageSetup":null,"headerFooter":null}))?;
+        assert!(!empty.contains("<pageSetup"));
+        assert!(!empty.contains("<headerFooter"));
+        let partial = worksheet(&json!({"pageSetup":{
+            "orientation":"landscape","paperSize":null,"firstPageNumber":null
+        }}))?;
+        assert!(partial.contains(r#"<pageSetup orientation="landscape"/>"#));
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_worksheet_counts_only_well_formed_merges() -> Result<(), String> {
+        let xml = worksheet(&json!({"merges":[
+            "A1:B2", "A1:XFD1048576", "A0:B2", "A1:XFE2", "A1:B1048577",
+            "A1:B2:C3", "B2", "A1:B2\"/><other x=\"", null
+        ]}))?;
+        assert!(xml.contains(concat!(
+            r#"<mergeCells count="2"><mergeCell ref="A1:B2"/>"#,
+            r#"<mergeCell ref="A1:XFD1048576"/></mergeCells>"#
+        )));
+        assert!(!xml.contains("<other"));
+        assert!(!worksheet(&json!({"merges":["bad"]}))?.contains("<mergeCells"));
+        Ok(())
+    }
+
+    #[test]
+    fn workbook_text_and_colors_are_valid_xml() -> Result<(), String> {
+        let mut styles = Styles::new();
+        styles.id(&json!({
+            "font":{"name":"A\u{0}B\""},
+            "fill":"zzzzzz","border":{"left":"aabbcc","top":"123"}
+        }));
+        styles.id(&json!({"fill":"aBcDeF","border":{"bottom":"12345g"}}));
+        let styles = styles.xml();
+        assert!(styles.contains(r#"<name val="AB&quot;"/>"#));
+        assert!(styles.contains(r#"rgb="FFAABBCC""#));
+        assert!(styles.contains(r#"rgb="FFABCDEF""#));
+        assert!(!styles.contains("FFZZZZZZ"));
+        assert!(!styles.contains("FF123"));
+        let sheet = json!({
+            "name":"A\u{1}B&",
+            "headerFooter":{"oddHeader":"Hi\u{b}<","oddFooter":"\u{ffff}OK"},
+            "cells":[{"row":0,"col":0,"value":{"text":"x\u{fffe}\t\n\r🚀"}}]
+        });
+        let xml = worksheet(&sheet)?;
+        assert!(xml.contains("<oddHeader>Hi&lt;</oddHeader><oddFooter>OK</oddFooter>"));
+        assert!(xml.contains("x\t\n\r🚀</t>"));
+        let bytes = package(&[sheet], styles, 0.)?;
+        let pkg = ooxml_pkg::load_zip_package(&bytes)?;
+        let book = pkg
+            .text("xl/workbook.xml")
+            .map_err(|e| e.to_string())?
+            .ok_or("missing workbook")?;
+        assert!(book.contains(r#"name="AB&amp;""#));
+        Ok(())
+    }
 }
