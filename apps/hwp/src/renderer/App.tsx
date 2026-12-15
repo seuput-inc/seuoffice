@@ -301,6 +301,12 @@ export default function App() {
     const lifetime = webEmbedded() ? new AbortController() : null
     let startingEditor = false
     let editor: RhwpEditor | null = null
+    // A theme change can arrive while the studio is still connecting.
+    let latestTheme: UiTheme | undefined
+    const stopTheme = window.hwpApi.onThemeChanged((next) => {
+      latestTheme = next
+      void editor?.commands.execute(`view:theme-${next}`).catch(() => {})
+    })
     let stopDrop: (() => void) | null = null
     void (async () => {
       try {
@@ -321,10 +327,14 @@ export default function App() {
         const collab = window.seuHwpCollabPage
         collabRef.current = collab
         // the studio reads its settings before first paint, so they are seeded before it exists
-        localStorage.setItem(
-          STUDIO_SETTINGS_KEY,
-          seededStudioSettings(localStorage.getItem(STUDIO_SETTINGS_KEY), theme),
-        )
+        try {
+          localStorage.setItem(
+            STUDIO_SETTINGS_KEY,
+            seededStudioSettings(localStorage.getItem(STUDIO_SETTINGS_KEY), latestTheme ?? theme),
+          )
+        } catch {
+          // A third-party frame may have no shared storage. Send the theme after connection too.
+        }
         const host = hostRef.current!
         startingEditor = true
         // When opening a blank document, fetch its bytes in parallel with the iframe boot.
@@ -350,6 +360,8 @@ export default function App() {
           editor.destroy()
           return
         }
+        await editor.commands.execute(`view:theme-${latestTheme ?? theme}`).catch(() => {})
+        if (disposed) return
         // reading only: the menus and tool bars of the editor stay out, its status bar (page, zoom) stays
         if (WEB_VIEW) {
           await editor.chrome.set({ menu: false, toolbar: false })
@@ -439,6 +451,7 @@ export default function App() {
       lifetime?.abort()
       collabRef.current = undefined
       editorRef.current = null
+      stopTheme()
       stopDrop?.()
       editor?.destroy()
     }
@@ -1101,15 +1114,6 @@ export default function App() {
         )
       }),
     [phase, aiHold],
-  )
-
-  // keep the editor's own chrome on the app theme
-  useEffect(
-    () =>
-      window.hwpApi.onThemeChanged((theme) => {
-        void editorRef.current?.commands.execute(`view:theme-${theme}`).catch(() => {})
-      }),
-    [],
   )
 
   // Ctrl+F5: the document alone in fullscreen; F5 and Shift+F5 stay with Hancom's
