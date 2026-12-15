@@ -4,7 +4,8 @@ import { installScreenTips } from '@seuoffice/ui'
 import '@seuoffice/ui/tokens.css'
 import '@seuoffice/ui/screentip.css'
 import '@seuoffice/ui/dropdown.css'
-import App from './App'
+import { initEngine } from '../../../../packages/engine-wasm/src/index'
+import engineUrl from '../../../../crates/target/wasm32-wasip1/release/office_wasm.wasm?url'
 import { LocaleProvider } from './i18n/locale'
 import type { UiTheme } from '../shared/ipc'
 import './styles.css'
@@ -20,7 +21,10 @@ void (async () => {
   const [lang, theme] = await Promise.all([
     window.epubApi.getLanguage().catch(() => 'en' as const),
     window.epubApi.getTheme().catch(() => 'system' as const),
+    initEngine(engineUrl),
   ])
+  // Translation keys hash book metadata when the module loads.
+  const { default: App } = await import('./App')
   document.documentElement.lang = htmlLang(lang as Lang)
   document.documentElement.dir = htmlDir(lang)
   applyTheme(theme)
