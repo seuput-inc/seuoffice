@@ -28,6 +28,8 @@ doc.destroy()
 
 보기와 편집 모두 `theme`에 `'light'`, `'dark'`, `'system'`을 넘길 수 있다. 생략하면 웹 앱 출처의 `localStorage`에 저장한 `seuoffice.theme` 값을 쓰고, 설정이 없으면 밝게 열린다. 운영체제 색을 따르려면 `'system'`을 고른다. 호스트가 넘긴 값은 해당 창에만 적용한다.
 
+문서를 다시 열지 않고 테마를 바꾸려면 `doc.setTheme('dark')`처럼 호출한다. 문서가 열리는 중에는 마지막 선택을 기억했다가 열리면 적용한다. `theme` 옵션과 `setTheme`에 위 세 값 이외의 값을 전달하면 `TypeError`가 발생한다.
+
 ## 보존된 공동 편집 판을 파일로 꺼내기
 
 `renderHistory(container, { baseUrl, fileName, bytes, history })`는 현재 열린 편집기와 별개로 보기 전용 iframe을 만든다. `bytes`는 에포크의 기준 파일이고 `history`는 같은 에포크의 형식·기준 해시·버전과 그 버전까지의 변경이다. 성공하면 `{ fileName, bytes }`를 반환하고 iframe을 제거한다. 이 호출에는 공동 편집 소켓이나 `onSave`가 필요 없다.

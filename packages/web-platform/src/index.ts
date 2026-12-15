@@ -16,6 +16,7 @@ export {
   historyMode,
   hostEnablesAutoSave,
   onHostSaveRequest,
+  onHostThemeChanged,
   onHostThumbnailRequest,
   registerCollabCapable,
   reportDirty,

@@ -107,6 +107,14 @@ export class SeuofficeEmbedError extends Error {
   }
 }
 
+export type EmbedTheme = 'light' | 'dark' | 'system'
+
+function themeScheme(theme: EmbedTheme): string {
+  if (theme === 'system') return 'light dark'
+  if (theme === 'light' || theme === 'dark') return theme
+  throw new TypeError('theme must be light, dark or system')
+}
+
 interface BaseOpenOptions {
   /** where the seuoffice web build is served, e.g. https://office.example/ */
   baseUrl: string
@@ -114,7 +122,7 @@ interface BaseOpenOptions {
   fileName: string
   lang?: string
   /** Editor chrome. Defaults to the saved preference, then light. */
-  theme?: 'light' | 'dark' | 'system'
+  theme?: EmbedTheme
   /** how long to wait for the page to announce itself; default 30000 */
   readyTimeoutMs?: number
   /**
@@ -230,6 +238,8 @@ export interface EmbeddedDocument {
    * without `collab`, under the edit lock.
    */
   readonly collabCapable: Promise<boolean>
+  /** Change only this frame. While opening, the last choice waits for the editor. */
+  setTheme(theme: EmbedTheme): void
   /**
    * Ask the page to save now; settles after `onSave` stored the bytes.
    * Rejects with `save_failed` in view mode, before the document opened, or
@@ -443,6 +453,8 @@ export function openDocument(
 export function openDocument(container: HTMLElement, options: OpenOptions): EmbeddedDocument
 export function openDocument(container: HTMLElement, options: OpenOptions): CollabEmbeddedDocument {
   const iframe = container.ownerDocument.createElement('iframe')
+  const initialTheme = options.theme
+  iframe.style.colorScheme = themeScheme(initialTheme === undefined ? 'light' : initialTheme)
   const app = appForFileName(options.fileName)
   const sandbox = options.sandbox ?? DEFAULT_SANDBOX
   const sandboxTokens = sandbox.split(/\s+/)
@@ -467,6 +479,9 @@ export function openDocument(container: HTMLElement, options: OpenOptions): Coll
       iframe,
       opened,
       collabCapable: Promise.resolve(false),
+      setTheme: (theme) => {
+        iframe.style.colorScheme = themeScheme(theme)
+      },
       save: () => Promise.reject(notSaved('the document did not open')),
       thumbnail: () => Promise.reject(noThumbnail('the document did not open')),
       exportLocal: () => Promise.reject(notSaved('the document did not open')),
@@ -487,7 +502,7 @@ export function openDocument(container: HTMLElement, options: OpenOptions): Coll
   const mode = options.mode ?? 'view'
   const editing = options.mode === 'edit' ? options : undefined
   const query = new URLSearchParams({ mode, lang: options.lang ?? 'ko' })
-  if (options.theme) query.set('theme', options.theme)
+  if (initialTheme !== undefined) query.set('theme', initialTheme)
   // the sandbox is set before the frame navigates, so the page never runs outside it
   iframe.setAttribute('sandbox', sandbox)
   if (options.allow !== undefined) iframe.setAttribute('allow', options.allow)
@@ -499,6 +514,7 @@ export function openDocument(container: HTMLElement, options: OpenOptions): Coll
   let settled = false
   let sent = false
   let shown = false
+  let pendingTheme: EmbedTheme | undefined
   let nextRequestId = 1
   // one store at a time, in arrival order: a slow older save must never land after a newer one
   let storing = Promise.resolve()
@@ -585,6 +601,10 @@ export function openDocument(container: HTMLElement, options: OpenOptions): Coll
       )
     } else if (data.type === 'opened') {
       shown = true
+      if (pendingTheme !== undefined) {
+        post({ type: 'set_theme', theme: pendingTheme })
+        pendingTheme = undefined
+      }
       settle()
     } else if (data.type === 'error') {
       const code = isPageErrorCode(data.code) ? data.code : 'open_failed'
@@ -664,6 +684,11 @@ export function openDocument(container: HTMLElement, options: OpenOptions): Coll
     iframe,
     opened,
     collabCapable,
+    setTheme: (theme) => {
+      iframe.style.colorScheme = themeScheme(theme)
+      if (shown) post({ type: 'set_theme', theme })
+      else pendingTheme = theme
+    },
     save: () => {
       if (mode !== 'edit') return Promise.reject(notSaved('the document was opened for viewing'))
       if (!shown) return Promise.reject(notSaved('the document is not open yet'))

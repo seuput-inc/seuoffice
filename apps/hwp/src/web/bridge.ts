@@ -19,6 +19,7 @@ import {
   waitForDocument,
   webAiSettings,
   webLanguage,
+  onHostThemeChanged,
   webTheme,
 } from '@seuoffice/web-platform'
 import type { WebDocument } from '@seuoffice/web-platform'
@@ -181,7 +182,7 @@ const hwpApi: Partial<HwpApi> = {
   getLanguage: async () => webLanguage(),
   onLanguageChanged: unsubscribe,
   getTheme: async () => webTheme(),
-  onThemeChanged: unsubscribe,
+  onThemeChanged: onHostThemeChanged,
   getAiPanelPrefs: async () => DEFAULT_AI_PANEL_PREFS,
   setAiPanelPrefs: async () => DEFAULT_AI_PANEL_PREFS,
   onAiPanelPrefsChanged: unsubscribe,

@@ -16,6 +16,7 @@ import {
   WebUnsupportedError,
   webAiSettings,
   webLanguage,
+  onHostThemeChanged,
   webTheme,
   type PageCollab,
   type WebDocument,
@@ -383,7 +384,7 @@ const slidesApi: Partial<SlidesApi> = {
   microphoneRelease: noop,
   // menu, window and shell notifications that never arrive on the web
   onLanguageChanged: unsubscribe,
-  onThemeChanged: unsubscribe,
+  onThemeChanged: onHostThemeChanged,
   onAutoSaveDefaultChanged: unsubscribe,
   onAiPanelPrefsChanged: unsubscribe,
   onAiSettingsChanged: unsubscribe,
