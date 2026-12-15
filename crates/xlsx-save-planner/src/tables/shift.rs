@@ -229,8 +229,10 @@ fn reshape(
                 xml_text = splice(&xml_text, c.start, c.end, "");
             }
         }
+        // an emptied `<sortState …></sortState>` (one with a close tag: an
+        // empty pair has open_end == close_start, a self-closing one close_start == end)
         if let Some(s) = first_element(&xml_text, "sortState")?
-            && s.open_end < s.close_start
+            && s.close_start < s.end
             && xml_text[s.open_end..s.close_start].trim().is_empty()
         {
             xml_text = splice(&xml_text, s.start, s.end, "");
@@ -332,5 +334,17 @@ mod tests {
                 .unwrap_err()
                 .contains("all columns")
         );
+    }
+    #[test]
+    fn deleting_the_sorted_column_drops_the_emptied_sort_state() {
+        let table = r#"<table id="1" name="T1" displayName="T1" ref="B2:D5"><autoFilter ref="B2:D5"><filterColumn colId="1"><filters><filter val="x"/></filters></filterColumn><filterColumn colId="2"><filters><filter val="y"/></filters></filterColumn></autoFilter><sortState ref="B3:D5"><sortCondition ref="C3:C5"/></sortState><tableColumns count="3"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/><tableColumn id="3" name="c"/></tableColumns></table>"#;
+        let (xml, _) =
+            shift_table_part(table, &[json!({"kind":"remove-cols","index":2,"count":1})]).unwrap();
+        assert!(!xml.contains("val=\"x\""), "{xml}");
+        assert!(
+            xml.contains("<filterColumn colId=\"1\"><filters><filter val=\"y\"/>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("sortState"), "{xml}");
     }
 }

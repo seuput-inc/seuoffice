@@ -1,6 +1,27 @@
 import { describe, expect, it } from 'vitest'
 
-import { buildChartXml, type ChartAdd } from '@seuoffice/xlsx-gateway/gateway/xlsx-drawing-add'
+import type { ChartAdd } from '@seuoffice/xlsx-gateway/gateway/xlsx-drawing-add'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
+
+const ANCHOR = {
+  fromRow: 1,
+  fromColumn: 1,
+  fromRowOffset: 0,
+  fromColumnOffset: 0,
+  toRow: 16,
+  toColumn: 8,
+  toRowOffset: 0,
+  toColumnOffset: 0,
+}
+
+/// Adds `chart` to an empty sheet and reads back the chart part the save
+/// wrote: the chart is built by the Rust planner.
+async function buildChartXml(chart: ChartAdd): Promise<string> {
+  const saved = await save(book(), {
+    visualAdditions: [{ sheetName: 'Sheet1', anchor: ANCHOR, chart }],
+  })
+  return saved.text('xl/charts/chart1.xml')
+}
 
 const chart = (chartType: ChartAdd['chartType'], categories: readonly string[]): ChartAdd => ({
   chartType,
@@ -15,8 +36,8 @@ const chart = (chartType: ChartAdd['chartType'], categories: readonly string[]):
 })
 
 describe('buildChartXml chart types', () => {
-  it('scatter plots xVal/yVal against two value axes and no category axis', () => {
-    const xml = buildChartXml(chart('scatter', ['1', '2', '3']))
+  it('scatter plots xVal/yVal against two value axes and no category axis', async () => {
+    const xml = await buildChartXml(chart('scatter', ['1', '2', '3']))
     expect(xml).toContain('<c:scatterChart>')
     expect(xml).toContain('<c:scatterStyle val="lineMarker"/>')
     expect(xml).toContain('</c:scatterChart>')
@@ -29,16 +50,16 @@ describe('buildChartXml chart types', () => {
     expect(xml).toContain('<c:xVal><c:numLit><c:ptCount val="3"/><c:pt idx="0"><c:v>1</c:v></c:pt>')
   })
 
-  it('scatter falls back to ordinal X values when categories are not numeric', () => {
-    const xml = buildChartXml(chart('scatter', ['a', 'b', 'c']))
+  it('scatter falls back to ordinal X values when categories are not numeric', async () => {
+    const xml = await buildChartXml(chart('scatter', ['a', 'b', 'c']))
     expect(xml).toContain(
       '<c:xVal><c:numLit><c:ptCount val="3"/><c:pt idx="0"><c:v>0</c:v></c:pt>' +
         '<c:pt idx="1"><c:v>1</c:v></c:pt><c:pt idx="2"><c:v>2</c:v></c:pt></c:numLit></c:xVal>',
     )
   })
 
-  it('combo plots the last series as a line on a secondary right axis', () => {
-    const xml = buildChartXml({
+  it('combo plots the last series as a line on a secondary right axis', async () => {
+    const xml = await buildChartXml({
       chartType: 'combo',
       title: 'Combo',
       series: [
@@ -60,16 +81,16 @@ describe('buildChartXml chart types', () => {
     expect(xml).toContain('<c:delete val="1"/>')
   })
 
-  it('combo with one series degrades to plain columns on the primary axes', () => {
-    const xml = buildChartXml(chart('combo', ['a', 'b', 'c']))
+  it('combo with one series degrades to plain columns on the primary axes', async () => {
+    const xml = await buildChartXml(chart('combo', ['a', 'b', 'c']))
     expect(xml).toContain('<c:barChart>')
     expect(xml).not.toContain('<c:lineChart>')
     expect(xml.match(/<c:catAx>/g)).toHaveLength(1)
     expect(xml.match(/<c:valAx>/g)).toHaveLength(1)
   })
 
-  it('combo tags route each series to its own family and axis set', () => {
-    const xml = buildChartXml({
+  it('combo tags route each series to its own family and axis set', async () => {
+    const xml = await buildChartXml({
       chartType: 'combo',
       title: 'Combo',
       series: [
@@ -103,8 +124,8 @@ describe('buildChartXml chart types', () => {
     expect(xml).toContain('<c:crosses val="max"/>')
   })
 
-  it('combo tags with no secondary series write no secondary axes', () => {
-    const xml = buildChartXml({
+  it('combo tags with no secondary series write no secondary axes', async () => {
+    const xml = await buildChartXml({
       chartType: 'combo',
       title: 'Combo',
       series: [
@@ -120,8 +141,8 @@ describe('buildChartXml chart types', () => {
     expect(line).toContain('<c:axId val="100000001"/><c:axId val="100000002"/>')
   })
 
-  it('radar keeps the category + value axis pair', () => {
-    const xml = buildChartXml(chart('radar', ['a', 'b', 'c']))
+  it('radar keeps the category + value axis pair', async () => {
+    const xml = await buildChartXml(chart('radar', ['a', 'b', 'c']))
     expect(xml).toContain('<c:radarChart>')
     expect(xml).toContain('<c:radarStyle val="marker"/>')
     expect(xml).toContain('</c:radarChart>')
@@ -131,8 +152,8 @@ describe('buildChartXml chart types', () => {
     expect(xml).toContain('<c:val>')
   })
 
-  it('doughnut is axis-free with a hole, like pie', () => {
-    const xml = buildChartXml(chart('doughnut', ['a', 'b', 'c']))
+  it('doughnut is axis-free with a hole, like pie', async () => {
+    const xml = await buildChartXml(chart('doughnut', ['a', 'b', 'c']))
     expect(xml).toContain('<c:doughnutChart>')
     expect(xml).toContain('<c:varyColors val="1"/>')
     expect(xml).toContain('<c:holeSize val="50"/>')

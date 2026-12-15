@@ -11,7 +11,7 @@
 ///    with interleaved subtotal rows cannot be expressed as one range reference);
 ///  - Oversized pivots are cut to the first 500 data rows and 20 series;
 ///  - Excel recognition as a PivotChart comes from chartSpace <c:pivotSource>
-///    (see resolveChartPivotSource in gateway/xlsx-drawing-add), which the
+///    (the save planner writes it, crates/xlsx-save-planner), which the
 ///    renderer binds via the visual's pivotTablePath; this module only shapes
 ///    the plotted data, which Excel's own PivotCharts also cache as plain c:ser.
 ///

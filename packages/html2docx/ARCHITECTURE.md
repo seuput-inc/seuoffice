@@ -41,10 +41,10 @@ Recognize document structure, generate an intermediate representation (IR)
     └─ Image fallback: gradients, SVG, badges, page decoration, backgrounds
     │
     ▼
-Collect DOM elements that need screenshots according to the IR
+Rust selects screenshot targets and the host captures the DOM elements
     │
     ▼
-Use the docx library to generate native OOXML
+Rust maps the IR to Word components, then the host invokes the docx library
     │
     ▼
 DOCX
@@ -61,7 +61,8 @@ Code responsibilities:
 - `src/browser/core/`: shared-scope extraction modules for style, text, lists, layout, classifiers, etc.
 - `src/browser/`: independent browser modules for tables, pages, form media, and visual fallback.
 - `src/generate.ts`: a lightweight orchestration entry point for the DOCX generation flow.
-- `src/generate/`: modules for page setup, rendering context, Word styles, streaming nodes, and table rendering.
+- `crates/doc-converter/src/html/` owns page setup, rendering context, Word styles, streaming nodes, table rendering, and screenshot planning.
+- `src/generate/` binds the Rust component tree to the docx API and attaches captured image data.
 
 Because the browser extraction layer needs to be serialized by `page.evaluate` into a single self-contained function, `src/browser/core/` uses function-body fragments split by responsibility, which `extract.ts` assembles on the Node side in a fixed order. Peripheral, independent capabilities are injected via `page.addScriptTag`, rather than stuffing every implementation back into a single file.
 
@@ -702,12 +703,12 @@ The following conclusions were all obtained by manually constructing variant doc
 1. **A forced ~26px inset at the top of the page**: even with `pgMar top=0`, the first line still starts roughly 26px (~405 twips) below the top of the page, and this is unrelated to image height, paragraph-mark font size, or docGrid. Full-page screenshot slicing must therefore reserve a margin for this: the slice budget is 96% of the page height (pages.js), and the rendering fallback is content height − 45px (renderer.js pageScale). Otherwise the bottom ~25px of a slice gets silently cut off (this once caused the last line of a resume's CONTACT card to be lost).
 2. **`keepNext` semantics only extend to the next paragraph**: when a heading has `keepNext` plus an ordinary spacer paragraph, Word only guarantees that "heading + spacer" stay on the same page — the body text still gets paginated away → an orphaned heading. Every spacer (and at most one subheading paragraph) between the heading and the body must carry `keepNext`.
 3. **A keep-chain fallback drags along the table before it**: when the large block at the tail of a keepNext chain (a `cantSplit` card row) doesn't fit, Word doesn't just move the chain to the next page — it also drags along the table before the chain, even across paragraphs with kn=0 in between (neither empty paragraphs nor ZWSP paragraphs stop this). Therefore the trailing spacer must never carry `keepNext`, otherwise the entire document links into one chain, and Word paginates at an absurd point (an entire page with nothing but a heading).
-4. **Body text ending with a table produces a ghost blank page**: when the last block in the body is a `tbl`, Word automatically appends a paragraph mark with the default line height; if the table happens to exactly fill the last page, that mark overflows into an entire extra page with nothing but the background. The generation layer must terminate with a 1px EXACT empty paragraph (page-settings.js renderSection); the same applies to table cells (the docx library likewise appends a default paragraph to a cell that ends with a table).
+4. **Body text ending with a table produces a ghost blank page**: when the last block in the body is a `tbl`, Word automatically appends a paragraph mark with the default line height; if the table happens to exactly fill the last page, that mark overflows into an entire extra page with nothing but the background. The generation layer must terminate with a 1px EXACT empty paragraph (document.rs); the same applies to table cells (the docx library likewise appends a default paragraph to a cell that ends with a table).
 5. **Screenshots of transparent wrapper elements get embedded at the full box height**: a stretched photo container in a column layout (box height 1591px, with only the top ~300px actually visible) embedded as an inline image occupies space at the full box height, immediately pushing out an extra page. `markForScreenshot` crops elements that have "no own drawing, box height ≥600, and an invisible tail ≥150px" down to the bottom of the visible content.
 
 ## 15. Findings from the fourth round of fixes (2026-07-20, 30 samples)
 
-1. **`w:lang w:val="zh-CN"` makes Word break Latin words character-by-character using CJK rules** (e.g. "Report" → "Rep/ort"). Controlled experiments show that the `w:wordWrap` element runs in the opposite direction and doesn't rescue this (val=0 = allow character-level breaking; under CJK lang, val=1 is also ineffective); the only effective fix is to keep docDefaults' `w:lang w:val` fixed at en-US, marking only `eastAsia` as CJK (page-settings.js). Note that the docx library silently drops the wordWrap option for ordinary paragraphs.
+1. **`w:lang w:val="zh-CN"` makes Word break Latin words character-by-character using CJK rules** (e.g. "Report" → "Rep/ort"). Controlled experiments show that the `w:wordWrap` element runs in the opposite direction and doesn't rescue this (val=0 = allow character-level breaking; under CJK lang, val=1 is also ineffective); the only effective fix is to keep docDefaults' `w:lang w:val` fixed at en-US, marking only `eastAsia` as CJK (document.rs). Note that the docx library silently drops the wordWrap option for ordinary paragraphs.
 2. **Nested fixed-layout tables must have an explicit `tcW`**: Word for Mac collapses a nested fixed-layout table without `tcW` down to the grid's placeholder width (a ~100dxa sliver). `renderCard` now always emits the trio FIXED + columnWidths + cell width; an autofit nested card can get blown out by an unbreakable inner run (an nbsp used to fill a blank line) and pushed out past the right edge of its container, getting clipped.
 3. **The centering offset from a wide-viewport reload is not a page margin**: after reloading at 1024px, body's auto-margin centers it; `docsettings` uses `canvasWidth = min(innerWidth, max(pageSizePx, bodyWidth))` as the measurement baseline and strips out the `centerOffset` — otherwise the whole document ends up narrowed by ~20% plus a false ~3cm margin.
 4. **`oneLineWidthPx` must re-measure using the font after Word's mapping**: `convert.ts` injects `__h2dWordFontLineWidth` (with FONT_RULES serialized into the page); Cormorant → Georgia is 15-40% wider, and measuring directly with the browser's narrower font causes heading letters to drop to the next line (e.g. "EDUCATIO/N").

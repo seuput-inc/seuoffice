@@ -2,18 +2,40 @@ import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 
 import { applyCellEditsToXlsx, assertOnlyTouchedEntriesChanged } from '../src/gateway/xlsx-gateway'
-import {
-  applyStructuralOps,
-  shiftCrossSheetFormulas,
-  type StructuralOp,
-  StructuralShiftError,
-} from '../src/gateway/xlsx-structure'
+import { type StructuralOp, StructuralShiftError } from '../src/gateway/xlsx-structure'
+import { book, save } from './helpers/save-harness'
 
 const SHEET = 'Data'
 
 const worksheet = (rows: string) => `<worksheet><sheetData>${rows}</sheetData></worksheet>`
 
-const shift = (xml: string, op: StructuralOp) => applyStructuralOps(xml, [op], SHEET)
+/// The worksheet a save of `op` on the sheet writes, its part holding `xml`
+/// before the save (the Rust planner, through planCellEditsToXlsx).
+async function shift(xml: string, op: StructuralOp): Promise<string> {
+  const saved = await save(book({ sheets: [{ name: SHEET, xml }] }), {
+    structuralOps: [{ sheetName: SHEET, ops: [op] }],
+  })
+  return saved.sheet()
+}
+
+/// The other sheet's part after a save of `ops` on the sheet named `edited`,
+/// the other sheet holding `otherXml` before the save.
+async function shiftCrossSheetFormulas(
+  otherXml: string,
+  edited: string,
+  ops: readonly StructuralOp[],
+): Promise<string> {
+  const saved = await save(
+    book({
+      sheets: [
+        { name: edited, xml: worksheet('') },
+        { name: 'Other', xml: otherXml },
+      ],
+    }),
+    { structuralOps: [{ sheetName: edited, ops }] },
+  )
+  return saved.sheet(1)
+}
 
 const filledDown = worksheet(
   '<row r="3"><c r="D3"><f t="shared" ref="D3:D6" si="0">B1</f><v>1</v></c></row>' +
@@ -32,8 +54,8 @@ const filledRight = worksheet(
 )
 
 describe('a row or column shift that cuts through a shared formula group', () => {
-  it('materializes the group when a removed row falls inside it', () => {
-    expect(shift(filledDown, { kind: 'remove-rows', index: 4, count: 1 })).toBe(
+  it('materializes the group when a removed row falls inside it', async () => {
+    expect(await shift(filledDown, { kind: 'remove-rows', index: 4, count: 1 })).toBe(
       worksheet(
         '<row r="3"><c r="D3"><f>B1</f><v>1</v></c></row>' +
           '<row r="4"><c r="D4"><f>B2</f><v>2</v></c></row>' +
@@ -42,8 +64,8 @@ describe('a row or column shift that cuts through a shared formula group', () =>
     )
   })
 
-  it('materializes the group when rows are inserted inside it', () => {
-    expect(shift(filledDown, { kind: 'insert-rows', index: 4, count: 1 })).toBe(
+  it('materializes the group when rows are inserted inside it', async () => {
+    expect(await shift(filledDown, { kind: 'insert-rows', index: 4, count: 1 })).toBe(
       worksheet(
         '<row r="3"><c r="D3"><f>B1</f><v>1</v></c></row>' +
           '<row r="4"><c r="D4"><f>B2</f><v>2</v></c></row>' +
@@ -53,8 +75,8 @@ describe('a row or column shift that cuts through a shared formula group', () =>
     )
   })
 
-  it('materializes the group when a removed column falls inside it', () => {
-    expect(shift(filledRight, { kind: 'remove-cols', index: 4, count: 1 })).toBe(
+  it('materializes the group when a removed column falls inside it', async () => {
+    expect(await shift(filledRight, { kind: 'remove-cols', index: 4, count: 1 })).toBe(
       worksheet(
         '<row r="4">' +
           '<c r="C4"><f>A1</f><v>1</v></c>' +
@@ -65,8 +87,8 @@ describe('a row or column shift that cuts through a shared formula group', () =>
     )
   })
 
-  it('materializes the group when columns are inserted inside it', () => {
-    expect(shift(filledRight, { kind: 'insert-cols', index: 4, count: 1 })).toBe(
+  it('materializes the group when columns are inserted inside it', async () => {
+    expect(await shift(filledRight, { kind: 'insert-cols', index: 4, count: 1 })).toBe(
       worksheet(
         '<row r="4">' +
           '<c r="C4"><f>A1</f><v>1</v></c>' +
@@ -78,7 +100,7 @@ describe('a row or column shift that cuts through a shared formula group', () =>
     )
   })
 
-  it('materializes a two-dimensional group cut by the shift', () => {
+  it('materializes a two-dimensional group cut by the shift', async () => {
     const block = worksheet(
       '<row r="2">' +
         '<c r="B2"><f t="shared" ref="B2:C3" si="0">A1*10</f><v>1</v></c>' +
@@ -89,7 +111,7 @@ describe('a row or column shift that cuts through a shared formula group', () =>
         '<c r="C3"><f t="shared" si="0"/><v>4</v></c>' +
         '</row>',
     )
-    expect(shift(block, { kind: 'insert-rows', index: 2, count: 1 })).toBe(
+    expect(await shift(block, { kind: 'insert-rows', index: 2, count: 1 })).toBe(
       worksheet(
         '<row r="2">' +
           '<c r="B2"><f>A1*10</f><v>1</v></c>' +
@@ -103,13 +125,13 @@ describe('a row or column shift that cuts through a shared formula group', () =>
     )
   })
 
-  it('translates an entity-encoded anchor body and keeps the anchor attributes', () => {
+  it('translates an entity-encoded anchor body and keeps the anchor attributes', async () => {
     const encoded = worksheet(
       '<row r="3"><c r="D3"><f t="shared" ref="D3:D5" si="0" ca="1">IF(B1&gt;0,&quot;a&lt;b&quot;,B1)</f><v>1</v></c></row>' +
         '<row r="4"><c r="D4"><f t="shared" si="0"/><v>2</v></c></row>' +
         '<row r="5"><c r="D5"><f t="shared" si="0"/><v>3</v></c></row>',
     )
-    expect(shift(encoded, { kind: 'insert-rows', index: 4, count: 1 })).toBe(
+    expect(await shift(encoded, { kind: 'insert-rows', index: 4, count: 1 })).toBe(
       worksheet(
         '<row r="3"><c r="D3"><f ca="1">IF(B1&gt;0,"a&lt;b",B1)</f><v>1</v></c></row>' +
           '<row r="4"><c r="D4"><f>IF(B2&gt;0,"a&lt;b",B2)</f><v>2</v></c></row>' +
@@ -118,12 +140,12 @@ describe('a row or column shift that cuts through a shared formula group', () =>
     )
   })
 
-  it('materializes a group past the boundary whose references straddle it', () => {
+  it('materializes a group past the boundary whose references straddle it', async () => {
     const straddling = worksheet(
       '<row r="10"><c r="D10"><f t="shared" ref="D10:D11" si="0">B4</f><v>1</v></c></row>' +
         '<row r="11"><c r="D11"><f t="shared" si="0"/><v>2</v></c></row>',
     )
-    expect(shift(straddling, { kind: 'insert-rows', index: 4, count: 1 })).toBe(
+    expect(await shift(straddling, { kind: 'insert-rows', index: 4, count: 1 })).toBe(
       worksheet(
         '<row r="11"><c r="D11"><f>B4</f><v>1</v></c></row>' +
           '<row r="12"><c r="D12"><f>B6</f><v>2</v></c></row>',
@@ -131,13 +153,13 @@ describe('a row or column shift that cuts through a shared formula group', () =>
     )
   })
 
-  it('leaves a group entirely above the boundary byte-identical', () => {
-    expect(shift(filledDown, { kind: 'insert-rows', index: 9, count: 2 })).toBe(filledDown)
-    expect(shift(filledDown, { kind: 'remove-rows', index: 9, count: 2 })).toBe(filledDown)
+  it('leaves a group entirely above the boundary byte-identical', async () => {
+    expect(await shift(filledDown, { kind: 'insert-rows', index: 9, count: 2 })).toBe(filledDown)
+    expect(await shift(filledDown, { kind: 'remove-rows', index: 9, count: 2 })).toBe(filledDown)
   })
 
-  it('keeps a group entirely below the boundary shared and moves it whole', () => {
-    expect(shift(filledDown, { kind: 'insert-rows', index: 0, count: 2 })).toBe(
+  it('keeps a group entirely below the boundary shared and moves it whole', async () => {
+    expect(await shift(filledDown, { kind: 'insert-rows', index: 0, count: 2 })).toBe(
       worksheet(
         '<row r="5"><c r="D5"><f t="shared" ref="D5:D8" si="0">B3</f><v>1</v></c></row>' +
           '<row r="6"><c r="D6"><f t="shared" si="0"/><v>2</v></c></row>' +
@@ -149,13 +171,13 @@ describe('a row or column shift that cuts through a shared formula group', () =>
       '<row r="3"><c r="D3"><f t="shared" ref="D3:D4" si="0">B3*2</f><v>1</v></c></row>' +
         '<row r="4"><c r="D4"><f t="shared" si="0"/><v>2</v></c></row>',
     )
-    expect(shift(sameRow, { kind: 'remove-rows', index: 0, count: 1 })).toBe(
+    expect(await shift(sameRow, { kind: 'remove-rows', index: 0, count: 1 })).toBe(
       worksheet(
         '<row r="2"><c r="D2"><f t="shared" ref="D2:D3" si="0">B2*2</f><v>1</v></c></row>' +
           '<row r="3"><c r="D3"><f t="shared" si="0"/><v>2</v></c></row>',
       ),
     )
-    expect(shift(filledRight, { kind: 'insert-cols', index: 0, count: 1 })).toBe(
+    expect(await shift(filledRight, { kind: 'insert-cols', index: 0, count: 1 })).toBe(
       worksheet(
         '<row r="4">' +
           '<c r="D4"><f t="shared" ref="D4:G4" si="0">B1</f><v>1</v></c>' +
@@ -167,14 +189,14 @@ describe('a row or column shift that cuts through a shared formula group', () =>
     )
   })
 
-  it('materializes a group on another sheet whose references the shift splits', () => {
+  it('materializes a group on another sheet whose references the shift splits', async () => {
     const other = worksheet(
       '<row r="1"><c r="A1"><f t="shared" ref="A1:A3" si="0">Data!B3</f><v>1</v></c></row>' +
         '<row r="2"><c r="A2"><f t="shared" si="0"/><v>2</v></c></row>' +
         '<row r="3"><c r="A3"><f t="shared" si="0"/><v>3</v></c></row>',
     )
     expect(
-      shiftCrossSheetFormulas(other, SHEET, [{ kind: 'insert-rows', index: 3, count: 1 }]),
+      await shiftCrossSheetFormulas(other, SHEET, [{ kind: 'insert-rows', index: 3, count: 1 }]),
     ).toBe(
       worksheet(
         '<row r="1"><c r="A1"><f>Data!B3</f><v>1</v></c></row>' +
@@ -183,19 +205,19 @@ describe('a row or column shift that cuts through a shared formula group', () =>
       ),
     )
     expect(
-      shiftCrossSheetFormulas(other, SHEET, [{ kind: 'insert-rows', index: 9, count: 1 }]),
+      await shiftCrossSheetFormulas(other, SHEET, [{ kind: 'insert-rows', index: 9, count: 1 }]),
     ).toBe(other)
   })
 
-  it('refuses the shift when a follower cannot be translated inside the sheet', () => {
+  it('refuses the shift when a follower cannot be translated inside the sheet', async () => {
     const offSheet = worksheet(
       '<row r="3"><c r="D3"><f t="shared" ref="D3:D4" si="0">B1048576</f><v>1</v></c></row>' +
         '<row r="4"><c r="D4"><f t="shared" si="0"/><v>2</v></c></row>',
     )
-    expect(() => shift(offSheet, { kind: 'insert-rows', index: 3, count: 1 })).toThrow(
+    await expect(shift(offSheet, { kind: 'insert-rows', index: 3, count: 1 })).rejects.toThrow(
       StructuralShiftError,
     )
-    expect(() => shift(offSheet, { kind: 'remove-rows', index: 2, count: 1 })).toThrow(
+    await expect(shift(offSheet, { kind: 'remove-rows', index: 2, count: 1 })).rejects.toThrow(
       /shared formula in D4 would reference cells outside the sheet/,
     )
   })

@@ -2,8 +2,8 @@
 
 HTML → DOCX conversion for the HTML app's "Export as Word": the page is rendered
 in a real browser, reduced to a document intent tree (headings, paragraphs,
-lists, tables, cards, KPI rows, form fields, page backgrounds…) and written out
-as native OOXML with the `docx` library. Only visuals that have no Word
+lists, tables, cards, KPI rows, form fields, page backgrounds…) and passed to
+the Rust converter in `office-wasm`. The host binds its output to the `docx` library. Only visuals that have no Word
 counterpart (charts, icons, decorated boxes) are screenshotted.
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the pipeline, IR and OOXML
@@ -39,8 +39,10 @@ npx tsx packages/html2docx/tools/cli.ts input.html output.docx --verbose
   imports), the other files install `__html2docx*` helper globals.
 - `src/convert.ts` — orchestration: viewport/authored-width detection, lazy
   image warm-up, extractor injection, element screenshots, generation.
-- `src/generate/` — IR → OOXML (`docx` library).
+- `crates/doc-converter/src/html/` — screenshot planning, Word layout, styles, fields and numbering.
+- `src/generate/` — synchronous WASM calls and the `docx` constructor binding.
 - `tests/features.test.ts` — 66 end-to-end cases, each rendering in Chrome.
 
-The generation layer was ported from untyped CommonJS with `strict: false`;
-types are tightened file by file without logic changes.
+Build the shared engine with `npm run build:wasm` from the repository root before
+running the CLI or tests. The adapter caps each UTF-8 request at 8 MiB.
+Screenshot data stays in the host and only image identifiers cross into WASM.

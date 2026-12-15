@@ -6,8 +6,8 @@ import {
   shiftSpecForOp,
 } from '../src/domain/formula-shift'
 import type { StructuralOperation } from '../src/domain/workbook-dsl'
-import { applyDefinedNamesState } from '../src/gateway/xlsx-defined-names'
 import { spillsDynamicArray, withFutureFunctionMarkers } from '../src/gateway/future-functions'
+import { book, save } from './helpers/save-harness'
 
 const SHEET = 'Sheet1'
 
@@ -318,16 +318,18 @@ describe('future function markers', () => {
     )
   })
 
-  it('protects marker-bearing callable names in defined-name save XML', () => {
-    const workbook =
-      '<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'
-    const saved = applyDefinedNamesState(workbook, {
-      names: [
-        { name: 'Budget_xlfn.Total', formula: 'Budget_xlfn.Total(A1)' },
-        { name: 'FutureTotal', formula: `'Data_xlfn.Total'!MINIFS(A1:A3,A1:A3,">0")` },
-      ],
-      preserveNames: [],
-    })
+  it('protects marker-bearing callable names in defined-name save XML', async () => {
+    const saved = (
+      await save(book(), {
+        definedNamesState: {
+          names: [
+            { name: 'Budget_xlfn.Total', formula: 'Budget_xlfn.Total(A1)' },
+            { name: 'FutureTotal', formula: `'Data_xlfn.Total'!MINIFS(A1:A3,A1:A3,">0")` },
+          ],
+          preserveNames: [],
+        },
+      })
+    ).workbook()
 
     expect(saved).toContain(
       '<definedName name="Budget_xlfn.Total">Budget_xlfn.Total(A1)</definedName>',

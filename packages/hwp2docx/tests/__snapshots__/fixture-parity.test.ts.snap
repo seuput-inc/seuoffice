@@ -1,0 +1,295 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`matches the original body text, block counts and ordered losses on the HWP app fixtures 1`] = `
+{
+  "caption-footnote-flow-ieum17.hwp": {
+    "blocks": 27,
+    "dropped": [
+      {
+        "count": 4,
+        "what": "footnotes",
+      },
+    ],
+    "text": "4b4fec207e89ee2b85f26233108d7fbbd6c3e7e24a2932362372a055e591cba2",
+  },
+  "caption-footnote-flow.hwpx": {
+    "blocks": 27,
+    "dropped": [
+      {
+        "count": 4,
+        "what": "footnotes",
+      },
+    ],
+    "text": "4b4fec207e89ee2b85f26233108d7fbbd6c3e7e24a2932362372a055e591cba2",
+  },
+  "cell-line-break-form.hwpx": {
+    "blocks": 16,
+    "dropped": [],
+    "text": "e2a35db4a761ec9cceeba0644a6ebbf0c2efe60ce9169f9acb6300d21f293be2",
+  },
+  "collab-opaque-record.hwp": {
+    "blocks": 2,
+    "dropped": [],
+    "text": "cfd11fbde5cd0224363f32033e41bc47d4a8676f6c8501fcd7020e04c423e889",
+  },
+  "duplicate-field-ids.hwpx": {
+    "blocks": 3,
+    "dropped": [],
+    "text": "436be3da7b325bff798c2fbd69afcabaa8e5b6a7f44ded29edcdc449c7e1976f",
+  },
+  "footnote-typed-number.hwpx": {
+    "blocks": 40,
+    "dropped": [
+      {
+        "count": 3,
+        "what": "footnotes",
+      },
+    ],
+    "text": "68cb440bbc1c93ed23ae3d9573f27160610dba3509baed866ca9b0007757eb7c",
+  },
+  "format-copy-table.hwp": {
+    "blocks": 3,
+    "dropped": [],
+    "text": "02ab9888e8fe50f08dd6d429f4c2e1ddccb2dcaf58aeebbd2590707a5f95e2b0",
+  },
+  "generated-form-aligned-cells.hwpx": {
+    "blocks": 29,
+    "dropped": [],
+    "text": "4572b78dca45ab0d8c9e6025c633a5aa910546c7e7ce1f17b48053b859dfc34f",
+  },
+  "generated-form-tables-hancom.hwpx": {
+    "blocks": 29,
+    "dropped": [],
+    "text": "dab343560ff9cc03add44e6cbe75fc753a90c91d9e974891dc52a5b9128327dc",
+  },
+  "generated-form-tables.hwpx": {
+    "blocks": 29,
+    "dropped": [],
+    "text": "dab343560ff9cc03add44e6cbe75fc753a90c91d9e974891dc52a5b9128327dc",
+  },
+  "hancom-page-number-no-dash.hwpx": {
+    "blocks": 2,
+    "dropped": [],
+    "text": "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603",
+  },
+  "header-footer-paper-shapes.hwpx": {
+    "blocks": 3,
+    "dropped": [
+      {
+        "count": 2,
+        "what": "textboxes-flattened",
+      },
+    ],
+    "text": "018700680d903028d609831424d805c189938e5632df83ed7a21e3033ed3bcd6",
+  },
+  "header-footer-paper-tables.hwpx": {
+    "blocks": 3,
+    "dropped": [],
+    "text": "a645c0dc2c6e7609f306029efc2698abc89926f1d4e31b2ea61a16d2dac64f09",
+  },
+  "header-picture-and-text.hwpx": {
+    "blocks": 1,
+    "dropped": [],
+    "text": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  },
+  "master-page-duplex-both.hwpx": {
+    "blocks": 3,
+    "dropped": [],
+    "text": "94814de5a1e0a08ff734c3c7e347c43b01c3968dcd5b2dea6d3dc137c9fbe32a",
+  },
+  "master-page-duplex-even-odd.hwp": {
+    "blocks": 2,
+    "dropped": [],
+    "text": "71a955f5e8a0408a71b532a8089338b4e59b047956a42a4adad209a72c69c4c7",
+  },
+  "master-page-duplex-odd-even.hwpx": {
+    "blocks": 3,
+    "dropped": [],
+    "text": "94814de5a1e0a08ff734c3c7e347c43b01c3968dcd5b2dea6d3dc137c9fbe32a",
+  },
+  "master-page-next-section.hwpx": {
+    "blocks": 2,
+    "dropped": [],
+    "text": "27898a9f88169cd5a40b0ed1add69fa31ea8726f080ef53dec55ab179bf3aced",
+  },
+  "memo-short-header-tail.hwp": {
+    "blocks": 41,
+    "dropped": [],
+    "text": "13d68d0de258676a1c5f452ad74f0645ea28683e3f52cab8e24aaf577ccb6138",
+  },
+  "memo-source.hwp": {
+    "blocks": 523,
+    "dropped": [
+      {
+        "count": 1,
+        "what": "footnotes",
+      },
+      {
+        "count": 10,
+        "what": "unknown-images",
+      },
+      {
+        "count": 10,
+        "what": "images",
+      },
+      {
+        "count": 2,
+        "what": "auto-numbering-static",
+      },
+    ],
+    "text": "667ccee8691a093b4ed05333f8bd05c30f055ccedf5a5ebe969d723d02653948",
+  },
+  "memo.hwp": {
+    "blocks": 4,
+    "dropped": [
+      {
+        "count": 1,
+        "what": "textboxes-flattened",
+      },
+    ],
+    "text": "58d5aa76e65c5bdc782e6185b32cb11672fcee8ffde817f9b28aeabf056c8564",
+  },
+  "memo.hwpx": {
+    "blocks": 4,
+    "dropped": [
+      {
+        "count": 1,
+        "what": "textboxes-flattened",
+      },
+    ],
+    "text": "58d5aa76e65c5bdc782e6185b32cb11672fcee8ffde817f9b28aeabf056c8564",
+  },
+  "nested-form.hwp": {
+    "blocks": 4,
+    "dropped": [],
+    "text": "43122203b175fd705f2009436df18e4ce92e7773eb5d341cc8737572ff22f706",
+  },
+  "opaque-record.hwp": {
+    "blocks": 2,
+    "dropped": [],
+    "text": "cfd11fbde5cd0224363f32033e41bc47d4a8676f6c8501fcd7020e04c423e889",
+  },
+  "page-number-cell-position.hwpx": {
+    "blocks": 5,
+    "dropped": [],
+    "text": "cca8b37f61c031ba0a6272d08eb53185fbead256c8b6c1f1393943a0753baefc",
+  },
+  "page-number-last-hide-wins.hwpx": {
+    "blocks": 5,
+    "dropped": [],
+    "text": "6a6a5dacf60f29c72ffa350861cbf1e4ddeb4151f1cb1f8a1129956b0adff87b",
+  },
+  "page-number-late-position-no-new-number.hwpx": {
+    "blocks": 4,
+    "dropped": [],
+    "text": "b87755000f416a1882a7bc27577f1025ba3e4d8c0dd7b56f492c9bcab5a48490",
+  },
+  "page-number-late-position.hwpx": {
+    "blocks": 4,
+    "dropped": [],
+    "text": "b87755000f416a1882a7bc27577f1025ba3e4d8c0dd7b56f492c9bcab5a48490",
+  },
+  "page-number-new-number-before-position.hwpx": {
+    "blocks": 5,
+    "dropped": [],
+    "text": "40506d6ac30b20ec63f7aa18690c834e21b9ce5b6b5e95b3f53c44853c509ff9",
+  },
+  "page-number-pages.hwpx": {
+    "blocks": 6,
+    "dropped": [],
+    "text": "7a7debdb7040285104069abb88949a3911b2eed9d3818a29ada3e9de5f257ec7",
+  },
+  "paper-square-table-tac-host.hwpx": {
+    "blocks": 6,
+    "dropped": [
+      {
+        "count": 4,
+        "what": "auto-numbering-static",
+      },
+      {
+        "count": 1,
+        "what": "footnotes",
+      },
+    ],
+    "text": "f1e27bdf06635373c2567f97b56619afd080c6252efca6c5150e0d50533d312b",
+  },
+  "paper-topbottom-box-stale-ladder.hwpx": {
+    "blocks": 57,
+    "dropped": [
+      {
+        "count": 2,
+        "what": "textboxes-flattened",
+      },
+    ],
+    "text": "fabdb7952bf70511b552e191ddb46c2ff6e23f651e66983fdab2c3cf46538de4",
+  },
+  "para-float-tail-table.hwpx": {
+    "blocks": 10,
+    "dropped": [
+      {
+        "count": 3,
+        "what": "auto-numbering-static",
+      },
+    ],
+    "text": "1b249a3adae6ffab55014f483f53bc3b2471ed9652ec3702b4b01b97937c0d7a",
+  },
+  "picture-brightness-contrast-cell-fill.hwpx": {
+    "blocks": 2,
+    "dropped": [],
+    "text": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  },
+  "single-line-record-paragraph.hwpx": {
+    "blocks": 1,
+    "dropped": [],
+    "text": "18948c05b135208a359de5bd3934497a3e3e5a91dd6f5e9d14f7759c41643d48",
+  },
+  "square-picture-after-page-reset.hwpx": {
+    "blocks": 13,
+    "dropped": [
+      {
+        "count": 8,
+        "what": "auto-numbering-static",
+      },
+    ],
+    "text": "428aa41f52a012b43c1ffede7a566f795c8d6a41ed89c485d577b0a6ca0facd9",
+  },
+  "title-table-then-inline-table.hwpx": {
+    "blocks": 6,
+    "dropped": [
+      {
+        "count": 4,
+        "what": "auto-numbering-static",
+      },
+      {
+        "count": 1,
+        "what": "footnotes",
+      },
+    ],
+    "text": "f1e27bdf06635373c2567f97b56619afd080c6252efca6c5150e0d50533d312b",
+  },
+  "title-table-zone-fill.hwpx": {
+    "blocks": 6,
+    "dropped": [
+      {
+        "count": 4,
+        "what": "auto-numbering-static",
+      },
+      {
+        "count": 1,
+        "what": "footnotes",
+      },
+    ],
+    "text": "f1e27bdf06635373c2567f97b56619afd080c6252efca6c5150e0d50533d312b",
+  },
+  "widened-cell.hwp": {
+    "blocks": 10,
+    "dropped": [
+      {
+        "count": 3,
+        "what": "auto-numbering-static",
+      },
+    ],
+    "text": "1b249a3adae6ffab55014f483f53bc3b2471ed9652ec3702b4b01b97937c0d7a",
+  },
+}
+`;

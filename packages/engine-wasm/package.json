@@ -7,6 +7,7 @@
   "description": "The one loader of the Rust engines' WASM build (crates/office-wasm): instantiate once at startup, then call synchronously; shared by the engine bindings",
   "exports": {
     ".": "./src/index.ts",
+    "./converters": "./src/converters.ts",
     "./node": "./src/node.ts"
   },
   "scripts": {

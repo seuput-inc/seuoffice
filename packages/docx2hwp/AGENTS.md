@@ -4,11 +4,12 @@
 
 ## 맡은 범위
 
-- 공개면(`src/index.ts`)은 이것뿐이다: `HwpEngine.start(wasm)`, `docxToHwp(docx, 'hwp' | 'hwpx', engine)` → `{ bytes, losses }`, `Docx2HwpError`(`code`: `not-docx`, `hwp-readback`, `failed`), 형 `HwpFormat`·`HwpConversion`·`Loss`·`LossFeature`·`LossKind`. 호출하는 쪽은 엔진 문서, 단위, 문단 번호, `free()`를 보지 않는다.
-- `units.ts`: 곱하는 수 전부와 단위 형(`HwpUnit` 1pt=100, `ParaUnit` 1pt=200, `Rgb`). 숫자를 단위 형으로 바꾸는 곳은 이 파일뿐이다.
+- 공개면(`src/index.ts`)은 이것뿐이다: `HwpEngine.start(wasm)`, `docxToHwp(docx, 'hwp' | 'hwpx', engine)` → `{ bytes, losses }`, `Docx2HwpError`(`code`: `not-docx`, `hwp-readback`, `limits_exceeded`, `failed`), 형 `HwpFormat`·`HwpConversion`·`Loss`·`LossFeature`·`LossKind`. 호출하는 쪽은 엔진 문서, 단위, 문단 번호, `free()`를 보지 않는다.
+- `crates/doc-converter/src/docx/`가 한글 문서 모델을 만든다. `mod.rs`는 쪽 설정·본문·머리말과 꼬리말, `inline.rs`는 글자·그림·각주, `format.rs`는 단위·글꼴·문단 모양·번호, `table.rs`는 표 틀과 중첩, `writer.rs`는 한글 엔진의 서식과 붙여넣을 표 HTML을 맡는다.
+- `units.ts`는 단위 형과 Rust의 단위 변환을 직접 호출하는 어댑터다. `HwpUnit`은 1pt에 100, `ParaUnit`은 1pt에 200이다.
 - `losses.ts`: 잃은 것 표 `LOSS_FEATURES`(기능 → `dropped` 빠짐 / `changed` 바뀜)와 변환 하나의 장부 `LossLedger`. 같은 개체·문단에서 여러 번 나와도 한 번으로 센다. 보고 순서는 표의 순서다.
 - `model.ts`: 엔진 단위로 바뀐 작은 한글 문서 모델(문단, 표, 머리말·꼬리말, 쪽 설정, 번호 정의). 표 칸에는 문단과 칸 안의 표가 워드의 순서대로 든다.
-- `lower.ts`: docx-engine 모델 → 한글 모델. 엔진 없이 도는 순수 함수이고, 잃은 것은 여기서 정할 때 장부에 적는다. 블록 종류는 `BLOCK_LOWERINGS`(docx-engine의 `BlockType`마다 하나, 새 종류가 생기면 형 검사가 실패한다), 해석하지 못한 블록은 `PASSTHROUGH_KINDS`(위에서부터 처음 맞는 것이 정한다, 남길 수 있는 글은 서식 없이 남긴다).
+- `lower.ts`는 docx-engine 모델에서 변환에 쓰는 값만 WASM에 보내고, 돌아온 한글 모델의 그림과 번호 표를 복구한다. DOCX 원본은 256 MiB, WASM에 보내는 모델은 64 MiB까지다. 이보다 크면 `limits_exceeded`로 거절한다.
 - `cursor.ts`: 문단을 쓰는 자리(`Place`: 본문, 본문 표의 칸, 머리말·꼬리말)와 `ParagraphCursor`.
 - `write.ts`: 한글 모델 → 엔진 호출. 쪽 설정, 글꼴·스타일·번호 표, 본문, 표, 각주·미주, 머리말·꼬리말.
 - `engine.ts`: `@rhwp/core`를 값으로 가져오는 유일한 파일. 문서는 `withNewDocument`·`withOpenedDocument` 안에서만 살고 `finally`에서 `free()`한다.
@@ -54,5 +55,5 @@
 
 - 패키지 폴더에서 `npx vitest run`, 또는 루트에서 `npm run test -w @seuoffice/docx2hwp`. 실제 엔진을 쓴다(`node_modules/@rhwp/core` = `vendor/rhwp-core`).
 - `tests/convert.test.ts`: 시험 문서(`tests/fixtures`의 가정통신문·탭 문서·표 안의 표 문서, `apps/docs/tests/pagination-corpus/docx`의 각주·혼합·기본 견본)를 HWP와 HWPX로 바꾸고 `tests/helpers/read-back.ts`가 엔진으로 다시 열어 요약한다. 가정통신문 본문을 열 번 이은 긴 문서(160문단)가 가정통신문 열 벌과 같게 읽히는지도 본다. 문단 모양은 저장된 XML에서 pt로 읽는다(엔진의 속성 조회는 문단 간격을 다른 배율로 돌려준다).
-- `tests/lower.test.ts`: 엔진 없이 낮추기 규칙. `tests/engine.test.ts`: 엔진을 가져오는 파일과 단위를 만드는 파일이 하나씩인지, 성공과 실패 모두에서 문서가 모두 `free()`되는지.
+- `tests/parity.test.ts`는 기존 변환기의 문서 모델과 손실 보고서 전체를 견준다. `tests/lower.test.ts`는 한글 엔진을 열기 전의 변환 규칙을 검사하고, `tests/engine.test.ts`는 엔진을 가져오는 파일과 단위를 만드는 파일이 하나씩인지, 성공과 실패 모두에서 문서가 모두 `free()`되는지 확인한다.
 - 한컴 한글 확인은 사람이 돌린다: 결과를 한컴 한글 2024로 열어 쪽 수·글자 수를 보고 PDF로 그려 견준다(`tools/odt-hancom/`의 방식).

@@ -59,16 +59,26 @@ enum Command {
     /// Blob 0: a zip container. Reply blob `i`: the text of entry `i` as UTF-16LE.
     ZipEntries,
     /// Blob 0: a Word 97-2003 file. Returns DOCX bytes and any import warnings.
-    ConvertLegacyDoc { now_ms: f64 },
+    ConvertLegacyDoc {
+        now_ms: f64,
+    },
+    ConvertOffice {
+        kind: String,
+        now_ms: f64,
+    },
     /// Calls the property readers. The reply has one list of outcomes per input.
-    Props { inputs: Vec<props::Input> },
+    Props {
+        inputs: Vec<props::Input>,
+    },
     /// Blob 0: a docx. The reply is the package as `loadDocxZip` opens it and
     /// the values `parseDocx` reads from it before the body, or the refusal.
     Package,
     /// Blob 0: a pptx, opened through its metered zip gate.
     PptxPackage,
     /// The same values for a package given as named texts, without a zip.
-    PackageParts { parts: Vec<package::WirePart> },
+    PackageParts {
+        parts: Vec<package::WirePart>,
+    },
     /// Every blob: a part as UTF-8. Reply blob `i`: part `i` as
     /// `normalizeOoxmlXml` rewrites it, as UTF-8.
     NormalizeOoxml,
@@ -89,7 +99,9 @@ enum Command {
         args: serde_json::Value,
     },
     /// Blob 0: one model value as JSON. Reply blob 0: typed value serialized again.
-    ModelRoundTrip { type_name: String },
+    ModelRoundTrip {
+        type_name: String,
+    },
     /// Blob 0: a docx (blobs 1..: what `resolved` names). Reply blob 0: the
     /// `ParsedDocFull` `parseDocx` returns for it, as the model comparison's
     /// JSON (a Map as its entries, bytes as `{ "$bytes" }`; with `blobRefs`,
@@ -143,10 +155,14 @@ enum Command {
     /// The odt engine (`crates/odt-engine/C3-PLAN.md`, "The wire"). Blob 0:
     /// an ODT; `now` dates the bridge docx's entries. Reply `{ report }`;
     /// blob 0 the bridge docx, blob 1 the bridge JSON.
-    OdtToDocx { now: odt::WireNow },
+    OdtToDocx {
+        now: odt::WireNow,
+    },
     /// Blobs: the received ODT, its bridge JSON, the edited docx. Reply
     /// `{ unchanged }`; blob 0 the saved ODT unless unchanged.
-    SaveOdt { now: odt::WireNow },
+    SaveOdt {
+        now: odt::WireNow,
+    },
     /// Blob 0: a docx; `rendered` names, per object key, the blob of its PNG.
     /// Reply `{ report }`; blob 0 the new ODT.
     DocxToOdt {
@@ -842,6 +858,21 @@ fn respond(input: &[u8]) -> Vec<u8> {
                     }
                 }
                 (Command::ScanBody, Some(xml)) => scan(xml),
+                (Command::ConvertOffice { kind, now_ms }, Some(bytes)) => {
+                    if frame.blobs.iter().map(|b| b.len()).sum::<usize>() > 256 << 20 {
+                        json(&Reply::failure("limits_exceeded", "limits_exceeded"))
+                    } else {
+                        odt_reply(jscompat::reading_leniently(|| {
+                            doc_converter::interop::invoke(
+                                &kind,
+                                now_ms,
+                                bytes,
+                                frame.blobs.get(1).copied(),
+                                &mut reply_blobs,
+                            )
+                        }))
+                    }
+                }
                 (Command::ConvertLegacyDoc { now_ms }, Some(bytes)) => {
                     match doc_converter::convert(bytes, now_ms) {
                         Ok(output) => {
@@ -865,6 +896,7 @@ fn respond(input: &[u8]) -> Vec<u8> {
                 }),
                 (
                     Command::ScanBody
+                    | Command::ConvertOffice { .. }
                     | Command::ConvertLegacyDoc { .. }
                     | Command::ZipEntries
                     | Command::Package

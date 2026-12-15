@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyChartEdit, ChartEditError } from '@seuoffice/xlsx-gateway/gateway/xlsx-chart'
+import { ChartEditError } from '@seuoffice/xlsx-gateway/gateway/xlsx-chart'
+import type { WorkbookChartEdit } from '@seuoffice/xlsx-gateway/shared/edit-schemas'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
+
+/// Saves `edit` over a package holding `chartXml` at its chart path and reads
+/// the chart part back: the edit runs in the Rust planner.
+async function applyChartEdit(chartXml: string, edit: WorkbookChartEdit): Promise<string> {
+  const saved = await save(book({ parts: { [edit.chartPath]: chartXml } }), { chartEdits: [edit] })
+  return saved.text(edit.chartPath)
+}
 
 const BAR_CHART =
   '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">' +
@@ -27,8 +36,8 @@ const UNTITLED_PIE =
   '</c:pieChart></c:plotArea></c:chart></c:chartSpace>'
 
 describe('applyChartEdit title', () => {
-  it('replaces the first run text, blanks the rest, keeps run styling', () => {
-    const xml = applyChartEdit(BAR_CHART, {
+  it('replaces the first run text, blanks the rest, keeps run styling', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       title: 'New <Title>',
     })
@@ -37,8 +46,11 @@ describe('applyChartEdit title', () => {
     expect(xml).not.toContain('Old title')
   })
 
-  it('inserts a title and re-enables it on an auto-title-deleted chart', () => {
-    const xml = applyChartEdit(UNTITLED_PIE, { chartPath: 'xl/charts/chart1.xml', title: 'Pie' })
+  it('inserts a title and re-enables it on an auto-title-deleted chart', async () => {
+    const xml = await applyChartEdit(UNTITLED_PIE, {
+      chartPath: 'xl/charts/chart1.xml',
+      title: 'Pie',
+    })
     expect(xml).toContain(
       '<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Pie</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>',
     )
@@ -47,13 +59,16 @@ describe('applyChartEdit title', () => {
     expect(xml).not.toContain('<c:autoTitleDeleted val="1"/>')
   })
 
-  it('does not clobber an axis title when the chart has none of its own', () => {
+  it('does not clobber an axis title when the chart has none of its own', async () => {
     const axisTitled = BAR_CHART.replace(/<c:title>[\s\S]*?<\/c:title>/, '').replace(
       '<c:catAx/>',
       '<c:catAx><c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r>' +
         '<a:t>Month</a:t></a:r></a:p></c:rich></c:tx></c:title></c:catAx>',
     )
-    const xml = applyChartEdit(axisTitled, { chartPath: 'xl/charts/chart1.xml', title: 'My Chart' })
+    const xml = await applyChartEdit(axisTitled, {
+      chartPath: 'xl/charts/chart1.xml',
+      title: 'My Chart',
+    })
     expect(xml).toContain('<a:t>Month</a:t>')
     const chartLevel = xml.slice(0, xml.indexOf('<c:plotArea>'))
     expect(chartLevel).toContain('<a:t>My Chart</a:t>')
@@ -62,14 +77,20 @@ describe('applyChartEdit title', () => {
 })
 
 describe('applyChartEdit type conversion', () => {
-  it('column to bar only flips barDir', () => {
-    const xml = applyChartEdit(BAR_CHART, { chartPath: 'xl/charts/chart1.xml', chartType: 'bar' })
+  it('column to bar only flips barDir', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
+      chartPath: 'xl/charts/chart1.xml',
+      chartType: 'bar',
+    })
     expect(xml).toContain('<c:barDir val="bar"/>')
     expect(xml).toContain('<c:overlap val="-27"/>')
   })
 
-  it('column to line rebuilds the plot keeping series and axes', () => {
-    const xml = applyChartEdit(BAR_CHART, { chartPath: 'xl/charts/chart1.xml', chartType: 'line' })
+  it('column to line rebuilds the plot keeping series and axes', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
+      chartPath: 'xl/charts/chart1.xml',
+      chartType: 'line',
+    })
     expect(xml).toContain('<c:lineChart>')
     expect(xml).not.toContain('<c:barChart>')
     expect(xml).not.toContain('barDir')
@@ -81,8 +102,11 @@ describe('applyChartEdit type conversion', () => {
     expect(xml).toContain('<a:srgbClr val="112233"/>')
   })
 
-  it('column to pie drops the axes and varies slice colors', () => {
-    const xml = applyChartEdit(BAR_CHART, { chartPath: 'xl/charts/chart1.xml', chartType: 'pie' })
+  it('column to pie drops the axes and varies slice colors', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
+      chartPath: 'xl/charts/chart1.xml',
+      chartType: 'pie',
+    })
     expect(xml).toContain('<c:pieChart>')
     expect(xml).toContain('<c:varyColors val="1"/>')
     expect(xml).toContain('<c:firstSliceAng val="0"/>')
@@ -94,8 +118,8 @@ describe('applyChartEdit type conversion', () => {
     expect(xml).toContain('<c:f>Data!$B$1</c:f>')
   })
 
-  it('pie to column synthesizes a category/value axis pair', () => {
-    const xml = applyChartEdit(UNTITLED_PIE, {
+  it('pie to column synthesizes a category/value axis pair', async () => {
+    const xml = await applyChartEdit(UNTITLED_PIE, {
       chartPath: 'xl/charts/chart1.xml',
       chartType: 'column',
     })
@@ -110,8 +134,8 @@ describe('applyChartEdit type conversion', () => {
     expect(xml).toContain('<c:crossAx val="900000001"/>')
   })
 
-  it('pie to doughnut rebuilds the plot with a hole', () => {
-    const xml = applyChartEdit(UNTITLED_PIE, {
+  it('pie to doughnut rebuilds the plot with a hole', async () => {
+    const xml = await applyChartEdit(UNTITLED_PIE, {
       chartPath: 'xl/charts/chart1.xml',
       chartType: 'doughnut',
     })
@@ -120,20 +144,23 @@ describe('applyChartEdit type conversion', () => {
     expect(xml).not.toContain('<c:pieChart>')
   })
 
-  it('refuses to convert a scatter chart', () => {
+  it('refuses to convert a scatter chart', async () => {
     const scatter = UNTITLED_PIE.replace(/pieChart/g, 'scatterChart')
-    expect(() =>
+    await expect(
       applyChartEdit(scatter, { chartPath: 'xl/charts/chart1.xml', chartType: 'line' }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 
-  it('keeps plot-level data labels across a conversion, dropping the position', () => {
-    const labeled = applyChartEdit(BAR_CHART, {
+  it('keeps plot-level data labels across a conversion, dropping the position', async () => {
+    const labeled = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabels: 'value',
       dataLabelPosition: 'outside-end',
     })
-    const xml = applyChartEdit(labeled, { chartPath: 'xl/charts/chart1.xml', chartType: 'line' })
+    const xml = await applyChartEdit(labeled, {
+      chartPath: 'xl/charts/chart1.xml',
+      chartType: 'line',
+    })
     expect(xml).toContain('<c:showVal val="1"/>')
     expect(xml).not.toContain('<c:dLblPos')
     // dLbls lands after the series, before the line marker.
@@ -143,8 +170,8 @@ describe('applyChartEdit type conversion', () => {
 })
 
 describe('applyChartEdit data labels', () => {
-  it('inserts plot-level labels after the last series', () => {
-    const xml = applyChartEdit(BAR_CHART, {
+  it('inserts plot-level labels after the last series', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabels: 'value',
     })
@@ -154,15 +181,15 @@ describe('applyChartEdit data labels', () => {
     expect(/<\/c:ser><c:dLbls>/.exec(xml)?.index).toBeGreaterThan(xml.indexOf('Data!$C$1'))
   })
 
-  it('writes category + percent labels on a pie and removes them on none', () => {
-    const labeled = applyChartEdit(UNTITLED_PIE, {
+  it('writes category + percent labels on a pie and removes them on none', async () => {
+    const labeled = await applyChartEdit(UNTITLED_PIE, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabels: 'category-percent',
     })
     expect(labeled).toContain('<c:showCatName val="1"/>')
     expect(labeled).toContain('<c:showPercent val="1"/>')
     expect(labeled).toContain('<c:showVal val="0"/>')
-    const cleared = applyChartEdit(labeled, {
+    const cleared = await applyChartEdit(labeled, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabels: 'none',
     })
@@ -171,8 +198,8 @@ describe('applyChartEdit data labels', () => {
 })
 
 describe('applyChartEdit series colors', () => {
-  it('inserts spPr after tx when the series has none', () => {
-    const xml = applyChartEdit(BAR_CHART, {
+  it('inserts spPr after tx when the series has none', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesColors: { 0: '#FF8800' },
     })
@@ -182,8 +209,8 @@ describe('applyChartEdit series colors', () => {
     )
   })
 
-  it('replaces an existing spPr', () => {
-    const xml = applyChartEdit(BAR_CHART, {
+  it('replaces an existing spPr', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesColors: { 1: '#00AA55' },
     })
@@ -191,23 +218,23 @@ describe('applyChartEdit series colors', () => {
     expect(xml).not.toContain('112233')
   })
 
-  it('fails closed on a missing series index', () => {
-    expect(() =>
+  it('fails closed on a missing series index', async () => {
+    await expect(
       applyChartEdit(BAR_CHART, {
         chartPath: 'xl/charts/chart1.xml',
         seriesColors: { 7: '#00AA55' },
       }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 
   // The sidecar numbers series by document order; a file whose c:idx values
   // are shuffled must still edit the series the UI showed as N.
-  it('targets series by document position, not c:idx', () => {
+  it('targets series by document position, not c:idx', async () => {
     const shuffled = BAR_CHART.replace(
       '<c:idx val="0"/><c:order val="0"/>',
       '<c:idx val="5"/><c:order val="0"/>',
     ).replace('<c:idx val="1"/><c:order val="1"/>', '<c:idx val="0"/><c:order val="1"/>')
-    const xml = applyChartEdit(shuffled, {
+    const xml = await applyChartEdit(shuffled, {
       chartPath: 'xl/charts/chart1.xml',
       seriesColors: { 0: '#FF8800' },
     })
@@ -219,8 +246,8 @@ describe('applyChartEdit series colors', () => {
 })
 
 describe('applyChartEdit grouping', () => {
-  it('stacks a bar chart and overlaps the bars fully', () => {
-    const xml = applyChartEdit(BAR_CHART, {
+  it('stacks a bar chart and overlaps the bars fully', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       grouping: 'stacked',
     })
@@ -229,12 +256,12 @@ describe('applyChartEdit grouping', () => {
     expect(xml).not.toContain('<c:overlap val="-27"/>')
   })
 
-  it('returns a bar chart to clustered with the Excel default overlap', () => {
-    const stacked = applyChartEdit(BAR_CHART, {
+  it('returns a bar chart to clustered with the Excel default overlap', async () => {
+    const stacked = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       grouping: 'percentStacked',
     })
-    const xml = applyChartEdit(stacked, {
+    const xml = await applyChartEdit(stacked, {
       chartPath: 'xl/charts/chart1.xml',
       grouping: 'clustered',
     })
@@ -242,19 +269,28 @@ describe('applyChartEdit grouping', () => {
     expect(xml).toContain('<c:overlap val="-27"/>')
   })
 
-  it('writes standard (not clustered) on a line chart and inserts a missing overlap slot only for bars', () => {
-    const line = applyChartEdit(BAR_CHART, { chartPath: 'xl/charts/chart1.xml', chartType: 'line' })
-    const xml = applyChartEdit(line, { chartPath: 'xl/charts/chart1.xml', grouping: 'stacked' })
+  it('writes standard (not clustered) on a line chart and inserts a missing overlap slot only for bars', async () => {
+    const line = await applyChartEdit(BAR_CHART, {
+      chartPath: 'xl/charts/chart1.xml',
+      chartType: 'line',
+    })
+    const xml = await applyChartEdit(line, {
+      chartPath: 'xl/charts/chart1.xml',
+      grouping: 'stacked',
+    })
     expect(xml).toContain('<c:grouping val="stacked"/>')
-    const back = applyChartEdit(xml, { chartPath: 'xl/charts/chart1.xml', grouping: 'clustered' })
+    const back = await applyChartEdit(xml, {
+      chartPath: 'xl/charts/chart1.xml',
+      grouping: 'clustered',
+    })
     expect(back).toContain('<c:grouping val="standard"/>')
     expect(back).not.toContain('<c:overlap')
   })
 
-  it('fails closed on a pie chart', () => {
-    expect(() =>
+  it('fails closed on a pie chart', async () => {
+    await expect(
       applyChartEdit(UNTITLED_PIE, { chartPath: 'xl/charts/chart1.xml', grouping: 'stacked' }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
@@ -269,8 +305,8 @@ const PIE_WITH_DPT =
   '</c:pieChart></c:plotArea></c:chart></c:chartSpace>'
 
 describe('applyChartEdit point colors', () => {
-  it('writes new dPt entries in ascending idx order before the data', () => {
-    const xml = applyChartEdit(UNTITLED_PIE, {
+  it('writes new dPt entries in ascending idx order before the data', async () => {
+    const xml = await applyChartEdit(UNTITLED_PIE, {
       chartPath: 'xl/charts/chart1.xml',
       pointColors: { 0: { 1: '#ff0000', 0: '#00ff00' } },
     })
@@ -282,8 +318,8 @@ describe('applyChartEdit point colors', () => {
     )
   })
 
-  it('replaces only the fill of an existing dPt, keeping other children', () => {
-    const xml = applyChartEdit(PIE_WITH_DPT, {
+  it('replaces only the fill of an existing dPt, keeping other children', async () => {
+    const xml = await applyChartEdit(PIE_WITH_DPT, {
       chartPath: 'xl/charts/chart1.xml',
       pointColors: { 0: { 1: '#112233' } },
     })
@@ -295,8 +331,8 @@ describe('applyChartEdit point colors', () => {
     expect(xml.match(/<c:dPt>/g)).toHaveLength(1)
   })
 
-  it('interleaves new dPt entries around an existing one by idx', () => {
-    const xml = applyChartEdit(PIE_WITH_DPT, {
+  it('interleaves new dPt entries around an existing one by idx', async () => {
+    const xml = await applyChartEdit(PIE_WITH_DPT, {
       chartPath: 'xl/charts/chart1.xml',
       pointColors: { 0: { 2: '#0000ff', 0: '#00ff00' } },
     })
@@ -309,8 +345,8 @@ describe('applyChartEdit point colors', () => {
     expect(xml.indexOf('<c:cat/>')).toBeGreaterThan(third)
   })
 
-  it('targets the series by idx and leaves its own spPr alone', () => {
-    const xml = applyChartEdit(BAR_CHART, {
+  it('targets the series by idx and leaves its own spPr alone', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       pointColors: { 1: { 0: '#FF8800' } },
     })
@@ -323,19 +359,19 @@ describe('applyChartEdit point colors', () => {
     expect(xml.match(/<c:dPt>/g)).toHaveLength(1)
   })
 
-  it('fails closed on a missing series index', () => {
-    expect(() =>
+  it('fails closed on a missing series index', async () => {
+    await expect(
       applyChartEdit(BAR_CHART, {
         chartPath: 'xl/charts/chart1.xml',
         pointColors: { 7: { 0: '#00AA55' } },
       }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
 describe('applyChartEdit series colors with dPt present', () => {
-  it('inserts the series spPr without clobbering a point spPr', () => {
-    const xml = applyChartEdit(PIE_WITH_DPT, {
+  it('inserts the series spPr without clobbering a point spPr', async () => {
+    const xml = await applyChartEdit(PIE_WITH_DPT, {
       chartPath: 'xl/charts/chart1.xml',
       seriesColors: { 0: '#0055AA' },
     })
@@ -368,26 +404,35 @@ const AXIS_CHART =
   '<c:plotVisOnly val="1"/></c:chart></c:chartSpace>'
 
 describe('applyChartEdit legend', () => {
-  it('removes the legend on none', () => {
-    const xml = applyChartEdit(AXIS_CHART, { chartPath: 'xl/charts/chart1.xml', legend: 'none' })
+  it('removes the legend on none', async () => {
+    const xml = await applyChartEdit(AXIS_CHART, {
+      chartPath: 'xl/charts/chart1.xml',
+      legend: 'none',
+    })
     expect(xml).not.toContain('<c:legend>')
   })
 
-  it('moves the legend to the bottom', () => {
-    const xml = applyChartEdit(AXIS_CHART, { chartPath: 'xl/charts/chart1.xml', legend: 'bottom' })
+  it('moves the legend to the bottom', async () => {
+    const xml = await applyChartEdit(AXIS_CHART, {
+      chartPath: 'xl/charts/chart1.xml',
+      legend: 'bottom',
+    })
     expect(xml).toContain('<c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend>')
     expect(xml.match(/<c:legend>/g)).toHaveLength(1)
   })
 
-  it('creates a legend on a chart without one', () => {
-    const xml = applyChartEdit(BAR_CHART, { chartPath: 'xl/charts/chart1.xml', legend: 'top' })
+  it('creates a legend on a chart without one', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
+      chartPath: 'xl/charts/chart1.xml',
+      legend: 'top',
+    })
     expect(xml).toContain('</c:plotArea><c:legend><c:legendPos val="t"/>')
   })
 })
 
 describe('applyChartEdit axis titles', () => {
-  it('inserts a category-axis title after axPos', () => {
-    const xml = applyChartEdit(AXIS_CHART, {
+  it('inserts a category-axis title after axPos', async () => {
+    const xml = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       axisTitles: { category: 'Month' },
     })
@@ -396,8 +441,8 @@ describe('applyChartEdit axis titles', () => {
     )
   })
 
-  it('replaces the value-axis title after gridlines and clears it on null', () => {
-    const renamed = applyChartEdit(AXIS_CHART, {
+  it('replaces the value-axis title after gridlines and clears it on null', async () => {
+    const renamed = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       axisTitles: { value: 'Sales' },
     })
@@ -405,7 +450,7 @@ describe('applyChartEdit axis titles', () => {
       '<c:majorGridlines/><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:crossAx val="111"/>',
     )
     expect(renamed).not.toContain('old axis')
-    const cleared = applyChartEdit(AXIS_CHART, {
+    const cleared = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       axisTitles: { value: null },
     })
@@ -417,8 +462,8 @@ describe('applyChartEdit axis titles', () => {
 })
 
 describe('applyChartEdit series data', () => {
-  it('rewrites name, values, and categories with refs and caches', () => {
-    const xml = applyChartEdit(AXIS_CHART, {
+  it('rewrites name, values, and categories with refs and caches', async () => {
+    const xml = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       series: [
         {
@@ -438,8 +483,8 @@ describe('applyChartEdit series data', () => {
     expect(xml).not.toContain('Data!$B$2:$B$3')
   })
 
-  it('handles self-closing cat/val placeholders with ref-less literals', () => {
-    const xml = applyChartEdit(BAR_CHART, {
+  it('handles self-closing cat/val placeholders with ref-less literals', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       series: [{ index: 0, values: [1, 2], categories: ['x', 'y'] }],
     })
@@ -450,23 +495,23 @@ describe('applyChartEdit series data', () => {
     expect(xml).not.toContain('<c:numRef><c:numCache>')
   })
 
-  it('fails closed on a missing series index', () => {
-    expect(() =>
+  it('fails closed on a missing series index', async () => {
+    await expect(
       applyChartEdit(AXIS_CHART, {
         chartPath: 'xl/charts/chart1.xml',
         series: [{ index: 5, name: 'x' }],
       }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 
-  it('keeps numRef categories numeric with their formatCode', () => {
+  it('keeps numRef categories numeric with their formatCode', async () => {
     const dated = AXIS_CHART.replace(
       '<c:cat><c:strRef><c:f>Data!$A$2:$A$3</c:f><c:strCache><c:ptCount val="2"/>' +
         '<c:pt idx="0"><c:v>a</c:v></c:pt><c:pt idx="1"><c:v>b</c:v></c:pt></c:strCache></c:strRef></c:cat>',
       '<c:cat><c:numRef><c:f>Data!$A$2:$A$3</c:f><c:numCache><c:formatCode>mmm\\-yy</c:formatCode>' +
         '<c:ptCount val="2"/><c:pt idx="0"><c:v>44562</c:v></c:pt><c:pt idx="1"><c:v>44593</c:v></c:pt></c:numCache></c:numRef></c:cat>',
     )
-    const xml = applyChartEdit(dated, {
+    const xml = await applyChartEdit(dated, {
       chartPath: 'xl/charts/chart1.xml',
       series: [
         {
@@ -485,14 +530,14 @@ describe('applyChartEdit series data', () => {
     expect(xml).not.toContain('<c:strRef><c:f>Data!$A$2:$A$3')
     // A ref-less entry keeps the existing c:f — refreshing a cache must not
     // demote the live reference to a literal.
-    const refless = applyChartEdit(dated, {
+    const refless = await applyChartEdit(dated, {
       chartPath: 'xl/charts/chart1.xml',
       series: [{ index: 0, categories: ['44562', '44593'] }],
     })
     expect(refless).toContain('<c:cat><c:numRef><c:f>Data!$A$2:$A$3</c:f>')
     expect(refless).not.toContain('<c:numLit>')
     // Text categories still rewrite to the string shape.
-    const texty = applyChartEdit(dated, {
+    const texty = await applyChartEdit(dated, {
       chartPath: 'xl/charts/chart1.xml',
       series: [{ index: 0, categories: ['Jan', 'Feb'], categoriesRef: 'Data!$A$2:$A$3' }],
     })
@@ -500,8 +545,8 @@ describe('applyChartEdit series data', () => {
     expect(texty).not.toContain('<c:cat><c:numRef>')
   })
 
-  it('keeps existing string cat and val refs when the entry carries none', () => {
-    const xml = applyChartEdit(AXIS_CHART, {
+  it('keeps existing string cat and val refs when the entry carries none', async () => {
+    const xml = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       series: [{ index: 0, categories: ['x', 'y'], values: [3, 4] }],
     })
@@ -511,12 +556,12 @@ describe('applyChartEdit series data', () => {
     expect(xml).not.toContain('<c:numLit>')
   })
 
-  it('keeps the original number format when rewriting values', () => {
+  it('keeps the original number format when rewriting values', async () => {
     const formatted = AXIS_CHART.replace(
       '<c:numCache><c:ptCount val="2"/>',
       '<c:numCache><c:formatCode>#,##0.00</c:formatCode><c:ptCount val="2"/>',
     )
-    const xml = applyChartEdit(formatted, {
+    const xml = await applyChartEdit(formatted, {
       chartPath: 'xl/charts/chart1.xml',
       series: [{ index: 0, valuesRef: "'Data'!$C$2:$C$3", values: [7, 9] }],
     })
@@ -528,21 +573,24 @@ describe('applyChartEdit series data', () => {
 describe('applyChartEdit gridlines', () => {
   const NO_GRID = AXIS_CHART.replace('<c:majorGridlines/>', '')
 
-  it('true inserts majorGridlines after axPos on the value axis only', () => {
-    const xml = applyChartEdit(NO_GRID, { chartPath: 'xl/charts/chart1.xml', gridlines: true })
+  it('true inserts majorGridlines after axPos on the value axis only', async () => {
+    const xml = await applyChartEdit(NO_GRID, {
+      chartPath: 'xl/charts/chart1.xml',
+      gridlines: true,
+    })
     expect(xml).toContain('<c:axPos val="l"/><c:majorGridlines/><c:title>')
     expect(xml.match(/<c:majorGridlines\/>/g)).toHaveLength(1)
     expect(xml).toContain('<c:axPos val="b"/><c:crossAx val="222"/>')
   })
 
-  it('true keeps an already-present element untouched', () => {
-    expect(applyChartEdit(AXIS_CHART, { chartPath: 'xl/charts/chart1.xml', gridlines: true })).toBe(
-      AXIS_CHART,
-    )
+  it('true keeps an already-present element untouched', async () => {
+    expect(
+      await applyChartEdit(AXIS_CHART, { chartPath: 'xl/charts/chart1.xml', gridlines: true }),
+    ).toBe(AXIS_CHART)
   })
 
-  it('false removes the element, expanded form included', () => {
-    const removed = applyChartEdit(AXIS_CHART, {
+  it('false removes the element, expanded form included', async () => {
+    const removed = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       gridlines: false,
     })
@@ -553,20 +601,20 @@ describe('applyChartEdit gridlines', () => {
       '<c:majorGridlines><c:spPr><a:ln/></c:spPr></c:majorGridlines>',
     )
     expect(
-      applyChartEdit(expanded, { chartPath: 'xl/charts/chart1.xml', gridlines: false }),
+      await applyChartEdit(expanded, { chartPath: 'xl/charts/chart1.xml', gridlines: false }),
     ).not.toContain('majorGridlines')
   })
 
-  it('fails closed without a value axis', () => {
-    expect(() =>
+  it('fails closed without a value axis', async () => {
+    await expect(
       applyChartEdit(UNTITLED_PIE, { chartPath: 'xl/charts/chart1.xml', gridlines: true }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
 describe('applyChartEdit value-axis bounds', () => {
-  it('writes max then min into the scaling, in schema order', () => {
-    const xml = applyChartEdit(AXIS_CHART, {
+  it('writes max then min into the scaling, in schema order', async () => {
+    const xml = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       valueAxis: { min: 2, max: 10.5 },
     })
@@ -580,17 +628,17 @@ describe('applyChartEdit value-axis bounds', () => {
     )
   })
 
-  it('replaces existing bounds and null resets a bound to auto', () => {
-    const bounded = applyChartEdit(AXIS_CHART, {
+  it('replaces existing bounds and null resets a bound to auto', async () => {
+    const bounded = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       valueAxis: { min: 0, max: 100 },
     })
-    const changed = applyChartEdit(bounded, {
+    const changed = await applyChartEdit(bounded, {
       chartPath: 'xl/charts/chart1.xml',
       valueAxis: { max: 50 },
     })
     expect(changed).toContain('<c:max val="50"/><c:min val="0"/>')
-    const cleared = applyChartEdit(changed, {
+    const cleared = await applyChartEdit(changed, {
       chartPath: 'xl/charts/chart1.xml',
       valueAxis: { min: null, max: null },
     })
@@ -601,27 +649,33 @@ describe('applyChartEdit value-axis bounds', () => {
     )
   })
 
-  it('fails closed without a value axis', () => {
-    expect(() =>
+  it('fails closed without a value axis', async () => {
+    await expect(
       applyChartEdit(UNTITLED_PIE, { chartPath: 'xl/charts/chart1.xml', valueAxis: { max: 5 } }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
 describe('applyChartEdit gap width', () => {
-  it('replaces an existing gapWidth in place', () => {
-    const xml = applyChartEdit(BAR_CHART, { chartPath: 'xl/charts/chart1.xml', gapWidthPct: 80 })
+  it('replaces an existing gapWidth in place', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
+      chartPath: 'xl/charts/chart1.xml',
+      gapWidthPct: 80,
+    })
     expect(xml).toContain('</c:ser><c:gapWidth val="80"/><c:overlap val="-27"/>')
     expect(xml).not.toContain('<c:gapWidth val="150"/>')
   })
 
-  it('inserts after the last series when missing', () => {
-    const xml = applyChartEdit(AXIS_CHART, { chartPath: 'xl/charts/chart1.xml', gapWidthPct: 40 })
+  it('inserts after the last series when missing', async () => {
+    const xml = await applyChartEdit(AXIS_CHART, {
+      chartPath: 'xl/charts/chart1.xml',
+      gapWidthPct: 40,
+    })
     expect(xml).toContain('</c:ser><c:gapWidth val="40"/><c:axId val="111"/>')
   })
 
-  it('lands after plot-level labels added in the same edit', () => {
-    const xml = applyChartEdit(AXIS_CHART, {
+  it('lands after plot-level labels added in the same edit', async () => {
+    const xml = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabels: 'value',
       gapWidthPct: 40,
@@ -629,16 +683,16 @@ describe('applyChartEdit gap width', () => {
     expect(xml).toContain('</c:dLbls><c:gapWidth val="40"/><c:axId val="111"/>')
   })
 
-  it('fails closed without a bar plot', () => {
-    expect(() =>
+  it('fails closed without a bar plot', async () => {
+    await expect(
       applyChartEdit(UNTITLED_PIE, { chartPath: 'xl/charts/chart1.xml', gapWidthPct: 80 }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
 describe('applyChartEdit hole size', () => {
-  it('replaces the hole size on a doughnut (same edit as a conversion)', () => {
-    const xml = applyChartEdit(UNTITLED_PIE, {
+  it('replaces the hole size on a doughnut (same edit as a conversion)', async () => {
+    const xml = await applyChartEdit(UNTITLED_PIE, {
       chartPath: 'xl/charts/chart1.xml',
       chartType: 'doughnut',
       holeSizePct: 70,
@@ -647,38 +701,43 @@ describe('applyChartEdit hole size', () => {
     expect(xml).not.toContain('<c:holeSize val="50"/>')
   })
 
-  it('inserts before the plot close when missing', () => {
-    const doughnut = applyChartEdit(UNTITLED_PIE, {
+  it('inserts before the plot close when missing', async () => {
+    const doughnut = (
+      await applyChartEdit(UNTITLED_PIE, {
+        chartPath: 'xl/charts/chart1.xml',
+        chartType: 'doughnut',
+      })
+    ).replace('<c:holeSize val="50"/>', '')
+    const xml = await applyChartEdit(doughnut, {
       chartPath: 'xl/charts/chart1.xml',
-      chartType: 'doughnut',
-    }).replace('<c:holeSize val="50"/>', '')
-    const xml = applyChartEdit(doughnut, { chartPath: 'xl/charts/chart1.xml', holeSizePct: 30 })
+      holeSizePct: 30,
+    })
     expect(xml).toContain('<c:holeSize val="30"/></c:doughnutChart>')
   })
 
-  it('fails closed on a pie', () => {
-    expect(() =>
+  it('fails closed on a pie', async () => {
+    await expect(
       applyChartEdit(UNTITLED_PIE, { chartPath: 'xl/charts/chart1.xml', holeSizePct: 40 }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
 describe('applyChartEdit series explosion', () => {
-  it('inserts before the data, and 0 is written too', () => {
-    const xml = applyChartEdit(UNTITLED_PIE, {
+  it('inserts before the data, and 0 is written too', async () => {
+    const xml = await applyChartEdit(UNTITLED_PIE, {
       chartPath: 'xl/charts/chart1.xml',
       explosionPct: 25,
     })
     expect(xml).toContain('<c:order val="0"/><c:explosion val="25"/><c:cat/>')
-    const zero = applyChartEdit(UNTITLED_PIE, {
+    const zero = await applyChartEdit(UNTITLED_PIE, {
       chartPath: 'xl/charts/chart1.xml',
       explosionPct: 0,
     })
     expect(zero).toContain('<c:explosion val="0"/>')
   })
 
-  it('inserts before dPt entries, leaving their own explosion alone', () => {
-    const xml = applyChartEdit(PIE_WITH_DPT, {
+  it('inserts before dPt entries, leaving their own explosion alone', async () => {
+    const xml = await applyChartEdit(PIE_WITH_DPT, {
       chartPath: 'xl/charts/chart1.xml',
       explosionPct: 10,
     })
@@ -686,27 +745,30 @@ describe('applyChartEdit series explosion', () => {
     expect(xml).toContain('<c:explosion val="5"/>')
   })
 
-  it('replaces an existing series-level explosion', () => {
-    const once = applyChartEdit(PIE_WITH_DPT, {
+  it('replaces an existing series-level explosion', async () => {
+    const once = await applyChartEdit(PIE_WITH_DPT, {
       chartPath: 'xl/charts/chart1.xml',
       explosionPct: 10,
     })
-    const twice = applyChartEdit(once, { chartPath: 'xl/charts/chart1.xml', explosionPct: 20 })
+    const twice = await applyChartEdit(once, {
+      chartPath: 'xl/charts/chart1.xml',
+      explosionPct: 20,
+    })
     expect(twice).toContain('<c:order val="0"/><c:explosion val="20"/><c:dPt>')
     expect(twice).toContain('<c:explosion val="5"/>')
     expect(twice).not.toContain('<c:explosion val="10"/>')
   })
 
-  it('fails closed on a bar chart', () => {
-    expect(() =>
+  it('fails closed on a bar chart', async () => {
+    await expect(
       applyChartEdit(BAR_CHART, { chartPath: 'xl/charts/chart1.xml', explosionPct: 25 }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
 describe('applyChartEdit point explosions', () => {
-  it('updates the explosion of an existing dPt, keeping its fill', () => {
-    const xml = applyChartEdit(PIE_WITH_DPT, {
+  it('updates the explosion of an existing dPt, keeping its fill', async () => {
+    const xml = await applyChartEdit(PIE_WITH_DPT, {
       chartPath: 'xl/charts/chart1.xml',
       pointExplosions: { 1: 12 },
     })
@@ -716,8 +778,8 @@ describe('applyChartEdit point explosions', () => {
     expect(xml.match(/<c:dPt>/g)).toHaveLength(1)
   })
 
-  it('creates a minimal dPt for a new idx, in ascending order', () => {
-    const xml = applyChartEdit(PIE_WITH_DPT, {
+  it('creates a minimal dPt for a new idx, in ascending order', async () => {
+    const xml = await applyChartEdit(PIE_WITH_DPT, {
       chartPath: 'xl/charts/chart1.xml',
       pointExplosions: { 0: 8 },
     })
@@ -726,8 +788,8 @@ describe('applyChartEdit point explosions', () => {
     )
   })
 
-  it('inserts the explosion before spPr on a dPt that has only a color', () => {
-    const xml = applyChartEdit(UNTITLED_PIE, {
+  it('inserts the explosion before spPr on a dPt that has only a color', async () => {
+    const xml = await applyChartEdit(UNTITLED_PIE, {
       chartPath: 'xl/charts/chart1.xml',
       pointColors: { 0: { 0: '#ff0000' } },
       pointExplosions: { 0: 15 },
@@ -738,16 +800,16 @@ describe('applyChartEdit point explosions', () => {
     )
   })
 
-  it('fails closed on a bar chart', () => {
-    expect(() =>
+  it('fails closed on a bar chart', async () => {
+    await expect(
       applyChartEdit(BAR_CHART, { chartPath: 'xl/charts/chart1.xml', pointExplosions: { 0: 10 } }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
 describe('applyChartEdit seriesSet', () => {
-  it('rebuilds the series in order with refs, caches, and colors', () => {
-    const xml = applyChartEdit(AXIS_CHART, {
+  it('rebuilds the series in order with refs, caches, and colors', async () => {
+    const xml = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         {
@@ -781,8 +843,8 @@ describe('applyChartEdit seriesSet', () => {
     expect(xml).not.toContain('Data!$B$2:$B$3')
   })
 
-  it('keeps the other plot children in place', () => {
-    const xml = applyChartEdit(BAR_CHART, {
+  it('keeps the other plot children in place', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [{ name: 'S', values: [1] }],
     })
@@ -798,8 +860,8 @@ describe('applyChartEdit seriesSet', () => {
     expect(xml).not.toContain('112233')
   })
 
-  it('later index-keyed edits target the new series', () => {
-    const xml = applyChartEdit(AXIS_CHART, {
+  it('later index-keyed edits target the new series', async () => {
+    const xml = await applyChartEdit(AXIS_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         { name: 'A', values: [1] },
@@ -812,25 +874,25 @@ describe('applyChartEdit seriesSet', () => {
     )
   })
 
-  it('fails closed on combo and series-less plots', () => {
+  it('fails closed on combo and series-less plots', async () => {
     const combo =
       '<c:chartSpace><c:chart><c:plotArea>' +
       '<c:barChart><c:ser><c:idx val="0"/><c:order val="0"/><c:cat/><c:val/></c:ser></c:barChart>' +
       '<c:lineChart><c:ser><c:idx val="1"/><c:order val="1"/><c:cat/><c:val/></c:ser></c:lineChart>' +
       '</c:plotArea></c:chart></c:chartSpace>'
-    expect(() =>
+    await expect(
       applyChartEdit(combo, {
         chartPath: 'xl/charts/chart1.xml',
         seriesSet: [{ name: 'S', values: [1] }],
       }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
     const empty = UNTITLED_PIE.replace(/<c:ser>[\s\S]*?<\/c:ser>/, '')
-    expect(() =>
+    await expect(
       applyChartEdit(empty, {
         chartPath: 'xl/charts/chart1.xml',
         seriesSet: [{ name: 'S', values: [1] }],
       }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
@@ -853,8 +915,8 @@ const SCATTER_CHART =
   '</c:plotArea></c:chart></c:chartSpace>'
 
 describe('applyChartEdit scatter series data', () => {
-  it('rewrites name, X values, and Y values with refs and caches', () => {
-    const xml = applyChartEdit(SCATTER_CHART, {
+  it('rewrites name, X values, and Y values with refs and caches', async () => {
+    const xml = await applyChartEdit(SCATTER_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       series: [
         {
@@ -884,8 +946,8 @@ describe('applyChartEdit scatter series data', () => {
     expect(xml).not.toContain('Data!$B$2:$B$3')
   })
 
-  it('non-numeric X entries fall back to their own index', () => {
-    const xml = applyChartEdit(SCATTER_CHART, {
+  it('non-numeric X entries fall back to their own index', async () => {
+    const xml = await applyChartEdit(SCATTER_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       series: [{ index: 0, categories: ['a', '5', ' '], values: [1, 2, 3] }],
     })
@@ -895,8 +957,8 @@ describe('applyChartEdit scatter series data', () => {
     )
   })
 
-  it('values alone rewrite only yVal', () => {
-    const xml = applyChartEdit(SCATTER_CHART, {
+  it('values alone rewrite only yVal', async () => {
+    const xml = await applyChartEdit(SCATTER_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       series: [{ index: 0, values: [10, 20] }],
     })
@@ -908,9 +970,9 @@ describe('applyChartEdit scatter series data', () => {
     )
   })
 
-  it('inserts xVal before yVal on a series that lacks one', () => {
+  it('inserts xVal before yVal on a series that lacks one', async () => {
     const bare = SCATTER_CHART.replace(/<c:xVal>[\s\S]*?<\/c:xVal>/, '')
-    const xml = applyChartEdit(bare, {
+    const xml = await applyChartEdit(bare, {
       chartPath: 'xl/charts/chart1.xml',
       series: [{ index: 0, categories: ['1', '2'], values: [1, 2] }],
     })
@@ -919,8 +981,8 @@ describe('applyChartEdit scatter series data', () => {
 })
 
 describe('applyChartEdit scatter seriesSet', () => {
-  it('rebuilds scatter series with xVal/yVal, smooth 0, and line color', () => {
-    const xml = applyChartEdit(SCATTER_CHART, {
+  it('rebuilds scatter series with xVal/yVal, smooth 0, and line color', async () => {
+    const xml = await applyChartEdit(SCATTER_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         {
@@ -957,12 +1019,12 @@ describe('applyChartEdit scatter seriesSet', () => {
     expect(xml).not.toContain('S1')
   })
 
-  it('the rebuilt series stay editable (roundtrip)', () => {
-    const replaced = applyChartEdit(SCATTER_CHART, {
+  it('the rebuilt series stay editable (roundtrip)', async () => {
+    const replaced = await applyChartEdit(SCATTER_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [{ name: 'A', values: [3, 4], categories: ['1', '2'] }],
     })
-    const edited = applyChartEdit(replaced, {
+    const edited = await applyChartEdit(replaced, {
       chartPath: 'xl/charts/chart1.xml',
       series: [{ index: 0, name: 'A2', values: [9, 9], categories: ['7', '8'] }],
       seriesColors: { 0: '#00AA55' },
@@ -974,16 +1036,16 @@ describe('applyChartEdit scatter seriesSet', () => {
     expect(edited).toContain('<c:smooth val="0"/>')
   })
 
-  it('scatter still refuses type conversion', () => {
-    expect(() =>
+  it('scatter still refuses type conversion', async () => {
+    await expect(
       applyChartEdit(SCATTER_CHART, { chartPath: 'xl/charts/chart1.xml', chartType: 'line' }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
 describe('applyChartEdit data label position and format', () => {
-  it('creates value labels carrying position and numFmt when none exist', () => {
-    const xml = applyChartEdit(BAR_CHART, {
+  it('creates value labels carrying position and numFmt when none exist', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabelPosition: 'outside-end',
       dataLabelFormat: '0.0%',
@@ -995,8 +1057,8 @@ describe('applyChartEdit data label position and format', () => {
     )
   })
 
-  it('upgrades labels created in the same edit', () => {
-    const xml = applyChartEdit(UNTITLED_PIE, {
+  it('upgrades labels created in the same edit', async () => {
+    const xml = await applyChartEdit(UNTITLED_PIE, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabels: 'percent',
       dataLabelPosition: 'center',
@@ -1009,13 +1071,13 @@ describe('applyChartEdit data label position and format', () => {
     expect(xml).toContain('<c:showPercent val="1"/>')
   })
 
-  it('replaces an existing position and inserts a numFmt into existing labels', () => {
-    const once = applyChartEdit(BAR_CHART, {
+  it('replaces an existing position and inserts a numFmt into existing labels', async () => {
+    const once = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabels: 'value',
       dataLabelPosition: 'center',
     })
-    const twice = applyChartEdit(once, {
+    const twice = await applyChartEdit(once, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabelPosition: 'inside-end',
       dataLabelFormat: '0.00',
@@ -1027,13 +1089,13 @@ describe('applyChartEdit data label position and format', () => {
     expect(twice.match(/<c:dLbls>/g)).toHaveLength(1)
   })
 
-  it('none wins over a position/format sent in the same batch', () => {
-    const labeled = applyChartEdit(BAR_CHART, {
+  it('none wins over a position/format sent in the same batch', async () => {
+    const labeled = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabels: 'value',
       dataLabelPosition: 'center',
     })
-    const cleared = applyChartEdit(labeled, {
+    const cleared = await applyChartEdit(labeled, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabels: 'none',
       dataLabelPosition: 'outside-end',
@@ -1043,8 +1105,8 @@ describe('applyChartEdit data label position and format', () => {
     expect(cleared).not.toContain('dLblPos')
   })
 
-  it('escapes quotes in the format code attribute', () => {
-    const xml = applyChartEdit(BAR_CHART, {
+  it('escapes quotes in the format code attribute', async () => {
+    const xml = await applyChartEdit(BAR_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       dataLabelFormat: '0.0" kg"',
     })
@@ -1101,8 +1163,8 @@ const SCATTER_COMBO =
   '</c:plotArea></c:chart></c:chartSpace>'
 
 describe('applyChartEdit combo series replacement', () => {
-  it('regroups a tagged set into bar and line groups on the requested axes', () => {
-    const xml = applyChartEdit(COMBO_CHART, {
+  it('regroups a tagged set into bar and line groups on the requested axes', async () => {
+    const xml = await applyChartEdit(COMBO_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         { name: 'Bars', values: [10, 20], valuesRef: 'Data!$B$2:$B$3', plot: 'barChart' },
@@ -1128,8 +1190,8 @@ describe('applyChartEdit combo series replacement', () => {
     expect(xml.indexOf('<c:barChart>')).toBeLessThan(xml.indexOf('<c:lineChart>'))
   })
 
-  it('numbers series globally in dialog row order across groups', () => {
-    const xml = applyChartEdit(COMBO_CHART, {
+  it('numbers series globally in dialog row order across groups', async () => {
+    const xml = await applyChartEdit(COMBO_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         { name: 'First', values: [1], plot: 'lineChart', secondaryAxis: true },
@@ -1142,8 +1204,8 @@ describe('applyChartEdit combo series replacement', () => {
     expect(bar).toContain('<c:idx val="1"/><c:order val="1"/>')
   })
 
-  it('drops the secondary pair when no series rides it', () => {
-    const xml = applyChartEdit(COMBO_CHART, {
+  it('drops the secondary pair when no series rides it', async () => {
+    const xml = await applyChartEdit(COMBO_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         { name: 'B', values: [1], plot: 'barChart' },
@@ -1158,8 +1220,8 @@ describe('applyChartEdit combo series replacement', () => {
     expect(line).toContain('<c:axId val="1"/><c:axId val="2"/>')
   })
 
-  it('synthesizes a secondary pair above the file ids when the chart has none', () => {
-    const xml = applyChartEdit(COMBO_NO_SECONDARY, {
+  it('synthesizes a secondary pair above the file ids when the chart has none', async () => {
+    const xml = await applyChartEdit(COMBO_NO_SECONDARY, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         { name: 'B', values: [1], plot: 'barChart' },
@@ -1175,8 +1237,8 @@ describe('applyChartEdit combo series replacement', () => {
     expect(line).toContain('<c:axId val="3"/><c:axId val="4"/>')
   })
 
-  it('splits one family onto both axis pairs as two groups', () => {
-    const xml = applyChartEdit(COMBO_CHART, {
+  it('splits one family onto both axis pairs as two groups', async () => {
+    const xml = await applyChartEdit(COMBO_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         { name: 'Left', values: [1], plot: 'barChart' },
@@ -1190,8 +1252,8 @@ describe('applyChartEdit combo series replacement', () => {
     expect(groups[1]).toContain('<c:axId val="3"/><c:axId val="4"/>')
   })
 
-  it('collapses a combo into a plain chart when every tag lands on one family', () => {
-    const xml = applyChartEdit(COMBO_CHART, {
+  it('collapses a combo into a plain chart when every tag lands on one family', async () => {
+    const xml = await applyChartEdit(COMBO_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         { name: 'L1', values: [1], plot: 'lineChart' },
@@ -1204,8 +1266,8 @@ describe('applyChartEdit combo series replacement', () => {
     expect(xml.match(/<c:valAx>/g)).toHaveLength(1)
   })
 
-  it('carries the bar family plot settings over to the rebuilt groups', () => {
-    const xml = applyChartEdit(COMBO_CHART, {
+  it('carries the bar family plot settings over to the rebuilt groups', async () => {
+    const xml = await applyChartEdit(COMBO_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [{ name: 'B', values: [1], plot: 'barChart' }],
     })
@@ -1215,19 +1277,19 @@ describe('applyChartEdit combo series replacement', () => {
     expect(bar).toContain('<c:gapWidth val="150"/>')
   })
 
-  it('fails closed on a combo containing a scatter group', () => {
-    expect(() =>
+  it('fails closed on a combo containing a scatter group', async () => {
+    await expect(
       applyChartEdit(SCATTER_COMBO, {
         chartPath: 'xl/charts/chart1.xml',
         seriesSet: [{ name: 'S', values: [1], plot: 'barChart' }],
       }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 })
 
 describe('applyChartEdit combo type conversion', () => {
-  it('collapses a combo into a line chart on the primary axes', () => {
-    const xml = applyChartEdit(COMBO_CHART, {
+  it('collapses a combo into a line chart on the primary axes', async () => {
+    const xml = await applyChartEdit(COMBO_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       chartType: 'line',
     })
@@ -1245,8 +1307,8 @@ describe('applyChartEdit combo type conversion', () => {
     expect(xml).toContain('<c:majorGridlines/>')
   })
 
-  it('keeps the primary crossAx pair pointing at each other', () => {
-    const xml = applyChartEdit(COMBO_CHART, {
+  it('keeps the primary crossAx pair pointing at each other', async () => {
+    const xml = await applyChartEdit(COMBO_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       chartType: 'column',
     })
@@ -1262,8 +1324,11 @@ describe('applyChartEdit combo type conversion', () => {
     expect(valAx).toContain('<c:crossAx val="1"/>')
   })
 
-  it('combo to pie merges every series and drops all axes', () => {
-    const xml = applyChartEdit(COMBO_CHART, { chartPath: 'xl/charts/chart1.xml', chartType: 'pie' })
+  it('combo to pie merges every series and drops all axes', async () => {
+    const xml = await applyChartEdit(COMBO_CHART, {
+      chartPath: 'xl/charts/chart1.xml',
+      chartType: 'pie',
+    })
     expect(xml).toContain('<c:pieChart>')
     expect(xml).not.toContain('<c:barChart>')
     expect(xml).not.toContain('<c:lineChart>')
@@ -1272,17 +1337,17 @@ describe('applyChartEdit combo type conversion', () => {
     expect(xml.match(/<c:ser>/g)).toHaveLength(2)
   })
 
-  it('refuses a combo containing a scatter group', () => {
-    expect(() =>
+  it('refuses a combo containing a scatter group', async () => {
+    await expect(
       applyChartEdit(SCATTER_COMBO, { chartPath: 'xl/charts/chart1.xml', chartType: 'line' }),
-    ).toThrow(ChartEditError)
+    ).rejects.toThrow(ChartEditError)
   })
 
-  it('a batched conversion wins over a stale combo series set', () => {
+  it('a batched conversion wins over a stale combo series set', async () => {
     // The journal merges a Select Data apply with a later type conversion;
     // running the tagged series set first would rebuild the combo the
     // conversion is supposed to collapse.
-    const xml = applyChartEdit(COMBO_CHART, {
+    const xml = await applyChartEdit(COMBO_CHART, {
       chartPath: 'xl/charts/chart1.xml',
       seriesSet: [
         { name: 'B', values: [1], plot: 'barChart' },

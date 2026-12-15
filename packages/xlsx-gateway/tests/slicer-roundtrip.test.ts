@@ -1,14 +1,13 @@
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 
-import type { MutablePackage } from '../src/gateway/xlsx-drawing-add'
 import {
-  applySlicerState,
   parseSlicerState,
-  SLICER_CACHE_REL_TYPE,
   SLICER_REL_TYPE,
   SlicerAddError,
+  type SlicerControlWrite,
   type SlicerPartState,
+  type SlicerRemovalWrite,
 } from '../src/gateway/xlsx-slicer'
 import {
   assembleWithJsZip,
@@ -17,6 +16,9 @@ import {
   planCellEditsToXlsx,
   type SheetSlicerState,
 } from '../src/gateway/xlsx-gateway'
+import { save } from './helpers/save-harness'
+
+const SLICER_CACHE_REL_TYPE = 'http://schemas.microsoft.com/office/2007/relationships/slicerCache'
 
 const WORKSHEET = `<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -81,7 +83,7 @@ const EXCEL_SLICER_PART = `<?xml version="1.0" encoding="UTF-8" standalone="yes"
 const EXCEL_SLICER_CACHE_PART = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <slicerCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:xr10="http://schemas.microsoft.com/office/spreadsheetml/2016/revision10" name="Slicer_Region" sourceName="Region" xr10:uid="{33333333-3333-3333-3333-333333333333}"><pivotTables><pivotTable tabId="1" name="Pivot1"/></pivotTables><data><tabular pivotCacheId="7" sortOrder="descending" customListSort="0" crossFilter="showItemsWithNoData"><items count="2"><i x="0"/><i x="1" s="1"/></items></tabular></data><extLst><ext uri="{22222222-2222-2222-2222-222222222222}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:slicerCacheDefinition name="Slicer_Region"/></ext></extLst></slicerCacheDefinition>`
 
-function dashboardFixture(): MutablePackage {
+function dashboardFixture(): Package {
   return inMemoryPackage({
     '[Content_Types].xml': CONTENT_TYPES,
     'xl/workbook.xml': DASH_WORKBOOK,
@@ -112,24 +114,80 @@ const EXCEL_WORKSHEET_WITH_SLICER_EXT = `<?xml version="1.0" encoding="UTF-8"?>
   <extLst><ext uri="{A8765BA9-456A-4dab-B4F3-ACF838C121DE}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:slicerList><x14:slicer r:id="rId9"/></x14:slicerList></ext></extLst>
 </worksheet>`
 
-function inMemoryPackage(entries: Record<string, string>): MutablePackage {
-  const files = new Map(Object.entries(entries))
-  return {
-    paths: async () => [...files.keys()],
-    has: async (path) => files.has(path),
-    readText: async (path) => {
-      const content = files.get(path)
-      if (content === undefined) throw new Error(`missing part: ${path}`)
-      return content
-    },
-    write: (path, content) => void files.set(path, content),
-    add: (path, content) => void files.set(path, content),
-    addBinary: (path, bytes) => void files.set(path, new TextDecoder().decode(bytes)),
-    remove: (path) => void files.delete(path),
+/// A package held in memory that each `saveSlicers` replaces with what the save wrote.
+class Package {
+  readonly files: Map<string, string | Uint8Array>
+
+  constructor(entries: Record<string, string>) {
+    this.files = new Map(Object.entries(entries))
+  }
+
+  readonly paths = async (): Promise<string[]> => [...this.files.keys()]
+  readonly has = async (path: string): Promise<boolean> => this.files.has(path)
+  readonly readText = async (path: string): Promise<string> => {
+    const content = this.files.get(path)
+    if (content === undefined) throw new Error(`missing part: ${path}`)
+    return typeof content === 'string' ? content : new TextDecoder().decode(content)
+  }
+
+  write(path: string, content: string): void {
+    this.files.set(path, content)
+  }
+
+  add(path: string, content: string): void {
+    this.files.set(path, content)
+  }
+
+  remove(path: string): void {
+    this.files.delete(path)
   }
 }
 
-function fixture(): MutablePackage {
+function inMemoryPackage(entries: Record<string, string>): Package {
+  return new Package(entries)
+}
+
+/// The sheet whose part is `worksheetPath`, read from the package's workbook and its rels.
+function sheetNameOf(pkg: Package, worksheetPath: string): string {
+  const workbook = String(pkg.files.get('xl/workbook.xml'))
+  const rels = String(pkg.files.get('xl/_rels/workbook.xml.rels'))
+  for (const relationship of rels.match(/<Relationship\b[^>]*>/g) ?? []) {
+    const id = /\bId="([^"]*)"/.exec(relationship)?.[1]
+    const target = /\bTarget="([^"]*)"/.exec(relationship)?.[1]
+    if (id === undefined || target === undefined || `xl/${target}` !== worksheetPath) continue
+    for (const sheet of workbook.match(/<sheet\b[^>]*>/g) ?? []) {
+      if (new RegExp(`\\br:id="${id}"`).test(sheet)) {
+        const name = /\bname="([^"]*)"/.exec(sheet)?.[1]
+        if (name !== undefined) return name
+      }
+    }
+  }
+  throw new Error(`no sheet holds ${worksheetPath}`)
+}
+
+/// Saves the slicer state over `pkg` through the save planner (with
+/// `workbookXml` as the package's workbook), takes what the save wrote into
+/// `pkg`, and answers the saved workbook.
+async function saveSlicers(
+  pkg: Package,
+  state: {
+    readonly slicers: readonly SlicerControlWrite[]
+    readonly removals: readonly SlicerRemovalWrite[]
+  },
+  workbookXml: string,
+): Promise<string> {
+  pkg.write('xl/workbook.xml', workbookXml)
+  const slicers = state.slicers.map(({ worksheetPath, ...control }) => ({
+    ...control,
+    sheetName: sheetNameOf(pkg, worksheetPath),
+  }))
+  const saved = await save(pkg.files, { slicerState: { slicers, removals: state.removals } })
+  pkg.files.clear()
+  for (const [path, entry] of saved.entries) pkg.files.set(path, entry)
+  return saved.workbook()
+}
+
+function fixture(): Package {
   return inMemoryPackage({
     '[Content_Types].xml': CONTENT_TYPES,
     'xl/workbook.xml': WORKBOOK,
@@ -146,7 +204,7 @@ function fixture(): MutablePackage {
   })
 }
 
-function readerOf(pkg: MutablePackage) {
+function readerOf(pkg: Package) {
   return { paths: pkg.paths, readText: pkg.readText }
 }
 
@@ -157,7 +215,7 @@ function excelIdPackage(options: {
   readonly workbookCacheId: number
   readonly definitionX14Id: number | null
   readonly cacheTabularId: number
-}): MutablePackage {
+}): Package {
   const definition =
     options.definitionX14Id === null
       ? PIVOT_CACHE
@@ -205,14 +263,9 @@ const SLICER_INPUT = {
   ],
 }
 
-async function writeInitial(): Promise<{ pkg: MutablePackage; slicer: SlicerPartState }> {
+async function writeInitial(): Promise<{ pkg: Package; slicer: SlicerPartState }> {
   const pkg = fixture()
-  const workbookXml = await applySlicerState(
-    pkg,
-    { slicers: [SLICER_INPUT], removals: [] },
-    WORKBOOK,
-    new Set(),
-  )
+  const workbookXml = await saveSlicers(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK)
   pkg.write('xl/workbook.xml', workbookXml)
   const [slicer] = await parseSlicerState(readerOf(pkg))
   if (slicer === undefined) throw new Error('controls did not restore')
@@ -326,7 +379,7 @@ describe('slicer write + read round trip', () => {
     const { pkg, slicer } = await writeInitial()
     pkg.write(
       'xl/workbook.xml',
-      await applySlicerState(
+      await saveSlicers(
         pkg,
         {
           slicers: [
@@ -349,7 +402,6 @@ describe('slicer write + read round trip', () => {
           removals: [],
         },
         await pkg.readText('xl/workbook.xml'),
-        new Set(),
       ),
     )
     const paths = await pkg.paths()
@@ -373,7 +425,7 @@ describe('slicer write + read round trip', () => {
         '<slicer name="Region" cache="Slicer_Region" caption="Region" columnCount="2" ' +
         'style="SlicerStyleOther1" rowHeight="241300"/></slicers>',
     )
-    await applySlicerState(
+    await saveSlicers(
       pkg,
       {
         slicers: [
@@ -388,7 +440,6 @@ describe('slicer write + read round trip', () => {
         removals: [],
       },
       WORKBOOK,
-      new Set(),
     )
     const xml = await pkg.readText('xl/slicers/slicer1.xml')
     expect(xml).toContain('columnCount="2"')
@@ -403,7 +454,7 @@ describe('slicer write + read round trip', () => {
       '<?xml version="1.0" encoding="UTF-8"?>' +
         '<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" r:id="rId1" refreshOnLoad="1"/>',
     )
-    await applySlicerState(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK, new Set())
+    await saveSlicers(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK)
     const xml = await pkg.readText('xl/pivotCache/pivotCacheDefinition1.xml')
     expect(xml).toContain('refreshOnLoad="1"')
     expect(xml).toContain('<x14:pivotCacheDefinition pivotCacheId="1"/>')
@@ -420,7 +471,7 @@ describe('slicer write + read round trip', () => {
         '</sheetData><conditionalFormatting sqref="A1"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:id>{1}</x14:id></ext></extLst></cfRule></conditionalFormatting>',
       ),
     )
-    await applySlicerState(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK, new Set())
+    await saveSlicers(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK)
     const xml = await pkg.readText('xl/worksheets/sheet1.xml')
     const slicerExt = xml.indexOf('<x14:slicerList>')
     expect(slicerExt).toBeGreaterThan(xml.indexOf('</conditionalFormatting>'))
@@ -438,7 +489,7 @@ describe('slicer write + read round trip', () => {
         '<extLst><ext uri="{FOREIGN}" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"><x15:pivotCacheDecoupled/></ext></extLst></pivotCacheDefinition>',
       ),
     )
-    await applySlicerState(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK, new Set())
+    await saveSlicers(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK)
     const xml = await pkg.readText('xl/pivotCache/pivotCacheDefinition1.xml')
     expect(xml.match(/<extLst>/g)).toHaveLength(1)
     expect(xml).toContain('<x15:pivotCacheDecoupled/>')
@@ -452,14 +503,13 @@ describe('slicer write + read round trip', () => {
     const { pkg, slicer } = await writeInitial()
     pkg.write(
       'xl/workbook.xml',
-      await applySlicerState(
+      await saveSlicers(
         pkg,
         {
           slicers: [],
           removals: [{ partPath: slicer.partPath, cachePath: slicer.cachePath }],
         },
         await pkg.readText('xl/workbook.xml'),
-        new Set(),
       ),
     )
     const paths = await pkg.paths()
@@ -496,12 +546,7 @@ describe('slicer write + read round trip', () => {
       '<slicerCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" name="Slicer_Product" sourceName="Product"><pivotTables><pivotTable tabId="1"/></pivotTables><data><olap><pivotTables><pivotTable name="Pivot1"/></pivotTables></olap></data></slicerCacheDefinition>',
     )
     // An empty state (no slicers, no removals) is a no-op for the foreign parts.
-    await applySlicerState(
-      pkg,
-      { slicers: [], removals: [] },
-      await pkg.readText('xl/workbook.xml'),
-      new Set(),
-    )
+    await saveSlicers(pkg, { slicers: [], removals: [] }, await pkg.readText('xl/workbook.xml'))
     expect(await pkg.has('xl/slicers/slicer2.xml')).toBe(true)
     expect(await pkg.has('xl/slicerCaches/slicerCache2.xml')).toBe(true)
     // OLAP caches are skipped by the reader (not representable in-session).
@@ -516,7 +561,7 @@ describe('slicer write + read round trip', () => {
       '<timelines xmlns="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main">' +
         '<timeline name="Date" cache="Timeline_Date" caption="Date" level="2" selectionLevel="2"/></timelines>',
     )
-    await applySlicerState(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK, new Set())
+    await saveSlicers(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK)
     expect(await pkg.has('xl/timelines/timeline1.xml')).toBe(true)
     // and the reader does not surface it as a session control
     const restored = await parseSlicerState(readerOf(pkg))
@@ -526,14 +571,13 @@ describe('slicer write + read round trip', () => {
   it('rejects writing and removing the same part in one save', async () => {
     const { pkg, slicer } = await writeInitial()
     await expect(
-      applySlicerState(
+      saveSlicers(
         pkg,
         {
           slicers: [{ ...SLICER_INPUT, partPath: slicer.partPath, cachePath: slicer.cachePath }],
           removals: [{ partPath: slicer.partPath, cachePath: slicer.cachePath }],
         },
         WORKBOOK,
-        new Set(),
       ),
     ).rejects.toThrow(SlicerAddError)
   })
@@ -542,18 +586,17 @@ describe('slicer write + read round trip', () => {
     const pkg = fixture()
     pkg.remove('xl/pivotTables/pivotTable1.xml')
     await expect(
-      applySlicerState(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK, new Set()),
+      saveSlicers(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK),
     ).rejects.toThrow(/missing from the workbook/)
   })
 })
 
 it('opens up a self-closing <definedNames/> instead of appending a second container', async () => {
   const pkg = fixture()
-  const workbook = await applySlicerState(
+  const workbook = await saveSlicers(
     pkg,
     { slicers: [SLICER_INPUT], removals: [] },
     WORKBOOK_WITH_SELF_CLOSING_DEFINED_NAMES,
-    new Set(),
   )
   // openpyxl writes <definedNames/>; a second container after </sheets> is a
   // schema violation Excel repairs
@@ -575,7 +618,7 @@ it('keeps one definedName per slicerCache across saves and refreshes its value',
     'Region</definedName>',
   )
   pkg.write('xl/workbook.xml', stale)
-  const saved = await applySlicerState(
+  const saved = await saveSlicers(
     pkg,
     {
       slicers: [
@@ -590,7 +633,6 @@ it('keeps one definedName per slicerCache across saves and refreshes its value',
       removals: [],
     },
     stale,
-    new Set(),
   )
   expect(saved.match(/<definedName\b/g) ?? []).toHaveLength(1)
   expect(saved).toContain('<definedName name="Slicer_Region">#N/A</definedName>')
@@ -603,7 +645,7 @@ it('preserves Excel-authored slicer part and slicerCache bits on rewrite', async
   pkg.write('xl/pivotCache/pivotCacheDefinition1.xml', PIVOT_CACHE_WITH_X14_EXT_7)
   pkg.add('xl/slicers/slicer1.xml', EXCEL_SLICER_PART)
   pkg.add('xl/slicerCaches/slicerCache1.xml', EXCEL_SLICER_CACHE_PART)
-  await applySlicerState(
+  await saveSlicers(
     pkg,
     {
       slicers: [
@@ -618,7 +660,6 @@ it('preserves Excel-authored slicer part and slicerCache bits on rewrite', async
       removals: [],
     },
     WORKBOOK,
-    new Set(),
   )
   const slicerXml = await pkg.readText('xl/slicers/slicer1.xml')
   expect(slicerXml).toContain(
@@ -662,7 +703,7 @@ it('pins the MS-XLSX 2.2.2 ext URIs Excel writes', async () => {
 it("adds to Excel's real x14:slicerList ext instead of creating a second one", async () => {
   const pkg = fixture()
   pkg.write('xl/worksheets/sheet1.xml', EXCEL_WORKSHEET_WITH_SLICER_EXT)
-  await applySlicerState(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK, new Set())
+  await saveSlicers(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK)
   const worksheet = await pkg.readText('xl/worksheets/sheet1.xml')
   expect(worksheet.match(/uri="\{A8765BA9-456A-4dab-B4F3-ACF838C121DE\}"/g) ?? []).toHaveLength(1)
   // the sheet was already wired (rId9); the new control joins the same list
@@ -697,7 +738,7 @@ it("removes a restored control wired through Excel's real worksheet ext URI", as
   )
   pkg.write(
     'xl/workbook.xml',
-    await applySlicerState(
+    await saveSlicers(
       pkg,
       {
         slicers: [],
@@ -706,7 +747,6 @@ it("removes a restored control wired through Excel's real worksheet ext URI", as
         ],
       },
       workbookWithExt,
-      new Set(),
     ),
   )
   const worksheet = await pkg.readText('xl/worksheets/sheet1.xml')
@@ -721,11 +761,10 @@ it("removes a restored control wired through Excel's real worksheet ext URI", as
 
 it('wires the control to the sheet that hosts it, not the pivot sheet', async () => {
   const pkg = dashboardFixture()
-  const firstSave = await applySlicerState(
+  const firstSave = await saveSlicers(
     pkg,
     { slicers: [{ ...SLICER_INPUT, worksheetPath: 'xl/worksheets/sheet2.xml' }], removals: [] },
     DASH_WORKBOOK,
-    new Set(),
   )
   pkg.write('xl/workbook.xml', firstSave)
   // the binding's tabId is the PivotTable view's sheet (Data), not the
@@ -751,7 +790,7 @@ it('wires the control to the sheet that hosts it, not the pivot sheet', async ()
     sheetId: 'sheet-2',
     worksheetPath: 'xl/worksheets/sheet2.xml',
   })
-  const secondSave = await applySlicerState(
+  const secondSave = await saveSlicers(
     pkg,
     {
       slicers: [
@@ -767,7 +806,6 @@ it('wires the control to the sheet that hosts it, not the pivot sheet', async ()
       removals: [],
     },
     await pkg.readText('xl/workbook.xml'),
-    new Set(),
   )
   pkg.write('xl/workbook.xml', secondSave)
   const dashAgain = await pkg.readText('xl/worksheets/sheet2.xml')
@@ -792,7 +830,7 @@ it('resolves tabular@pivotCacheId through the x14 id space, not the workbook cac
   // freshly allocated one, which would strand every other cache on that id)
   pkg.write(
     'xl/workbook.xml',
-    await applySlicerState(
+    await saveSlicers(
       pkg,
       {
         slicers: [
@@ -807,7 +845,6 @@ it('resolves tabular@pivotCacheId through the x14 id space, not the workbook cac
         removals: [],
       },
       await pkg.readText('xl/workbook.xml'),
-      new Set(),
     ),
   )
   const definition = await pkg.readText('xl/pivotCache/pivotCacheDefinition1.xml')
@@ -852,7 +889,7 @@ it('keeps every Report Connections pivot on a slicerCache rewrite', async () => 
       '<pivotTables><pivotTable tabId="1" name="Pivot1"/><pivotTable tabId="2" name="Pivot2"/></pivotTables>',
     ),
   )
-  await applySlicerState(
+  await saveSlicers(
     pkg,
     {
       slicers: [
@@ -867,7 +904,6 @@ it('keeps every Report Connections pivot on a slicerCache rewrite', async () => 
       removals: [],
     },
     WORKBOOK,
-    new Set(),
   )
   const cacheXml = await pkg.readText('xl/slicerCaches/slicerCache1.xml')
   expect(cacheXml.match(/<pivotTables>/g) ?? []).toHaveLength(1)
@@ -1206,7 +1242,7 @@ const TWO_CONTROL_DRAWING =
   '</a:graphicData></a:graphic></xdr:graphicFrame></xdr:twoCellAnchor>' +
   '</xdr:wsDr>'
 
-function sharedPartPackage(): MutablePackage {
+function sharedPartPackage(): Package {
   const pkg = fixture()
   pkg.write('xl/pivotCache/pivotCacheDefinition1.xml', PIVOT_CACHE_WITH_X14_EXT_7)
   pkg.add('xl/slicers/slicer1.xml', SHARED_SLICERS_PART)
@@ -1236,11 +1272,10 @@ const SHARED_COUNTRY_INPUT = {
 describe('shared slicers parts (one part, several controls)', () => {
   it('rewrites only the matching control and preserves the other one verbatim', async () => {
     const pkg = sharedPartPackage()
-    await applySlicerState(
+    await saveSlicers(
       pkg,
       { slicers: [{ ...SHARED_REGION_INPUT, caption: 'Region!' }], removals: [] },
       WORKBOOK,
-      new Set(),
     )
     const part = await pkg.readText('xl/slicers/slicer1.xml')
     expect(part.match(/<slicer\b/g) ?? []).toHaveLength(2)
@@ -1259,7 +1294,7 @@ describe('shared slicers parts (one part, several controls)', () => {
 
   it('updates every restored control of a shared part without dropping one', async () => {
     const pkg = sharedPartPackage()
-    await applySlicerState(
+    await saveSlicers(
       pkg,
       {
         slicers: [
@@ -1269,7 +1304,6 @@ describe('shared slicers parts (one part, several controls)', () => {
         removals: [],
       },
       WORKBOOK,
-      new Set(),
     )
     const part = await pkg.readText('xl/slicers/slicer1.xml')
     expect(part.match(/<slicer\b/g) ?? []).toHaveLength(2)
@@ -1292,7 +1326,7 @@ describe('shared slicers parts (one part, several controls)', () => {
     )
     pkg.add('xl/slicerCaches/slicerCache1.xml', COUNTRY_CACHE_PART)
     pkg.add('xl/drawings/drawing1.xml', TWO_CONTROL_DRAWING)
-    await applySlicerState(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK, new Set())
+    await saveSlicers(pkg, { slicers: [SLICER_INPUT], removals: [] }, WORKBOOK)
     const slicerPaths = (await pkg.paths()).filter((path) => /^xl\/slicers\//.test(path))
     expect(slicerPaths).toEqual(['xl/slicers/slicer1.xml'])
     const part = await pkg.readText('xl/slicers/slicer1.xml')
@@ -1305,7 +1339,7 @@ describe('shared slicers parts (one part, several controls)', () => {
     const pkg = sharedPartPackage()
     pkg.write('xl/worksheets/_rels/sheet1.xml.rels', SHEET_RELS_WITH_SLICER_AND_DRAWING)
     pkg.add('xl/drawings/drawing1.xml', TWO_CONTROL_DRAWING)
-    await applySlicerState(
+    await saveSlicers(
       pkg,
       {
         slicers: [],
@@ -1314,7 +1348,6 @@ describe('shared slicers parts (one part, several controls)', () => {
         ],
       },
       WORKBOOK,
-      new Set(),
     )
     const part = await pkg.readText('xl/slicers/slicer1.xml')
     expect(part.match(/<slicer\b/g) ?? []).toHaveLength(1)
@@ -1384,7 +1417,7 @@ const KOREAN_SHEET_RELS =
   '" Target="../slicers/slicer1.xml"/>' +
   '</Relationships>'
 
-function koreanPackage(): MutablePackage {
+function koreanPackage(): Package {
   const pkg = fixture()
   pkg.write('xl/pivotCache/pivotCacheDefinition1.xml', PIVOT_CACHE_WITH_X14_EXT_7)
   pkg.add('xl/slicers/slicer1.xml', KOREAN_SLICER_PART)
@@ -1406,11 +1439,10 @@ const KOREAN_SLICER_INPUT = {
 describe('definedName is keyed on the slicerCache name', () => {
   it('writes the name exactly like the cache, not like the control', async () => {
     const pkg = koreanPackage()
-    const workbook = await applySlicerState(
+    const workbook = await saveSlicers(
       pkg,
       { slicers: [KOREAN_SLICER_INPUT], removals: [] },
       WORKBOOK,
-      new Set(),
     )
     expect(workbook).toContain('<definedName name="슬라이서_담당PM">#N/A</definedName>')
     expect(workbook).not.toContain('Slicer_담당 1')
@@ -1422,7 +1454,7 @@ describe('definedName is keyed on the slicerCache name', () => {
 
   it('removes the cache-named definedName together with the control', async () => {
     const pkg = koreanPackage()
-    const workbook = await applySlicerState(
+    const workbook = await saveSlicers(
       pkg,
       {
         slicers: [],
@@ -1431,7 +1463,6 @@ describe('definedName is keyed on the slicerCache name', () => {
         ],
       },
       WORKBOOK,
-      new Set(),
     )
     expect(workbook).not.toContain('슬라이서_담당PM')
     expect(workbook).not.toContain('Slicer_')
@@ -1452,11 +1483,10 @@ describe('definedName is keyed on the slicerCache name', () => {
     )
     pkg.add('xl/slicerCaches/slicerCache1.xml', COUNTRY_CACHE_PART)
     pkg.add('xl/drawings/drawing1.xml', TWO_CONTROL_DRAWING)
-    const workbook = await applySlicerState(
+    const workbook = await saveSlicers(
       pkg,
       { slicers: [{ ...SLICER_INPUT, sourceName: 'Product', caption: 'Fresh' }], removals: [] },
       WORKBOOK,
-      new Set(),
     )
     expect(workbook).toContain('<definedName name="Slicer_Product">#N/A</definedName>')
     expect(workbook).not.toContain('Slicer_Fresh')
@@ -1466,7 +1496,7 @@ describe('definedName is keyed on the slicerCache name', () => {
   it('does not strip an arbitrary shared control when the removal cache part is gone', async () => {
     const pkg = sharedPartPackage()
     const before = await pkg.readText('xl/slicers/slicer1.xml')
-    await applySlicerState(
+    await saveSlicers(
       pkg,
       {
         slicers: [],
@@ -1475,7 +1505,6 @@ describe('definedName is keyed on the slicerCache name', () => {
         ],
       },
       WORKBOOK,
-      new Set(),
     )
     const after = await pkg.readText('xl/slicers/slicer1.xml')
     expect(after.match(/<slicer\b/g) ?? []).toHaveLength(2)

@@ -77,16 +77,6 @@ function chosenBranch(alternateContentInner: string): ChildElement | null {
   )
 }
 
-/// The section's entries as written: each is a plain `<tag>` element or a
-/// whole AlternateContent block, kept verbatim so a rewrite of the section
-/// leaves them (and the namespace bindings inside them) byte for byte.
-/// Other children are not entries and are dropped, as before.
-export function styleEntrySlots(sectionInner: string, tag: string): string[] {
-  return childElements(sectionInner)
-    .filter((child) => child.name === tag || isAlternateContent(child.name))
-    .map((child) => child.xml)
-}
-
 /// The `<tag>` elements a core-only consumer reads from a section, in index
 /// order — what the sidecar reports and what ids in the workbook point at.
 export function resolvedStyleEntries(sectionInner: string, tag: string): string[] {
@@ -96,23 +86,4 @@ export function resolvedStyleEntries(sectionInner: string, tag: string): string[
     const branch = chosenBranch(child.inner)
     return branch === null ? [] : resolvedStyleEntries(branch.inner, tag)
   })
-}
-
-/// The element a slot stands for. An AlternateContent block must resolve to
-/// exactly one `<tag>`, or every later id would mean something else to a
-/// reader than to this editor — such a stylesheet is refused, not guessed at.
-export function resolveStyleEntry(slot: string, tag: string): string {
-  if (!slot.startsWith('<') || !isAlternateContent(/^<([^\s/>]+)/.exec(slot)?.[1] ?? '')) {
-    return slot
-  }
-  const [block] = childElements(slot)
-  const branch = block === undefined ? null : chosenBranch(block.inner)
-  const entries = branch === null ? [] : resolvedStyleEntries(branch.inner, tag)
-  if (entries.length !== 1) {
-    throw new Error(
-      `The workbook stylesheet wraps a ${tag} entry in a compatibility block it cannot read — ` +
-        'style edits cannot be saved.',
-    )
-  }
-  return entries[0]!
 }

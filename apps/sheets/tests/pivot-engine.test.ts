@@ -1,14 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import {
-  parsePivotDefinition,
-  setPivotRefreshOnLoad,
-} from '@seuoffice/xlsx-gateway/gateway/xlsx-pivot'
+import { parsePivotDefinition } from '@seuoffice/xlsx-gateway/gateway/xlsx-pivot'
 import {
   PivotRefreshError,
   growPivotDefinition,
   recomputePivotData,
 } from '@seuoffice/xlsx-gateway/domain/pivot-engine'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 
 const PIVOT_XML =
   '<pivotTableDefinition name="PivotTable1" cacheId="1">' +
@@ -85,15 +83,25 @@ describe('parsePivotDefinition', () => {
   })
 })
 
-describe('setPivotRefreshOnLoad', () => {
-  it('adds the attribute and replaces an existing value', () => {
+/// A save that asks for the pivot cache at `xl/pivotCache/pivotCacheDefinition1.xml`
+/// to refresh on load; answers the definition it wrote.
+async function refreshOnLoad(definition: string): Promise<string> {
+  const path = 'xl/pivotCache/pivotCacheDefinition1.xml'
+  const saved = await save(book({ parts: { [path]: definition } }), {
+    pivotCacheRefreshPaths: [path],
+  })
+  return saved.text(path)
+}
+
+describe('pivot cache refresh on load', () => {
+  it('adds the attribute and replaces an existing value', async () => {
     expect(
-      setPivotRefreshOnLoad(
+      await refreshOnLoad(
         '<pivotCacheDefinition r:id="rId1"><cacheFields/></pivotCacheDefinition>',
       ),
     ).toContain('<pivotCacheDefinition refreshOnLoad="1" r:id="rId1">')
     expect(
-      setPivotRefreshOnLoad(
+      await refreshOnLoad(
         '<pivotCacheDefinition refreshOnLoad="0"><cacheFields/></pivotCacheDefinition>',
       ),
     ).toContain('refreshOnLoad="1"')

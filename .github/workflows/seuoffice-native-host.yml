@@ -1,0 +1,349 @@
+name: seuoffice native-host
+
+# The real-app evidence of the native-only IPC channels (the native-host specs of
+# crates/shell/e2e/native-host), without the rest of the real-app tests. `seuoffice rust` calls
+# this in the same run as its IPC comparison, which takes the receipts from there; by hand:
+#   gh workflow run "seuoffice native-host" --ref <branch>
+# and then `seuoffice rust` with native_host_run set to that run.
+#
+# The `seuoffice shell` gate=e2e job ran the same specs after building everything on one runner
+# per OS: the document engine and the renderer bundles (25-35 min on the Mac and Windows runners),
+# the app (35-45 min), the Korean IME for its other scenarios (33 min), then the specs one after
+# another (18-20 min). Here
+#   - the engine and the renderer bundles are built once, on Linux, where the engine takes about
+#     10 minutes (renderers); they are the same files on every OS,
+#   - the app is built per OS beside it (app), with what it carries that is built per OS,
+#   - the specs run in shares, each on its own runner (specs): a share stages the renderer
+#     bundles into the app the way the installer lays them out, runs its specs and checks them
+#     on that runner (crates/shell/ci/native-host-check.mjs, the same paths as one job),
+#   - the receipts of the shares make one receipts.json per OS (receipts), uploaded as
+#     `e2e-macOS` and `e2e-Windows`, the artifacts the IPC comparison reads.
+# A spec whose check is controlled by another spec's run shares that runner
+# (scripts/ci/native-host.mjs). Nothing here touches a person's machine: the spec runners refuse
+# anything but a GitHub-hosted runner, and every folder is below RUNNER_TEMP.
+
+on:
+  workflow_call:
+    inputs:
+      shares:
+        description: Runners per OS the specs are split over
+        type: number
+        default: 4
+  workflow_dispatch:
+    inputs:
+      shares:
+        description: Runners per OS the specs are split over
+        type: choice
+        options: ['1', '2', '3', '4', '6']
+        default: '4'
+
+permissions:
+  contents: read
+
+env:
+  # the preload bundles and the renderer builds need the workspace packages, not Electron
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      shares: ${{ steps.shares.outputs.shares }}
+      count: ${{ steps.shares.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+      - id: shares
+        env:
+          SHARES: ${{ inputs.shares || '4' }}
+        run: |
+          case "$SHARES" in ''|*[!0-9]*) echo "::error::shares must be a number"; exit 1 ;; esac
+          list=$(node -e 'console.log(JSON.stringify([...Array(Number(process.argv[1])).keys()]))' "$SHARES")
+          echo "shares=$list" >> "$GITHUB_OUTPUT"
+          echo "count=$SHARES" >> "$GITHUB_OUTPUT"
+          for i in $(seq 0 $((SHARES - 1))); do echo "share $i: $(node scripts/ci/native-host.mjs shard "$i/$SHARES")"; done
+
+  # The document engine, every renderer bundle the app serves and the engine host, on Linux. The
+  # Electron main bundles and the engine host take the engine as an asset, so it is built first.
+  # The sheets sidecar is native and built by each OS's app job instead.
+  renderers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      # cargo resolves the rhwp path dependency on every call, the cache's included
+      - name: rhwp source
+        run: node tools/build-rhwp-core.mjs --source-only
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
+      # the release engine's dependencies, as the wasm job of seuoffice rust keeps them
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: crates -> target
+          shared-key: office-wasm-release
+          save-if: false
+      - name: npm ci
+        run: npm ci
+      - name: document engine
+        run: npm run build:wasm
+      - name: renderer bundles (build:apps without the native sidecar)
+        run: |
+          # build:apps as package.json has it, with the sheets build that leaves out the sidecar
+          apps=$(node -p "require('./package.json').scripts['build:apps']")
+          native='npm run build -w @seuoffice/sheets'
+          case "$apps" in *"$native"*) ;; *) echo "::error::build:apps no longer builds sheets as '$native'"; exit 1 ;; esac
+          bash -euo pipefail -c "${apps/"$native"/npm run build:app -w @seuoffice/sheets}"
+      # a browser bundle that carries the engine, the same on every OS
+      - name: engine host
+        run: node crates/shell/engine-host/build.mjs
+      - name: keep the bundles
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-host-renderers
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: true
+          path: |
+            apps/*/out/
+            packages/cli/dist/
+            crates/shell/out/engine-host/
+            crates/target/wasm32-wasip1/release/office_wasm.wasm
+
+  # The app with the e2e replay markers, per OS, with every resource built on that OS. The
+  # renderer bundles, the engine and the engine host come from the renderers job, at the share.
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macOS, Windows]
+    runs-on: ${{ matrix.os == 'macOS' && 'macos-latest' || 'windows-latest' }}
+    timeout-minutes: 120
+    # The release profile with the optimiser turned down: a cold build took 35-45 minutes, most of
+    # it optimising dependencies the specs do not time. Panics, features and the code built are
+    # the release profile's (the e2e-replay build is not the shipped one either).
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '256'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/shell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: rhwp source
+        working-directory: .
+        run: node tools/build-rhwp-core.mjs --source-only
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: |
+            crates/shell
+            apps/sheets/native/xlsx-engine
+          shared-key: native-host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build environment
+        run: |
+          # the Strawberry perl vendored OpenSSL configures with (Git Bash's perl lacks modules)
+          if [ "$RUNNER_OS" = Windows ]; then printf '%s\n' 'OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe' >> "$GITHUB_ENV"; fi
+          rustc --version
+          cargo --version
+      - name: npm ci (esbuild and the workspace packages of the preloads)
+        working-directory: .
+        run: npm ci --ignore-scripts
+      - name: sheets sidecar
+        working-directory: .
+        run: npm run native:build -w @seuoffice/sheets
+      - name: preloads
+        working-directory: .
+        run: node crates/shell/bridge/preloads.mjs
+      - name: native helpers (macOS)
+        if: runner.os == 'macOS'
+        working-directory: .
+        run: swiftc -O packages/pdf2docx/ocr-helper/vision-ocr.swift -o packages/pdf2docx/ocr-helper/vision-ocr
+      - name: native helpers (Windows)
+        if: runner.os == 'Windows'
+        working-directory: .
+        run: |
+          node packages/pdf2docx/ocr-helper/build-win.mjs
+          node apps/shell/src/main/quick-look/build-win.mjs
+
+      - name: Tauri CLI
+        if: runner.os == 'macOS'
+        run: npm install --no-audit --no-fund
+      # the bundle carries what exists here; the share adds the renderer bundles and the engine
+      - name: build the app bundle (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          export APPLE_SIGNING_IDENTITY=-
+          config=$(node e2e/stage-resources.mjs mac-config)
+          npx tauri build --bundles app --verbose --config "$config" -- --locked --features e2e-replay
+          app=$(find target/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)
+          bash ci/replay-guard.sh present "$app/Contents/MacOS/SeuOffice"
+          tar -czf target/native-host-app.tgz -C "$(dirname "$app")" "$(basename "$app")"
+      - name: build and stage the resources (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked --release --verbose --features e2e-replay
+          node e2e/stage-resources.mjs win-stage target/release
+          bash ci/replay-guard.sh present target/release/SeuOffice.exe
+          # relative paths: the GNU tar of Git Bash takes D:\... for a remote host
+          tar -czf target/native-host-app.tgz -C target/release SeuOffice.exe resources
+      - name: keep the app
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-host-app-${{ matrix.os }}
+          path: crates/shell/target/native-host-app.tgz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  specs:
+    needs: [plan, renderers, app]
+    # an OS whose app did not build has no artifact to download; the other OS still runs
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.renderers.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macOS, Windows]
+        share: ${{ fromJSON(needs.plan.outputs.shares) }}
+    runs-on: ${{ matrix.os == 'macOS' && 'macos-latest' || 'windows-latest' }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/shell
+    steps:
+      - name: refuse anything but a GitHub-hosted runner
+        # before the checkout crates/shell does not exist yet
+        working-directory: ${{ runner.temp }}
+        run: |
+          if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || [ "${GITHUB_ACTIONS:-}" != true ] || [ -z "${RUNNER_TEMP:-}" ]; then
+            echo "::error::the real-app tests run only on GitHub-hosted runners"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: npm ci (the fixtures and the checker)
+        working-directory: .
+        run: npm ci --ignore-scripts
+      - name: the renderer bundles and the engine
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-host-renderers
+          path: .
+      - name: the app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-host-app-${{ matrix.os }}
+          path: crates/shell/target/native-host-app
+      - name: stage the app
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            mkdir -p target/release/bundle/macos
+            tar -xzf target/native-host-app/native-host-app.tgz -C target/release/bundle/macos
+            app=$(find target/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)
+            node ../../scripts/ci/native-host.mjs stage-mac "$app"
+            # the bundle was sealed before its renderer bundles came: seal it again, as ad hoc as before
+            codesign --force --deep --sign - --preserve-metadata=identifier,entitlements,requirements,flags,runtime "$app"
+            ci/mac-check-signature.sh "$app"
+            echo "SHELL_BIN=$PWD/$app/Contents/MacOS/SeuOffice" >> "$GITHUB_ENV"
+          else
+            mkdir -p target/release
+            tar -xzf target/native-host-app/native-host-app.tgz -C target/release
+            node e2e/stage-resources.mjs win-stage target/release
+            echo "SHELL_BIN=$(cygpath -m "$PWD")/target/release/SeuOffice.exe" >> "$GITHUB_ENV"
+          fi
+      - name: the e2e build has the replay markers
+        run: bash ci/replay-guard.sh present "$SHELL_BIN"
+
+      - name: the specs of this share
+        id: share
+        env:
+          SHARE: ${{ matrix.share }}/${{ needs.plan.outputs.count }}
+        run: echo "only=$(node ../../scripts/ci/native-host.mjs shard "$SHARE")" >> "$GITHUB_OUTPUT"
+      - name: run the native-host specs
+        env:
+          ONLY: ${{ steps.share.outputs.only }}
+        run: |
+          echo "specs: $ONLY"
+          base="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then base=$(cygpath -m "$RUNNER_TEMP"); fi
+          node e2e/native-host/run.mjs --bin "$SHELL_BIN" --root "$base/e2e/native-host" --fixtures "$base/e2e-fixtures" --only "$ONLY"
+      # A failed scenario fails the step and gets a failed receipt; a spec that did not run gets none.
+      - name: native-host receipts
+        if: ${{ !cancelled() }}
+        env:
+          ONLY: ${{ steps.share.outputs.only }}
+        run: |
+          set +e
+          base="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then base=$(cygpath -m "$RUNNER_TEMP"); fi
+          root="$base/e2e/native-host"
+          mkdir -p "$root"
+          node ci/native-host-check.mjs --root "$root" --os "$RUNNER_OS" --sha "$GITHUB_SHA" --only "$ONLY" --markdown "$root/report.md" | tee "$root/report.txt"
+          status=${PIPESTATUS[0]}
+          { echo "### Native-host IPC evidence on $RUNNER_OS, share ${{ matrix.share }}"; cat "$root/report.md"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: keep the records
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-host-${{ matrix.os }}-${{ matrix.share }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/e2e/native-host/
+            !${{ runner.temp }}/e2e/native-host/*/userdata/**
+
+  # One receipts.json per OS out of the shares', beside every record it names: the `e2e-<OS>`
+  # artifact of the gate=e2e job, as tools/ipc-diff/native-host-evidence.ts reads it.
+  receipts:
+    needs: [app, specs]
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macOS, Windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-host-${{ matrix.os }}-*
+          path: ${{ runner.temp }}/shares
+      # every spec must have left records; what did is uploaded either way, and the IPC
+      # comparison reports the rest as pending
+      - name: one receipts.json of every share
+        run: |
+          shares=()
+          for dir in "$RUNNER_TEMP"/shares/*/; do shares+=("$dir"); done
+          node scripts/ci/native-host.mjs merge --expect "$(node scripts/ci/native-host.mjs shard 0/1)" "$RUNNER_TEMP/merged/e2e/native-host" "${shares[@]}"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: e2e-${{ matrix.os }}
+          path: ${{ runner.temp }}/merged/
+          if-no-files-found: error

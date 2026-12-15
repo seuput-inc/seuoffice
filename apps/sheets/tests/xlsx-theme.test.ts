@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyThemeState, ThemeStateError } from '@seuoffice/xlsx-gateway/gateway/xlsx-theme'
+import {
+  ThemeStateError,
+  type WorkbookThemeState,
+} from '@seuoffice/xlsx-gateway/gateway/xlsx-theme'
+import { book, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 
 const THEME =
   '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office">' +
@@ -38,9 +42,27 @@ const PALETTE = [
   '#999999',
 ]
 
-describe('applyThemeState', () => {
-  it('rewrites clrScheme slots with the light/dark index swap', () => {
-    const xml = applyThemeState(THEME, { colors: { name: 'Custom', values: PALETTE } })
+const THEME_PATH = 'xl/theme/theme1.xml'
+
+/// The theme part a save writes when it applies `state` to a workbook whose
+/// theme is `themeXml`.
+async function applyThemeState(themeXml: string, state: WorkbookThemeState): Promise<string> {
+  const saved = await save(
+    book({
+      workbookRels:
+        '<Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>',
+      contentTypes:
+        '<Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>',
+      parts: { [THEME_PATH]: themeXml },
+    }),
+    { themeState: state },
+  )
+  return saved.text(THEME_PATH)
+}
+
+describe('theme save', () => {
+  it('rewrites clrScheme slots with the light/dark index swap', async () => {
+    const xml = await applyThemeState(THEME, { colors: { name: 'Custom', values: PALETTE } })
     expect(xml).toContain('<a:clrScheme name="Custom">')
     expect(xml).toContain('<a:dk1><a:srgbClr val="000001"/></a:dk1>')
     expect(xml).toContain('<a:lt1><a:srgbClr val="FFFFFE"/></a:lt1>')
@@ -52,8 +74,8 @@ describe('applyThemeState', () => {
     expect(xml).toContain('typeface="Calibri Light"')
   })
 
-  it('rewrites only the latin typefaces of the fontScheme', () => {
-    const xml = applyThemeState(THEME, {
+  it('rewrites only the latin typefaces of the fontScheme', async () => {
+    const xml = await applyThemeState(THEME, {
       fonts: { name: 'Georgia', major: 'Georgia', minor: 'Georgia' },
     })
     expect(xml).toContain('<a:fontScheme name="Georgia">')
@@ -64,18 +86,18 @@ describe('applyThemeState', () => {
     expect(xml).toContain('<a:accent1><a:srgbClr val="4472C4"/></a:accent1>')
   })
 
-  it('rejects malformed palettes and themes without the target scheme', () => {
-    expect(() =>
+  it('rejects malformed palettes and themes without the target scheme', async () => {
+    await expect(
       applyThemeState(THEME, { colors: { name: 'X', values: PALETTE.slice(0, 11) } }),
-    ).toThrow(ThemeStateError)
-    expect(() =>
+    ).rejects.toThrow(ThemeStateError)
+    await expect(
       applyThemeState(THEME, { colors: { name: 'X', values: [...PALETTE.slice(0, 11), 'red'] } }),
-    ).toThrow(ThemeStateError)
-    expect(() => applyThemeState('<a:theme/>', { colors: { name: 'X', values: PALETTE } })).toThrow(
-      ThemeStateError,
-    )
-    expect(() =>
+    ).rejects.toThrow(ThemeStateError)
+    await expect(
+      applyThemeState('<a:theme/>', { colors: { name: 'X', values: PALETTE } }),
+    ).rejects.toThrow(ThemeStateError)
+    await expect(
       applyThemeState('<a:theme/>', { fonts: { name: 'X', major: 'A', minor: 'B' } }),
-    ).toThrow(ThemeStateError)
+    ).rejects.toThrow(ThemeStateError)
   })
 })

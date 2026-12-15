@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { applySheetNotes, type SheetNote } from '../src/gateway/xlsx-notes'
+import type { SheetNote } from '../src/gateway/xlsx-notes'
+import { book, save } from './helpers/save-harness'
 
 /**
  * A picture painted onto a note.
@@ -19,31 +20,12 @@ const VML_RELS_PATH = 'xl/drawings/_rels/vmlDrawing1.vml.rels'
 /// separately, so the bytes themselves are not what is measured.
 const PNG_1PX = '89504e470d0a1a0a'
 
-function pkgOf(files: Map<string, string>, binary: Map<string, Uint8Array>) {
-  return {
-    paths: async () => [...files.keys(), ...binary.keys()],
-    has: async (path: string) => files.has(path) || binary.has(path),
-    readText: async (path: string) => {
-      const content = files.get(path)
-      if (content === undefined) throw new Error(`missing part: ${path}`)
-      return content
-    },
-    write: (path: string, content: string) => void files.set(path, content),
-    add: (path: string, content: string) => void files.set(path, content),
-    addBinary: (path: string, bytes: Uint8Array) => void binary.set(path, bytes),
-    remove: (path: string) => void files.delete(path),
-  }
-}
+const SHEET_RELS_PATH = 'xl/worksheets/_rels/sheet1.xml.rels'
 
-/// A workbook with one sheet, a legacy VML drawing and a note on A1.
+/// A workbook with one sheet, a legacy VML drawing and a note on A1: the
+/// sheet's parts by path (the workbook around them is `book`'s).
 function fixture(): Map<string, string> {
   return new Map<string, string>([
-    [
-      '[Content_Types].xml',
-      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-        '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>' +
-        '</Types>',
-    ],
     [
       SHEET_PATH,
       '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"' +
@@ -51,7 +33,7 @@ function fixture(): Map<string, string> {
         '<sheetData/><legacyDrawing r:id="rId2"/></worksheet>',
     ],
     [
-      'xl/worksheets/_rels/sheet1.xml.rels',
+      SHEET_RELS_PATH,
       '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
         '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/>' +
         '</Relationships>',
@@ -69,11 +51,22 @@ function fixture(): Map<string, string> {
   ])
 }
 
+/// Saves `notes` on the sheet over `files`; returns the parts after the save
+/// and the binary parts the save added.
 async function run(notes: readonly SheetNote[], files = fixture()) {
-  const binary = new Map<string, Uint8Array>()
-  const touched = new Set<string>()
-  await applySheetNotes(pkgOf(files, binary), SHEET_PATH, notes, touched)
-  return { files, binary, touched }
+  const { [SHEET_PATH]: xml, [SHEET_RELS_PATH]: rels, ...parts } = Object.fromEntries(files)
+  const saved = await save(
+    book({
+      sheets: [{ name: 'Sheet1', xml: xml!, rels: rels! }],
+      contentTypes:
+        '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>',
+      parts,
+    }),
+    { noteStates: [{ sheetName: 'Sheet1', notes }] },
+  )
+  const after = new Map<string, string>()
+  for (const path of saved.entries.keys()) after.set(path, saved.text(path))
+  return { files: after, binary: saved.plan.addedBinary }
 }
 
 const NOTE: SheetNote = { row: 0, column: 0, author: 'Ada', text: 'the pedigree' }
@@ -108,7 +101,7 @@ describe('putting a picture into a note', () => {
     expect(rels).toContain('Target="../media/image1.png"')
     expect(rels).toContain('relationships/image')
     // the relationship belongs to the VML part's id space, not the worksheet's
-    const sheetRels = files.get('xl/worksheets/_rels/sheet1.xml.rels')!
+    const sheetRels = files.get(SHEET_RELS_PATH)!
     expect(sheetRels).not.toContain('media/image1.png')
   })
 

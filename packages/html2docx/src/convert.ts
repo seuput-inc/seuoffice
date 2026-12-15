@@ -5,6 +5,7 @@
 import type { BrowserDriver, ClipRect } from './driver'
 import { BROWSER_HELPER_SCRIPTS, EXTRACTOR_CALL } from './extract'
 import { generateDocx } from './generate'
+import { html } from './generate/binding'
 import { FONT_RULES } from './generate/fonts'
 
 export type ConvertStage = 'load' | 'extract' | 'screenshot' | 'generate'
@@ -338,49 +339,16 @@ export async function convertHtmlToDocx(
   })
 
   // screenshot every element marked as image-like
-  const images: Record<string, Uint8Array> = {}
-  const shotIds: string[] = []
+  const images: Record<string, Uint8Array> = Object.create(null)
   const shotNodes = new Map<string, any>()
-  const pageBgShotIds = new Set<string>(
-    ir.flatMap((node) => (node.type === 'pagebg' && node.shotId ? [node.shotId] : [])),
-  )
-  const collectRunShots = (runs: any[] | undefined) => {
-    for (const run of runs || []) {
-      if (run.inlineImage && run.shotId) {
-        shotIds.push(run.shotId)
-        if (run.unwrap || run.clip) shotNodes.set(run.shotId, run)
-      }
-    }
+  const pageBgShotIds = new Set<string>()
+  const paths = html<(string | number)[][]>('shots', { ir })
+  for (const path of paths) {
+    const shot = path.reduce<any>((node, key) => node[key], ir)
+    if (shot.type === 'pagebg') pageBgShotIds.add(shot.shotId)
+    shotNodes.set(shot.shotId, shot)
   }
-  ;(function collectShots(nodes: any[]) {
-    for (const n of nodes) {
-      if (n.type === 'image' || n.type === 'floatimg' || (n.type === 'pagebg' && n.shotId)) {
-        shotIds.push(n.shotId)
-        shotNodes.set(n.shotId, n)
-      }
-      collectRunShots(n.runs)
-      for (const item of n.items || []) collectRunShots(item.runs)
-      for (const key of ['children', 'cells']) {
-        if (Array.isArray(n[key])) {
-          for (const sub of n[key]) {
-            collectRunShots(sub.runs)
-            if (sub.children) collectShots(sub.children)
-          }
-          if (key === 'children') collectShots(n[key])
-        }
-      }
-      if (n.rows) {
-        for (const row of n.rows) {
-          for (const cell of row.cells) {
-            collectRunShots(cell.runs)
-            if (cell.children) collectShots(cell.children)
-          }
-        }
-      }
-    }
-  })(ir)
-
-  const uniqueShotIds = [...new Set(shotIds)]
+  const uniqueShotIds = [...shotNodes.keys()]
   let shotIndex = 0
   for (const id of uniqueShotIds) {
     throwIfAborted(signal)

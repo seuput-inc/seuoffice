@@ -9,12 +9,9 @@ import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 
 import { applyCellEditsToXlsx } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
-import {
-  maxSheetIdInWorkbook,
-  parseSheetElements,
-  pivotCacheReadsFromSheet,
-  renameSheetInPivotCacheSource,
-} from '@seuoffice/xlsx-gateway/gateway/xlsx-sheets'
+import { parseSheetElements } from '@seuoffice/xlsx-gateway/gateway/xlsx-sheets'
+import type { SheetEditPlan } from '@seuoffice/xlsx-gateway/gateway/xlsx-sheets'
+import { entriesOf, save } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 
 const MAIN_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 const REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -74,17 +71,46 @@ describe('element scans with ">" inside attribute values', () => {
     expect(sheets.map((sheet) => sheet.relationshipId)).toEqual(['rId1', 'rId2'])
   })
 
-  it('maxSheetIdInWorkbook counts a sheet whose name carries ">"', () => {
-    expect(maxSheetIdInWorkbook(workbook)).toBe(5)
+  it('maxSheetIdInWorkbook counts a sheet whose name carries ">"', async () => {
+    // a sheet added by a save takes the next id after the highest one, 5
+    const saved = await save(await entriesOf(await buildFixture()), {
+      sheetPlan: {
+        renames: [],
+        additions: [{ name: 'Added' }],
+        removals: [],
+        order: ['Summary', '2. Output>', 'Added'],
+      },
+    })
+    expect(saved.workbook()).toContain('<sheet name="Added" sheetId="6"')
   })
 
-  it('worksheetSource scans survive a ">" sheet name', () => {
-    const cache =
-      '<cacheSource type="worksheet"><worksheetSource sheet="2. Output>" ref="A1:B2"/></cacheSource>'
-    expect(pivotCacheReadsFromSheet(cache, '2. output>')).toBe(true)
-    expect(renameSheetInPivotCacheSource(cache, '2. Output>', 'Renamed')).toContain(
-      'sheet="Renamed"',
-    )
+  it('worksheetSource scans survive a ">" sheet name', async () => {
+    /** a pivot cache reading `sheet`, saved with `sheetPlan` */
+    const saveWithCache = async (sheet: string, sheetPlan: SheetEditPlan) => {
+      const cache =
+        `<pivotCacheDefinition xmlns="${MAIN_NS}" xmlns:r="${REL_NS}">` +
+        `<cacheSource type="worksheet"><worksheetSource sheet="${sheet}" ref="A1:B2"/></cacheSource>` +
+        '</pivotCacheDefinition>'
+      const entries = await entriesOf(await buildFixture())
+      entries.set('xl/pivotCache/pivotCacheDefinition1.xml', cache)
+      return save(entries, { sheetPlan })
+    }
+    // the cache's sheet name matches case-insensitively: deleting the sheet it reads fails closed
+    await expect(
+      saveWithCache('2. output>', {
+        renames: [],
+        additions: [],
+        removals: ['2. Output>'],
+        order: ['Summary'],
+      }),
+    ).rejects.toThrow(/A pivot table reads its source data from "2\. Output>"/)
+    const renamed = await saveWithCache('2. Output>', {
+      renames: [{ sheetName: '2. Output>', newName: 'Renamed' }],
+      additions: [],
+      removals: [],
+      order: ['Summary', 'Renamed'],
+    })
+    expect(renamed.text('xl/pivotCache/pivotCacheDefinition1.xml')).toContain('sheet="Renamed"')
   })
 })
 

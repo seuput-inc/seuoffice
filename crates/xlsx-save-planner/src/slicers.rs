@@ -339,10 +339,19 @@ fn remove_ext_ref(xml: &str, wiring: &ExtWiring, rel_id: &str) -> Result<String,
     let Some(mut inner) = stripped else {
         return Ok(xml.to_owned());
     };
-    if let Some((open, _)) = find_span(&inner, &format!(r#"<x14:{}\b[^>]*>"#, wiring.container))? {
+    if let Some((open, open_tag_end)) =
+        find_span(&inner, &format!(r#"<x14:{}\b[^>]*>"#, wiring.container))?
+    {
         let close_tag = format!("</x14:{}>", wiring.container);
+        // look past the container's own start tag: the item name prefixes it
+        // (`<x14:slicerList>` starts with `<x14:slicer`)
         if let Some(close) = inner.rfind(&close_tag)
-            && !inner[open..close].contains(&format!("<x14:{}", wiring.item))
+            && close >= open_tag_end
+            && find_span(
+                &inner[open_tag_end..close],
+                &format!(r#"<x14:{}\b"#, wiring.item),
+            )?
+            .is_none()
         {
             inner = splice(&inner, open, close + close_tag.len(), "");
         }
@@ -1166,8 +1175,8 @@ pub(super) fn apply_slicer_phase(
 mod tests {
     use super::super::package::{MemSource, PackageEditor};
     use super::{
-        SlicerItem, add_slicer_defined_name, build_slicer_cache_xml, remove_slicer_control,
-        upsert_slicer_control,
+        SlicerItem, WORKBOOK_WIRING, WORKSHEET_WIRING, add_slicer_defined_name,
+        build_slicer_cache_xml, remove_ext_ref, remove_slicer_control, upsert_slicer_control,
     };
     use std::collections::HashSet;
 
@@ -1337,5 +1346,16 @@ mod tests {
             super::add_ext_ref(&patched, "worksheet", &super::WORKSHEET_WIRING, "rId4").unwrap(),
             patched
         );
+    }
+
+    #[test]
+    fn removing_the_last_ext_ref_drops_the_emptied_list_and_ext() {
+        let sheet = r#"<worksheet><sheetData/><extLst><ext uri="{A8765BA9-456A-4dab-B4F3-ACF838C121DE}" xmlns:x14="x"><x14:slicerList><x14:slicer r:id="rId3"/></x14:slicerList></ext></extLst></worksheet>"#;
+        let removed = remove_ext_ref(sheet, &WORKSHEET_WIRING, "rId3").unwrap();
+        assert_eq!(removed, "<worksheet><sheetData/></worksheet>");
+
+        let workbook = r#"<workbook><sheets/><extLst><ext uri="{BBE1A952-AA13-448e-AADC-164F8A28A991}" xmlns:x14="x"><x14:slicerCaches><x14:slicerCache r:id="rId7"/></x14:slicerCaches></ext></extLst></workbook>"#;
+        let removed = remove_ext_ref(workbook, &WORKBOOK_WIRING, "rId7").unwrap();
+        assert_eq!(removed, "<workbook><sheets/></workbook>");
     }
 }

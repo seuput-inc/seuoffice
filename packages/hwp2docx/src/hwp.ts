@@ -11,7 +11,7 @@ import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { convertHwpxToDocx, type HwpxToDocxResult } from './hwpx-docx'
-import { HwpConvertError, isHwpBinary } from './package'
+import { checkSize, HwpConvertError, invoke, isHwpBinary } from './package'
 
 type Rhwp = typeof import('@rhwp/core')
 
@@ -61,6 +61,7 @@ function isHwp3(bytes: Uint8Array): boolean {
 
 /** HWP binary → HWPX bytes through rhwp */
 export async function hwpToHwpx(hwp: Uint8Array): Promise<Uint8Array> {
+  invoke('validateBinary', hwp)
   const rhwp = await loadRhwp()
   let document: InstanceType<Rhwp['HwpDocument']> | null = null
   try {
@@ -79,6 +80,7 @@ export async function hwpToHwpx(hwp: Uint8Array): Promise<Uint8Array> {
  * or an HWP 3 signature goes through rhwp first (others serve HWP 5 as .hwpx).
  */
 export async function convertHwpToDocx(bytes: Uint8Array): Promise<HwpxToDocxResult> {
+  checkSize(bytes)
   if (isZip(bytes)) return convertHwpxToDocx(bytes)
   if (!isHwpBinary(bytes) && !isHwp3(bytes)) throw new HwpConvertError('unreadable')
   const result = await convertHwpxToDocx(await hwpToHwpx(bytes))

@@ -1,19 +1,33 @@
 name: seuoffice rust
 
 # The Rust document engines (crates/) and their parity gates against the
-# TypeScript engines (tools/docx-diff, tools/pptx-diff, tools/odt-diff), on a GitHub runner.
-# Decision 0025.
+# TypeScript engines (tools/*-diff), on GitHub runners. Decisions 0025 and 0047.
 #
-# It runs on its own for a push to main that touches the crates or the gates,
-# and by hand on a branch:
-#   gh workflow run "seuoffice rust" --ref <branch>
-# The workstation that develops the port is shared and slow, which is why the
-# full gate runs here.
+# It runs for a pull request to main and a push to main that touch the crates or
+# the gates, every night on main, and by hand on a branch:
+#   gh workflow run "seuoffice rust" --ref <branch> [-f full=true]
 #
-# The `quick` job runs first and every other job needs it: a tree that fails
-# rustfmt, clippy, the unit tests or the gate harness's own tests takes one
-# runner for minutes instead of the gate's and the faults' runners for an hour.
-# A job added here (a gate, a fault matrix) takes `needs: quick` as well.
+# One run is every check, side by side; nothing waits on another check it does
+# not read (decision 0047):
+#   - plan       which fault probes run and over how many runners
+#                (scripts/ci/fault-plan.mjs). A pull request or a branch run
+#                takes the faults its changed files can move; a push to main,
+#                the nightly run and `full` take every fault of every engine.
+#   - quick      rustfmt, clippy, the unit tests and the gate harnesses' own
+#                checks. It no longer holds the other jobs: a red quick is red
+#                beside them, not before them.
+#   - wasm       the release office-wasm module, built once. Every gate job
+#                downloads it, and scripts/ci/prebuilt-wasm/cargo answers the
+#                gates' own build of the same commit from it.
+#   - the gates  docx, pptx, odt, fileparse (8 shards), epub, main-diff, each
+#                on its own runner once wasm is done.
+#   - native-host the real-app native-host specs on macOS and Windows
+#                (seuoffice-native-host.yml), in this same run; ipc takes their
+#                receipts, so the IPC comparison is complete in one run.
+#   - the faults one runner per few minutes of faults (fault-costs.json), all
+#                after plan only.
+# Caches are saved by main only and restored everywhere, so a branch never
+# evicts what main's runs warm.
 
 on:
   push:
@@ -27,6 +41,7 @@ on:
         'tools/fileparse-diff/**',
         'tools/epub-diff/**',
         'tools/ipc-diff/**',
+        'tools/main-diff/**',
         'tools/collab-diff/**',
         'packages/collab/src/**',
         'tools/shell-inventory/**',
@@ -35,9 +50,47 @@ on:
         'packages/odt-engine/src/**',
         'packages/file-parse/**',
         'packages/epub-engine/src/**',
+        'tools/fault-*.mjs',
+        'tools/build-rhwp-core.mjs',
+        'scripts/ci/**',
+        '.github/workflows/seuoffice-rust.yml',
+        '.github/workflows/seuoffice-native-host.yml',
       ]
+  pull_request:
+    branches: [main]
+    paths:
+      [
+        'crates/**',
+        'tools/docx-diff/**',
+        'tools/pptx-diff/**',
+        'tools/odt-diff/**',
+        'tools/fileparse-diff/**',
+        'tools/epub-diff/**',
+        'tools/ipc-diff/**',
+        'tools/main-diff/**',
+        'tools/collab-diff/**',
+        'packages/collab/src/**',
+        'tools/shell-inventory/**',
+        'packages/docx-engine/src/**',
+        'packages/pptx-engine/src/**',
+        'packages/odt-engine/src/**',
+        'packages/file-parse/**',
+        'packages/epub-engine/src/**',
+        'tools/fault-*.mjs',
+        'tools/build-rhwp-core.mjs',
+        'scripts/ci/**',
+        '.github/workflows/seuoffice-rust.yml',
+        '.github/workflows/seuoffice-native-host.yml',
+      ]
+  # every fault of every engine once a night, whatever the day's pull requests reached
+  schedule:
+    - cron: '30 17 * * *'
   workflow_dispatch:
     inputs:
+      full:
+        description: Every fault of every engine, as on main (the release gate runs this)
+        type: boolean
+        default: false
       main_faults:
         description: A faults file for tools/main-diff/faults.mjs (the central process), run beside the gates
         required: false
@@ -50,10 +103,9 @@ on:
         description: Odt fault ids, comma-separated, probed alone (the other jobs are skipped)
         required: false
         default: ''
-      # 1 while the organisation has few runners; more shards end a long faults
-      # file sooner but hold that many runners at once
+      # the faults files of the targeted inputs above; the planned fault jobs size themselves
       fault_shards:
-        description: Runners the faults file is split over (FAULT_SHARD of faults.py)
+        description: Runners the main_faults file is split over (FAULT_SHARD of faults.mjs)
         type: choice
         options: ['1', '2', '4', '8']
         default: '1'
@@ -62,73 +114,103 @@ on:
         type: boolean
         required: false
         default: false
-      # a branch run skips fault probes no changed file reaches; main runs all
+      # the name it had before `full`; either one runs every fault
       all_faults:
-        description: Run every engine's fault probes, as before a merge
+        description: Run every engine's fault probes (the same as full)
         type: boolean
         default: false
       ipc_faults:
         description: A faults file for tools/ipc-diff/faults.mjs (the stage 3 IPC handlers), run beside the gates
         required: false
         default: ''
-      # The IPC comparison wants real-app evidence for the native-only channels. It comes from
-      # another workflow (the Mac and Windows runners and the app bundle are there), so the run
-      # is named here and must be of this same commit.
+      # Without it this run takes the native-host receipts from its own native-host jobs. With
+      # it those jobs are skipped and the receipts come from the run named, which must be of
+      # this same commit.
       native_host_run:
-        description: Run id of the `seuoffice shell` gate=e2e run of this same commit; its native-host receipts go into the IPC comparison
+        description: Run id of a seuoffice native-host (or seuoffice shell gate=e2e) run of this same commit, instead of running the native-host specs here
         required: false
         default: ''
 
 concurrency:
-  group: seuoffice-rust-${{ github.ref }}
+  group: seuoffice-rust-${{ github.event_name == 'schedule' && 'nightly' || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: never
+
 jobs:
+  # Which fault probes this run takes, and over how many runners (scripts/ci/fault-plan.mjs).
+  plan:
+    if: ${{ !inputs.rhwp_core }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      docx: ${{ steps.plan.outputs.docx }}
+      docx_matrix: ${{ steps.plan.outputs.docx_matrix }}
+      docx_only: ${{ steps.plan.outputs.docx_only }}
+      pptx: ${{ steps.plan.outputs.pptx }}
+      pptx_matrix: ${{ steps.plan.outputs.pptx_matrix }}
+      pptx_only: ${{ steps.plan.outputs.pptx_only }}
+      odt: ${{ steps.plan.outputs.odt }}
+      odt_matrix: ${{ steps.plan.outputs.odt_matrix }}
+      odt_only: ${{ steps.plan.outputs.odt_only }}
+      fileparse: ${{ steps.plan.outputs.fileparse }}
+      fileparse_matrix: ${{ steps.plan.outputs.fileparse_matrix }}
+      fileparse_only: ${{ steps.plan.outputs.fileparse_only }}
+      epub: ${{ steps.plan.outputs.epub }}
+      epub_matrix: ${{ steps.plan.outputs.epub_matrix }}
+      epub_only: ${{ steps.plan.outputs.epub_only }}
+    steps:
+      # the merge base with main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      # TypeScript lists what each gate's comparisons read (tools/fault-reach.mjs)
+      - name: Install
+        run: npm ci --ignore-scripts
+      # cargo metadata resolves the rhwp path dependency
+      - name: rhwp source
+        run: node tools/build-rhwp-core.mjs --source-only
+      - name: Fault probes this run takes
+        id: plan
+        env:
+          ALL_FAULTS: ${{ inputs.all_faults || inputs.full || github.event_name == 'schedule' }}
+          DOCX_FAULTS: ${{ inputs.faults }}
+          ODT_FAULTS: ${{ inputs.odt_faults }}
+        run: node scripts/ci/fault-plan.mjs --base "$(git merge-base origin/main HEAD)" --github-output
+
   quick:
     if: ${{ !inputs.rhwp_core }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    outputs:
-      docx_files: ${{ steps.reach.outputs.docx_files }}
-      pptx_faults: ${{ steps.reach.outputs.pptx }}
-      odt_faults: ${{ steps.reach.outputs.odt }}
-      fileparse_faults: ${{ steps.reach.outputs.fileparse }}
-      epub_faults: ${{ steps.reach.outputs.epub }}
     steps:
       # the gate harness's typecheck reads the declarations at MODEL_SOURCE's commit
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
       # patches; cargo resolves that path dependency on every call, so it is
       # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
-        with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
       - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
         run: node tools/build-rhwp-core.mjs --source-only
 
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
-          rustc --version
-
-      - uses: actions/cache@v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/target
-          key: seuoffice-rust-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-rust-${{ runner.os }}-
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: crates -> target
+          shared-key: rust-quick
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         # the workspace's members only: --all would walk the rhwp source too
@@ -156,10 +238,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/vendor/regress/Cargo.toml --features utf16
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         if: ${{ !cancelled() }}
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
 
       - name: Install
@@ -191,98 +273,112 @@ jobs:
           npm --prefix tools/collab-diff run build
           npm --prefix tools/collab-diff run test
 
-      - name: Fault planning regressions
+      - name: Fault planning and CI script regressions
         if: ${{ !cancelled() }}
         run: |
-          node --test tools/fault-planning.test.mjs
+          node --test tools/fault-planning.test.mjs scripts/ci/*.test.mjs
           python3 -m unittest discover -s tools/docx-diff -p test_faults.py
 
-      - name: Fault probes this run reaches
-        id: reach
-        if: ${{ !cancelled() }}
-        env:
-          ALL_FAULTS: ${{ inputs.all_faults }}
-          DOCX_FAULTS: ${{ inputs.faults }}
-          ODT_FAULTS: ${{ inputs.odt_faults }}
-        run: |
-          MODE="$(node tools/fault-reach.mjs --mode)"
-          if [ "$MODE" = all ]; then
-            node tools/fault-reach.mjs --all --github-output
-          else
-            node tools/fault-reach.mjs "$(git merge-base origin/main HEAD)" --github-output
-          fi
-
-  crates:
-    needs: quick
+  licences:
     if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core }}
     runs-on: ubuntu-latest
-    timeout-minutes: 150
-    # actions: read fetches the artifacts of the run `native_host_run` names
-    permissions:
-      contents: read
-      actions: read
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
-      # patches; cargo resolves that path dependency on every call, so it is
-      # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
-        with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
         run: node tools/build-rhwp-core.mjs --source-only
-
-      - name: Rust toolchain with the WASI target
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-          rustc --version
-
-      - uses: actions/cache@v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/target
-          key: seuoffice-rust-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-rust-${{ runner.os }}-
-
-      # every check below runs whether or not an earlier one failed, so that one
-      # run says everything: the job is red when any of them is
+          toolchain: stable
+      # the registry and cargo-deny itself (~/.cargo/bin)
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: crates -> target
+          shared-key: licences
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Licences of the dependencies
         run: |
           cargo install cargo-deny --locked
           cd crates && cargo deny check licenses
 
-      - uses: actions/setup-node@v4
-        if: ${{ !cancelled() }}
+  # The release office-wasm module every gate compares, once for the run. Each gate job takes
+  # it with a stamp of the commit; scripts/ci/prebuilt-wasm/cargo serves it to the gate's own
+  # build of the same commit.
+  wasm:
+    if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 22
-          cache: npm
+          node-version-file: .nvmrc
+      - name: rhwp source
+        run: node tools/build-rhwp-core.mjs --source-only
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: crates -> target
+          shared-key: office-wasm-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Release office-wasm
+        run: |
+          node crates/office-wasm/build.mjs
+          echo "$GITHUB_SHA" > crates/target/wasm32-wasip1/release/office_wasm.wasm.sha
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: office-wasm
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            crates/target/wasm32-wasip1/release/office_wasm.wasm
+            crates/target/wasm32-wasip1/release/office_wasm.wasm.sha
 
       # a search past the backtrack bound refuses on wasm32 too, where an
       # unbounded stack traps the module
       - name: Regex bound on wasm32
-        if: ${{ !cancelled() }}
         run: |
           cargo build --manifest-path crates/Cargo.toml -p jscompat --example limit_wasm --target wasm32-wasip1 --release
           node --no-warnings crates/jscompat/examples/limit_wasm.mjs crates/target/wasm32-wasip1/release/examples/limit_wasm.wasm 25000000
 
+  # The docx parity gate (it was a step of the crates job)
+  docx:
+    needs: wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # the model group reads the declarations at MODEL_SOURCE's commit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: rhwp source
+        run: node tools/build-rhwp-core.mjs --source-only
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
       - name: Install
-        if: ${{ !cancelled() }}
         run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+      - name: The engine of the wasm job
+        run: |
+          echo "SEUOFFICE_REAL_CARGO=$(command -v cargo)" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/scripts/ci/prebuilt-wasm" >> "$GITHUB_PATH"
 
       # the whole output is kept as an artifact: the first comparison of a newly
       # ported group is read from there, not from a run on somebody's machine
       - name: Parity gate
-        if: ${{ !cancelled() }}
         shell: bash
         run: |
           mkdir -p tools/docx-diff/out
@@ -290,18 +386,47 @@ jobs:
 
       - name: Keep the gate output
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: docx-diff-out
           path: tools/docx-diff/out
           if-no-files-found: ignore
 
-      # the central process (decision 0030): crates/main-core through its
-      # Node-API addon against the TypeScript main process
+  # The central process (decision 0030): crates/main-core through its Node-API addon against the
+  # TypeScript main process. Its harness loads the release engine (@seuoffice/engine-wasm/node).
+  main-diff:
+    needs: wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: rhwp source
+        run: node tools/build-rhwp-core.mjs --source-only
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: crates -> target
+          # the quick job's registry and debug dependencies; this job saves nothing
+          shared-key: rust-quick
+          save-if: false
+      - name: Install
+        run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+
+      # A full run takes minutes; a case that never returns fails the step (its log and trace
+      # are kept) instead of holding the job for hours. A run whose only failures are functions
+      # that then pass twice alone is a flaky case, not a regression: it passes with a warning
+      # that names them (scripts/ci/main-diff-rerun.mjs). Anything else stays red.
       - name: Central process comparison
-        if: ${{ !cancelled() }}
-        # a full run takes minutes; a case that never returns fails the step
-        # (its log and trace are kept) instead of holding the job for hours
         timeout-minutes: 30
         shell: bash
         env:
@@ -309,21 +434,68 @@ jobs:
         run: |
           npm --prefix tools/main-diff run typecheck
           mkdir -p tools/main-diff/out
+          set +e
           npm --prefix tools/main-diff run gate -- --show 40 2>&1 | tee tools/main-diff/out/gate.txt
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            node scripts/ci/main-diff-rerun.mjs --log tools/main-diff/out/gate.txt --times 2 -- npm --prefix tools/main-diff run gate -- --show 40
+          fi
 
       - name: Keep the central process comparison
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: main-diff-out
           path: tools/main-diff/out
           if-no-files-found: ignore
 
+  # The native-only channels' real-app evidence, in this run (unless native_host_run names one)
+  native-host:
+    if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core && !inputs.native_host_run }}
+    uses: ./.github/workflows/seuoffice-native-host.yml
+    with:
+      shares: 4
+
+  ipc:
+    needs: [wasm, native-host]
+    # the comparison runs when the native-host jobs fail too: it then reports their failed or
+    # missing receipts itself
+    if: ${{ !cancelled() && needs.wasm.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # actions: read fetches the artifacts of the run `native_host_run` names
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: rhwp source
+        run: node tools/build-rhwp-core.mjs --source-only
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: crates -> target
+          # the quick job's debug dependencies (ipc-probe, shell-ipc-d1/d2); this job saves nothing
+          shared-key: rust-quick
+          save-if: false
+      - name: Install
+        run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+
       # The native-only contracts have no Electron oracle: their synthetic
       # evidence is the receipts the `native_evidence_` tests write when every
       # assertion of a scenario passed (shell_contract::native_evidence).
       - name: Native synthetic evidence
-        if: ${{ !cancelled() }}
         shell: bash
         env:
           SEUOFFICE_NATIVE_EVIDENCE: ${{ github.workspace }}/tools/ipc-diff/out/native-evidence
@@ -335,52 +507,58 @@ jobs:
           cargo test --manifest-path crates/Cargo.toml -p shell-ipc-d1 -p shell-ipc-d2 --no-fail-fast native_evidence_
           node tools/ipc-diff/native-evidence.mjs "$SEUOFFICE_NATIVE_EVIDENCE" tools/ipc-diff/out/native-evidence.json
 
-      # Their real-app evidence is the native-host receipts of a `seuoffice shell` gate=e2e
-      # run (crates/shell/ci/native-host-check.mjs), one set per OS. Only a run of this same
-      # commit is taken. Without the input, or when the run is refused here, nothing is
-      # merged: the IPC comparison below then reports native-host as pending. By hand that
-      # fails it. A push of main has no such run to give: there a pending native-host proof is
-      # a warning and a line of the summary, and everything else still fails.
-      - name: Native-host run not given
-        if: ${{ !cancelled() && inputs.native_host_run == '' }}
-        run: echo "::notice::native_host_run is not set; the native-host evidence of the native-only channels stays pending"
+      # Their real-app evidence is the native-host receipts (crates/shell/ci/native-host-check.mjs),
+      # one set per OS, as `e2e-macOS` and `e2e-Windows`: from this run's native-host jobs, or
+      # from the run native_host_run names, which must be a native-host, shell or rust run of this
+      # same commit. A set that is missing or refused merges nothing: the IPC comparison below
+      # then reports native-host as pending, and fails.
       - name: Native-host run of this commit
         id: native_host
-        if: ${{ !cancelled() && inputs.native_host_run != '' }}
+        if: ${{ !cancelled() }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.native_host_run }}
         run: |
+          if [ -z "$RUN_ID" ]; then
+            echo "run_id=${{ github.run_id }}" >> "$GITHUB_OUTPUT"
+            echo "the native-host receipts of this run"
+            exit 0
+          fi
           case "$RUN_ID" in *[!0-9]*) echo "::error::native_host_run must be a run id"; exit 1 ;; esac
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
           sha=$(jq -r .head_sha <<<"$run")
           workflow=$(jq -r .path <<<"$run")
           echo "run $RUN_ID: $workflow at $sha, $(jq -r '.status + " " + (.conclusion // "")' <<<"$run")"
-          if [ "${workflow%%@*}" != .github/workflows/seuoffice-shell.yml ]; then
-            echo "::error::run $RUN_ID is not a seuoffice shell run; its receipts are not taken"
-            exit 1
-          fi
+          case "${workflow%%@*}" in
+            .github/workflows/seuoffice-native-host.yml | .github/workflows/seuoffice-shell.yml | .github/workflows/seuoffice-rust.yml) ;;
+            *) echo "::error::run $RUN_ID is not a native-host, shell or rust run; its receipts are not taken"; exit 1 ;;
+          esac
           if [ "$sha" != "$GITHUB_SHA" ]; then
             echo "::error::run $RUN_ID is of commit $sha, this run is of $GITHUB_SHA; its receipts are not taken"
             exit 1
           fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
       - name: Fetch the macOS records
         if: ${{ !cancelled() && steps.native_host.outcome == 'success' }}
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: e2e-macOS
           path: ${{ runner.temp }}/native-host/macOS
-          run-id: ${{ inputs.native_host_run }}
-          github-token: ${{ github.token }}
+          # this run's own artifacts need no token; another run's do
+          run-id: ${{ steps.native_host.outputs.run_id }}
+          github-token: ${{ inputs.native_host_run && github.token || '' }}
       - name: Fetch the Windows records
         if: ${{ !cancelled() && steps.native_host.outcome == 'success' }}
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: e2e-Windows
           path: ${{ runner.temp }}/native-host/Windows
-          run-id: ${{ inputs.native_host_run }}
-          github-token: ${{ github.token }}
+          # this run's own artifacts need no token; another run's do
+          run-id: ${{ steps.native_host.outputs.run_id }}
+          github-token: ${{ inputs.native_host_run && github.token || '' }}
       # a scenario passes only where the macOS and the Windows receipt both pass it
       - name: Native-host evidence
         if: ${{ !cancelled() && steps.native_host.outcome == 'success' }}
@@ -401,8 +579,6 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 30
         shell: bash
-        env:
-          NATIVE_HOST_PENDING: ${{ github.event_name == 'push' && 'warn' || 'fail' }}
         run: |
           npm --prefix tools/ipc-diff run typecheck
           npm --prefix tools/ipc-diff run test
@@ -411,25 +587,24 @@ jobs:
           if [ -f tools/ipc-diff/out/native-evidence.json ]; then
             evidence=(--native-evidence "$PWD/tools/ipc-diff/out/native-evidence.json")
           fi
-          npm --prefix tools/ipc-diff run gate -- --show 40 --require W --require U --require A --require M --require D1 --require D2 "${evidence[@]}" --native-host-pending "$NATIVE_HOST_PENDING" 2>&1 | tee tools/ipc-diff/out/gate.txt
+          npm --prefix tools/ipc-diff run gate -- --show 40 --require W --require U --require A --require M --require D1 --require D2 "${evidence[@]}" --native-host-pending fail 2>&1 | tee tools/ipc-diff/out/gate.txt
+          exit "${PIPESTATUS[0]}"
 
-      # What a push left pending, said where it is seen (the IPC comparison did not fail on it)
-      - name: Native-host evidence of a push
-        if: ${{ !cancelled() && github.event_name == 'push' }}
+      # What stayed pending, said where it is seen
+      - name: Native-host evidence summary
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           report=tools/ipc-diff/out/native-contracts.json
           if [ ! -f "$report" ]; then
-            echo "::warning::this commit has no native-host evidence (the IPC comparison wrote no $report)"
-            echo "Native-host evidence: none, the IPC comparison wrote no report." >> "$GITHUB_STEP_SUMMARY"
+            echo "Native-host evidence: none, the IPC comparison wrote no $report." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           pending=$(jq '[.[] | select(.nativeHost.status == "pending")] | length' "$report")
           scenarios=$(jq '[.[] | select(.nativeHost.status == "pending") | .nativeHost.missingScenarios[]] | length' "$report")
           if [ "$pending" -gt 0 ]; then
-            echo "::warning::this commit has no native-host evidence (pending $pending channels, $scenarios scenarios)"
             {
-              echo "Native-host evidence: pending for $pending native-only channels ($scenarios scenarios). A push takes no native-host run; run this workflow by hand with native_host_run set to a seuoffice shell gate=e2e run of this commit."
+              echo "Native-host evidence: pending for $pending native-only channels ($scenarios scenarios)."
               echo
               jq -r '.[] | select(.nativeHost.status == "pending") | "- \(.channel): \(.nativeHost.missingScenarios | join(", "))"' "$report"
             } >> "$GITHUB_STEP_SUMMARY"
@@ -439,7 +614,7 @@ jobs:
 
       - name: Keep the IPC comparison
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ipc-diff-out
           path: tools/ipc-diff/out
@@ -448,7 +623,6 @@ jobs:
   # Fault injection for the stage 3 IPC handlers: each fault rebuilds
   # ipc-probe and runs its groups, which must then differ.
   ipc-faults:
-    needs: quick
     if: ${{ inputs.ipc_faults }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -457,34 +631,21 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/cache@v4
-        id: rhwp-source
-        with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
         run: node tools/build-rhwp-core.mjs --source-only
-
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          node-version: 22
+          toolchain: stable
+          targets: wasm32-wasip1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
           cache: npm
-
       - name: Install
         run: npm ci
-
       - name: Build the document engine for IPC consumers
         run: npm run build:wasm
-
       - name: Faults
         shell: bash
         env:
@@ -494,151 +655,108 @@ jobs:
           mkdir -p tools/ipc-diff/out
           node tools/ipc-diff/faults.mjs "$FAULTS" 2>&1 | tee tools/ipc-diff/out/faults.txt
           exit "${PIPESTATUS[0]}"
-
       - name: Keep the result
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ipc-diff-faults-${{ matrix.shard }}
           path: tools/ipc-diff/out
           if-no-files-found: ignore
 
-  # Fault injection: each fault of the file through comparison (f), one at a
-  # time. It rebuilds the wasm once per fault, which is why it runs here.
+  # Fault injection: each fault of a catalog through comparison (f), one at a time, each
+  # rebuilding the probe wasm. The plan gives each catalog as many runners as its faults' seconds
+  # need, and names the faults a pull request reaches (a filtered copy of the catalog).
   faults:
-    needs: quick
-    if: ${{ !inputs.odt_faults && needs.quick.outputs.docx_files != '' && needs.quick.outputs.docx_files != '[]' }}
+    needs: plan
+    if: ${{ needs.plan.outputs.docx == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 120
     strategy:
       fail-fast: false
-      matrix:
-        catalog: ${{ fromJSON(needs.quick.outputs.docx_files) }}
-        # the shard indices of the fault_shards choice; a matrix cannot count to n itself
-        shard: ${{ fromJSON('{"1":[0],"2":[0,1],"4":[0,1,2,3],"8":[0,1,2,3,4,5,6,7]}')[inputs.fault_shards || '1'] }}
+      matrix: ${{ fromJSON(needs.plan.outputs.docx_matrix) }}
     steps:
       # the model group reads the declarations at MODEL_SOURCE's commit
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-
-      # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
-      # patches; cargo resolves that path dependency on every call, so it is
-      # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
-        with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
       - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
         run: node tools/build-rhwp-core.mjs --source-only
-
-      - name: Rust toolchain with the WASI target
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-
-      - uses: actions/cache@v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/target
-          key: seuoffice-rust-faults-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-rust-${{ runner.os }}-
-
-      - uses: actions/setup-node@v4
+          toolchain: stable
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          node-version: 22
+          workspaces: crates -> target
+          shared-key: fault-registry
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
           cache: npm
-
       - name: Install
         run: npm ci
-
       - name: Faults
+        shell: bash
         env:
-          FAULTS: ${{ matrix.catalog }}
-          FAULT_SHARD: ${{ matrix.shard }}/${{ inputs.fault_shards || '1' }}
-        run: python3 tools/docx-diff/faults.py "$FAULTS"
-
+          CATALOG: ${{ matrix.catalog }}
+          ONLY: ${{ needs.plan.outputs.docx_only }}
+          FAULT_SHARD: ${{ matrix.shard }}/${{ matrix.count }}
+        run: |
+          names=$(jq -c --arg catalog "$CATALOG" '.[$catalog] // empty' <<<"$ONLY")
+          faults="$CATALOG"
+          if [ -n "$names" ]; then
+            faults="$RUNNER_TEMP/$(basename "$CATALOG")"
+            jq --argjson names "$names" '.faults |= map(select(.name as $n | $names | index($n)))' "$CATALOG" > "$faults"
+            echo "$(jq '.faults | length' "$faults") of the catalog's faults: $names"
+          fi
+          python3 tools/docx-diff/faults.py "$faults"
       - name: Keep the result
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           # a targeted single-catalog, single-shard run keeps its historical artifact name
-          name: ${{ inputs.faults && (inputs.fault_shards == '1' || !inputs.fault_shards) && 'docx-diff-faults' || format('docx-diff-faults-{0}', strategy.job-index) }}
+          name: ${{ inputs.faults && matrix.count == 1 && 'docx-diff-faults' || format('docx-diff-faults-{0}', strategy.job-index) }}
           path: tools/docx-diff/out
           if-no-files-found: ignore
 
   pptx:
-    needs: quick
-    if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core }}
+    needs: wasm
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
-
-      # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
-      # patches; cargo resolves that path dependency on every call, so it is
-      # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
-      - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
-        run: node tools/build-rhwp-core.mjs --source-only
-
-      - name: Is the slides gate in this tree
-        id: has
-        run: |
-          if [ -f tools/pptx-diff/package.json ]; then echo "pptx=true" >> "$GITHUB_OUTPUT"; else echo "pptx=false" >> "$GITHUB_OUTPUT"; fi
-
-      - name: Rust toolchain with the WASI target
-        if: steps.has.outputs.pptx == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-
-      - uses: actions/cache@v4
-        if: steps.has.outputs.pptx == 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/target
-          key: seuoffice-rust-pptx-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-rust-${{ runner.os }}-
-
-      - uses: actions/setup-node@v4
-        if: steps.has.outputs.pptx == 'true'
-        with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
-
+      - name: rhwp source
+        run: node tools/build-rhwp-core.mjs --source-only
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
       - name: Install
-        if: steps.has.outputs.pptx == 'true'
         run: npm ci
-
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+      - name: The engine of the wasm job
+        run: |
+          echo "SEUOFFICE_REAL_CARGO=$(command -v cargo)" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/scripts/ci/prebuilt-wasm" >> "$GITHUB_PATH"
       - name: Slides gate typecheck
-        if: steps.has.outputs.pptx == 'true'
         run: npm --prefix tools/pptx-diff run typecheck
-
       - name: Slides parity gate
-        if: steps.has.outputs.pptx == 'true'
         run: npm --prefix tools/pptx-diff run gate
-
       - name: Slides fault anchors
-        if: steps.has.outputs.pptx == 'true'
+        if: ${{ !cancelled() }}
         run: npm --prefix tools/pptx-diff run faults -- --inventory
-
       - name: Keep the slides gate output
-        if: always() && steps.has.outputs.pptx == 'true'
-        uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: pptx-diff-out
           path: tools/pptx-diff/out
@@ -646,344 +764,221 @@ jobs:
 
   # One Rust fault at a time through the slides gate: each must be caught.
   pptx-faults:
-    needs: quick
-    if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core && needs.quick.outputs.pptx_faults == 'true' }}
+    needs: plan
+    if: ${{ needs.plan.outputs.pptx == 'true' && !inputs.faults && !inputs.odt_faults }}
     runs-on: ubuntu-latest
-    # a shard runs 40 probes of about two minutes each; a slow runner needs past 90
-    timeout-minutes: 120
+    timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+      matrix: ${{ fromJSON(needs.plan.outputs.pptx_matrix) }}
     steps:
-      - uses: actions/checkout@v4
-
-      # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
-      # patches; cargo resolves that path dependency on every call, so it is
-      # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
-        with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
         run: node tools/build-rhwp-core.mjs --source-only
-
-      - name: Is the slides gate in this tree
-        id: has
-        run: |
-          if [ -f tools/pptx-diff/package.json ]; then echo "pptx=true" >> "$GITHUB_OUTPUT"; else echo "pptx=false" >> "$GITHUB_OUTPUT"; fi
-
-      - name: Rust toolchain with the WASI target
-        if: steps.has.outputs.pptx == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-
-      - uses: actions/cache@v4
-        if: steps.has.outputs.pptx == 'true'
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: seuoffice-rust-pptx-faults-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-rust-${{ runner.os }}-
-
-      - uses: actions/setup-node@v4
-        if: steps.has.outputs.pptx == 'true'
+          toolchain: stable
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          node-version: 22
+          workspaces: crates -> target
+          shared-key: fault-registry
+          cache-targets: false
+          save-if: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
           cache: npm
-
       - name: Install
-        if: steps.has.outputs.pptx == 'true'
         run: npm ci
-
       - name: Slides fault probes
-        if: steps.has.outputs.pptx == 'true'
-        run: npm --prefix tools/pptx-diff run faults -- --shard ${{ matrix.shard }}/8
-
+        shell: bash
+        env:
+          ONLY: ${{ needs.plan.outputs.pptx_only }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.count }}
+        run: npm --prefix tools/pptx-diff run faults -- ${ONLY:+--only "$ONLY"} --shard "$SHARD"
       - name: Keep the fault probe output
-        if: always() && steps.has.outputs.pptx == 'true'
-        uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: pptx-faults-out-${{ matrix.shard }}
           path: tools/pptx-diff/out/faults
           if-no-files-found: ignore
 
   odt:
-    needs: quick
-    if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core }}
+    needs: wasm
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
-
-      # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
-      # patches; cargo resolves that path dependency on every call, so it is
-      # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
-      - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
-        run: node tools/build-rhwp-core.mjs --source-only
-
-      - name: Is the odt gate in this tree
-        id: has
-        run: |
-          if [ -f tools/odt-diff/package.json ]; then echo "odt=true" >> "$GITHUB_OUTPUT"; else echo "odt=false" >> "$GITHUB_OUTPUT"; fi
-
-      - name: Rust toolchain with the WASI target
-        if: steps.has.outputs.odt == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-
-      - uses: actions/cache@v4
-        if: steps.has.outputs.odt == 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/target
-          key: seuoffice-rust-odt-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-rust-${{ runner.os }}-
-
-      - uses: actions/setup-node@v4
-        if: steps.has.outputs.odt == 'true'
-        with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
-
+      - name: rhwp source
+        run: node tools/build-rhwp-core.mjs --source-only
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
       - name: Install
-        if: steps.has.outputs.odt == 'true'
         run: npm ci
-
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+      - name: The engine of the wasm job
+        run: |
+          echo "SEUOFFICE_REAL_CARGO=$(command -v cargo)" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/scripts/ci/prebuilt-wasm" >> "$GITHUB_PATH"
       - name: Odt gate typecheck
-        if: steps.has.outputs.odt == 'true'
         run: npm --prefix tools/odt-diff run typecheck
-
       - name: Odt parity gate
-        if: ${{ !cancelled() && steps.has.outputs.odt == 'true' }}
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           mkdir -p tools/odt-diff/out
           npm --prefix tools/odt-diff run gate 2>&1 | tee tools/odt-diff/out/gate.txt
-
+          exit "${PIPESTATUS[0]}"
       - name: Keep the odt gate output
-        if: always() && steps.has.outputs.odt == 'true'
-        uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: odt-diff-out
           path: tools/odt-diff/out
           if-no-files-found: ignore
 
-  # One Rust fault at a time through the odt gate: each must be caught.
+  # One Rust fault at a time through the odt gate: each must be caught. With odt_faults the
+  # plan holds only those ids.
   odt-faults:
-    needs: [quick, odt]
-    if: ${{ !cancelled() && !inputs.faults && !inputs.rhwp_core && needs.quick.result == 'success' && (inputs.odt_faults || (needs.odt.result == 'success' && needs.quick.outputs.odt_faults == 'true')) }}
+    needs: plan
+    if: ${{ needs.plan.outputs.odt == 'true' && !inputs.faults }}
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        # eight runners: with the probe-dev build (tools/odt-diff/faults.mjs) a
-        # wire-command fault takes minutes, and 26 runners, one fault each,
-        # spent more on setup and the baseline build than on faults
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+      matrix: ${{ fromJSON(needs.plan.outputs.odt_matrix) }}
     steps:
-      - uses: actions/checkout@v4
-
-      # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
-      # patches; cargo resolves that path dependency on every call, so it is
-      # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
-        with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
         run: node tools/build-rhwp-core.mjs --source-only
-
-      - name: Is the odt gate in this tree
-        id: has
-        run: |
-          if [ -f tools/odt-diff/package.json ]; then echo "odt=true" >> "$GITHUB_OUTPUT"; else echo "odt=false" >> "$GITHUB_OUTPUT"; fi
-
-      - name: Rust toolchain with the WASI target
-        if: steps.has.outputs.odt == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-
-      - uses: actions/cache@v4
-        if: steps.has.outputs.odt == 'true'
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: seuoffice-rust-odt-faults-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-rust-${{ runner.os }}-
-
-      - uses: actions/setup-node@v4
-        if: steps.has.outputs.odt == 'true'
+          toolchain: stable
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          node-version: 22
+          workspaces: crates -> target
+          shared-key: fault-registry
+          cache-targets: false
+          save-if: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
           cache: npm
-
       - name: Install
-        if: steps.has.outputs.odt == 'true'
         run: npm ci
-
       - name: Odt fault probes
-        if: steps.has.outputs.odt == 'true'
+        shell: bash
         env:
-          ONLY: ${{ inputs.odt_faults }}
-        # the positive control proves the harness once per run, on shard 0
-        run: npm --prefix tools/odt-diff run faults -- ${ONLY:+--only "$ONLY"} --shard ${{ matrix.shard }}/8 ${{ matrix.shard != 0 && '--no-control' || '' }}
-
+          ONLY: ${{ needs.plan.outputs.odt_only }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.count }}
+          # the positive control proves the harness once per run, on shard 0
+          CONTROL: ${{ matrix.shard != 0 && '--no-control' || '' }}
+        run: npm --prefix tools/odt-diff run faults -- ${ONLY:+--only "$ONLY"} --shard "$SHARD" ${CONTROL:+"$CONTROL"}
       - name: Keep the fault probe output
-        if: always() && steps.has.outputs.odt == 'true'
-        uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: odt-faults-out-${{ matrix.shard }}
           path: tools/odt-diff/out/faults
           if-no-files-found: ignore
 
-  # The attachment gate over four shards of its specs: one job ran 46-58 of its
-  # 60 minutes and reached the limit
+  # The attachment gate over eight shards of its specs (every n-th spec from the i-th, so the
+  # four slow isolated legacy readers land on four runners)
   fileparse:
-    needs: quick
-    if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core }}
+    needs: wasm
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
-      - uses: actions/checkout@v4
-
-      # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
-      # patches; cargo resolves that path dependency on every call, so it is
-      # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
-      - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
-        run: node tools/build-rhwp-core.mjs --source-only
-      - name: Is the attachment gate in this tree
-        id: has
-        run: |
-          if [ -f tools/fileparse-diff/package.json ]; then echo "gate=true" >> "$GITHUB_OUTPUT"; else echo "gate=false" >> "$GITHUB_OUTPUT"; fi
-      - name: Rust toolchain with the WASI target
-        if: steps.has.outputs.gate == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-      - uses: actions/cache@v4
-        if: steps.has.outputs.gate == 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/target
-          key: seuoffice-fileparse-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-fileparse-${{ runner.os }}-
-      - uses: actions/setup-node@v4
-        if: steps.has.outputs.gate == 'true'
-        with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
+      - name: rhwp source
+        run: node tools/build-rhwp-core.mjs --source-only
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
       - name: Install
-        if: steps.has.outputs.gate == 'true'
         run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+      - name: The engine of the wasm job
+        run: |
+          echo "SEUOFFICE_REAL_CARGO=$(command -v cargo)" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/scripts/ci/prebuilt-wasm" >> "$GITHUB_PATH"
       - name: Attachment gate typecheck
-        if: steps.has.outputs.gate == 'true'
         run: npm --prefix tools/fileparse-diff run typecheck
       - name: Attachment parity gate
-        if: steps.has.outputs.gate == 'true'
         # a zone with daylight saving time: the HWP memo dates are the host's local
         # time, and hwp-cases.ts holds memos on both sides of its changes
         env:
           TZ: America/New_York
-        run: npm --prefix tools/fileparse-diff run gate -- --shard ${{ matrix.shard }}/4 --save out/ci-${{ matrix.shard }}.json
+        run: npm --prefix tools/fileparse-diff run gate -- --shard ${{ matrix.shard }}/8 --save out/ci-${{ matrix.shard }}.json
       - name: Keep the attachment gate output
-        if: always() && steps.has.outputs.gate == 'true'
-        uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: fileparse-diff-out-${{ matrix.shard }}
           path: tools/fileparse-diff/out
           if-no-files-found: error
 
   fileparse_faults:
-    needs: [quick, fileparse]
-    if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core && needs.fileparse.result == 'success' && needs.quick.outputs.fileparse_faults == 'true' }}
+    needs: plan
+    if: ${{ needs.plan.outputs.fileparse == 'true' && !inputs.faults && !inputs.odt_faults }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+      matrix: ${{ fromJSON(needs.plan.outputs.fileparse_matrix) }}
     steps:
-      - uses: actions/checkout@v4
-
-      # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
-      # patches; cargo resolves that path dependency on every call, so it is
-      # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
-        with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
         run: node tools/build-rhwp-core.mjs --source-only
-      - name: Is the attachment fault gate in this tree
-        id: has
-        run: |
-          if [ -f tools/fileparse-diff/faults.json ]; then echo "gate=true" >> "$GITHUB_OUTPUT"; else echo "gate=false" >> "$GITHUB_OUTPUT"; fi
-      - name: Rust toolchain with the WASI target
-        if: steps.has.outputs.gate == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-      - uses: actions/cache@v4
-        if: steps.has.outputs.gate == 'true'
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/target
-          key: seuoffice-fileparse-faults-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-fileparse-${{ runner.os }}-
-      - uses: actions/setup-node@v4
-        if: steps.has.outputs.gate == 'true'
+          toolchain: stable
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          node-version: 22
+          workspaces: crates -> target
+          shared-key: fault-registry
+          cache-targets: false
+          save-if: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
           cache: npm
       - name: Install
-        if: steps.has.outputs.gate == 'true'
         run: npm ci
       - name: Attachment seeded faults
-        if: steps.has.outputs.gate == 'true'
-        run: npm --prefix tools/fileparse-diff run faults -- --shard ${{ matrix.shard }}/8
+        shell: bash
+        env:
+          ONLY: ${{ needs.plan.outputs.fileparse_only }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.count }}
+        run: npm --prefix tools/fileparse-diff run faults -- ${ONLY:+--id "$ONLY"} --shard "$SHARD"
       - name: Keep the fault evidence
-        if: always() && steps.has.outputs.gate == 'true'
-        uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: fileparse-faults-out-${{ matrix.shard }}
           path: |
@@ -992,123 +987,81 @@ jobs:
           if-no-files-found: error
 
   epub:
-    needs: quick
-    if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core }}
+    needs: wasm
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-
-      # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
-      # patches; cargo resolves that path dependency on every call, so it is
-      # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
-      - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
-        run: node tools/build-rhwp-core.mjs --source-only
-      - name: Is the EPUB gate in this tree
-        id: has
-        run: |
-          if [ -f tools/epub-diff/package.json ]; then echo "gate=true" >> "$GITHUB_OUTPUT"; else echo "gate=false" >> "$GITHUB_OUTPUT"; fi
-      - name: Rust toolchain with the WASI target
-        if: steps.has.outputs.gate == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-      - uses: actions/cache@v4
-        if: steps.has.outputs.gate == 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/target
-          key: seuoffice-epub-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-fileparse-${{ runner.os }}-
-      - uses: actions/setup-node@v4
-        if: steps.has.outputs.gate == 'true'
-        with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
+      - name: rhwp source
+        run: node tools/build-rhwp-core.mjs --source-only
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
       - name: Install
-        if: steps.has.outputs.gate == 'true'
         run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: office-wasm
+          path: crates/target/wasm32-wasip1/release
+      - name: The engine of the wasm job
+        run: |
+          echo "SEUOFFICE_REAL_CARGO=$(command -v cargo)" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/scripts/ci/prebuilt-wasm" >> "$GITHUB_PATH"
       - name: EPUB gate typecheck
-        if: steps.has.outputs.gate == 'true'
         run: npm --prefix tools/epub-diff run typecheck
       - name: EPUB parity gate
-        if: steps.has.outputs.gate == 'true'
         run: npm --prefix tools/epub-diff run gate -- --save out/ci.json
       - name: Keep the EPUB gate output
-        if: always() && steps.has.outputs.gate == 'true'
-        uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: epub-diff-out
           path: tools/epub-diff/out/ci.json
           if-no-files-found: error
 
-  # One Rust fault at a time through the EPUB gate, each rebuilding the wasm:
-  # eight shards keep every one well inside its limit
+  # One Rust fault at a time through the EPUB gate, each rebuilding the wasm
   epub_faults:
-    needs: [quick, epub]
-    if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core && needs.epub.result == 'success' && needs.quick.outputs.epub_faults == 'true' }}
+    needs: plan
+    if: ${{ needs.plan.outputs.epub == 'true' && !inputs.faults && !inputs.odt_faults }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+      matrix: ${{ fromJSON(needs.plan.outputs.epub_matrix) }}
     steps:
-      - uses: actions/checkout@v4
-
-      # the hwp reader compiles rhwp from upstream v0.9.0 with vendor/rhwp-core's
-      # patches; cargo resolves that path dependency on every call, so it is
-      # prepared before any of them
-      - uses: actions/cache@v4
-        id: rhwp-source
-        with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
         run: node tools/build-rhwp-core.mjs --source-only
-      - name: Is the EPUB gate in this tree
-        id: has
-        run: |
-          if [ -f tools/epub-diff/package.json ]; then echo "gate=true" >> "$GITHUB_OUTPUT"; else echo "gate=false" >> "$GITHUB_OUTPUT"; fi
-      - name: Rust toolchain with the WASI target
-        if: steps.has.outputs.gate == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add wasm32-wasip1
-      - uses: actions/cache@v4
-        if: steps.has.outputs.gate == 'true'
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/target
-          key: seuoffice-epub-${{ runner.os }}-${{ hashFiles('crates/Cargo.lock') }}
-          restore-keys: seuoffice-fileparse-${{ runner.os }}-
-      - uses: actions/setup-node@v4
-        if: steps.has.outputs.gate == 'true'
+          toolchain: stable
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          node-version: 22
+          workspaces: crates -> target
+          shared-key: fault-registry
+          cache-targets: false
+          save-if: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
           cache: npm
       - name: Install
-        if: steps.has.outputs.gate == 'true'
         run: npm ci
       - name: EPUB seeded faults
-        if: steps.has.outputs.gate == 'true'
-        run: npm --prefix tools/epub-diff run faults -- --shard ${{ matrix.shard }}/8
+        shell: bash
+        env:
+          ONLY: ${{ needs.plan.outputs.epub_only }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.count }}
+        run: npm --prefix tools/epub-diff run faults -- ${ONLY:+--id "$ONLY"} --shard "$SHARD"
       - name: Keep the EPUB fault evidence
-        if: always() && steps.has.outputs.gate == 'true'
-        uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: epub-faults-out-${{ matrix.shard }}
           path: tools/epub-diff/out/faults-*/*.json
@@ -1122,10 +1075,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 22
+          node-version-file: .nvmrc
       # the tag's rust-toolchain.toml picks the toolchain and wasm32-unknown-unknown
       - name: wasm-pack 0.15.0
         run: cargo install --locked wasm-pack --version 0.15.0
@@ -1154,7 +1107,7 @@ jobs:
           sha256sum vendor/rhwp-core/rhwp_bg.wasm
           git diff --stat -- vendor/rhwp-core
       - name: Keep the build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rhwp-core
           path: |
@@ -1171,7 +1124,6 @@ jobs:
   # reads the platform (the file identity of fs.statSync, the file error
   # table of node-fs) against the TypeScript on the same machine. The Linux job compares everything else.
   main-windows:
-    needs: quick
     if: ${{ !inputs.faults && !inputs.odt_faults && !inputs.rhwp_core }}
     runs-on: windows-latest
     timeout-minutes: 45
@@ -1179,48 +1131,31 @@ jobs:
     env:
       OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Is the central process in this tree
-        id: has
-        shell: bash
-        run: |
-          if [ -f crates/main-core/Cargo.toml ]; then echo "main=true" >> "$GITHUB_OUTPUT"; else echo "main=false" >> "$GITHUB_OUTPUT"; fi
-
-      - uses: actions/setup-node@v4
-        if: steps.has.outputs.main == 'true'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
-
-      - uses: actions/cache@v4
-        if: steps.has.outputs.main == 'true'
-        id: rhwp-source
-        with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
       - name: rhwp source
-        if: steps.has.outputs.main == 'true' && steps.rhwp-source.outputs.cache-hit != 'true'
         run: node tools/build-rhwp-core.mjs --source-only
-
-      - name: Rust toolchain
-        if: steps.has.outputs.main == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: crates -> target
+          shared-key: main-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # node_fs's Windows error table against libuv's own switch, every case
       - name: Error table against libuv
-        if: steps.has.outputs.main == 'true'
         working-directory: crates
         run: cargo test -p main-core --lib libuv_table
 
       - name: Install
-        if: steps.has.outputs.main == 'true'
         run: npm ci
 
       - name: Central process comparison on Windows
-        if: steps.has.outputs.main == 'true'
         shell: bash
         run: |
           mkdir -p tools/main-diff/out
@@ -1234,8 +1169,8 @@ jobs:
           exit $status
 
       - name: Keep the Windows comparison
-        if: ${{ always() && steps.has.outputs.main == 'true' }}
-        uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: main-diff-windows-out
           path: tools/main-diff/out
@@ -1245,7 +1180,6 @@ jobs:
   # the file rebuilds the Node-API addon and runs the comparison of its
   # functions, which must then differ.
   main-faults:
-    needs: quick
     if: ${{ inputs.main_faults && !inputs.rhwp_core }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -1254,30 +1188,18 @@ jobs:
       matrix:
         shard: ${{ fromJSON('{"1":[0],"2":[0,1],"4":[0,1,2,3],"8":[0,1,2,3,4,5,6,7]}')[inputs.fault_shards || '1'] }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          node-version: 22
+          toolchain: stable
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
           cache: npm
-
-      - uses: actions/cache@v4
-        id: rhwp-source
-        with:
-          path: crates/.rhwp-source
-          key: rhwp-source-${{ hashFiles('vendor/rhwp-core/**', 'tools/build-rhwp-core.mjs') }}
       - name: rhwp source
-        if: steps.rhwp-source.outputs.cache-hit != 'true'
         run: node tools/build-rhwp-core.mjs --source-only
-
       - name: Install
         run: npm ci
-
       - name: Faults
         shell: bash
         env:
@@ -1286,10 +1208,9 @@ jobs:
         run: |
           mkdir -p tools/main-diff/out
           node tools/main-diff/faults.mjs "$FAULTS" 2>&1 | tee tools/main-diff/out/faults.txt
-
       - name: Keep the result
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: main-diff-faults-${{ matrix.shard }}
           path: tools/main-diff/out

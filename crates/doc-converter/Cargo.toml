@@ -1,14 +1,20 @@
 [package]
 name = "doc-converter"
-description = "Word 97-2003 binary document import into DOCX"
+description = "Document and presentation conversion for native and WebAssembly hosts"
 version.workspace = true
 edition.workspace = true
 license = "FSL-1.1-ALv2"
 publish.workspace = true
 
 [dependencies]
+regress.workspace = true
+base64 = "=0.23.1"
 file-parse = { workspace = true, features = ["compound-gate"] }
 docx-engine.workspace = true
+serde.workspace = true
+ooxml-xml.workspace = true
+jscompat.workspace = true
+pptx-engine.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
 ooxml-pkg.workspace = true

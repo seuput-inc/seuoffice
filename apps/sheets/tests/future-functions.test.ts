@@ -4,7 +4,7 @@ import {
   spillsDynamicArray,
   withFutureFunctionMarkers,
 } from '@seuoffice/xlsx-gateway/gateway/future-functions'
-import { dynamicArrayCellMetaIndex } from '@seuoffice/xlsx-gateway/gateway/xlsx-gateway'
+import { book, save, worksheet } from '../../../packages/xlsx-gateway/tests/helpers/save-harness'
 
 describe('withFutureFunctionMarkers', () => {
   it('prefixes future functions for storage', () => {
@@ -67,14 +67,39 @@ describe('dynamicArrayCellMetaIndex', () => {
       .map((t) => `<bk><rc t="${t}" v="0"/></bk>`)
       .join('')}</cellMetadata></metadata>`
 
-  it('finds the record that points at XLDAPR wherever the type sits', () => {
-    expect(dynamicArrayCellMetaIndex(part(['XLDAPR'], [1]))).toBe(1)
-    expect(dynamicArrayCellMetaIndex(part(['XLRICHVALUE', 'XLDAPR'], [1, 2]))).toBe(2)
-    expect(dynamicArrayCellMetaIndex(part(['XLRICHVALUE', 'XLDAPR'], [2]))).toBe(1)
+  /// The `cm` a save writes on a spilling formula it writes into A1, over a
+  /// package whose metadata part is `metadataXml`; null when it writes none.
+  async function dynamicArrayCellMetaIndex(metadataXml: string): Promise<number | null> {
+    const saved = await save(
+      book({ sheets: worksheet(), parts: { 'xl/metadata.xml': metadataXml } }),
+      {
+        edits: [
+          {
+            sheetName: 'Sheet1',
+            row: 0,
+            column: 0,
+            writeValue: true,
+            cell: { value: null, formula: 'FILTER(B:B,C:C>0)' },
+          },
+        ],
+      },
+    )
+    // the formula is written as a spill: the planner looked for the record
+    expect(saved.sheet()).toContain('_xlfn._xlws.FILTER(B:B,C:C&gt;0)')
+    const cell = /<c r="A1"[^>]*>/.exec(saved.sheet())?.[0]
+    expect(cell).toBeDefined()
+    const cm = / cm="(\d+)"/.exec(cell ?? '')?.[1]
+    return cm === undefined ? null : Number(cm)
+  }
+
+  it('finds the record that points at XLDAPR wherever the type sits', async () => {
+    expect(await dynamicArrayCellMetaIndex(part(['XLDAPR'], [1]))).toBe(1)
+    expect(await dynamicArrayCellMetaIndex(part(['XLRICHVALUE', 'XLDAPR'], [1, 2]))).toBe(2)
+    expect(await dynamicArrayCellMetaIndex(part(['XLRICHVALUE', 'XLDAPR'], [2]))).toBe(1)
   })
 
-  it('refuses when XLDAPR is absent or has no cell record', () => {
-    expect(dynamicArrayCellMetaIndex(part(['XLRICHVALUE'], [1]))).toBeNull()
-    expect(dynamicArrayCellMetaIndex(part(['XLRICHVALUE', 'XLDAPR'], [1]))).toBeNull()
+  it('refuses when XLDAPR is absent or has no cell record', async () => {
+    expect(await dynamicArrayCellMetaIndex(part(['XLRICHVALUE'], [1]))).toBeNull()
+    expect(await dynamicArrayCellMetaIndex(part(['XLRICHVALUE', 'XLDAPR'], [1]))).toBeNull()
   })
 })
