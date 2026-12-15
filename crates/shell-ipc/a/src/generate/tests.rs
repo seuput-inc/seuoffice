@@ -582,7 +582,7 @@ fn the_pages_questions_are_answered_only_for_the_window_itself() {
     r.open(&[&a]);
     let theme = |view| answer(&r.call(view, |p, cx, re| p.generate_get_theme(cx, vec![], re)));
     assert_eq!(theme(GEN_VIEW), Ok(s("dark")));
-    assert_eq!(theme(1), Ok(s("system")));
+    assert_eq!(theme(1), Ok(s("light")));
     let state = |view| answer(&r.call(view, |p, cx, re| p.generate_get_state(cx, vec![], re)));
     assert_eq!(state(1), Ok(IpcValue::Null));
     assert_ne!(state(GEN_VIEW), Ok(IpcValue::Null));
