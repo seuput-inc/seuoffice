@@ -24,6 +24,7 @@ export default defineConfig({
         'view-mode-focus.spec.ts',
         'embed-narrow-ribbon.spec.ts',
         'embed-dialogs.spec.ts',
+        'embed-theme.spec.ts',
         'embed-thumbnail.spec.ts',
         'embed-zotero.spec.ts',
         'embed-pdf-narrow.spec.ts',
