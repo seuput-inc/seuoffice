@@ -637,7 +637,7 @@ function registerEpubIpc(): void {
     } else {
       let bytes: Uint8Array
       try {
-        // the file's own buffer, handed to the session as the one copy of the book
+        // the file's own buffer, which the session keeps (the engine reads its own copy)
         const file = await readFile(path)
         bytes = new Uint8Array(file.buffer, file.byteOffset, file.byteLength)
       } catch {
@@ -652,6 +652,8 @@ function registerEpubIpc(): void {
       }
       session = opened.session
       sessionByWc.set(wcId, session)
+      // a reload that opened the book again lets the book it held go
+      held?.close()
       await rememberDiskState(wcId, path)
     }
     // Seen open, here: only now is the path a save target.
@@ -861,6 +863,7 @@ function registerEpubIpc(): void {
 function refuseWrites(wcId: number): void {
   unopenedByWc.set(wcId, 'failed')
   savePathByWc.delete(wcId)
+  sessionByWc.get(wcId)?.close()
   sessionByWc.delete(wcId)
   rendererDirtyByWc.delete(wcId)
 }
@@ -872,6 +875,7 @@ function forgetView(wcId: number): void {
   allowedByWc.delete(wcId)
   savePathByWc.delete(wcId)
   unopenedByWc.delete(wcId)
+  sessionByWc.get(wcId)?.close()
   sessionByWc.delete(wcId)
   contentsByWc.delete(wcId)
   rendererDirtyByWc.delete(wcId)

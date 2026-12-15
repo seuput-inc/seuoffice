@@ -8,6 +8,8 @@ members = [
   "doc-converter",
   "odt-engine",
   "pptx-engine",
+  "pptx-render",
+  "pptx-ops",
   "mtx",
   "omml",
   "file-parse",
@@ -16,6 +18,7 @@ members = [
   "saxes",
   "seu-host",
   "pdf-analyzer",
+  "pdf-converter",
   "xlsx-pivot",
   "pdf-structure",
   "xlsx-save-planner",
@@ -52,6 +55,8 @@ ooxml-pkg = { path = "ooxml-pkg" }
 docx-engine = { path = "docx-engine", default-features = false }
 doc-converter = { path = "doc-converter" }
 pptx-engine = { path = "pptx-engine" }
+pptx-render = { path = "pptx-render" }
+pptx-ops = { path = "pptx-ops" }
 odt-engine = { path = "odt-engine" }
 mtx = { path = "mtx" }
 omml = { path = "omml" }
@@ -60,6 +65,7 @@ epub-engine = { path = "epub-engine" }
 saxes = { path = "saxes" }
 seu-host = { path = "seu-host" }
 pdf-analyzer = { path = "pdf-analyzer" }
+pdf-converter = { path = "pdf-converter" }
 xlsx-pivot = { path = "xlsx-pivot" }
 pdf-structure = { path = "pdf-structure" }
 xlsx-save-planner = { path = "xlsx-save-planner" }

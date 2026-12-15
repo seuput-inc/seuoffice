@@ -79,9 +79,14 @@ for (const { file, text, worker } of OPENS) {
   test(`opens ${file}`, async ({ page }) => {
     const path = file === 'XLSX' ? firstXlsx() : at(file)
     const problems = watch(page)
+    await page.emulateMedia({ colorScheme: 'dark' })
     await open(page, path)
     await expect(page.locator('#status')).not.toContainText('여는 중', { timeout: 30_000 })
     await expect(page.locator('#status')).not.toContainText('오류')
+    await expect(page.frameLocator('#viewer iframe').locator('html')).toHaveCSS(
+      'color-scheme',
+      'light',
+    )
     const frame = page.locator('#viewer iframe')
     await expect
       .poll(async () => inkedShare(page, await frame.screenshot()), { timeout: 20_000 })
@@ -116,4 +121,25 @@ test('an encrypted PDF shows the password prompt or a page, without crashing', a
     timeout: 20_000,
   })
   expect(problems.errors).toEqual([])
+})
+
+test('the launcher waits for a theme before showing the file picker', async ({ page }) => {
+  await page.route('**/*.js', (route) => route.abort())
+  await page.goto('/?theme=dark')
+  await expect(page.locator('#file')).toBeAttached()
+  await expect(page.locator('#file')).toBeHidden()
+})
+
+test('the launcher passes an explicit dark theme to the embedded editor', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' })
+  await page.goto('/?theme=dark')
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark')
+  await page.locator('#file').setInputFiles(at('fixtures/generated/simple.docx'))
+  await expect(
+    page.frameLocator('#viewer iframe').getByText('\u7b2c\u4e00\u6bb5\u3002').first(),
+  ).toBeVisible()
+  await expect(page.frameLocator('#viewer iframe').locator('html')).toHaveCSS(
+    'color-scheme',
+    'dark',
+  )
 })

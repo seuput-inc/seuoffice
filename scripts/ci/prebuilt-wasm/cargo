@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# `cargo` for the parity gates of `seuoffice rust` (put first on PATH by the workflow).
+#
+# The release office-wasm module is built once per run, by the `wasm` job, from the run's commit,
+# and every gate job downloads it to crates/target/wasm32-wasip1/release/office_wasm.wasm with a
+# stamp beside it holding that commit. The gates' own build step (crates/office-wasm/build.mjs)
+# asks cargo for exactly that build; this answers it from the module when the stamp names
+# GITHUB_SHA, and hands every other call (and that one, without a matching stamp) to cargo.
+set -euo pipefail
+
+real="${SEUOFFICE_REAL_CARGO:?the workflow names the real cargo}"
+if [ "$#" -eq 9 ] && [ "$1 $2 $3 $4 $5 $6" = 'build --release --locked --target wasm32-wasip1 --manifest-path' ] &&
+  [ "$8 $9" = '-p office-wasm' ] && [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  module="$(dirname "$7")/target/wasm32-wasip1/release/office_wasm.wasm"
+  if [ -f "$module" ] && [ -f "$module.sha" ] && [ "$(cat "$module.sha")" = "${GITHUB_SHA:?}" ]; then
+    echo "office-wasm: the release module the wasm job built from $GITHUB_SHA"
+    exit 0
+  fi
+  echo "office-wasm: no module of $GITHUB_SHA from the wasm job, building it here" >&2
+fi
+exec "$real" "$@"

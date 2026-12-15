@@ -50,8 +50,9 @@ test.describe('theme pipeline', () => {
       const shellPage = await findShellPage(app)
       const editorPage = await waitForPageWithUrl(app, '://markdown/')
       await expect(editorPage.locator('.doc-editor')).toBeVisible()
-      expect(await themeAttr(shellPage)).toBeNull()
-      expect(await themeAttr(editorPage)).toBeNull()
+      expect(await themeAttr(shellPage)).toBe('light')
+      expect(await themeAttr(editorPage)).toBe('light')
+      expect(await app.evaluate(({ nativeTheme }) => nativeTheme.themeSource)).toBe('light')
 
       await setTheme(shellPage, 'dark')
       await expect.poll(() => themeAttr(shellPage)).toBe('dark')

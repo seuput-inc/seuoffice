@@ -179,9 +179,34 @@ async function openBook(bytes: Uint8Array): Promise<EpubBook> {
     throw unsupported(opened.reason, `${what[opened.reason]}; nothing was sent`)
   }
   if (opened.book.fixedLayout) {
+    opened.book.close()
     throw unsupported('fixed-layout', 'a fixed-layout book cannot be translated; nothing was sent')
   }
   return opened.book
+}
+
+/**
+ * The chosen chapters (`--chapters`, else all), their translation units and the
+ * chapter list, read from the opened book, which is let go afterwards: the run
+ * works from the units and the bytes.
+ */
+async function readBook(
+  book: EpubBook,
+  spec: string | undefined,
+): Promise<{
+  chapters: number[]
+  units: EpubTranslationUnit[]
+  list: Awaited<ReturnType<typeof chapterList>>
+}> {
+  try {
+    const count = book.spine.items.length
+    const chapters =
+      spec === undefined ? book.spine.items.map((i) => i.index) : parseChapterList(spec, count)
+    const { units } = await epubTranslationUnits(book, { chapters })
+    return { chapters, units, list: await chapterList(book) }
+  } finally {
+    book.close()
+  }
 }
 
 /** detail.chapters: every spine item, 1-based, with its contents title and whether it is read-only */
@@ -224,11 +249,10 @@ export async function epubTranslate(
   }
   const kinds = parseKinds(flagString(args, 'kind'))
   const bytes = readInput(path)
-  const book = await openBook(bytes)
-  const spec = flagString(args, 'chapters')
-  const count = book.spine.items.length
-  const chapters =
-    spec === undefined ? book.spine.items.map((i) => i.index) : parseChapterList(spec, count)
+  const { chapters, units, list } = await readBook(
+    await openBook(bytes),
+    flagString(args, 'chapters'),
+  )
   const force = flagBool(args, 'force')
   const partial = flagBool(args, 'partial')
   const restart = flagBool(args, 'restart')
@@ -260,8 +284,6 @@ export async function epubTranslate(
     targets.set(kind, resolved)
   }
 
-  const { units } = await epubTranslationUnits(book, { chapters })
-  const list = await chapterList(book)
   if (!units.some((u) => u.page !== EPUB_METADATA_PAGE)) {
     throw unsupported(
       'no-text',

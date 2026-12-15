@@ -27,6 +27,10 @@ use serde_json::Value;
 
 mod calls;
 mod epub;
+mod epub_api;
+mod epub_api_book;
+mod epub_api_chapter;
+mod epub_api_translate;
 mod epub_pure;
 mod epub_xml;
 mod file_parse;
@@ -36,6 +40,7 @@ mod invoke;
 mod odt;
 mod package;
 mod pdf_analyze;
+mod pdf_convert;
 mod props;
 mod saxes_calls;
 mod xlsx_pivot;
@@ -646,12 +651,15 @@ fn invoke_command(
         invoke::host::RecordingHost::new(resolved_of(resolved, blobs)?, alt_chunk_converter);
     let mut env = invoke::InvokeEnv::new(blobs, callbacks, now_ms, media);
     // the product's calls: a model value read as the TypeScript reads it (wire.rs)
-    // `fileParse.<name>`, `pptx.<name>`, `odt.<name>`, `xlsxSave.<name>` and
-    // `xlsxPivot.<name>`: the other engines' exports besides their commands
+    // `fileParse.<name>`, `pptx.<name>`, `odt.<name>`, `xlsxSave.<name>`,
+    // `xlsxPivot.<name>` and `epub.<name>`: the other engines' exports besides their commands
     let result = jscompat::reading_leniently(|| match function.split_once('.') {
         Some(("fileParse", name)) => args
             .resolved()
             .and_then(|values| invoke::file_parse::invoke(&mut env, name, &values)),
+        Some(("pptx", name)) if name.starts_with("render.") || name.starts_with("ops.") => {
+            invoke::slides::invoke(&env, name, args)
+        }
         Some(("pptx", name)) => invoke::pptx_table::invoke(&mut env, name, args),
         Some(("odt", name)) => odt::invoke(name, &args.resolved()?),
         Some(("pdfStructure", "hash")) => {
@@ -674,8 +682,10 @@ fn invoke_command(
             Ok(Some(env.put_blob(pdf_structure::invoke(name, input)?)))
         }
         Some(("pdfAnalyze", name)) => pdf_analyze::invoke(&mut env, name, &args),
+        Some(("pdfConvert", name)) => pdf_convert::invoke(&mut env, name, &args),
         Some(("xlsxSave", name)) => xlsx_save::invoke(&mut env, name, args),
         Some(("xlsxPivot", name)) => xlsx_pivot::invoke(name, args),
+        Some(("epub", name)) => epub_api::invoke(&mut env, name, args),
         _ => invoke::table::invoke(&mut env, function, args),
     });
     let warnings = docx_engine::warnings::take();

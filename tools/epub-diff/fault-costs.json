@@ -1,1 +1,22 @@
-{}
+{
+  "blocks-h6-kind": 163,
+  "edits-trailing-blank-trim": 201,
+  "integrator-package-adobe-font-is-drm": 48,
+  "integrator-primitives-empty-fragment": 69,
+  "integrator-regex-folds-past-ascii-ranges": 118,
+  "notation-lone-low-surrogate": 167,
+  "package-empty-algorithm": 51,
+  "package-linear-untrimmed": 56,
+  "package-version-parse": 69,
+  "primitives-adobe-prefix": 55,
+  "primitives-dot-dot-pop": 52,
+  "primitives-idpf-prefix": 72,
+  "primitives-sha1-padding": 56,
+  "primitives-utf16-endianness": 60,
+  "primitives-uuid-prefix-case": 70,
+  "ranges-is-integer-infinite": 56,
+  "ranges-map-end-inclusive": 49,
+  "ranges-slice-rounds": 72,
+  "ranges-sort-one-run": 71,
+  "saxes-surrogate-pair": 56
+}

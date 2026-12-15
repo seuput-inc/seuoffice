@@ -73,7 +73,7 @@ fn attr(tag: &str, name: &str) -> Result<Option<String>, String> {
     .map(unescape)
     .transpose()
 }
-fn legacy_comments(xml: &str) -> Result<HashMap<String, Legacy>, String> {
+pub(super) fn legacy_comments(xml: &str) -> Result<HashMap<String, Legacy>, String> {
     let mut authors = Vec::new();
     for m in regex(r"<author>([\s\S]*?)</author>")?.try_find_iter(xml) {
         let m = m.map_err(|e| e.to_string())?;

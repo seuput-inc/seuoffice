@@ -289,3 +289,11 @@ describe('asking cell by cell', () => {
     expect(has(3, 4)).toBe(false)
   })
 })
+
+it('retains an unqualified read even when a later function makes the formula opaque', () => {
+  expect(formulaReads('A1+INDIRECT("B2")')).toStrictEqual({
+    reads: [{ ...area('A1'), sheet: undefined }],
+    names: [],
+    unknown: 'the function INDIRECT',
+  })
+})

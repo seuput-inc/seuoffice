@@ -249,6 +249,7 @@ pub mod pptx;
 pub mod pptx_routes;
 pub mod pptx_table;
 pub mod routes;
+pub mod slides;
 pub mod table;
 
 /// What one `invoke` call has: its blobs, the host's callbacks and clock.

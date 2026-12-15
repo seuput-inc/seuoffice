@@ -269,9 +269,22 @@ export const BITMAP_FORMAT_BGR = 2
 export const BITMAP_FORMAT_BGRX = 3
 export const BITMAP_FORMAT_BGRA = 4
 
+/** Check host lengths before the wasm32 allocator truncates them to a pointer-sized integer. */
+export function allocate(m: PdfiumModule, size: number, limit = 128 * 1024 * 1024): number {
+  if (!Number.isSafeInteger(size) || size < 0 || size > limit)
+    throw new RangeError('PDFium allocation exceeds limit')
+  const ptr = m._malloc(Math.max(1, size))
+  if (!ptr) throw new RangeError('PDFium allocation failed')
+  if (ptr < 0 || ptr > m.HEAPU8.byteLength - size) {
+    m._free(ptr)
+    throw new RangeError('PDFium allocation outside heap')
+  }
+  return ptr
+}
+
 /** scoped malloc: frees even when fn throws */
 export function withAlloc<T>(m: PdfiumModule, size: number, fn: (ptr: number) => T): T {
-  const ptr = m._malloc(size)
+  const ptr = allocate(m, size)
   try {
     return fn(ptr)
   } finally {
@@ -318,28 +331,38 @@ function loadDocument(
   bytes: Uint8Array,
   password: string | undefined,
 ): { doc: number; release: () => void } {
-  const ptr = m._malloc(bytes.length)
-  m.HEAPU8.set(bytes, ptr)
+  const ptr = allocate(m, bytes.length, 256 * 1024 * 1024)
   let pwPtr = 0
-  if (password !== undefined) {
-    const pw = new TextEncoder().encode(password + '\0')
-    pwPtr = m._malloc(pw.length)
-    m.HEAPU8.set(pw, pwPtr)
-  }
-  const doc = m._FPDF_LoadMemDocument(ptr, bytes.length, pwPtr)
-  if (!doc) {
+  const freeBuffers = () => {
     if (pwPtr) m._free(pwPtr)
     m._free(ptr)
-    const err = m._FPDF_GetLastError()
-    throw new PdfLoadError(classifyLoadError(err), err)
   }
-  return {
-    doc,
-    release: () => {
-      m._FPDF_CloseDocument(doc)
-      if (pwPtr) m._free(pwPtr)
-      m._free(ptr)
-    },
+  try {
+    m.HEAPU8.set(bytes, ptr)
+    if (password !== undefined) {
+      if (password.length > 1 << 20) throw new RangeError('PDF password exceeds limit')
+      const pw = new TextEncoder().encode(password + '\0')
+      pwPtr = allocate(m, pw.length)
+      m.HEAPU8.set(pw, pwPtr)
+    }
+    const doc = m._FPDF_LoadMemDocument(ptr, bytes.length, pwPtr)
+    if (!doc) {
+      const err = m._FPDF_GetLastError()
+      throw new PdfLoadError(classifyLoadError(err), err)
+    }
+    return {
+      doc,
+      release: () => {
+        try {
+          m._FPDF_CloseDocument(doc)
+        } finally {
+          freeBuffers()
+        }
+      },
+    }
+  } catch (error) {
+    freeBuffers()
+    throw error
   }
 }
 

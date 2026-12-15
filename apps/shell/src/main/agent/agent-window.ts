@@ -431,7 +431,7 @@ function registerIpc(): void {
     }
   })
 
-  ipcMain.handle(AGENT_CHANNELS.getTheme, () => deps?.theme() ?? 'system')
+  ipcMain.handle(AGENT_CHANNELS.getTheme, () => deps?.theme() ?? 'light')
 
   // Home opens the window; nothing else may
   ipcMain.handle(AGENT_HOME_OPEN_CHANNEL, (event) => {

@@ -71,6 +71,7 @@ pub(super) fn page(
     };
     let data = bitmap::encode_png(&rgba).map_err(PdfiumError::from)?;
     Ok(Some(PageRender {
+        source: None,
         data,
         mime: "image/png".into(),
     }))

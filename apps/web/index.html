@@ -6,16 +6,20 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' blob: data:; frame-src 'self'; object-src 'none'; form-action 'self'; base-uri 'self'"
     />
+    <meta name="color-scheme" content="light" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" sizes="32x32" href="./favicon.png" />
     <title>SeuOffice</title>
     <style>
+      html {
+        color-scheme: light;
+      }
       html,
       body {
         height: 100%;
         margin: 0;
       }
-      body {
+      body:not([hidden]) {
         display: flex;
         flex-direction: column;
         font-family: system-ui, sans-serif;
@@ -35,7 +39,7 @@
       }
     </style>
   </head>
-  <body>
+  <body hidden>
     <header>
       <label
         >파일 열기 <input id="file" type="file" accept=".pdf,.docx,.xlsx,.pptx,.hwp,.hwpx"

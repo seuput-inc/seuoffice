@@ -1076,13 +1076,11 @@ export function startDiagramStandalone(): void {
   void app.whenReady().then(() => {
     setUiLang(normalizeLang(process.env.SEUOFFICE_LANG ?? app.getLocale()))
     registerDiagramIpc()
-    // there is no shell to answer these: the theme comes from the environment or the system
-    const theme = process.env.SEUOFFICE_THEME
-    ipcMain.handle(APP_CHANNELS.getTheme, () =>
-      theme === 'light' || theme === 'dark' ? theme : 'system',
-    )
+    const requested = process.env.SEUOFFICE_THEME
+    const theme = requested === 'dark' || requested === 'system' ? requested : 'light'
+    ipcMain.handle(APP_CHANNELS.getTheme, () => theme)
     ipcMain.handle(APP_CHANNELS.getAutoSaveDefault, () => ({ on: false, updatedAt: 0 }))
-    if (theme === 'light' || theme === 'dark') nativeTheme.themeSource = theme
+    nativeTheme.themeSource = theme
     diagramSession(sessionPaths())
     const win = new BrowserWindow({
       width: 1300,

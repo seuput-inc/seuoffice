@@ -1,5 +1,5 @@
+import { call } from '../engine'
 import {
-  hasRedactExtIn,
   notesPathForSlide,
   type OpenedPptx,
   type Slide,
@@ -28,62 +28,12 @@ import {
  * words would tell the agent that they are there.
  */
 
-/** Ops that write into an element's content: touching a withheld element with one costs the person their words. */
-const CONTENT_OPS = new Set([
-  'setText',
-  'deleteElement',
-  'setTableCell',
-  'tableMerge',
-  'tableStructure',
-  'ungroupElement',
-  'replacePicture',
-  'addMedia',
-  'insertEquation',
-  'pasteElements',
-  'setShapeCustomGeometry',
-  'setChart',
-])
-
-type Paragraphs =
-  ReadonlyArray<{ runs: ReadonlyArray<{ redact?: string | undefined }> }> | undefined
-
-function labelInParagraphs(paragraphs: Paragraphs): string | undefined {
-  for (const p of paragraphs ?? []) for (const r of p.runs) if (r.redact) return r.redact
-  return undefined
-}
-
-/** The label of whatever the element withholds (itself, a run, a cell, a group's descendant), if anything. */
 export function withheldLabel(el: SlideElement): string | undefined {
-  if (el.redact) return el.redact
-  if (el.type === 'text' || el.type === 'shape') return labelInParagraphs(el.text?.paragraphs)
-  if (el.type === 'table') {
-    for (const row of el.rows) {
-      for (const cell of row) {
-        const hit = labelInParagraphs(cell.text?.paragraphs)
-        if (hit) return hit
-      }
-    }
-    return undefined
-  }
-  if (el.type === 'group') {
-    for (const child of el.children) {
-      const hit = withheldLabel(child)
-      if (hit) return hit
-    }
-  }
-  return undefined
-}
-
-function withheldOnSlide(slide: Slide): string | undefined {
-  for (const el of slide.elements) {
-    const hit = withheldLabel(el)
-    if (hit) return hit
-  }
-  return undefined
+  return call('withheldLabel', [el])
 }
 
 /** The element an op addresses (a group's child when the op says `group`), or undefined. */
-function targetOf(op: Op, ctx: OpContext, slide: Slide): SlideElement | undefined {
+function targetOf(op: Op, slide: Slide): SlideElement | undefined {
   const ref = op.target?.el
   if (typeof ref !== 'string' || !ref) return undefined
   if (typeof op.group === 'string' && op.group) {
@@ -97,46 +47,39 @@ function targetOf(op: Op, ctx: OpContext, slide: Slide): SlideElement | undefine
   return slide.elements.find((x) => matchesElementRef(x, ref))
 }
 
-const refuse = (label: string, what: string): never => {
-  throw new GuidedError(
-    `this ${what} would overwrite text withheld from AI ({{${label}}}). Its words stay in the deck; ` +
-      `work around the placeholder instead of replacing it.`,
+function check(
+  name: string,
+  opened: OpenedPptx,
+  slide: Slide,
+  subject?: SlideElement | SlideElement[],
+) {
+  const notes = () => {
+    const path = notesPathForSlide(opened.archive, slide.path)
+    return path ? opened.archive.readText(path) : null
+  }
+  return call<{ label: string; message: string } | undefined>(
+    'guardWithheld',
+    [name, subject, notes],
+    ['', '', 'notes'],
   )
 }
 
-/** Throws a GuidedError when `op` would damage text withheld from AI; returns quietly otherwise. */
 export function guardWithheld(op: Op, ctx: OpContext): void {
   let slide: Slide
   try {
     slide = resolveSlide(ctx, op, { allowPart: true }).slide
   } catch {
-    // an op that names no slide fails on its own terms
+    // An op that names no slide fails on its own terms.
     return
   }
-  if (CONTENT_OPS.has(op.op)) {
-    const el = targetOf(op, ctx, slide)
-    const label = el && withheldLabel(el)
-    if (label) refuse(label, `${op.op} edit`)
-    return
-  }
-  if (op.op === 'deleteSlide') {
-    const label = withheldOnSlide(slide)
-    if (label) refuse(label, 'page delete')
-    // the notes are the page's too
-  }
-  if (op.op === 'deleteSlide' || op.op === 'setNotes') {
-    const notes = notesPathForSlide(ctx.opened.archive, slide.path)
-    const xml = notes ? ctx.opened.archive.readText(notes) : null
-    if (xml && hasRedactExtIn(xml))
-      refuse('private', op.op === 'setNotes' ? 'notes edit' : 'page delete')
-  }
+  const scope = call<'none' | 'element' | 'slide' | 'notes'>('withholdScope', [op.op])
+  if (scope === 'none') return
+  const subject =
+    scope === 'element' ? targetOf(op, slide) : scope === 'slide' ? slide.elements : undefined
+  const refusal = check(op.op, ctx.opened, slide, subject)
+  if (refusal) throw new GuidedError(refusal.message)
 }
 
-/** The label of text withheld from AI anywhere on the slide, notes included, or undefined. */
 export function slideWithheldLabel(opened: OpenedPptx, slide: Slide): string | undefined {
-  const onSlide = withheldOnSlide(slide)
-  if (onSlide) return onSlide
-  const notes = notesPathForSlide(opened.archive, slide.path)
-  const xml = notes ? opened.archive.readText(notes) : null
-  return xml && hasRedactExtIn(xml) ? 'private' : undefined
+  return check('deleteSlide', opened, slide, slide.elements)?.label
 }

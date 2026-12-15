@@ -6,7 +6,7 @@ import { GENERATE_CHANNELS } from '../shared/generate-api'
 type Theme = 'light' | 'dark' | 'system'
 
 function themeOf(value: unknown): Theme {
-  return value === 'light' || value === 'dark' ? value : 'system'
+  return value === 'dark' || value === 'system' ? value : 'light'
 }
 
 // The generate window's narrow API: its own state, its own actions, and the

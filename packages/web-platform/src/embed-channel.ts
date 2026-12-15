@@ -20,6 +20,7 @@
  */
 
 import type { HistoryRequest } from '@seuoffice/collab/client'
+import { isTheme, setHostTheme, type Theme } from './theme'
 import { makeThumbnail, ThumbnailRefusal, type ThumbnailSource } from './thumbnail'
 
 export const EMBED_SOURCE = 'seuoffice'
@@ -304,12 +305,23 @@ function listen(): Promise<EmbedOpen | null> {
   return promise
 }
 
+const themeListeners = new Set<(theme: Theme) => void>()
+
+export function onHostThemeChanged(handler: (theme: Theme) => void): () => void {
+  themeListeners.add(handler)
+  return () => themeListeners.delete(handler)
+}
+
 /** Messages after `open`: only from the window and origin that sent it */
 function onHostMessage(event: MessageEvent): void {
   if (!peer || event.source !== peer.target || event.origin !== peer.origin) return
   const data = event.data as Record<string, unknown> | null
   if (!data || data.source !== EMBED_SOURCE || data.version !== EMBED_VERSION) return
-  if (data.type === 'saved' || data.type === 'save_failed') {
+  if (data.type === 'set_theme') {
+    if (!isTheme(data.theme)) return
+    setHostTheme(data.theme)
+    for (const handler of themeListeners) handler(data.theme)
+  } else if (data.type === 'saved' || data.type === 'save_failed') {
     const id = data.saveId
     const pending = typeof id === 'number' ? pendingSaves.get(id) : undefined
     if (!pending) return

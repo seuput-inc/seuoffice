@@ -1,3 +1,4 @@
+import { callGateway } from './gateway-wasm'
 export class VisualAddError extends Error {}
 
 export interface DrawingAnchor {
@@ -116,45 +117,9 @@ export interface ImageAdd extends VisualAddProperties {
 }
 
 export function relsPathFor(partPath: string): string {
-  const slash = partPath.lastIndexOf('/')
-  return `${partPath.slice(0, slash)}/_rels/${partPath.slice(slash + 1)}.rels`
+  return callGateway('relsPath', [partPath])
 }
 
 export function resolveRelTarget(fromPart: string, target: string): string {
-  const trimmed = target.trim()
-  const withoutFragment = trimmed.split('#', 1)[0] ?? ''
-  if (withoutFragment.length === 0) throw new Error('Invalid OPC relationship target.')
-  let decoded: string
-  try {
-    decoded = decodeURIComponent(withoutFragment)
-  } catch {
-    throw new Error('Invalid OPC relationship target.')
-  }
-  if (
-    decoded.length === 0 ||
-    decoded.includes('\0') ||
-    decoded.startsWith('//') ||
-    decoded.startsWith('\\') ||
-    /^[A-Za-z][A-Za-z0-9+.-]*:/.test(decoded)
-  ) {
-    throw new Error('Invalid OPC relationship target.')
-  }
-  const base = decoded.startsWith('/')
-    ? []
-    : fromPart
-        .replaceAll('\\', '/')
-        .split('/')
-        .slice(0, -1)
-        .filter((segment) => segment !== '' && segment !== '.')
-  for (const segment of decoded.replaceAll('\\', '/').split('/')) {
-    if (segment === '' || segment === '.') continue
-    if (segment === '..') {
-      if (base.pop() === undefined) throw new Error('Invalid OPC relationship target.')
-      continue
-    }
-    base.push(segment)
-  }
-  const resolved = base.join('/')
-  if (resolved.length === 0) throw new Error('Invalid OPC relationship target.')
-  return resolved
+  return callGateway('resolveTarget', [fromPart, target])
 }

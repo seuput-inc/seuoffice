@@ -264,6 +264,63 @@ describe('openDocument', () => {
     expect(await codeOf(doc.opened)).toBe('unsupported_format')
   })
 
+  it.each(['light', 'dark', 'system'] as const)(
+    'passes the host theme %s on navigation',
+    (theme) => {
+      const doc = openDocument(document.body, {
+        baseUrl: BASE,
+        fileName: 'a.docx',
+        bytes: new Uint8Array(4),
+        theme,
+      })
+      expect(new URL(doc.iframe.src).searchParams.get('theme')).toBe(theme)
+      expect(doc.iframe.style.colorScheme).toBe(theme === 'system' ? 'light dark' : theme)
+      doc.destroy()
+    },
+  )
+
+  it('starts light without overriding saved preferences and targets only the editor origin', () => {
+    const doc = openDocument(document.body, {
+      baseUrl: BASE,
+      fileName: 'a.docx',
+      bytes: new Uint8Array(1),
+    })
+    expect(new URL(doc.iframe.src).searchParams.has('theme')).toBe(false)
+    expect(doc.iframe.style.colorScheme).toBe('light')
+    const frame = doc.iframe.contentWindow!
+    const send = vi.spyOn(frame, 'postMessage').mockImplementation(() => {})
+    doc.setTheme('dark')
+    expect(doc.iframe.style.colorScheme).toBe('dark')
+    post(frame, ORIGIN, { type: 'ready' })
+    expect(send).toHaveBeenCalledTimes(1)
+    post(frame, ORIGIN, { type: 'opened' })
+    for (const theme of ['dark', 'light', 'system'] as const) {
+      if (theme !== 'dark') doc.setTheme(theme)
+      expect(doc.iframe.style.colorScheme).toBe(theme === 'system' ? 'light dark' : theme)
+      expect(send).toHaveBeenLastCalledWith(
+        { source: 'seuoffice', version: 1, type: 'set_theme', theme },
+        expect.objectContaining({ targetOrigin: ORIGIN }),
+      )
+    }
+    doc.destroy()
+  })
+
+  it('rejects invalid themes before changing the frame or sending anything', () => {
+    const options = { baseUrl: BASE, fileName: 'a.docx', bytes: new Uint8Array(1) }
+    const theme = 'normal' as 'light'
+    expect(() => openDocument(document.body, { ...options, theme })).toThrow(TypeError)
+    const doc = openDocument(document.body, { ...options, theme: 'dark' })
+    const frame = doc.iframe.contentWindow!
+    const send = vi.spyOn(frame, 'postMessage').mockImplementation(() => {})
+    post(frame, ORIGIN, { type: 'ready' })
+    post(frame, ORIGIN, { type: 'opened' })
+    send.mockClear()
+    expect(() => doc.setTheme(theme)).toThrow(TypeError)
+    expect(doc.iframe.style.colorScheme).toBe('dark')
+    expect(send).not.toHaveBeenCalled()
+    doc.destroy()
+  })
+
   it('ignores ready from another origin and times out', async () => {
     const doc = openDocument(document.body, {
       baseUrl: BASE,

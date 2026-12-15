@@ -261,6 +261,7 @@ pub enum PivotError {
     Range(String),
     /// a `TypeError`, or a request the binding could not have sent
     Type(String),
+    Gateway(String),
 }
 
 pub type Result<T, E = PivotError> = std::result::Result<T, E>;
@@ -271,6 +272,7 @@ impl PivotError {
             PivotError::Refresh(message)
             | PivotError::Formula(message)
             | PivotError::Range(message)
+            | PivotError::Gateway(message)
             | PivotError::Type(message) => message.clone(),
             PivotError::Layout { code, params } => layout::message(code, params),
         }
@@ -283,6 +285,7 @@ impl PivotError {
             PivotError::Layout { .. } => "layout",
             PivotError::Range(_) => "range",
             PivotError::Type(_) => "type",
+            PivotError::Gateway(_) => "error",
         };
         let mut out = json!({ "kind": kind, "message": self.message() });
         if let PivotError::Layout { code, params } = self {
@@ -344,7 +347,20 @@ fn run<A: DeserializeOwned>(request: &str, body: impl FnOnce(A) -> Result<Value>
 /// Runs the exported function `function` of pivot-*.ts over `request` (see
 /// the module comment) and answers its reply as JSON.
 pub fn call(function: &str, request: &str) -> String {
+    if request.len() > 64 * 1024 * 1024 && function.contains('.') {
+        return json!({"error":PivotError::Type("Workbook request too large.".into()).to_json()})
+            .to_string();
+    }
     let reply = match function {
+        name if name.starts_with("domain.") => run(request, |args: Vec<Value>| {
+            crate::domain::call(name, &args).map_err(PivotError::Gateway)
+        }),
+        name if name.starts_with("dsl.") => run(request, |args: Vec<Value>| {
+            crate::dsl::call(name, &args).map_err(PivotError::Gateway)
+        }),
+        name if name.starts_with("imports.") => run(request, |args: Vec<Value>| {
+            crate::imports::call(name, &args).map_err(PivotError::Gateway)
+        }),
         "parseDateParts" => run(request, |(value,): (Cell,)| {
             Ok(match dates::parse_date_parts(&value) {
                 Some((year, month)) => json!({ "year": num(year), "month": num(month) }),

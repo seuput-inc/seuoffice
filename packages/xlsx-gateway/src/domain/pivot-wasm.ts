@@ -15,6 +15,7 @@
 /// host for the local month of that instant (`{ need }`): the call runs again
 /// with the answers, so local time stays the host's, as it was in TypeScript.
 import { engineInvoke } from '@seuoffice/engine-wasm'
+import { assertWasmRequestSize } from '../shared/wasm-request'
 
 /// Runs `call(fn, request)` of crates/xlsx-pivot and answers its reply text.
 export type PivotEngineHost = (fn: string, request: string) => string
@@ -69,7 +70,7 @@ export class PivotLayoutError extends Error {
 }
 
 interface WireError {
-  readonly kind: 'refresh' | 'formula' | 'layout' | 'range' | 'type'
+  readonly kind: 'refresh' | 'formula' | 'layout' | 'range' | 'type' | 'error'
   readonly message: string
   readonly code?: PivotLayoutErrorCode
   readonly params?: Record<string, string | number>
@@ -114,6 +115,8 @@ function thrown(error: WireError): Error {
       return new PivotLayoutError(error.code!, error.params ?? {}, error.message)
     case 'range':
       return new RangeError(error.message)
+    case 'error':
+      return new Error(error.message)
     case 'type':
       return new TypeError(error.message)
   }
@@ -126,7 +129,9 @@ type Months = [number, number, number][]
 export function callPivotEngine(fn: string, args: readonly unknown[]): unknown {
   const months: Months = []
   for (;;) {
-    const reply = JSON.parse(host(fn, JSON.stringify([args, months], replacer)), reviver) as Reply
+    const payload = JSON.stringify([args, months], replacer)
+    assertWasmRequestSize(payload)
+    const reply = JSON.parse(host(fn, payload), reviver) as Reply
     if ('ok' in reply) return reply.ok
     if ('error' in reply) throw thrown(reply.error)
     const asked = new Set(months.map(([ms]) => ms))

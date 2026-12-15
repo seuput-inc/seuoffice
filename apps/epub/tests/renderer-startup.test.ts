@@ -63,11 +63,14 @@ it('waits for the WASM response before loading and mounting the reader', async (
   })
   vi.doMock('../src/renderer/App', loadReader)
   document.body.innerHTML = '<div id="root"></div>'
-  await import('../src/renderer/main')
-  expect(fetchEngine).toHaveBeenCalledOnce()
+  // The entry module awaits the WASM response during evaluation.
+  const startup = import('../src/renderer/main')
+  await vi.waitFor(() => expect(fetchEngine).toHaveBeenCalledOnce(), { timeout: 5000 })
   expect(loadReader).not.toHaveBeenCalled()
   expect(engine.engineReady()).toBe(false)
   respond(new Response(readFileSync(process.env.SEUOFFICE_WASM!)))
+  await startup
+  expect(fetchEngine).toHaveBeenCalledOnce()
   await vi.waitFor(
     () => {
       expect(document.getElementById('root')?.textContent).toBe('ready')

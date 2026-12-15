@@ -46,6 +46,37 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
+it('only applies a validated theme from the accepted window and origin', async () => {
+  const { webTheme } = await import('../src/theme')
+  const change = vi.fn()
+  const stop = channel.onHostThemeChanged(change)
+  const message = { type: 'set_theme', theme: 'dark' }
+  fromHost(message, 'https://elsewhere.example')
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      source: window,
+      origin: HOST,
+      data: { source: 'seuoffice', version: 1, ...message },
+    }),
+  )
+  for (const theme of [null, 3, {}, ['dark'], 'normal']) fromHost({ ...message, theme })
+  expect(change).not.toHaveBeenCalled()
+  expect(webTheme()).toBe('light')
+  fromHost(message)
+  expect(webTheme()).toBe('dark')
+  expect(change).toHaveBeenCalledWith('dark')
+  expect(document.documentElement.style.colorScheme).toBe('dark')
+  expect(document.documentElement.dataset.theme).toBe('dark')
+  stop()
+  fromHost({ ...message, theme: 'system' })
+  expect(document.documentElement.dataset.theme).toBeUndefined()
+  expect(document.documentElement.style.colorScheme).toBe('light dark')
+  fromHost({ ...message, theme: 'light' })
+  expect(document.documentElement.dataset.theme).toBe('light')
+  expect(webTheme()).toBe('light')
+  expect(change).toHaveBeenCalledTimes(1)
+})
+
 describe('saving to the host', () => {
   it('sends a copy of the bytes and resolves when the host stored them', async () => {
     const bytes = new Uint8Array([9, 8, 7])

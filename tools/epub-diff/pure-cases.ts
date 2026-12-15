@@ -7,15 +7,15 @@ import {
   type ChapterBlock,
   type ChapterMap,
   type OpenChapter,
-} from '../../packages/epub-engine/src/blocks'
+} from './reference/blocks'
 import {
   applyBlockEdit,
   applyBlockEdits,
   blockEditReplacements,
   type BlockEdit,
   type EditRefusal,
-} from '../../packages/epub-engine/src/edits'
-import { toggleMarkInTree } from '../../packages/epub-engine/src/marks'
+} from './reference/edits'
+import { toggleMarkInTree } from './reference/marks'
 import {
   blockNotation,
   blockPlainText,
@@ -31,8 +31,8 @@ import {
   type NotationContext,
   type NotationNode,
   type NotationOptions,
-} from '../../packages/epub-engine/src/notation'
-import { applyReplacements, type RangeReplacement } from '../../packages/epub-engine/src/ranges'
+} from './reference/notation'
+import { applyReplacements, type RangeReplacement } from './reference/ranges'
 import {
   epubBlockKeyString,
   epubChapterFingerprint,
@@ -40,13 +40,13 @@ import {
   epubTranslationKeys,
   EPUB_METADATA_FINGERPRINT,
   EPUB_METADATA_FINGERPRINT_SOURCE,
-} from '../../packages/epub-engine/src/translate/keys'
+} from './reference/translate/keys'
 import {
   defaultEpubTargetLanguage,
   epubBookLanguage,
   epubSampleText,
-} from '../../packages/epub-engine/src/translate/language'
-import { epubMigrationInfo } from '../../packages/epub-engine/src/translate/migrate'
+} from './reference/translate/language'
+import { epubMigrationInfo } from './reference/translate/migrate'
 import {
   attributeOf,
   childElements,
@@ -68,11 +68,11 @@ import {
   whitespaceStart,
   writeStartTag,
   type StartTag,
-} from '../../packages/epub-engine/src/translate/output-markup'
+} from './reference/translate/output-markup'
 import {
   buildEpubTranslationRequest,
   epubTranslationSystemPrompt,
-} from '../../packages/epub-engine/src/translate/prompt'
+} from './reference/translate/prompt'
 import {
   chapterTranslationUnits,
   EPUB_METADATA_PAGE,
@@ -80,9 +80,9 @@ import {
   metadataTranslationUnits,
   type EpubMetadataLabels,
   type EpubTranslationUnit,
-} from '../../packages/epub-engine/src/translate/units'
-import type { EpubBook } from '../../packages/epub-engine/src/types'
-import { parseXml, type XmlElement } from '../../packages/epub-engine/src/xml-positions'
+} from './reference/translate/units'
+import type { EpubBook } from './reference/types'
+import { parseXml, type XmlElement } from './reference/xml-positions'
 import {
   LANGUAGE_SAMPLE_CHARS,
   guessLanguageFromText,

@@ -4,11 +4,13 @@
 
 PDF를 편집 가능한 문서로 되살린다. PDFium으로 글자·이미지·벡터 경로를 뽑고(`src/extract`), 좌표만으로 줄·문단·단·표·목록·반복 머리글을 추론해 IR을 만들고(`src/analyze`), 형식별로 다시 조립한다: docx(`src/rebuild`), pptx(`src/rebuild-pptx`), xlsx(`src/rebuild-xlsx`). 스캔 페이지를 위한 OCR 정책(`src/ocr.ts`)과 OS OCR 보조 프로그램의 소스(`ocr-helper/`)도 여기 있다. 셸 메인 프로세스의 로컬 변환, PDF 앱, 명령줄 도구가 쓴다.
 
+변환 규칙은 `crates/pdf-converter`, 분석과 공용 자료형은 `crates/pdf-analyzer`에 있다. `src/`는 PDFium·운영체제·글꼴 호출과 `office-wasm` 연결을 맡는다. 변환 규칙을 고친 뒤에는 `npm run build:wasm`으로 다시 빌드하고 시험한다.
+
 ## 맡지 않는 것 (경계)
 
 - PDF 보기, 주석, 텍스트 편집은 `apps/pdf`다.
 - PDFium wasm을 읽고 초기화하는 일은 호출자가 한다(`init({ wasmBinary })` 뒤 `_PDFiumExt_Init()`). 초기화된 모듈을 `ConvertOptions.pdfium`으로 넘겨받는다.
-- OOXML 직렬화 규칙은 `packages/docx-engine`과 `packages/pptx-engine`이 갖는다. 이 패키지는 그 공개 API에 블록을 넘길 뿐이다. xlsx만 예외로 `rebuild-xlsx/workbook.ts`가 새 통합 문서를 직접 쓰고 `packages/xlsx-gateway`를 쓰지 않는다.
+- OOXML 직렬화 규칙은 `packages/docx-engine`과 `packages/pptx-engine`이 갖는다. 이 패키지는 그 공개 API에 블록을 넘길 뿐이다. xlsx만 예외로 `crates/pdf-converter/src/xlsx/workbook.rs`가 새 통합 문서를 직접 쓰고 `packages/xlsx-gateway`를 쓰지 않는다.
 - 문자 인식 엔진 자체는 OS의 것이다. 이 패키지는 인식 결과를 받아들일지 정하는 정책과, OS 엔진을 부르는 보조 프로그램만 가진다.
 - 첨부 파일의 평문 추출은 `packages/file-parse`다. AI 모델은 부르지 않는다. 분석은 전부 기하 규칙이다.
 

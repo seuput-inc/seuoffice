@@ -101,7 +101,7 @@ function registerIpc(): void {
     fromWindow(event) && session ? session.state() : null,
   )
   ipcMain.handle(GENERATE_CHANNELS.getTheme, (event) =>
-    fromWindow(event) && deps ? deps.theme() : 'system',
+    fromWindow(event) && deps ? deps.theme() : 'light',
   )
   ipcMain.handle(GENERATE_CHANNELS.setKind, (event, kind: unknown) => {
     if (fromWindow(event)) session?.setKind(kind)

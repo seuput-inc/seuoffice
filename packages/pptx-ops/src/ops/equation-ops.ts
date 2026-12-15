@@ -7,7 +7,7 @@
  */
 import { latexToOmml } from '@seuoffice/docx-engine/math'
 import { addElement, type Paragraph, type TextElement, type TextRun } from '@seuoffice/pptx-engine'
-import { ommlToText } from './omml-linear'
+import { call } from '../engine'
 import {
   GuidedError,
   register,
@@ -17,24 +17,8 @@ import {
   type OpRecord,
 } from './registry'
 
-const MC_NS = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
-const A14_NS = 'http://schemas.microsoft.com/office/drawing/2010/main'
-const M_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math'
-
-function escapeText(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
-
-/** The run PowerPoint writes for an inline equation, with `text` as its fallback. */
 export function equationRun(latex: string): TextRun {
-  const inner = latexToOmml(latex)
-  const oMath = `<m:oMath xmlns:m="${M_NS}">${inner}</m:oMath>`
-  const text = ommlToText(oMath) || latex.trim()
-  const rawXml =
-    `<mc:AlternateContent xmlns:mc="${MC_NS}"><mc:Choice xmlns:a14="${A14_NS}" Requires="a14">` +
-    `<a14:m><m:oMathPara xmlns:m="${M_NS}"><m:oMathParaPr><m:jc m:val="centerGroup"/></m:oMathParaPr>${oMath}</m:oMathPara></a14:m>` +
-    `</mc:Choice><mc:Fallback><a:r><a:rPr lang="en-US" dirty="0"/><a:t>${escapeText(text)}</a:t></a:r></mc:Fallback></mc:AlternateContent>`
-  return { text, rawXml }
+  return call('equationRun', [latexToOmml(latex), latex])
 }
 
 function requireLatex(op: Op): string {

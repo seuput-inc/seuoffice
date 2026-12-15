@@ -2,6 +2,8 @@
  * The drawing copy of a chapter: what is removed before it is drawn, the
  * policy and base it gets, and the block ids it carries.
  */
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { openChapter } from '@seuoffice/epub-engine'
 import {
@@ -32,6 +34,25 @@ function draw(source: string, broken = false, viewCss = ''): Document {
 }
 
 describe('the drawing copy of a chapter', () => {
+  it('allows WebAssembly only in the app and forbids scripts in chapter frames', () => {
+    function scriptSources(doc: Document) {
+      const policy = doc.head.querySelector<HTMLMetaElement>(
+        'meta[http-equiv="Content-Security-Policy"]',
+      )
+      return policy?.content
+        .split(';')
+        .map((directive) => directive.trim().split(/\s+/))
+        .find(([name]) => name === 'script-src')
+        ?.slice(1)
+        .sort()
+    }
+
+    const html = readFileSync(join(import.meta.dirname, '../src/renderer/index.html'), 'utf8')
+    const app = new DOMParser().parseFromString(html, 'text/html')
+    expect(scriptSources(draw(xhtml('One', '<p>Text</p>')))).toEqual(["'none'"])
+    expect(scriptSources(app)).toEqual(["'self'", "'wasm-unsafe-eval'"])
+  })
+
   it('puts the policy first, then the base at the chapter, then the book styles and the view style', () => {
     const doc = draw(
       xhtml(

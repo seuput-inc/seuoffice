@@ -279,14 +279,14 @@ pub fn batch_epub_translation_items<B: EpubCallUnit>(
 }
 
 /// `Checked`
-enum Checked {
+pub enum Checked {
     Ok(Vec<u16>),
     /// `placeholder-mismatch` or `empty-translation`
     Failed(&'static str),
 }
 
 /// `checkTranslation`
-fn check_translation(unit: &impl EpubCallUnit, answer: &[u16]) -> Result<Checked, Thrown> {
+pub fn check_translation(unit: &impl EpubCallUnit, answer: &[u16]) -> Result<Checked, Thrown> {
     let text = trim(answer);
     let tree = match parse_block_notation(text, unit.context()) {
         Ok(tree) => tree,

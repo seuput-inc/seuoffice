@@ -21,7 +21,7 @@ import type { UserSkillPreviewEnded } from '@seuoffice/electron-utils/user-skill
 type Theme = 'light' | 'dark' | 'system'
 
 function themeOf(value: unknown): Theme {
-  return value === 'light' || value === 'dark' ? value : 'system'
+  return value === 'dark' || value === 'system' ? value : 'light'
 }
 
 // The agent window's narrow API (decision 0032): its own sessions and the theme

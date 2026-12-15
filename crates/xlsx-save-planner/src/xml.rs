@@ -640,7 +640,7 @@ impl JsonExt for serde_json::Value {
         self.get(key).filter(|v| !v.is_null())
     }
 }
-fn attrs(raw: &str) -> Result<Vec<(String, String)>, String> {
+pub(super) fn attrs(raw: &str) -> Result<Vec<(String, String)>, String> {
     let re = ATTR_RE.as_ref().map_err(Clone::clone)?;
     let mut attrs: Vec<(String, String)> = Vec::new();
     for found in re.try_find_iter(raw) {
@@ -670,6 +670,9 @@ fn finish(out: &mut Vec<Element>, open: Open, local: &str, close_start: usize, e
     }
 }
 pub(super) fn root_elements(xml: &str, local: &str) -> Result<Vec<Element>, String> {
+    elements(xml, local, true)
+}
+pub(super) fn elements(xml: &str, local: &str, root_only: bool) -> Result<Vec<Element>, String> {
     let token = regex(TOKEN)?;
     let root_re = regex(r"<(?![?!])([^\s/>]+)")?;
     let root = root_re.try_exec(xml).map_err(|e| e.to_string())?;
@@ -714,7 +717,9 @@ pub(super) fn root_elements(xml: &str, local: &str) -> Result<Vec<Element>, Stri
     for open in stack {
         finish(&mut out, open, local, xml.len(), xml.len());
     }
-    out.retain(|element| element.name.split_once(':').map_or("", |p| p.0) == root_prefix);
+    if root_only {
+        out.retain(|element| element.name.split_once(':').map_or("", |p| p.0) == root_prefix);
+    }
     out.sort_by_key(|element| element.start);
     Ok(out)
 }

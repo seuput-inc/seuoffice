@@ -406,6 +406,48 @@ pub fn remap_chapter(
     }))
 }
 
+/// The chapter a host holds as plain data: `source` read again and its blocks
+/// named by `ids` (the start offset of each block element and its id, in
+/// reading order), with `next_id` as the counter. The map an earlier
+/// `open_chapter` or `remap_chapter` gave for `source` comes back exactly; ids
+/// that do not name the blocks of `source` are an error.
+pub fn chapter_with_ids(
+    host: &dyn XmlHost,
+    source: &[u16],
+    ids: &[(usize, String)],
+    next_id: usize,
+) -> Result<ChapterMap, Thrown> {
+    let (doc, elements) = match parse_blocks(host, source)? {
+        Parsed::Broken(broken) => return Ok(ChapterMap::Broken(broken)),
+        Parsed::Chapter(doc, elements) => (doc, elements),
+    };
+    if elements.len() != ids.len() {
+        return Err(Thrown::new(
+            "Error",
+            format!(
+                "the chapter has {} blocks, the map names {}",
+                elements.len(),
+                ids.len()
+            ),
+        ));
+    }
+    let mut blocks = Vec::with_capacity(elements.len());
+    for (&el, (start, id)) in elements.iter().zip(ids) {
+        if doc.element(el).start != *start {
+            return Err(Thrown::new(
+                "Error",
+                format!("the map names block {id} at {start}, which is not a block start"),
+            ));
+        }
+        blocks.push(to_block(&doc, el, id.clone()));
+    }
+    Ok(ChapterMap::Open(OpenChapter {
+        doc,
+        blocks,
+        next_id,
+    }))
+}
+
 pub fn find_block<'a>(map: &'a OpenChapter, id: &[u16]) -> Option<&'a ChapterBlock> {
     map.blocks.iter().find(|b| units(&b.id) == id)
 }

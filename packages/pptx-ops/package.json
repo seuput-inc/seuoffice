@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@seuoffice/docx-engine": "*",
+    "@seuoffice/engine-wasm": "*",
     "@seuoffice/pptx-engine": "*"
   },
   "devDependencies": {

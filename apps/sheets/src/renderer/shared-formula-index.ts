@@ -4,7 +4,11 @@
  * formula shifted by the follower's offset, derived here on demand so a
  * 150k-follower column costs one entry instead of 150k strings.
  */
-import { offsetFormulaRefs } from '@seuoffice/xlsx-gateway/domain/formula-shift'
+import {
+  formulaBatchSize,
+  offsetFormulaBatch,
+  offsetFormulaRefs,
+} from '@seuoffice/xlsx-gateway/domain/formula-shift'
 
 import type { WorkbookSharedFormulaGroup } from '../shared/desktop-api'
 
@@ -106,8 +110,28 @@ export function indexedFormulas(
   for (const cell of cells) {
     if (cell.formula) out.push({ row: cell.row, column: cell.column, formula: cell.formula })
   }
+  // Preserve traversal order, including sparse followers and the gap at
+  // the master. Translate one bounded page per call across the WASM bridge.
+  let master: WorkbookSharedFormulaGroup | undefined
+  let limit = 0
+  const offsets: [number, number][] = []
+  const flush = (): void => {
+    if (!master || !offsets.length) return
+    const formulas = offsetFormulaBatch(master.formula, offsets)
+    let index = out.length - offsets.length
+    for (const formula of formulas) out[index++]!.formula = formula
+    offsets.length = 0
+  }
   shared?.forEachFollower((row, column, group) => {
-    out.push({ row, column, formula: sharedFormulaText(group, row, column) })
+    if (group !== master) {
+      flush()
+      master = group
+      limit = formulaBatchSize(group.formula)
+    }
+    offsets.push([row - group.row, column - group.column])
+    out.push({ row, column, formula: '' })
+    if (offsets.length === limit) flush()
   })
+  flush()
   return out
 }

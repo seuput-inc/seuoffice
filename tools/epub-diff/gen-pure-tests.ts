@@ -1,11 +1,7 @@
 // Writes crates/epub-engine/tests/pure.rs and pure_parse.json from what the TypeScript answers; run it again to renew them.
 import { writeFileSync } from 'node:fs'
-import {
-  applyBlockEdit,
-  applyBlockEdits,
-  type BlockEdit,
-} from '../../packages/epub-engine/src/edits'
-import { openChapter, remapChapter, type OpenChapter } from '../../packages/epub-engine/src/blocks'
+import { applyBlockEdit, applyBlockEdits, type BlockEdit } from './reference/edits'
+import { openChapter, remapChapter, type OpenChapter } from './reference/blocks'
 import {
   blockNotation,
   blockPlainText,
@@ -18,8 +14,8 @@ import {
   encodeBlock,
   type NotationContext,
   type NotationNode,
-} from '../../packages/epub-engine/src/notation'
-import { toggleMarkInTree } from '../../packages/epub-engine/src/marks'
+} from './reference/notation'
+import { toggleMarkInTree } from './reference/marks'
 import {
   readStartTag,
   removeIds,
@@ -31,26 +27,20 @@ import {
   setTagAttribute,
   namespaceOf,
   elementText,
-} from '../../packages/epub-engine/src/translate/output-markup'
-import { parseXml, textRawOffset } from '../../packages/epub-engine/src/xml-positions'
+} from './reference/translate/output-markup'
+import { parseXml, textRawOffset } from './reference/xml-positions'
 import { parseXmlPositions } from '../fileparse-diff/host-steps-epub-pure'
 import {
   buildEpubTranslationRequest,
   epubTranslationSystemPrompt,
-} from '../../packages/epub-engine/src/translate/prompt'
+} from './reference/translate/prompt'
 import {
   epubTranslationKeys,
   epubChapterFingerprint,
   EPUB_METADATA_FINGERPRINT,
-} from '../../packages/epub-engine/src/translate/keys'
-import {
-  chapterTranslationUnits,
-  metadataTranslationUnits,
-} from '../../packages/epub-engine/src/translate/units'
-import {
-  defaultEpubTargetLanguage,
-  epubBookLanguage,
-} from '../../packages/epub-engine/src/translate/language'
+} from './reference/translate/keys'
+import { chapterTranslationUnits, metadataTranslationUnits } from './reference/translate/units'
+import { defaultEpubTargetLanguage, epubBookLanguage } from './reference/translate/language'
 import { guessLanguageFromText } from '../../packages/pdf-structure/src/epub/language'
 import { defaultTargetLanguage } from '../../packages/pdf-structure/src/translate/language'
 import {

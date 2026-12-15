@@ -5,7 +5,7 @@ import {
   resolveHtmlEntity,
   type XmlElement,
   type XmlNode,
-} from '../../packages/epub-engine/src/xml-positions'
+} from '../epub-diff/reference/xml-positions'
 
 const units = (text: string): number[] =>
   Array.from({ length: text.length }, (_, i) => text.charCodeAt(i))

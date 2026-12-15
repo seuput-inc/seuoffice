@@ -1,3 +1,4 @@
+import '@seuoffice/engine-wasm/node'
 import { test, expect } from '@playwright/test'
 import type { ElectronApplication, Page } from '@playwright/test'
 import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'

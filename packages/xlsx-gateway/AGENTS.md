@@ -4,8 +4,8 @@
 
 xlsx 파일에 대한 쓰기 관문과 통합 문서 도메인 로직을 맡는다.
 
-- `src/gateway/`: 저장의 자바스크립트 쪽 경계, 조립과 원자적 쓰기, CSV 가져오기, HTML 표 가져오기. 편집 내용을 zip 항목 단위의 변경 계획(`MutationPlan`)으로 바꾸는 계획기 자체(셀 값과 수식, 행·열 삽입·삭제와 그에 따른 참조 이동, 시트 추가·삭제·이름 변경, 스타일, 조건부 서식, 유효성 검사, 표, 피벗, 차트·도형·그림, 메모, 하이퍼링크, 보호, 페이지 설정)는 Rust `crates/xlsx-save-planner`이고, 데스크톱 셸과 같은 코드를 wasm 엔진으로 부른다(결정 0044).
-- `src/domain/`: AI와 명령줄 도구가 쓰는 통합 문서 명령 언어(`workbook-dsl`)와 그 실행 모델, 차트 추천, 수식 참조 이동. 피벗 계산은 Rust `crates/xlsx-pivot`이고 `pivot-*.ts`는 그 얇은 어댑터, `pivot-wasm.ts`는 JSON 경계다(결정 0046). 렌더러는 시작할 때 `setPivotEngineHost`로 `sheet-ops` 반응기를 등록하고, 나머지 호스트는 wasm 엔진을 쓴다.
+- `src/gateway/`: 저장의 자바스크립트 쪽 경계, 조립과 원자적 쓰기, CSV·HTML 표의 입력과 진행 상태 처리. 파일 파트 읽기는 `gateway-wasm.ts`를 통해 Rust `crates/xlsx-save-planner`를 부른다. 편집 내용을 zip 항목 단위의 변경 계획(`MutationPlan`)으로 바꾸는 계획기 자체(셀 값과 수식, 행·열 삽입·삭제와 그에 따른 참조 이동, 시트 추가·삭제·이름 변경, 스타일, 조건부 서식, 유효성 검사, 표, 피벗, 차트·도형·그림, 메모, 하이퍼링크, 보호, 페이지 설정)는 Rust `crates/xlsx-save-planner`이고, 데스크톱 셸과 같은 코드를 wasm 엔진으로 부른다(결정 0044).
+- `src/domain/`: AI와 명령줄 도구가 쓰는 통합 문서 명령 언어(`workbook-dsl`)와 그 실행 모델, 차트 추천, 수식 참조 이동. 피벗 정의 읽기와 계산, CSV·HTML 표 파싱, 통합 문서 명령 실행과 차트 추천·수식 이동·정렬·빠른 채우기는 Rust `crates/xlsx-pivot`이 맡고 `pivot-*.ts`는 그 얇은 어댑터, `pivot-wasm.ts`는 JSON 경계다(결정 0046). 렌더러는 시작할 때 `setPivotEngineHost`와 `setGatewayHost`로 `sheet-ops` 반응기를 등록하고, 나머지 호스트는 wasm 엔진을 쓴다.
 - `src/shared/`: 렌더러와 함께 쓰는 편집 스키마(zod)와 격자 한계.
 
 Sheets 앱(메인과 렌더러)과 명령줄 도구(`packages/cli`)가 쓴다.
