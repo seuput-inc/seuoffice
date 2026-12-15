@@ -11,10 +11,10 @@ import {
   type Thumbnail,
   type ThumbnailOptions,
 } from '@seuoffice/embed'
-import { webTheme } from '@seuoffice/web-platform/theme'
+import { applyWebTheme, webTheme } from '@seuoffice/web-platform/theme'
 
 const theme = webTheme()
-document.documentElement.style.colorScheme = theme === 'system' ? 'light dark' : theme
+applyWebTheme(theme)
 document.body.hidden = false
 
 const viewer = document.getElementById('viewer')!

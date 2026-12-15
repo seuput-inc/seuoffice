@@ -145,13 +145,42 @@ rmSync(resolve(web, 'dist'), { recursive: true, force: true })
 if (APPS.includes('sheets')) run('node', ['apps/sheets/native/xlsx-wasm/build.mjs'])
 if (APPS.includes('hwp')) run('npm', ['run', 'studio', '-w', '@seuoffice/hwp'])
 
+// A same-origin classic script blocks the first paint even while the entry module downloads.
+// Bundle the same initializer used by the editors, without relaxing their script CSP.
+await build({
+  configFile: false,
+  publicDir: false,
+  build: {
+    lib: {
+      entry: resolve(repo, 'packages/web-platform/src/theme-init.ts'),
+      formats: ['iife'],
+      name: 'SeuofficeTheme',
+      fileName: () => 'theme.js',
+    },
+    outDir: resolve(web, 'dist'),
+    emptyOutDir: false,
+  },
+})
+
+function earlyTheme(src) {
+  return {
+    name: 'seuoffice:early-theme',
+    transformIndexHtml() {
+      return [{ tag: 'script', attrs: { src }, injectTo: 'head' }]
+    },
+  }
+}
+
 for (const app of APPS) {
   console.log(`\n[web] building ${app}`)
-  await build({ configFile: resolve(repo, `apps/${app}/vite.web.config.ts`) })
+  await build({
+    configFile: resolve(repo, `apps/${app}/vite.web.config.ts`),
+    plugins: [earlyTheme('../theme.js')],
+  })
 }
 
 console.log('\n[web] building the launcher')
-await build({ configFile: resolve(web, 'vite.config.ts') })
+await build({ configFile: resolve(web, 'vite.config.ts'), plugins: [earlyTheme('./theme.js')] })
 
 // The design templates' fonts once for every app (templateFontUrl in
 // packages/web-platform/src/template-fonts.ts), with their licenses and readme

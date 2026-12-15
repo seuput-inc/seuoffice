@@ -9,6 +9,7 @@
     ".": "./src/index.ts",
     "./presence": "./src/presence.ts",
     "./theme": "./src/theme.ts",
+    "./theme-init": "./src/theme-init.ts",
     "./vite": "./src/vite.ts",
     "./globals": "./src/globals.ts",
     "./wasi": "./src/wasi.ts",

@@ -1,3 +1,4 @@
+import '@seuoffice/web-platform/theme-init'
 import '@seuoffice/web-platform/globals'
 import {
   hostEnablesAutoSave,
