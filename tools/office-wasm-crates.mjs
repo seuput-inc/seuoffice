@@ -9,7 +9,8 @@
  * macros, which run in the compiler and link nothing. A crate of the
  * workspace is the repository's own work, under its LICENSE and NOTICE, unless
  * it carries a licence of its own: a licence file in its directory or a
- * `license` other than the workspace's. Such a crate is vendored or ported
+ * `license` other than the workspace's or the project license of the two
+ * in-tree converters (see crates/deny.toml). Such a crate is vendored or ported
  * code (crates/vendor/regress, crates/mtx after libeot, the rhwp tree) and is
  * listed with its own licence files.
  *
@@ -97,9 +98,15 @@ export function officeWasmCrates() {
       .map(([, name, version]) => `${name} ${version}`),
   )
   const own = workspaceLicense()
+  const isProjectConverter = (p) =>
+    p.license === 'FSL-1.1-ALv2' &&
+    !p.license_file &&
+    (p.name === 'doc-converter' || p.name === 'pdf-converter') &&
+    p.manifest_path === join(ROOT, 'crates', p.name, 'Cargo.toml') &&
+    meta.workspace_members.includes(p.id)
   const isOwnWork = (p) =>
     p.source === null &&
-    (p.license ?? own) === own &&
+    ((p.license ?? own) === own || isProjectConverter(p)) &&
     licenseFiles(dirname(p.manifest_path)).length === 0
   const relativePath = (dir) => relative(ROOT, dir).split(sep).join('/')
   const packages = meta.packages.filter((p) => linked.has(`${p.name} ${p.version}`))
