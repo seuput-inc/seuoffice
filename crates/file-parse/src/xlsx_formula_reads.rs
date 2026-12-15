@@ -23,7 +23,8 @@ pub const MAX_ROW: f64 = 1_048_575.0;
 pub const MAX_COLUMN: f64 = 16_383.0;
 
 /// `RangeBounds` of cell-address.ts, zero-based and inclusive.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RangeBounds {
     pub start_row: f64,
     pub start_column: f64,
@@ -32,9 +33,12 @@ pub struct RangeBounds {
 }
 
 /// One rectangle a formula reads; `sheet` is the qualifier as written, `None` for the formula's own sheet.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FormulaRead {
+    #[serde(flatten)]
     pub bounds: RangeBounds,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet: Option<String>,
 }
 
@@ -43,7 +47,7 @@ pub struct FormulaReads {
     pub reads: Vec<FormulaRead>,
     /// identifiers that are neither functions nor references: defined names, lowercased
     pub names: Vec<String>,
-    /// the cells read cannot be listed (the TypeScript says why; nothing here reads the reason)
+    pub reason: Option<String>,
     pub unknown: bool,
 }
 
@@ -713,8 +717,9 @@ pub fn formula_reads(formula: &str) -> Result<FormulaReads, RegexLimit> {
     let mut reads: Vec<FormulaRead> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     macro_rules! unknown {
-        () => {
+        ($reason:expr) => {
             return Ok(FormulaReads {
+                reason: Some($reason.into()),
                 reads,
                 names,
                 unknown: true,
@@ -722,7 +727,7 @@ pub fn formula_reads(formula: &str) -> Result<FormulaReads, RegexLimit> {
         };
     }
     if trim(text).is_empty() {
-        unknown!();
+        unknown!("no formula text");
     }
 
     let mut index = 0;
@@ -748,10 +753,10 @@ pub fn formula_reads(formula: &str) -> Result<FormulaReads, RegexLimit> {
             if let Some(quoted) = quoted_qualifier(rest)? {
                 let sheet = quoted.get(1).unwrap_or_default().replace("''", "'");
                 if sheet.contains('[') {
-                    unknown!();
+                    unknown!("a reference into another workbook");
                 }
                 if sheet.contains(':') {
-                    unknown!();
+                    unknown!("a reference across several sheets");
                 }
                 qualifier = Some(sheet);
                 index += quoted.as_str().len();
@@ -763,7 +768,7 @@ pub fn formula_reads(formula: &str) -> Result<FormulaReads, RegexLimit> {
         {
             let Some(bounds) = bounds_of(reference.get(2).unwrap_or_default()) else {
                 // A token off the grid (`ZZZ1`) is a name to Excel, and one nobody defined here.
-                unknown!();
+                unknown!("a reference outside the grid");
             };
             reads.push(FormulaRead {
                 bounds,
@@ -782,7 +787,7 @@ pub fn formula_reads(formula: &str) -> Result<FormulaReads, RegexLimit> {
                 continue;
             }
             let Some(scoped) = identifier_at(rest) else {
-                unknown!();
+                unknown!("a sheet name with no reference after it");
             };
             names.push(scoped.as_str().to_lowercase());
             qualifier = None;
@@ -811,7 +816,7 @@ pub fn formula_reads(formula: &str) -> Result<FormulaReads, RegexLimit> {
                     names.push(scoped.as_str().to_lowercase());
                     index += 1 + scoped.as_str().len();
                 } else {
-                    unknown!();
+                    unknown!("a sheet name with no reference after it");
                 }
                 continue;
             }
@@ -823,7 +828,7 @@ pub fn formula_reads(formula: &str) -> Result<FormulaReads, RegexLimit> {
             let name = bare.to_uppercase();
             if call {
                 if !KNOWN_FUNCTIONS.contains(name.as_str()) {
-                    unknown!();
+                    unknown!(format!("the function {name}"));
                 }
                 continue;
             }
@@ -857,34 +862,43 @@ pub fn formula_reads(formula: &str) -> Result<FormulaReads, RegexLimit> {
         }
         // `:` (a range built from computed ends), `[` (a table or another
         // workbook), `#` (a spill range) and anything else
-        unknown!();
+        unknown!(match character {
+            ':' => "a range built from computed ends".to_string(),
+            '[' => "a table or another workbook".to_string(),
+            '#' => "a spill range".to_string(),
+            _ => format!("the character {character}"),
+        });
     }
     if qualifier.is_some() {
-        unknown!();
+        unknown!("a sheet name with no reference after it");
     }
     Ok(FormulaReads {
         reads,
         names,
         unknown: false,
+        reason: None,
     })
 }
 
 /// A defined name and the formula it stands for (its `refers to`, with or without `=`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NameDefinition {
     pub name: String,
     pub formula: String,
 }
 
 /// A formula and the cells it fills: its own cell, or the whole range an array formula fills.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FormulaCell {
     pub area: RangeBounds,
     pub formula: String,
 }
 
 /// One sheet as a reader knows it, in the coordinates the reader asks about cells in.
-#[derive(Debug)]
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReadsSheet {
     /// the name formulas qualify references with; compared without case, as Excel does
     pub name: String,
@@ -896,7 +910,8 @@ pub struct ReadsSheet {
     pub formulas: Vec<FormulaCell>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DerivedCells {
     /// per sheet, in the order given: the cells to withhold beyond the marks
     pub by_sheet: Vec<Vec<RangeBounds>>,

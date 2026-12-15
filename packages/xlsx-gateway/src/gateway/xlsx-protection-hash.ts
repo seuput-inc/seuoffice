@@ -1,3 +1,4 @@
+import { callGateway } from './gateway-wasm'
 /// Worksheet protection password hashes: the legacy 16-bit `password=`
 /// attribute and the ECMA-376 iterated hash (`algorithmName/hashValue/
 /// saltValue/spinCount`, SHA-512 as Excel writes it). WebCrypto only, so the
@@ -19,15 +20,7 @@ export const MAX_SPIN_COUNT = 1_000_000
 /// Excel's legacy worksheet password hash (ECMA-376 Part 1, 18.3.1.85 note);
 /// four uppercase hex digits.
 export function legacySheetPasswordHash(password: string): string {
-  let hash = 0
-  for (let index = password.length - 1; index >= 0; index -= 1) {
-    hash = ((hash >> 14) & 0x01) | ((hash << 1) & 0x7fff)
-    hash ^= password.charCodeAt(index)
-  }
-  hash = ((hash >> 14) & 0x01) | ((hash << 1) & 0x7fff)
-  hash ^= password.length
-  hash ^= 0xce4b
-  return hash.toString(16).toUpperCase().padStart(4, '0')
+  return callGateway('legacyHash', [password])
 }
 
 function toBase64(bytes: Uint8Array): string {

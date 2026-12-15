@@ -69,7 +69,7 @@ export class PivotLayoutError extends Error {
 }
 
 interface WireError {
-  readonly kind: 'refresh' | 'formula' | 'layout' | 'range' | 'type'
+  readonly kind: 'refresh' | 'formula' | 'layout' | 'range' | 'type' | 'error'
   readonly message: string
   readonly code?: PivotLayoutErrorCode
   readonly params?: Record<string, string | number>
@@ -114,6 +114,8 @@ function thrown(error: WireError): Error {
       return new PivotLayoutError(error.code!, error.params ?? {}, error.message)
     case 'range':
       return new RangeError(error.message)
+    case 'error':
+      return new Error(error.message)
     case 'type':
       return new TypeError(error.message)
   }

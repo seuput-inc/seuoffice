@@ -1,3 +1,4 @@
+pub(super) mod read;
 use super::{
     package::PackageEditor,
     pivots::{allocate_part_path, append_relationship, relative_target},

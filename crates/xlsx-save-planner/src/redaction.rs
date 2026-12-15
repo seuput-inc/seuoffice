@@ -27,7 +27,7 @@ fn integer(value: &Value, key: &str) -> Result<i64, String> {
         })
         .ok_or_else(|| format!("Invalid redaction coordinate {key}."))
 }
-fn moved_mark(mark: &Value, ops: &[Value]) -> Result<Option<Value>, String> {
+pub(super) fn moved_mark(mark: &Value, ops: &[Value]) -> Result<Option<Value>, String> {
     let mut value = mark.clone();
     for op in ops.iter().filter(|op| op.get("index").is_some()) {
         if integer(op, "index")? < 0 || integer(op, "count")? <= 0 {
@@ -209,7 +209,7 @@ fn write_order(states: &[Value]) -> Result<Vec<&Value>, String> {
     Ok(result)
 }
 
-fn serialize(states: &[Value]) -> Result<String, String> {
+pub(super) fn serialize(states: &[Value]) -> Result<String, String> {
     let mut sheets = Vec::new();
     for state in write_order(states)? {
         let mut marks = state.opt_arr("marks")?.to_vec();

@@ -1,6 +1,5 @@
+import { callPivotEngine } from './pivot-wasm'
 import * as numfmt from 'numfmt'
-
-import { columnLabel, parseAddress, parseRange, rangeCellCount } from './cell-address'
 
 /// Chart visual built from a data range. Structurally a subset of the shared
 /// WorkbookVisualObject so both the demo snapshot and the lazy edit journal
@@ -189,16 +188,7 @@ export function scatterAxisBounds(
   values: readonly number[],
   explicit?: { min?: number | undefined; max?: number | undefined; majorUnit?: number | undefined },
 ): ScatterAxis {
-  const finite = values.filter((value) => Number.isFinite(value))
-  const dataMin = finite.length > 0 ? finite.reduce((min, value) => (value < min ? value : min)) : 0
-  const dataMax = finite.length > 0 ? finite.reduce((max, value) => (value > max ? value : max)) : 1
-  const min = explicit?.min ?? (dataMin >= 0 ? 0 : -niceCeiling(-dataMin))
-  let max = explicit?.max ?? (dataMax <= 0 ? 0 : niceCeiling(dataMax))
-  if (!(max > min)) max = min + 1
-  const ticks = explicit?.majorUnit
-    ? unitTicks(min, max, explicit.majorUnit)
-    : [0, 0.25, 0.5, 0.75, 1].map((fraction) => min + fraction * (max - min))
-  return { min, max, ticks }
+  return callPivotEngine('domain.scatterAxisBounds', [values, explicit]) as ScatterAxis
 }
 
 /// Excel-like value-axis scale. Explicit bounds/unit win. Excel's auto max
@@ -218,86 +208,7 @@ export function valueAxisScale(
   explicit?: { min?: number | undefined; max?: number | undefined; majorUnit?: number | undefined },
   dataMin = 0,
 ): { min: number; max: number; ticks: number[] } {
-  // A caller with no values at all passes Infinity/NaN; treat it as the
-  // non-negative default rather than scaling to -Infinity. Folding dataMax in
-  // keeps the invariant that the axis always contains the data it was given:
-  // a bare valueAxisScale(-100) can only be scaled by a negative floor.
-  const floor = Math.min(Number.isFinite(dataMin) ? dataMin : 0, dataMax)
-  // Below-zero data gets the same 5% headroom under its floor that the
-  // maximum gets above (Excel: -100 -> -120, -500 -> -600).
-  const autoMin =
-    floor >= 0
-      ? 0
-      : explicit?.majorUnit
-        ? -Math.ceil((-floor * 1.05) / explicit.majorUnit) * explicit.majorUnit
-        : -niceCeiling(-floor * 1.05)
-  const min = explicit?.min ?? autoMin
-  // Data that never rises above zero tops out AT zero, not above it: Excel
-  // shows no headroom over a zero baseline, and a bar/column needs that
-  // baseline inside the plot to have something to stand on.
-  const zeroTop = explicit?.max === undefined && dataMax <= 0
-  const target = explicit?.max ?? (zeroTop ? 0 : Math.max(dataMax, min))
-  const span = target - min
-  // Flat data (all zeros, or one repeated negative value): Excel scales
-  // 0..1 in 0.2 steps.
-  if (!(span > 0)) {
-    return { min, max: min + 1, ticks: unitTicks(min, min + 1, 0.2) }
-  }
-  const bumped = explicit?.max === undefined && !zeroTop ? span * 1.05 : span
-  const unit = explicit?.majorUnit ?? autoAxisUnit(bumped)
-  const max = explicit?.max ?? min + Math.ceil(bumped / unit - 1e-9) * unit
-  return { min, max: max > min ? max : min + unit, ticks: unitTicks(min, max, unit) }
-}
-
-function autoAxisUnit(span: number): number {
-  let exponent = Math.floor(Math.log10(span)) - 1
-  for (let guard = 0; guard < 6; guard += 1) {
-    for (const base of [1, 2, 5]) {
-      const unit = base * 10 ** exponent
-      // Excel allows up to 10 intervals (877 bumps to 920.85 → unit 100 /
-      // max 1000; 1000 bumps to 1050 → 11 intervals reject 100, unit 200).
-      if (span / unit <= 10 + 1e-9) return unit
-    }
-    exponent += 1
-  }
-  return 10 ** Math.ceil(Math.log10(span))
-}
-
-/// Ceiling for `unitTicks`; far above any axis a reader can draw, and only
-/// reachable when a c:majorUnit is finer than float noise.
-const MAX_AXIS_TICKS = 10_000
-
-function unitTicks(min: number, max: number, unit: number): number[] {
-  // A zero or non-finite unit has no tick count at all: min + index · 0
-  // never advances, so fall back to the bounds pair instead of looping.
-  if (!Number.isFinite(unit) || !(unit > 0)) return [min, max]
-  const ticks: number[] = []
-  // Walk exactly the ticks min..max imply, rather than a fixed number of
-  // iterations: a fine c:majorUnit (0.1 over 0..10) needs 101 of them, and a
-  // fixed cap left the axis short of its own data. MAX_AXIS_TICKS only stops
-  // a unit so fine that the implied count is effectively unbounded.
-  const count = Math.min(Math.floor((max - min) / unit + 1e-6) + 1, MAX_AXIS_TICKS)
-  for (let index = 0; index < count; index += 1) {
-    const tick = min + index * unit
-    if (tick > max + unit * 1e-6) break
-    ticks.push(Number(tick.toPrecision(12)))
-  }
-  return ticks.length >= 2 ? ticks : [min, max]
-}
-
-/// Smallest 1/2/2.5/5×10^n step whose multiple covers `value` within 9
-/// intervals — Excel-ish: 0.152 → 0.16, 0.449 → 0.45, 7 → 7, 130 → 140.
-function niceCeiling(value: number): number {
-  let exponent = Math.floor(Math.log10(value)) - 1
-  for (let guard = 0; guard < 8; guard += 1) {
-    for (const base of [1, 2, 2.5, 5]) {
-      const step = base * 10 ** exponent
-      const intervals = Math.ceil(value / step - 1e-9)
-      if (intervals <= 9) return intervals * step
-    }
-    exponent += 1
-  }
-  return value
+  return callPivotEngine('domain.valueAxisScale', [dataMax, explicit, dataMin]) as ScatterAxis
 }
 
 /// Excel inserts charts with value labels off; opened single-series
@@ -373,9 +284,6 @@ export interface ChartStateEdit {
 /// combo model is bars + lines, mirroring Insert Chart).
 export type ComboPlotFamily = 'barChart' | 'lineChart'
 
-/// Document order the save pipeline writes combo plot groups in.
-const COMBO_PLOT_ORDER: readonly ComboPlotFamily[] = ['barChart', 'lineChart']
-
 /// Switch Row/Column: cache-based transpose — old series names become the
 /// categories, each old category becomes a series (cell references cannot
 /// survive a transpose). Null when there are no categories to pivot on.
@@ -383,14 +291,14 @@ export function transposeChartSeries(
   series: readonly ChartSeriesVisualState[],
   seriesLabel: (n: number) => string,
 ): NonNullable<ChartStateEdit['seriesSet']> | null {
-  const seriesNames = series.map((entry, index) => entry.name || seriesLabel(index + 1))
-  const categories = series[0]?.categories ?? []
-  if (categories.length === 0) return null
-  return categories.slice(0, 24).map((category, index) => ({
-    name: (category || seriesLabel(index + 1)).slice(0, 255),
-    values: series.map((entry) => entry.values[index] ?? 0),
-    categories: seriesNames,
-  }))
+  const names = series.map((entry, index) => entry.name || seriesLabel(index + 1))
+  const labels =
+    series[0]?.categories
+      .slice(0, 24)
+      .map((category, index) => category || seriesLabel(index + 1)) ?? []
+  return callPivotEngine('domain.transposeChartSeries', [series, names, labels]) as NonNullable<
+    ChartStateEdit['seriesSet']
+  > | null
 }
 
 /// Combo tagging for a full series replacement that carries no plot tags
@@ -456,40 +364,6 @@ export const CHART_EDIT_TYPES: Record<
   doughnut: { chartTypes: ['doughnutChart'] },
 }
 
-function mergePointColors(
-  existing: { index: number; color: string }[] | undefined,
-  patch: Record<string, string> | undefined,
-): { index: number; color: string }[] | undefined {
-  if (!patch) return existing
-  const byIndex = new Map((existing ?? []).map((point) => [point.index, point.color]))
-  for (const [key, color] of Object.entries(patch)) byIndex.set(Number(key), color)
-  return [...byIndex].map(([index, color]) => ({ index, color })).sort((a, b) => a.index - b.index)
-}
-
-function mergePointExplosions(
-  existing: { index: number; pct: number }[] | undefined,
-  patch: Record<string, number> | undefined,
-): { index: number; pct: number }[] | undefined {
-  if (!patch) return existing
-  const byIndex = new Map((existing ?? []).map((point) => [point.index, point.pct]))
-  for (const [key, pct] of Object.entries(patch)) byIndex.set(Number(key), pct)
-  return [...byIndex].map(([index, pct]) => ({ index, pct })).sort((a, b) => a.index - b.index)
-}
-
-/// min/max: number sets the bound, null resets to auto, absent keeps.
-function mergeValueAxis(
-  existing: ChartVisualState['valueAxis'],
-  patch: ChartStateEdit['valueAxis'],
-): ChartVisualState['valueAxis'] {
-  if (!patch) return existing
-  const merged: { min?: number; max?: number } = {}
-  const min = patch.min === undefined ? existing?.min : patch.min
-  const max = patch.max === undefined ? existing?.max : patch.max
-  if (typeof min === 'number') merged.min = min
-  if (typeof max === 'number') merged.max = max
-  return Object.keys(merged).length === 0 ? undefined : merged
-}
-
 /// Applies an edit over a chart state (immutably). Both the on-screen
 /// preview of pending file-chart edits and the baked edits of in-memory
 /// charts run through here, so they cannot drift apart.
@@ -498,88 +372,25 @@ export function applyChartStateEdit(
   edit: ChartStateEdit | undefined,
 ): ChartVisualState {
   if (!edit) return chart
-  const typeOverride: Partial<Pick<ChartVisualState, 'chartTypes' | 'barDirection'>> =
-    edit.chartType === undefined ? {} : (CHART_EDIT_TYPES[edit.chartType] ?? {})
-  // 'clustered' is a bar-only token; line/area spell it 'standard'.
-  const effectiveTypes = typeOverride.chartTypes ?? chart.chartTypes
-  const grouping =
-    edit.grouping === 'clustered' && !effectiveTypes.includes('barChart')
-      ? 'standard'
-      : edit.grouping
-  const fallbackCategories = chart.series[0]?.categories ?? []
-  // A fully-tagged series set re-derives the plot groups: mixed families
-  // stay a combo, a single family collapses it into a plain chart.
-  const taggedPlots = edit.seriesSet?.map((entry) => entry.plot)
-  const derivedTypes =
-    taggedPlots !== undefined && taggedPlots.every((plot) => plot !== undefined)
-      ? COMBO_PLOT_ORDER.filter((family) => taggedPlots.includes(family))
-      : undefined
-  // A full replacement drops every existing series (and their per-point
-  // styling — matching the save-side rewrite).
-  const baseSeries: ChartSeriesVisualState[] = edit.seriesSet
-    ? edit.seriesSet.map((entry) => ({
-        name: entry.name,
-        categories: entry.categories ?? fallbackCategories.slice(0, entry.values.length),
-        values: entry.values,
-        ...(entry.valuesRef === undefined ? {} : { valuesRef: entry.valuesRef }),
-        ...(entry.categoriesRef === undefined ? {} : { categoriesRef: entry.categoriesRef }),
-        ...(entry.color === undefined ? {} : { color: entry.color }),
-        ...(entry.plot === undefined ? {} : { plot: entry.plot }),
-        ...(entry.secondaryAxis === undefined ? {} : { secondaryAxis: entry.secondaryAxis }),
-      }))
-    : chart.series
-  const valueAxis = mergeValueAxis(chart.valueAxis, edit.valueAxis)
-  return {
-    ...chart,
-    ...(derivedTypes === undefined ? {} : { chartTypes: derivedTypes }),
-    ...(edit.title === undefined ? {} : { title: edit.title }),
-    ...(edit.legend === undefined ? {} : { legend: edit.legend }),
-    ...(edit.dataLabels === undefined ? {} : { dataLabels: edit.dataLabels }),
-    ...(edit.dataLabelPosition === undefined ? {} : { dataLabelPosition: edit.dataLabelPosition }),
-    ...(edit.dataLabelFormat === undefined ? {} : { dataLabelFormat: edit.dataLabelFormat }),
-    ...(edit.axisTitles === undefined
-      ? {}
-      : { axisTitles: { ...chart.axisTitles, ...edit.axisTitles } }),
-    ...(grouping === undefined ? {} : { grouping }),
-    ...(edit.gridlines === undefined ? {} : { gridlines: edit.gridlines }),
-    ...(edit.valueAxis === undefined ? {} : { valueAxis }),
-    ...(edit.gapWidthPct === undefined ? {} : { gapWidthPct: edit.gapWidthPct }),
-    ...(edit.holeSizePct === undefined ? {} : { holeSizePct: edit.holeSizePct }),
-    ...typeOverride,
-    series: baseSeries.map((series, index) => {
-      const color = edit.seriesColors?.[String(index)]
-      const pointColors = mergePointColors(series.pointColors, edit.pointColors?.[String(index)])
-      const pointExplosions =
-        index === 0
-          ? mergePointExplosions(series.pointExplosions, edit.pointExplosions)
-          : series.pointExplosions
-      const data = edit.series?.find((entry) => entry.index === index)
-      return {
-        ...series,
-        // A type conversion lands on one plot group — stale combo tags
-        // (which group the series used to ride) must not survive it.
-        ...(typeOverride.chartTypes === undefined
-          ? {}
-          : { plot: undefined, secondaryAxis: undefined }),
-        ...(color === undefined ? {} : { color }),
-        ...(pointColors === undefined ? {} : { pointColors }),
-        ...(pointExplosions === undefined ? {} : { pointExplosions }),
-        ...(index === 0 && edit.explosionPct !== undefined
-          ? { explosionPct: edit.explosionPct }
-          : {}),
-        ...(data?.name === undefined ? {} : { name: data.name }),
-        // New values are dense numbers — stale blank markers must not
-        // survive them.
-        ...(data?.values === undefined ? {} : { values: data.values, blanks: undefined }),
-        // Replacing the categories orphans the parsed outer-level spans.
-        ...(data?.categories === undefined
-          ? {}
-          : { categories: data.categories, categoryGroups: undefined }),
-        ...(data?.valuesRef === undefined ? {} : { valuesRef: data.valuesRef }),
-        ...(data?.categoriesRef === undefined ? {} : { categoriesRef: data.categoriesRef }),
-      }
-    }),
+  const result = callPivotEngine('domain.applyChartStateEdit', [chart, edit]) as ChartVisualState
+  // JSON drops undefined properties. A cleared property must still be
+  // enumerable for consumers that spread the patch over an earlier chart.
+  if (edit.valueAxis !== undefined && result.valueAxis === undefined) result.valueAxis = undefined
+  if (edit.chartType !== undefined) {
+    for (const series of result.series) {
+      series.plot = undefined
+      series.secondaryAxis = undefined
+    }
   }
+  for (const patch of edit.series ?? []) {
+    const series = result.series[patch.index]
+    if (!series) continue
+    if (patch.values !== undefined && series.blanks === undefined) series.blanks = undefined
+    if (patch.categories !== undefined && series.categoryGroups === undefined) {
+      series.categoryGroups = undefined
+    }
+  }
+  return result
 }
 
 export interface ParsedChartData {
@@ -599,9 +410,6 @@ export interface ParsedChartData {
   readonly categoryColumnOffset?: number
 }
 
-const MAX_CHART_ROWS = 500
-const MAX_CHART_SERIES = 12
-
 /// First row with non-numeric labels → header row; first column mostly
 /// non-numeric → category column; every other column becomes a series.
 /// Excel's default orientation puts the series along the shorter dimension:
@@ -615,77 +423,7 @@ export function chartDataFromValues(
     numericCategoryColumn?: boolean
   },
 ): ParsedChartData | null {
-  const sourceFirstRow = source[0]
-  if (!sourceFirstRow || sourceFirstRow.length === 0) return null
-  const byRow = sourceFirstRow.length > 1 && source.length <= sourceFirstRow.length
-  const grid = byRow
-    ? sourceFirstRow.map((_, column) => source.map((row) => row[column] ?? null))
-    : source
-  const firstRow = grid[0]
-  if (!firstRow || firstRow.length === 0) return null
-  const isBlank = (v: unknown): boolean => v === null || v === undefined || v === ''
-  const isNumeric = (v: unknown): boolean =>
-    typeof v === 'number' ||
-    (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)))
-  const toNumber = (v: unknown): number =>
-    typeof v === 'number' ? v : isNumeric(v) ? Number(String(v).trim()) : 0
-  const width = firstRow.length
-  // A header row is signalled by non-numeric labels, or by the cross-tab
-  // fingerprint Excel also uses: blank corner cell with filled cells across
-  // the rest of the first row (numeric headers — years, months — are data
-  // otherwise).
-  const hasLabelHeader =
-    grid.length > 1 &&
-    firstRow.some((v, i) => (width === 1 || i > 0) && !isBlank(v) && !isNumeric(v))
-  const hasCrossTabHeader =
-    grid.length > 1 &&
-    width > 1 &&
-    isBlank(firstRow[0]) &&
-    firstRow.every((v, i) => i === 0 || !isBlank(v))
-  const hasHeaderRow = hasLabelHeader || hasCrossTabHeader
-  const body = (hasHeaderRow ? grid.slice(1) : grid).slice(0, MAX_CHART_ROWS)
-  if (body.length === 0) return null
-  // The blank-corner fingerprint marks the first column as the category axis
-  // even when its labels are numeric (years down the side).
-  const hasCategoryColumn =
-    width > 1 &&
-    (hasCrossTabHeader ||
-      body.some((row) => !isBlank(row[0]) && !isNumeric(row[0])) ||
-      (options?.numericCategoryColumn === true && body.some((row) => isNumeric(row[0]))))
-  const categories = body.map((row, i) =>
-    hasCategoryColumn ? String(row[0] ?? '') : String(i + 1),
-  )
-  const series: ParsedChartData['series'] = []
-  for (let column = hasCategoryColumn ? 1 : 0; column < width; column++) {
-    if (!body.some((row) => isNumeric(row[column]))) continue
-    const header = hasHeaderRow ? firstRow[column] : null
-    series.push({
-      name: isBlank(header) ? `Series ${series.length + 1}` : String(header),
-      values: body.map((row) => toNumber(row[column])),
-      column,
-    })
-    if (series.length >= MAX_CHART_SERIES) break
-  }
-  // A mixed first column (labels plus numbers) gets claimed as the category
-  // axis; when every other column is text that claim starves the chart even
-  // though Excel still plots the numbers — chart it as the value series.
-  if (series.length === 0 && hasCategoryColumn && body.some((row) => isNumeric(row[0]))) {
-    const header = hasHeaderRow ? firstRow[0] : null
-    return {
-      byRow,
-      hasHeaderRow,
-      hasCategoryColumn: false,
-      categories: body.map((_, i) => String(i + 1)),
-      series: [
-        {
-          name: isBlank(header) ? 'Series 1' : String(header),
-          values: body.map((row) => toNumber(row[0])),
-          column: 0,
-        },
-      ],
-    }
-  }
-  return series.length > 0 ? { byRow, hasHeaderRow, hasCategoryColumn, categories, series } : null
+  return callPivotEngine('domain.chartDataFromValues', [source, options]) as ParsedChartData | null
 }
 
 /// Named-columns chart data (#2528): the caller knows the table's shape and
@@ -700,59 +438,11 @@ export function chartDataFromColumns(
   columns: readonly string[],
   bounds: { startColumn: number; endColumn: number },
 ): ParsedChartData {
-  if (columns.length < 2) {
-    throw new Error('add_chart columns needs a label column and at least one series column.')
-  }
-  const offsets = columns.map((letter) => {
-    const address = parseAddress(`${letter.toUpperCase()}1`)
-    const offset = address.column - bounds.startColumn
-    if (offset < 0 || bounds.startColumn + offset > bounds.endColumn) {
-      throw new Error(`add_chart column ${letter.toUpperCase()} lies outside the dataRange.`)
-    }
-    return offset
-  })
-  const label = offsets[0]!
-  if (new Set(offsets).size !== offsets.length) {
-    throw new Error('add_chart columns must name distinct columns of the dataRange.')
-  }
-  const firstRow = source[0]
-  if (!firstRow || firstRow.length === 0) {
-    throw new Error('The chart dataRange needs at least one numeric column.')
-  }
-  const isNumeric = (v: ChartGridValue): boolean =>
-    typeof v === 'number' ||
-    (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)))
-  const toNumber = (v: ChartGridValue): number =>
-    typeof v === 'number' ? v : isNumeric(v) ? Number(String(v).trim()) : 0
-  const body = source.slice(1, MAX_CHART_ROWS + 1)
-  if (body.length === 0) {
-    throw new Error('The chart dataRange needs at least one numeric column.')
-  }
-  const series: ParsedChartData['series'] = []
-  for (let at = 1; at < offsets.length; at++) {
-    const offset = offsets[at]!
-    if (!body.some((row) => isNumeric(row[offset]))) {
-      throw new Error(`add_chart column ${columns[at]!.toUpperCase()} has no numbers to chart.`)
-    }
-    const header = firstRow[offset]
-    series.push({
-      name:
-        header === null || header === undefined || header === ''
-          ? `Series ${series.length + 1}`
-          : String(header),
-      values: body.map((row) => toNumber(row[offset])),
-      column: offset,
-    })
-    if (series.length >= MAX_CHART_SERIES) break
-  }
-  return {
-    byRow: false,
-    hasHeaderRow: true,
-    hasCategoryColumn: true,
-    categoryColumnOffset: label,
-    categories: body.map((row) => String(row[label] ?? '')),
-    series,
-  }
+  return callPivotEngine('domain.chartDataFromColumns', [
+    source,
+    columns,
+    bounds,
+  ]) as ParsedChartData
 }
 
 /// `'Sheet Name'!$B$2:$B$13` (chart `c:f` style) → sheet name + plain range.
@@ -762,23 +452,16 @@ export function chartDataFromColumns(
 /// normalised here. A defined name names no sheet and stays null: rewriting
 /// one would need the defined-names table, not a sheet rename.
 export function splitSheetRef(ref: string): { sheetName: string; range: string } | null {
-  const match =
-    /^'?((?:[^'!]|'')+?)'?!(\$?[A-Z]{1,3}\$?[0-9]+(?::\$?[A-Z]{1,3}\$?[0-9]+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?[0-9]+:\$?[0-9]+)$/i.exec(
-      ref.trim(),
-    )
-  if (!match?.[1] || !match[2]) return null
-  return {
-    sheetName: match[1].replace(/''/g, "'"),
-    range: match[2].toUpperCase().replace(/\$/g, ''),
-  }
+  return callPivotEngine('domain.splitSheetRef', [ref]) as {
+    sheetName: string
+    range: string
+  } | null
 }
 
 /// Rewrites the sheet-name qualifier of a chart `c:f` reference, keeping the
 /// raw range text (with its $ anchors) untouched.
 export function renameRefSheet(ref: string, oldName: string, newName: string): string {
-  const split = splitSheetRef(ref)
-  if (!split || split.sheetName !== oldName) return ref
-  return `'${newName.replace(/'/g, "''")}'!${ref.slice(ref.indexOf('!') + 1)}`
+  return callPivotEngine('domain.renameRefSheet', [ref, oldName, newName]) as string
 }
 
 export interface CellBounds {
@@ -791,37 +474,7 @@ export interface CellBounds {
 /// Does a chart series reference overlap an edited area on that sheet?
 /// Drives the live chart↔data sync.
 export function refIntersects(ref: string, sheetName: string, bounds: CellBounds): boolean {
-  const split = splitSheetRef(ref)
-  if (!split || split.sheetName !== sheetName) return false
-  try {
-    const area = parseRange(split.range)
-    return (
-      area.startRow <= bounds.endRow &&
-      bounds.startRow <= area.endRow &&
-      area.startColumn <= bounds.endColumn &&
-      bounds.startColumn <= area.endColumn
-    )
-  } catch {
-    return false
-  }
-}
-
-/// Absolute A1 ref over one column, rows in 0-based coordinates.
-function a1RangeRef(sheetName: string, column: number, fromRow: number, toRow: number): string {
-  const col = columnLabel(column)
-  const name = sheetName.replace(/'/g, "''")
-  return `'${name}'!$${col}$${fromRow + 1}:$${col}$${toRow + 1}`
-}
-
-/// Absolute A1 ref over one row, columns in 0-based coordinates.
-function a1RowRangeRef(
-  sheetName: string,
-  row: number,
-  fromColumn: number,
-  toColumn: number,
-): string {
-  const name = sheetName.replace(/'/g, "''")
-  return `'${name}'!$${columnLabel(fromColumn)}$${row + 1}:$${columnLabel(toColumn)}$${row + 1}`
+  return callPivotEngine('domain.refIntersects', [ref, sheetName, bounds]) as boolean
 }
 
 export interface BuildChartVisualInput {
@@ -840,119 +493,9 @@ export interface BuildChartVisualInput {
   readonly values: readonly (readonly ChartGridValue[])[]
 }
 
-const CHART_KIND_TO_TYPES: Record<BuildChartVisualInput['chartType'], string[]> = {
-  column: ['barChart'],
-  bar: ['barChart'],
-  line: ['lineChart'],
-  area: ['areaChart'],
-  pie: ['pieChart'],
-  doughnut: ['doughnutChart'],
-  scatter: ['scatterChart'],
-  radar: ['radarChart'],
-  // Bar+line combo: series carry no plot tag here, so the renderer draws the
-  // last series as a line (degrades to pure bars with a single series).
-  combo: ['barChart', 'lineChart'],
-}
-
 /// Shared AI add_chart assembly (demo adapter + lazy visual pipeline): header
 /// and category column are detected from the data, matching the ribbon's
 /// Insert Chart. The default anchor sits two columns right of the data.
 export function buildChartVisual(input: BuildChartVisualInput): SheetVisual {
-  const bounds = parseRange(input.dataRange)
-  if (rangeCellCount(bounds) > 2000) {
-    throw new Error('add_chart dataRange covers more than 2000 cells.')
-  }
-  const parsed = input.columns
-    ? chartDataFromColumns(input.values, input.columns, bounds)
-    : chartDataFromValues(input.values)
-  if (!parsed) throw new Error('The chart dataRange needs at least one numeric column.')
-  const anchorBase = input.anchorCell === undefined ? null : parseAddress(input.anchorCell)
-  const anchor: SheetVisualAnchor =
-    anchorBase === null
-      ? {
-          fromRow: bounds.startRow,
-          fromColumn: bounds.endColumn + 2,
-          fromRowOffset: 0,
-          fromColumnOffset: 0,
-          toRow: bounds.startRow + 15,
-          toColumn: bounds.endColumn + 9,
-          toRowOffset: 0,
-          toColumnOffset: 0,
-        }
-      : {
-          fromRow: anchorBase.row,
-          fromColumn: anchorBase.column,
-          fromRowOffset: 0,
-          fromColumnOffset: 0,
-          toRow: anchorBase.row + 15,
-          toColumn: anchorBase.column + 7,
-          toRowOffset: 0,
-          toColumnOffset: 0,
-        }
-  const dataStartRow = bounds.startRow + (parsed.hasHeaderRow && !parsed.byRow ? 1 : 0)
-  // by-row orientation: series names come from the first column, categories
-  // from the first row
-  const dataStartColumn = bounds.startColumn + (parsed.hasHeaderRow && parsed.byRow ? 1 : 0)
-  return {
-    id: input.id,
-    sheetId: input.sheetId,
-    kind: 'chart',
-    anchor,
-    chart: {
-      chartTypes: [...CHART_KIND_TO_TYPES[input.chartType]],
-      ...(input.chartType === 'column' || input.chartType === 'bar' || input.chartType === 'combo'
-        ? {
-            barDirection: input.chartType === 'bar' ? 'bar' : 'col',
-            // Newly created bar/column charts label every bar by default
-            // (file charts keep whatever the source workbook configured).
-            ...(input.chartType === 'combo' ? {} : { dataLabels: 'value' as const }),
-          }
-        : {}),
-      title:
-        input.title ??
-        (parsed.series.length === 1 && parsed.series[0] ? parsed.series[0].name : 'Chart Title'),
-      series: parsed.series.map((series) => ({
-        name: series.name,
-        categories: parsed.categories,
-        values: series.values,
-        ...(parsed.byRow
-          ? {
-              valuesRef: a1RowRangeRef(
-                input.sheetName,
-                bounds.startRow + series.column,
-                dataStartColumn,
-                bounds.endColumn,
-              ),
-              ...(parsed.hasCategoryColumn
-                ? {
-                    categoriesRef: a1RowRangeRef(
-                      input.sheetName,
-                      bounds.startRow,
-                      dataStartColumn,
-                      bounds.endColumn,
-                    ),
-                  }
-                : {}),
-            }
-          : {
-              valuesRef: a1RangeRef(
-                input.sheetName,
-                series.column + bounds.startColumn,
-                dataStartRow,
-                bounds.endRow,
-              ),
-              ...(parsed.hasCategoryColumn
-                ? {
-                    categoriesRef: a1RangeRef(
-                      input.sheetName,
-                      (parsed.categoryColumnOffset ?? 0) + bounds.startColumn,
-                      dataStartRow,
-                      bounds.endRow,
-                    ),
-                  }
-                : {}),
-            }),
-      })),
-    },
-  }
+  return callPivotEngine('domain.buildChartVisual', [input]) as SheetVisual
 }
